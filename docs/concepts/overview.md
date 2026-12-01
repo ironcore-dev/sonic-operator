@@ -1,6 +1,7 @@
 # Overview
 
 sonic-operator is a Kubernetes-native, declarative operator for onboarding and managing the lifecycle of bare-metal network switches.
+Current support is limited to SONiC-based switch provisioning workflows, not general multi-vendor switch management.
 
 ## Architecture
 - **Controller manager** runs in the cluster, reconciles CRDs, and maintains status.

@@ -26,7 +26,7 @@ export default withMermaid({
       { text: 'Home', link: '/' },
       { text: 'Concepts', link: '/concepts/overview' },
       { text: 'Quickstart', link: '/quickstart' },
-      { text: 'IronCore Documentation', link: 'https://ironcore-dev.github.io' },
+      { text: 'IronCore Documentation', link: 'https://ironcore.dev' },
     ],
 
     editLink: {
