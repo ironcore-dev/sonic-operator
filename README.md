@@ -4,6 +4,7 @@
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://makeapullrequest.com)
 
 A Kubernetes-native operator for onboarding and managing bare-metal network switches.
+Current support is limited to SONiC-based switch provisioning workflows, not general multi-vendor switch management.
 
 ## What it does
 - Manages switches and interfaces as declarative Kubernetes resources.
@@ -27,7 +28,7 @@ Start at `docs/README.md`.
 ## Getting Started
 
 ### Prerequisites
-- go version v1.24.0+
+- go version v1.26.0+
 - docker version 17.03+.
 - kubectl version v1.11.3+.
 - Access to a Kubernetes v1.11.3+ cluster.
