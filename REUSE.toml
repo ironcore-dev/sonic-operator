@@ -28,5 +28,5 @@ SPDX-PackageDownloadLocation = "https://github.com/ironcore-dev/sonic-operator"
 		 "test/emulation/**",
 	]
 precedence = "aggregate"
-SPDX-FileCopyrightText = "SAP SE or an SAP affiliate company and IronCore contributors"
+SPDX-FileCopyrightText = "Contributors to the IronCore project"
 SPDX-License-Identifier = "Apache-2.0"
