@@ -12,8 +12,9 @@
 # kubectl sonic diff runs on the switch through its SwitchCommand, which only
 # a switchlet with --switchlet-commands serves. The lab's switches are
 # delivered by push until 050-enrollment brings a switchlet into the lab, so
-# this scenario checks that diff writes nothing but the SwitchCommand and
-# reports that the switch did not answer, then removes the request again.
+# this scenario checks that diff writes nothing but the SwitchCommand,
+# reports that the switch did not answer, and removes its request again when
+# it gives up, so that a switchlet started later does not run it.
 # Diff against a real switchlet is covered by the envtest
 # TestSwitchCommandThroughKubeAPIServer in internal/agent/agent_server.
 #
@@ -99,6 +100,14 @@ if [[ "$(kubectl get switch "${sw}" -o jsonpath='{.spec.configDelivery}')" != "S
     fail=1
   elif ! grep -q "did not report the request in time" <<<"${diff_out}"; then
     vlab::log "diff of the push-delivered ${sw} failed differently:"$'\n'"${diff_out}"
+    fail=1
+  elif ! grep -q "was removed before the switch started it" <<<"${diff_out}"; then
+    vlab::log "diff of the push-delivered ${sw} did not remove its request:"$'\n'"${diff_out}"
+    fail=1
+  fi
+  left="$(kubectl get switchcommand -n sonic-switches "${sw}" -o jsonpath='{.spec.request.id}')"
+  if [[ -n "${left}" ]]; then
+    vlab::log "the SwitchCommand of ${sw} still holds request ${left} after diff gave up"
     fail=1
   fi
   owner="$(kubectl get switchcommand -n sonic-switches "${sw}" -o jsonpath='{.metadata.ownerReferences[0].uid}')"

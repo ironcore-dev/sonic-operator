@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -122,10 +123,14 @@ func SwitchStatus(ctx context.Context, c client.Reader, namespace, name string, 
 	}
 	if v.command != nil {
 		if r := v.command.Spec.Request; r != nil {
-			row("Pending request", fmt.Sprintf("%s %s (%s)", r.ID, r.Command, phaseOf(v.command, r.ID)))
+			valid := ""
+			if r.NotAfter != nil {
+				valid = ", the switch starts it only until " + r.NotAfter.UTC().Format(time.RFC3339)
+			}
+			row("Pending request", fmt.Sprintf("%s %s (%s%s)", r.ID, r.Command, phaseOf(v.command, r.ID), valid))
 		}
 		if st := v.command.Status; st.RequestID != "" {
-			row("Last command", fmt.Sprintf("%s %s: %s %s", st.RequestID, st.Command, st.Phase, st.Reason))
+			row("Last command", fmt.Sprintf("%s %s: %s %s", st.RequestID, st.Command, st.Phase, EscapeControl(st.Reason)))
 		}
 	}
 	if err := w.Flush(); err != nil {
@@ -154,7 +159,7 @@ func printConditions(out io.Writer, title string, conditions []metav1.Condition)
 }
 
 func oneLine(s string, n int) string {
-	s = strings.Join(strings.Fields(s), " ")
+	s = EscapeControl(strings.Join(strings.Fields(s), " "))
 	if len(s) > n {
 		return s[:n-3] + "..."
 	}

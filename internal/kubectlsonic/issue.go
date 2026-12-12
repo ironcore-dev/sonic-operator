@@ -41,12 +41,26 @@ func NewRequestID(now time.Time) string {
 // request.
 var ErrPending = errors.New("the previous request has not finished")
 
+// WithValidity sets the request's issuedAt to now and notAfter to validity
+// later, both in whole seconds as kube-apiserver keeps them: the switch
+// starts the request only until notAfter.
+func WithValidity(req api.SwitchCommandRequest, now time.Time, validity time.Duration) api.SwitchCommandRequest {
+	issued := now.Truncate(time.Second)
+	req.IssuedAt = ptr(metav1.NewTime(issued))
+	req.NotAfter = ptr(metav1.NewTime(issued.Add(validity.Truncate(time.Second))))
+	return req
+}
+
 // Issue writes req as the pending request of the switch's SwitchCommand,
 // creating the SwitchCommand with a controller owner reference to the
-// Switch if it does not exist. It refuses a request the allowlist does not
-// accept and, without replace, a request while the previous one has not
+// Switch if it does not exist. A request without a validity gets
+// switchcommand.DefaultValidity from now. It refuses a request the
+// allowlist does not accept and a request while the previous one has not
 // finished. It writes nothing else.
 func Issue(ctx context.Context, c client.Client, namespace, switchName string, req api.SwitchCommandRequest) (*api.SwitchCommand, error) {
+	if req.IssuedAt == nil && req.NotAfter == nil {
+		req = WithValidity(req, time.Now(), switchcommand.DefaultValidity)
+	}
 	if _, err := switchcommand.Validate(&req); err != nil {
 		return nil, err
 	}
@@ -110,8 +124,8 @@ func issue(ctx context.Context, c client.Client, namespace string, sw *api.Switc
 	return cmd, nil
 }
 
-// Cancel removes the pending request. A request the switch already started
-// keeps running to its end.
+// Cancel removes the pending request, whichever it is. A request the switch
+// already started keeps running to its end.
 func Cancel(ctx context.Context, c client.Client, namespace, switchName string) (string, error) {
 	cmd := &api.SwitchCommand{}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: switchName}, cmd); err != nil {
@@ -123,6 +137,50 @@ func Cancel(ctx context.Context, c client.Client, namespace, switchName string) 
 	id := cmd.Spec.Request.ID
 	cmd.Spec.Request = nil
 	return id, c.Update(ctx, cmd)
+}
+
+// Withdrawal is what Withdraw did with a request.
+type Withdrawal int
+
+const (
+	// Withdrawn: the request was removed before the switch started it; it
+	// never runs.
+	Withdrawn Withdrawal = iota
+	// AlreadyStarted: the switch had started or finished the request; it
+	// runs to its end.
+	AlreadyStarted
+	// Gone: the SwitchCommand holds another request, or none.
+	Gone
+)
+
+// Withdraw removes request id if the switch has not started it yet, and
+// leaves the SwitchCommand alone otherwise. The update carries the
+// resourceVersion that was read, so it never removes a request the switch
+// started in between, nor another request.
+func Withdraw(ctx context.Context, c client.Client, namespace, switchName, id string) (Withdrawal, error) {
+	var w Withdrawal
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		cmd := &api.SwitchCommand{}
+		if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: switchName}, cmd); err != nil {
+			if apierrors.IsNotFound(err) {
+				w = Gone
+				return nil
+			}
+			return err
+		}
+		switch {
+		case cmd.Spec.Request == nil || cmd.Spec.Request.ID != id:
+			w = Gone
+			return nil
+		case cmd.Status.RequestID == id:
+			w = AlreadyStarted
+			return nil
+		}
+		cmd.Spec.Request = nil
+		w = Withdrawn
+		return c.Update(ctx, cmd)
+	})
+	return w, err
 }
 
 func finished(cmd *api.SwitchCommand, id string) bool {

@@ -4,6 +4,7 @@ package kubectlsonic
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"regexp"
@@ -177,5 +178,145 @@ func TestStatus(t *testing.T) {
 	}
 	if err := SwitchStatus(t.Context(), c, ns, "nope", &out); err == nil {
 		t.Fatal("status of an unknown switch")
+	}
+}
+
+// plugin runs kubectl sonic against c and returns its output.
+func plugin(ctx context.Context, c client.Client, now time.Time, terminal bool, args ...string) (string, error) {
+	var out bytes.Buffer
+	cmd := NewCommand(&Options{Client: c, Out: &out, PollInterval: 10 * time.Millisecond, Now: func() time.Time { return now }, Terminal: &terminal})
+	cmd.SetArgs(args)
+	err := cmd.ExecuteContext(ctx)
+	return out.String(), err
+}
+
+func pending(t *testing.T, c client.Client) *api.SwitchCommandRequest {
+	t.Helper()
+	cmd := &api.SwitchCommand{}
+	if err := c.Get(t.Context(), client.ObjectKey{Namespace: ns, Name: "leaf"}, cmd); err != nil {
+		t.Fatal(err)
+	}
+	return cmd.Spec.Request
+}
+
+// Every request carries its validity: issued now, and by default for
+// switchcommand.DefaultValidity; --no-wait says until when the switch may
+// start it.
+func TestRequestValidity(t *testing.T) {
+	now := time.Date(2026, 12, 12, 15, 4, 5, 600e6, time.UTC)
+	c := fakeClient(t, leaf())
+	out, err := plugin(t.Context(), c, now, false, "show", "leaf", "version", "--no-wait")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := pending(t, c)
+	issued := now.Truncate(time.Second)
+	if r == nil || !r.IssuedAt.Equal(&metav1.Time{Time: issued}) || !r.NotAfter.Time.Equal(issued.Add(switchcommand.DefaultValidity)) {
+		t.Fatalf("request: %+v", r)
+	}
+	if !strings.Contains(out, "starts it only until 2026-12-12T15:09:05Z") {
+		t.Fatalf("--no-wait output: %q", out)
+	}
+	if _, err := Cancel(t.Context(), c, ns, "leaf"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugin(t.Context(), c, now, false, "reboot", "leaf", "--yes", "--no-wait", "--valid-for", "2m"); err != nil {
+		t.Fatal(err)
+	}
+	if r := pending(t, c); r.Command != api.SwitchCommandReboot || r.NotAfter.Sub(r.IssuedAt.Time) != 2*time.Minute {
+		t.Fatalf("reboot: %+v", r)
+	}
+	for _, v := range []string{"0s", "2h"} {
+		if _, err := plugin(t.Context(), c, now, false, "reboot", "leaf", "--yes", "--valid-for", v); err == nil || !strings.Contains(err.Error(), "--valid-for") {
+			t.Fatalf("--valid-for %s: %v", v, err)
+		}
+	}
+}
+
+// A request the plugin gives up waiting for, or whose wait is interrupted,
+// is removed unless the switch already started it: it must not run later at
+// a time nobody planned.
+func TestGivenUpRequestIsWithdrawn(t *testing.T) {
+	c := fakeClient(t, leaf())
+	_, err := plugin(t.Context(), c, time.Now(), false, "reboot", "leaf", "--yes", "--wait", "100ms")
+	if !errors.Is(err, ErrWaitTimeout) || !strings.Contains(err.Error(), "giving up") || !strings.Contains(err.Error(), "was removed before the switch started it") {
+		t.Fatalf("timeout: %v", err)
+	}
+	if r := pending(t, c); r != nil {
+		t.Fatalf("request left behind: %+v", r)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	_, err = plugin(ctx, c, time.Now(), false, "reboot", "leaf", "--yes")
+	if err == nil || !strings.Contains(err.Error(), "interrupted") || !strings.Contains(err.Error(), "was removed") {
+		t.Fatalf("interrupt: %v", err)
+	}
+	if r := pending(t, c); r != nil {
+		t.Fatalf("request left behind: %+v", r)
+	}
+
+	// Started by the switch: left alone.
+	if _, err := plugin(t.Context(), c, time.Now(), false, "show", "leaf", "version", "--no-wait"); err != nil {
+		t.Fatal(err)
+	}
+	cmd := &api.SwitchCommand{}
+	if err := c.Get(t.Context(), client.ObjectKey{Namespace: ns, Name: "leaf"}, cmd); err != nil {
+		t.Fatal(err)
+	}
+	id := cmd.Spec.Request.ID
+	cmd.Status = api.SwitchCommandStatus{RequestID: id, Phase: api.SwitchCommandRunning}
+	if err := c.Status().Update(t.Context(), cmd); err != nil {
+		t.Fatal(err)
+	}
+	if w, err := Withdraw(t.Context(), c, ns, "leaf", id); err != nil || w != AlreadyStarted {
+		t.Fatalf("withdraw a started request: %v %v", w, err)
+	}
+	if w, err := Withdraw(t.Context(), c, ns, "leaf", "another"); err != nil || w != Gone {
+		t.Fatalf("withdraw another request: %v %v", w, err)
+	}
+	if r := pending(t, c); r == nil || r.ID != id {
+		t.Fatalf("request: %+v", r)
+	}
+}
+
+// What the switch reports cannot drive the terminal: control characters in
+// the output are escaped on a terminal, in the message always.
+func TestControlCharactersAreEscaped(t *testing.T) {
+	if got := EscapeControl("a\x1b[2Jb\r\n\tc\u009b\u202e"); got != `a\x1b[2Jb\x0d`+"\n\t"+`c\u009b\u202e` {
+		t.Fatalf("%q", got)
+	}
+	sw := leaf()
+	cmd := &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "leaf"},
+		Status: api.SwitchCommandStatus{RequestID: "r1", Command: api.SwitchCommandShowVersion, Phase: api.SwitchCommandFailed, Reason: "CommandFailed",
+			Message: "bad\x1b]0;owned\x07", Output: "out\x1b[31mred\n"}}
+	c := fakeClient(t, sw, cmd)
+	out, err := plugin(t.Context(), c, time.Now(), true, "result", "leaf")
+	if strings.ContainsRune(out, 0x1b) || !strings.Contains(out, `out\x1b[31mred`) || err == nil || strings.ContainsRune(err.Error(), 0x1b) || !strings.Contains(err.Error(), `bad\x1b]0;owned\x07`) {
+		t.Fatalf("terminal: %q %v", out, err)
+	}
+	out, _ = plugin(t.Context(), c, time.Now(), false, "result", "leaf")
+	if !strings.Contains(out, "out\x1b[31mred") {
+		t.Fatalf("not a terminal: the output is passed on as it is: %q", out)
+	}
+}
+
+// diff exits with 2 (any error but ErrDifferences) when the switch could not
+// compare an entry, and with 1 when it differs.
+func TestDiffResult(t *testing.T) {
+	inSync := &switchcommand.DiffReport{InSyncEntries: 3}
+	drifted := &switchcommand.DiffReport{Entries: []switchcommand.DiffEntry{{State: switchcommand.DiffDrifted}}}
+	unread := &switchcommand.DiffReport{Entries: []switchcommand.DiffEntry{{State: switchcommand.DiffDrifted}, {State: switchcommand.DiffError}}}
+	untranslated := &switchcommand.DiffReport{NotTranslated: "bad"}
+	if err := DiffResult(inSync); err != nil {
+		t.Fatal(err)
+	}
+	if err := DiffResult(drifted); !errors.Is(err, ErrDifferences) {
+		t.Fatal(err)
+	}
+	for _, rep := range []*switchcommand.DiffReport{unread, untranslated} {
+		if err := DiffResult(rep); !errors.Is(err, ErrDiffIncomplete) || errors.Is(err, ErrDifferences) {
+			t.Fatalf("%+v: %v", rep, err)
+		}
 	}
 }

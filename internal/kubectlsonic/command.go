@@ -7,10 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/clientcmd"
@@ -24,6 +27,11 @@ import (
 // SwitchConfig; kubectl sonic then exits with 1, like kubectl diff.
 var ErrDifferences = errors.New("the switch differs from its SwitchConfig")
 
+// ErrDiffIncomplete is returned by diff when the switch could not compare
+// everything: an entry it could not read, or a SwitchConfig it cannot
+// translate. kubectl sonic exits with 2 then, like on any other error.
+var ErrDiffIncomplete = errors.New("the switch could not compare its SwitchConfig with the running configuration")
+
 // Options are the plugin's global settings.
 type Options struct {
 	Kubeconfig string
@@ -34,7 +42,19 @@ type Options struct {
 	// PollInterval is how often a command's status is read. Default 1s.
 	PollInterval time.Duration
 	Out          io.Writer
-	Now          func() time.Time
+	// Terminal is set when Out is a terminal: control characters in what
+	// the switch reports are escaped then. Default: whether Out is an
+	// *os.File on a terminal.
+	Terminal *bool
+	Now      func() time.Time
+}
+
+func (o *Options) terminal() bool {
+	if o.Terminal != nil {
+		return *o.Terminal
+	}
+	f, ok := o.Out.(*os.File)
+	return ok && term.IsTerminal(int(f.Fd()))
 }
 
 func (o *Options) client() (client.Client, error) {
@@ -118,6 +138,7 @@ type runFlags struct {
 	iface, vrf string
 	timeout    time.Duration
 	wait       time.Duration
+	validFor   time.Duration
 	noWait     bool
 }
 
@@ -129,13 +150,20 @@ func (f *runFlags) add(cmd *cobra.Command, args bool) {
 	cmd.Flags().DurationVar(&f.timeout, "timeout", switchcommand.DefaultTimeout, "Run time limit of the command on the switch (1s to 5m)")
 	cmd.Flags().DurationVar(&f.wait, "wait", 0, "How long to wait for the result; default the timeout plus 30s")
 	cmd.Flags().BoolVar(&f.noWait, "no-wait", false, "Issue the command and return without waiting for the result")
+	cmd.Flags().DurationVar(&f.validFor, "valid-for", switchcommand.DefaultValidity,
+		"How long the switch may still start the command after it was issued (1s to 1h); a switch that comes to it later refuses it as Expired")
 }
 
 func (f *runFlags) request(o *Options, command api.SwitchCommandName) (api.SwitchCommandRequest, error) {
 	if f.timeout < time.Second || f.timeout > switchcommand.MaxTimeout {
 		return api.SwitchCommandRequest{}, fmt.Errorf("--timeout %s is outside 1s to %s", f.timeout, switchcommand.MaxTimeout)
 	}
-	return api.SwitchCommandRequest{ID: NewRequestID(o.Now()), Command: command, Interface: f.iface, VRF: f.vrf, TimeoutSeconds: int32(f.timeout / time.Second)}, nil
+	if f.validFor < time.Second || f.validFor > api.SwitchCommandMaxValidity {
+		return api.SwitchCommandRequest{}, fmt.Errorf("--valid-for %s is outside 1s to %s", f.validFor, api.SwitchCommandMaxValidity)
+	}
+	now := o.Now()
+	req := api.SwitchCommandRequest{ID: NewRequestID(now), Command: command, Interface: f.iface, VRF: f.vrf, TimeoutSeconds: int32(f.timeout / time.Second)}
+	return WithValidity(req, now, f.validFor), nil
 }
 
 // execute issues req and, unless asked not to, waits for its result.
@@ -148,22 +176,52 @@ func (o *Options) execute(ctx context.Context, switchName string, req api.Switch
 		return nil, err
 	}
 	if f.noWait {
-		_, _ = fmt.Fprintf(o.out(), "request %s (%s) issued to %s\n", req.ID, req.Command, switchName)
+		_, _ = fmt.Fprintf(o.out(), "request %s (%s) issued to %s; the switch starts it only until %s, and refuses it as Expired after that. kubectl sonic cancel %s removes it\n",
+			req.ID, req.Command, switchName, req.NotAfter.UTC().Format(time.RFC3339), switchName)
 		return nil, nil
 	}
 	wait := f.wait
 	if wait <= 0 {
 		wait = switchcommand.Timeout(&req) + 30*time.Second
 	}
-	return Wait(ctx, c, o.Namespace, switchName, req.ID, wait, o.PollInterval)
+	st, err := Wait(ctx, c, o.Namespace, switchName, req.ID, wait, o.PollInterval)
+	if err == nil {
+		return st, nil
+	}
+	// Given up or interrupted: a request the switch has not started must not
+	// run later, at a time nobody planned. Best effort: the switch may start
+	// it in between, and the removal itself may fail.
+	why := "giving up"
+	if ctx.Err() != nil {
+		why = "interrupted"
+	}
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	w, werr := Withdraw(wctx, c, o.Namespace, switchName, req.ID)
+	switch {
+	case werr != nil:
+		return nil, fmt.Errorf("%w; %s, removing request %s failed (%v): the switch may still start it until %s; remove it with kubectl sonic cancel %s",
+			err, why, req.ID, werr, req.NotAfter.UTC().Format(time.RFC3339), switchName)
+	case w == Withdrawn:
+		return nil, fmt.Errorf("%w; %s, request %s was removed before the switch started it (best effort: it never runs now)", err, why, req.ID)
+	case w == AlreadyStarted:
+		return nil, fmt.Errorf("%w; %s, request %s was already started by the switch and runs to its end; kubectl sonic result %s shows it", err, why, req.ID, switchName)
+	}
+	return nil, fmt.Errorf("%w; %s, request %s is no longer pending", err, why, req.ID)
 }
 
 // printResult prints a finished request and returns an error unless it
-// succeeded.
-func printResult(out io.Writer, switchName string, st *api.SwitchCommandStatus) error {
+// succeeded. On a terminal, control characters in the output are escaped;
+// the message is always escaped.
+func (o *Options) printResult(switchName string, st *api.SwitchCommandStatus) error {
+	out := o.out()
 	if st.Output != "" {
-		_, _ = fmt.Fprint(out, st.Output)
-		if !strings.HasSuffix(st.Output, "\n") {
+		text := st.Output
+		if o.terminal() {
+			text = EscapeControl(text)
+		}
+		_, _ = fmt.Fprint(out, text)
+		if !strings.HasSuffix(text, "\n") {
 			_, _ = fmt.Fprintln(out)
 		}
 	}
@@ -171,9 +229,37 @@ func printResult(out io.Writer, switchName string, st *api.SwitchCommandStatus) 
 		_, _ = fmt.Fprintf(out, "[output cut at %d of %d bytes]\n", len(st.Output), st.OutputBytes)
 	}
 	if st.Phase != api.SwitchCommandSucceeded {
-		return fmt.Errorf("%s on %s: %s %s: %s", st.Command, switchName, st.Phase, st.Reason, st.Message)
+		return fmt.Errorf("%s on %s: %s %s: %s", st.Command, switchName, st.Phase, st.Reason, EscapeControl(st.Message))
+	}
+	if st.Message != "" {
+		_, _ = fmt.Fprintf(out, "[%s]\n", EscapeControl(st.Message))
 	}
 	return nil
+}
+
+// EscapeControl escapes the control characters of s other than newline and
+// tab, so that what a switch reports cannot drive the terminal it is shown
+// on (escape sequences, carriage returns that overwrite a line).
+func EscapeControl(s string) string {
+	if !strings.ContainsFunc(s, isControl) {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case !isControl(r):
+			b.WriteRune(r)
+		case r < 0x80:
+			fmt.Fprintf(&b, "\\x%02x", r)
+		default:
+			fmt.Fprintf(&b, "\\u%04x", r)
+		}
+	}
+	return b.String()
+}
+
+func isControl(r rune) bool {
+	return r != '\n' && r != '\t' && (unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || unicode.In(r, unicode.Bidi_Control))
 }
 
 func commandNames() []string {
@@ -209,7 +295,7 @@ func runCommand(o *Options) *cobra.Command {
 			if err != nil || st == nil {
 				return err
 			}
-			return printResult(o.out(), args[0], st)
+			return o.printResult(args[0], st)
 		},
 	}
 	f.add(cmd, true)
@@ -251,7 +337,7 @@ func showCommand(o *Options) *cobra.Command {
 			if err != nil || st == nil {
 				return err
 			}
-			return printResult(o.out(), args[0], st)
+			return o.printResult(args[0], st)
 		},
 	}
 	f.add(cmd, true)
@@ -266,7 +352,9 @@ func diffCommand(o *Options) *cobra.Command {
 		Short: "Compare the switch's SwitchConfig with its running configuration",
 		Long: `Compare the switch's SwitchConfig with its running configuration. The
 switch translates its SwitchConfig and reads every entry back from the running
-configuration; secret values are never shown. Exits with 1 when they differ.`,
+configuration; secret values are never shown. Exits with 1 when they differ,
+and with 2 when the switch could not compare an entry or translate the
+SwitchConfig, or on any other error.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			req, err := f.request(o, api.SwitchCommandDiff)
@@ -278,22 +366,40 @@ configuration; secret values are never shown. Exits with 1 when they differ.`,
 				return err
 			}
 			if st.Phase != api.SwitchCommandSucceeded || raw {
-				return printResult(o.out(), args[0], st)
+				return o.printResult(args[0], st)
 			}
 			rep, err := ParseDiff(st.Output)
 			if err != nil {
 				return err
 			}
 			PrintDiff(o.out(), rep)
-			if !rep.InSync() {
-				return ErrDifferences
-			}
-			return nil
+			return DiffResult(rep)
 		},
 	}
 	f.add(cmd, false)
 	cmd.Flags().BoolVar(&raw, "raw", false, "Print the switch's diff report as JSON")
 	return cmd
+}
+
+// DiffResult is the error kubectl sonic diff returns for a report:
+// ErrDiffIncomplete when the switch could not compare everything (exit 2),
+// ErrDifferences when it differs (exit 1), nil when it is in sync.
+func DiffResult(rep *switchcommand.DiffReport) error {
+	errorEntries := 0
+	for _, e := range rep.Entries {
+		if e.State == switchcommand.DiffError {
+			errorEntries++
+		}
+	}
+	switch {
+	case rep.NotTranslated != "":
+		return fmt.Errorf("%w: the switch cannot translate its SwitchConfig", ErrDiffIncomplete)
+	case errorEntries > 0:
+		return fmt.Errorf("%w: %d entries could not be read", ErrDiffIncomplete, errorEntries)
+	case !rep.InSync():
+		return ErrDifferences
+	}
+	return nil
 }
 
 func rebootCommand(o *Options) *cobra.Command {
@@ -315,7 +421,7 @@ func rebootCommand(o *Options) *cobra.Command {
 			if err != nil || st == nil {
 				return err
 			}
-			return printResult(o.out(), args[0], st)
+			return o.printResult(args[0], st)
 		},
 	}
 	f.add(cmd, false)
@@ -340,8 +446,8 @@ func resultCommand(o *Options) *cobra.Command {
 			if sc.Status.RequestID == "" {
 				return fmt.Errorf("switch %s has not reported a command", args[0])
 			}
-			_, _ = fmt.Fprintf(o.out(), "# request %s %s: %s %s\n", sc.Status.RequestID, sc.Status.Command, sc.Status.Phase, sc.Status.Reason)
-			return printResult(o.out(), args[0], &sc.Status)
+			_, _ = fmt.Fprintf(o.out(), "# request %s %s: %s %s\n", sc.Status.RequestID, sc.Status.Command, sc.Status.Phase, EscapeControl(sc.Status.Reason))
+			return o.printResult(args[0], &sc.Status)
 		},
 	}
 }
