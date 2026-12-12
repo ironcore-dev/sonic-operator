@@ -478,8 +478,8 @@ func newGRPCServerWithCeiling(certFile, keyFile, clientCAFile string, c ceiling.
 	tlsConfig.RootCAs = nil
 	tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
 	admission := newArtifactAdmission()
-	opts := []grpc.ServerOption{grpc.Creds(credentials.NewTLS(tlsConfig)), grpc.MaxRecvMsgSize(4 << 20), grpc.InTapHandle(admission.tap), grpc.StatsHandler(combinedStats{handlers: []stats.Handler{hostConnectionStats{}, admission}})}
-	opts = append(opts, writeGateOptions(c, switchletMode)...)
+	opts := append([]grpc.ServerOption{grpc.Creds(credentials.NewTLS(tlsConfig)), grpc.MaxRecvMsgSize(4 << 20), grpc.InTapHandle(admission.tap), grpc.StatsHandler(combinedStats{handlers: []stats.Handler{hostConnectionStats{}, admission}})},
+		writeGateOptions(c, switchletMode)...)
 	return grpc.NewServer(opts...), proof, nil
 }
 

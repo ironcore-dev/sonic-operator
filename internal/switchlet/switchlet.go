@@ -746,19 +746,9 @@ func (s *Switchlet) rotate(ctx context.Context) {
 		_, leaf := s.cfg.Credentials.Current()
 		now := s.cfg.Now()
 		if !Expired(leaf, now) && r.Reenroll != nil {
-			if username, changed := s.bootstrapIdentityChanged(leaf.Subject.CommonName); changed {
-				s.cfg.Logf("the enrollment bootstrap names identity %s, the client certificate is for %s: the cluster replaced this switch's identity (spec.provisioningGeneration); re-enrolling as %s with the existing key", username, leaf.Subject.CommonName, username)
-				if err := r.Reenroll(ctx); err != nil {
-					if ctx.Err() != nil {
-						return
-					}
-					s.cfg.Logf("re-enrollment as %s: %v", username, err)
-					if !sleep(ctx, retry) {
-						return
-					}
-					continue
-				}
-				s.reconnect("re-enrolled as " + s.Username())
+			if handled, ok := s.reenrollAsNewIdentity(ctx, leaf.Subject.CommonName, retry); !ok {
+				return
+			} else if handled {
 				continue
 			}
 		}
@@ -835,6 +825,26 @@ func (s *Switchlet) rotate(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// reenrollAsNewIdentity re-enrolls when the enrollment bootstrap names
+// another identity of this switch than current. handled reports that it
+// re-enrolled or tried to; ok is false once ctx ended.
+func (s *Switchlet) reenrollAsNewIdentity(ctx context.Context, current string, retry time.Duration) (handled, ok bool) {
+	username, changed := s.bootstrapIdentityChanged(current)
+	if !changed {
+		return false, true
+	}
+	s.cfg.Logf("the enrollment bootstrap names identity %s, the client certificate is for %s: the cluster replaced this switch's identity (spec.provisioningGeneration); re-enrolling as %s with the existing key", username, current, username)
+	if err := s.cfg.Renewal.Reenroll(ctx); err != nil {
+		if ctx.Err() != nil {
+			return true, false
+		}
+		s.cfg.Logf("re-enrollment as %s: %v", username, err)
+		return true, sleep(ctx, retry)
+	}
+	s.reconnect("re-enrolled as " + s.Username())
+	return true, true
 }
 
 // bootstrapIdentityChanged reads the enrollment bootstrap and reports the

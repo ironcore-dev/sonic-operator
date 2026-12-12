@@ -47,7 +47,7 @@ func TestSecretMissingOnlyForAMissingSecretOrKey(t *testing.T) {
 			}
 			sc := &api.SwitchConfig{TypeMeta: metav1.TypeMeta{Kind: "SwitchConfig", APIVersion: api.GroupVersion.String()},
 				ObjectMeta: metav1.ObjectMeta{Name: "leaf1", Namespace: api.SwitchConfigNamespace, UID: "uid-1", Generation: 1, ResourceVersion: "7"},
-				Spec: api.SwitchConfigSpec{SchemaVersion: 1, BGPPeers: []api.SwitchConfigBGPPeer{{VRF: "default", Address: "192.0.2.2", RemoteASN: 65002, PasswordSecretKey: "bgp-password"}}}}
+				Spec:       api.SwitchConfigSpec{SchemaVersion: 1, BGPPeers: []api.SwitchConfigBGPPeer{{VRF: "default", Address: "192.0.2.2", RemoteASN: 65002, PasswordSecretKey: "bgp-password"}}}}
 			f := newFakeAPI(t, ca, sc)
 			s, err := New(Config{Endpoint: f.endpoint(), Credentials: creds, Name: "leaf1", Username: testUser, Applier: nopApplier{}, Logf: t.Logf, RequestTimeout: 5 * time.Second})
 			if err != nil {
