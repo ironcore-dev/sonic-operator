@@ -237,7 +237,10 @@ is refused with reason `PushDeliveryState`. Moving a pushed switch to
 switchlet mode is not supported yet: reprovision it.
 
 Referenced Secret keys are read from the switch's own Secret
-`sonic-switches/<switch>`. A missing key is reported as `SecretMissing`.
+`sonic-switches/<switch>`. A Secret or key that does not exist is reported
+as `SecretMissing`. Any other error reading the Secret (kube-apiserver
+unavailable, a timeout, `403`) is retried with backoff and does not change
+the status.
 
 ### Lost ownership record
 

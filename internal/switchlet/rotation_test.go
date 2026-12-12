@@ -51,6 +51,8 @@ type fakeAPI struct {
 	leases  map[string]int
 	csr     *certificatesv1.CertificateSigningRequest
 	nonH2   int
+	// statusWrites counts the status patches of the SwitchConfig.
+	statusWrites int
 }
 
 func newFakeAPI(t *testing.T, ca *testCA, sc *api.SwitchConfig) *fakeAPI {
@@ -123,6 +125,11 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		f.writeJSON(w, http.StatusOK, &api.SwitchConfigList{TypeMeta: metav1.TypeMeta{Kind: "SwitchConfigList", APIVersion: api.GroupVersion.String()},
 			ListMeta: metav1.ListMeta{ResourceVersion: f.sc.ResourceVersion}, Items: []api.SwitchConfig{*f.sc}})
 	case p == switchConfigs+"/"+f.sc.Name || p == switchConfigs+"/"+f.sc.Name+"/status":
+		if r.Method == http.MethodPatch {
+			f.mu.Lock()
+			f.statusWrites++
+			f.mu.Unlock()
+		}
 		f.writeJSON(w, http.StatusOK, f.sc)
 	case p == lease:
 		l := &coordinationv1.Lease{TypeMeta: metav1.TypeMeta{Kind: "Lease", APIVersion: "coordination.k8s.io/v1"},

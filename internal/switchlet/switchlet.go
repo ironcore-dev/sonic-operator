@@ -348,6 +348,13 @@ func (s *Switchlet) Sync(ctx context.Context) time.Duration {
 	var secrets map[string][]byte
 	if keys := ReferencedSecretKeys(&sc.Spec); len(keys) > 0 {
 		secrets, err = s.secretValues(ctx, keys)
+		if err != nil && !errors.Is(err, errSecretMissing) {
+			// Not an answer about the Secret: retry without reporting a
+			// reason that may be wrong.
+			s.cfg.Logf("not applying generation %d: %v; retrying", gen, err)
+			s.refused(err)
+			return retryBackoff
+		}
 		if err != nil {
 			notApplied(ReasonSecretMissing, err.Error())
 			if r := s.write(ctx, sc, st, 0); r != 0 {
@@ -629,11 +636,19 @@ func (s *Switchlet) Confirm(ctx context.Context, g txn.Generation) error {
 	return patchStatus(ctx, k, s.cfg.RequestTimeout, s.cfg.Namespace, s.cfg.Name, types.UID(g.UID), map[string]any{"attemptedGeneration": g.Number})
 }
 
-// secretValues reads the referenced keys of the switch's own Secret.
+// errSecretMissing marks a Secret or referenced key that does not exist.
+var errSecretMissing = errors.New("secret missing")
+
+// secretValues reads the referenced keys of the switch's own Secret. A
+// Secret or key that does not exist is errSecretMissing; any other error is
+// returned as it is.
 func (s *Switchlet) secretValues(ctx context.Context, keys []string) (map[string][]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.RequestTimeout)
 	defer cancel()
 	secret, err := s.clients.core.CoreV1().Secrets(s.cfg.Namespace).Get(ctx, s.cfg.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("%w: the Secret %s/%s does not exist", errSecretMissing, s.cfg.Namespace, s.cfg.Name)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("read Secret %s/%s: %w", s.cfg.Namespace, s.cfg.Name, err)
 	}
@@ -648,7 +663,7 @@ func (s *Switchlet) secretValues(ctx context.Context, keys []string) (map[string
 		out[k] = v
 	}
 	if len(missing) > 0 {
-		return nil, fmt.Errorf("the Secret %s/%s has no key %v", s.cfg.Namespace, s.cfg.Name, missing)
+		return nil, fmt.Errorf("%w: the Secret %s/%s has no key %v", errSecretMissing, s.cfg.Namespace, s.cfg.Name, missing)
 	}
 	return out, nil
 }
