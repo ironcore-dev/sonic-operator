@@ -569,3 +569,20 @@ func TestReenrollmentAfterExpiryTakesTheNewIdentity(t *testing.T) {
 		t.Fatalf("after re-enrollment: identity %s", s.Username())
 	}
 }
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	for h, want := range map[string]time.Duration{
+		"":                              0,
+		"x":                             0,
+		"-3":                            0,
+		"2":                             2 * time.Second,
+		"86400":                         maxRetryAfter,
+		"Tue, 01 Dec 2026 10:00:30 GMT": 30 * time.Second,
+		"Tue, 01 Dec 2026 09:00:00 GMT": 0,
+	} {
+		if got := parseRetryAfter(h, now); got != want {
+			t.Errorf("Retry-After %q: %s, want %s", h, got, want)
+		}
+	}
+}

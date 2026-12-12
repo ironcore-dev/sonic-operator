@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -48,9 +49,29 @@ type enrollFixture struct {
 	caPEM  string
 	sw     *api.Switch
 	o      switchletOptions
+
+	mu sync.Mutex
+	// answers counts the provisioning server's answers by status code.
+	answers map[int]int
 }
 
-func newEnrollFixture(t *testing.T) *enrollFixture {
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (f *enrollFixture) answered(code int) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.answers[code]
+}
+
+func newEnrollFixture(t *testing.T, opts ...func(*enrollment.Options)) *enrollFixture {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{api.AddToScheme, corev1.AddToScheme, certificatesv1.AddToScheme} {
@@ -81,10 +102,20 @@ func newEnrollFixture(t *testing.T) *enrollFixture {
 			return c.Create(ctx, obj, opts...)
 		},
 	})
-	f := &enrollFixture{t: t, c: c, server: enrollment.NewServer(c, c, enrollment.Options{Requester: requester}), sw: sw}
+	o := enrollment.Options{Requester: requester}
+	for _, opt := range opts {
+		opt(&o)
+	}
+	f := &enrollFixture{t: t, c: c, server: enrollment.NewServer(c, c, o), sw: sw, answers: map[int]int{}}
 	mux := http.NewServeMux()
 	f.server.Register(mux)
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		mux.ServeHTTP(rec, r)
+		f.mu.Lock()
+		f.answers[rec.status]++
+		f.mu.Unlock()
+	}))
 	t.Cleanup(srv.Close)
 	f.url = srv.URL
 
@@ -312,5 +343,74 @@ func TestSwitchletEnrollmentKeepsACertificateNotYetValid(t *testing.T) {
 	}
 	if n := len(f.csrs()); n != 1 {
 		t.Fatalf("%d enrollment requests after restart, want 1", n)
+	}
+}
+
+// The switchlet's normal enrollment traffic fits the provisioning server's
+// default per-source rate limit: one request and the first poll at once,
+// then one poll every DefaultEnrollPoll.
+func TestSwitchletEnrollmentPollingFitsTheDefaultRateLimit(t *testing.T) {
+	if perSecond := float64(time.Second) / float64(switchlet.DefaultEnrollPoll); perSecond > enrollment.DefaultRatePerSource {
+		t.Fatalf("polling every %s is %.2f requests per second, above the default per-source limit of %d", switchlet.DefaultEnrollPoll, perSecond, enrollment.DefaultRatePerSource)
+	}
+	// An agent that restarts while its request is pending sends the
+	// request and one poll again; a few restarts stay inside the burst.
+	f := newEnrollFixture(t)
+	f.ztp()
+	for range 4 {
+		if _, err := f.enroll(200 * time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	}
+	if n := f.answered(http.StatusTooManyRequests); n != 0 {
+		t.Fatalf("%d requests were rate-limited under the default limit", n)
+	}
+}
+
+// A switch the provisioning server rate-limits waits as long as the
+// server's Retry-After asks: it polls no faster than the limit lets
+// through, instead of hot-looping on 429.
+func TestSwitchletEnrollmentHonoursRetryAfter(t *testing.T) {
+	// One request every two seconds: Retry-After is 2.
+	f := newEnrollFixture(t, func(o *enrollment.Options) {
+		o.RateLimit = enrollment.RateLimit{PerSource: 0.5, PerSourceBurst: 2}
+	})
+	f.o.EnrollPoll = 20 * time.Millisecond
+	f.ztp()
+	start := time.Now()
+	if _, err := f.enroll(5 * time.Second); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	elapsed := time.Since(start)
+	limited, served := f.answered(http.StatusTooManyRequests), f.answered(http.StatusCreated)+f.answered(http.StatusAccepted)
+	// Polling every 20ms would send about 250 requests. Honouring
+	// Retry-After, the switch sends the request and a poll (the burst),
+	// and then at most one poll that is let through and one that is
+	// refused per two seconds.
+	if most := 2 + 2*int(elapsed/(2*time.Second)+1); limited+served > most {
+		t.Fatalf("%d requests (%d rate-limited) in %s, want at most %d", limited+served, limited, elapsed, most)
+	}
+	if limited == 0 || served < 3 {
+		t.Fatalf("%d rate-limited and %d served requests: the limit did not apply as expected", limited, served)
+	}
+
+	// The enrollment request itself is rate-limited too: Enroll returns
+	// the server's Retry-After, and retryUntil waits that long.
+	f2 := newEnrollFixture(t, func(o *enrollment.Options) {
+		o.RateLimit = enrollment.RateLimit{PerSource: 0.2, PerSourceBurst: 1}
+	})
+	f2.ztp()
+	if _, err := f2.enroll(200 * time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	_, err := f2.enroll(time.Second)
+	if got := switchlet.RetryAfter(err); got != 5*time.Second {
+		t.Fatalf("rate-limited enrollment request: %v (Retry-After %s), want Retry-After 5s", err, got)
+	}
+	if wait := enrollmentRetryWait(err); wait != 10*time.Second {
+		t.Fatalf("retry after a 429 with Retry-After 5s: %s, want the regular 10s", wait)
+	}
+	if wait := enrollmentRetryWait(fmt.Errorf("enroll: %w", &switchlet.RateLimitedError{RetryAfter: 2 * time.Minute})); wait != 2*time.Minute {
+		t.Fatalf("retry after a 429 with Retry-After 2m: %s", wait)
 	}
 }

@@ -150,7 +150,10 @@ type switchletOptions struct {
 	CredentialsDir string
 	Device         func() (switchlet.Device, error)
 	Renewal        bool
-	Logf           func(string, ...any)
+	// EnrollPoll is the interval between enrollment certificate polls.
+	// Default switchlet.DefaultEnrollPoll.
+	EnrollPoll time.Duration
+	Logf       func(string, ...any)
 	// Now is the switch's clock. Default time.Now.
 	Now func() time.Time
 }
@@ -303,7 +306,7 @@ func enrollSwitch(ctx context.Context, creds *switchlet.Credentials, o switchlet
 	if err != nil {
 		return err
 	}
-	certPEM, err := (&switchlet.Enroller{Logf: o.Logf}).Enroll(ctx, b, dev, csr)
+	certPEM, err := (&switchlet.Enroller{Poll: o.EnrollPoll, Logf: o.Logf}).Enroll(ctx, b, dev, csr)
 	if errors.Is(err, switchlet.ErrEnrollmentRefused) {
 		return fmt.Errorf("%w; the join token in %s is spent or belongs to an earlier provisioning window: open a new window (spec.provisioningGeneration or spec.enrollment.reopenWindow) and run ZTP on the switch again, which writes a new token; the switchlet picks it up on its next attempt", err, o.BootstrapFile)
 	}
@@ -329,8 +332,20 @@ func enrollSwitch(ctx context.Context, creds *switchlet.Credentials, o switchlet
 	return nil
 }
 
-// retryUntil retries f until it succeeds or ctx ends: every 10 seconds, and
-// every minute once the provisioning server refused the token.
+// enrollmentRetryWait is how long retryUntil waits after err: 10 seconds,
+// a minute once the provisioning server refused the token, and never less
+// than the Retry-After of a rate-limited answer.
+func enrollmentRetryWait(err error) time.Duration {
+	wait := 10 * time.Second
+	if errors.Is(err, switchlet.ErrEnrollmentRefused) {
+		wait = time.Minute
+	}
+	return max(wait, switchlet.RetryAfter(err))
+}
+
+// retryUntil retries f until it succeeds or ctx ends: every 10 seconds,
+// every minute once the provisioning server refused the token, and never
+// sooner than a rate-limited answer's Retry-After.
 func retryUntil(ctx context.Context, f func(context.Context) error, logf func(string, ...any)) error {
 	for {
 		err := f(ctx)
@@ -340,10 +355,7 @@ func retryUntil(ctx context.Context, f func(context.Context) error, logf func(st
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		wait := 10 * time.Second
-		if errors.Is(err, switchlet.ErrEnrollmentRefused) {
-			wait = time.Minute
-		}
+		wait := enrollmentRetryWait(err)
 		logf("switchlet: enrollment: %v; retrying in %s", err, wait)
 		select {
 		case <-ctx.Done():
