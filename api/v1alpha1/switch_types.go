@@ -188,6 +188,16 @@ const (
 // SwitchIdentityTagLength is the length of the object tag in a switch identity.
 const SwitchIdentityTagLength = 12
 
+// SwitchIdentityMaxLength is the longest switch identity: the user name is
+// the certificate's common name, which X.509 (RFC 5280) limits to 64
+// characters. switch:<name>:<tag>:<provisioningGeneration> leaves the name
+// and the generation's digits 43 characters together; admission rejects an
+// enrolling Switch whose identity would be longer. The rule (on the Switch
+// type) applies on create and when spec.provisioningGeneration changes, not
+// on every update: a Switch created before the rule existed must still
+// accept status, label and finalizer writes and its deletion.
+const SwitchIdentityMaxLength = 64
+
 // SwitchIdentityTag returns the tag of a Switch object in its identity: the
 // first 12 hex characters of the SHA-256 of its UID. kube-apiserver assigns a
 // new UID to every object, so a Switch that is deleted and created again
@@ -387,6 +397,22 @@ type SwitchEnrollmentStatus struct {
 	CertificateSigningRequest string `json:"certificateSigningRequest,omitempty"`
 }
 
+// PendingSwitchConfig describes a SwitchConfig revision that waits for its
+// rollout batch.
+type PendingSwitchConfig struct {
+	// Revision is the held revision.
+	// +required
+	// +kubebuilder:validation:MaxLength=64
+	Revision string `json:"revision"`
+	// Fabric is the Fabric whose rollout holds it.
+	// +required
+	// +kubebuilder:validation:MaxLength=253
+	Fabric string `json:"fabric"`
+	// Since is when the compiler first held this revision.
+	// +required
+	Since metav1.Time `json:"since"`
+}
+
 // SwitchStatus defines the observed state of Switch.
 type SwitchStatus struct {
 	// State represents the high-level state of the Switch.
@@ -416,6 +442,31 @@ type SwitchStatus struct {
 	// delivery is enabled.
 	// +optional
 	AppliedSwitchConfigGeneration int64 `json:"appliedSwitchConfigGeneration,omitempty"`
+
+	// SwitchConfigRevision is the revision of the spec of the switch's
+	// SwitchConfig: a hash the staged rollout uses to track releases. It is
+	// written only while the switch belongs to a Fabric with spec.rollout and
+	// the manager runs with --switchconfig-staged-rollout.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	SwitchConfigRevision string `json:"switchConfigRevision,omitempty"`
+
+	// SwitchConfigInputs is a digest of the inputs the compiler last
+	// compiled for this switch (its device objects and the schema version),
+	// whether it wrote the result or holds it as pendingSwitchConfig. The
+	// staged rollout compares it with the digest of the current inputs to
+	// tell a switch the compiler has not reached yet from one without a
+	// change. It is written only while switchConfigRevision is.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	SwitchConfigInputs string `json:"switchConfigInputs,omitempty"`
+
+	// PendingSwitchConfig is set while the compiler holds back a newer
+	// revision of the switch's SwitchConfig until the switch's batch of the
+	// Fabric's staged rollout is released. The switch keeps its current
+	// SwitchConfig meanwhile.
+	// +optional
+	PendingSwitchConfig *PendingSwitchConfig `json:"pendingSwitchConfig,omitempty"`
 
 	// Enrollment reports the provisioning window and enrollment of the
 	// current provisioning generation. It is written only while enrollment
@@ -453,9 +504,12 @@ type SwitchStatus struct {
 // +kubebuilder:printcolumn:name="NextBoot",type=string,JSONPath=`.spec.nextBootMode`,priority=1
 // +kubebuilder:printcolumn:name="Config",type=integer,JSONPath=`.status.switchConfigGeneration`
 // +kubebuilder:printcolumn:name="Applied",type=integer,JSONPath=`.status.appliedSwitchConfigGeneration`
+// +kubebuilder:printcolumn:name="Pending",type=string,JSONPath=`.status.pendingSwitchConfig.revision`
+// +kubebuilder:printcolumn:name="Fabric",type=string,JSONPath=`.metadata.labels.sonic\.k8c\.io/fabric`,priority=1
 // +kubebuilder:printcolumn:name="ProvGen",type=integer,JSONPath=`.spec.provisioningGeneration`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:ac:generate=false
+// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value().?spec.?provisioningGeneration.orValue(0) == self.?spec.?provisioningGeneration.orValue(0)) || self.?spec.?provisioningGeneration.orValue(0) == 0 || size(self.metadata.name) + size(string(self.spec.provisioningGeneration)) <= 43",optionalOldSelf=true,message="the switch identity switch:<name>:<tag>:<provisioningGeneration> must fit the 64 characters of a certificate common name: metadata.name and the digits of spec.provisioningGeneration may have at most 43 characters together (42 for generations 1 to 9)"
 // Switch is the Schema for the switch API
 type Switch struct {
 	metav1.TypeMeta `json:",inline"`

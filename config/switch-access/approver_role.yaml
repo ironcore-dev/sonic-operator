@@ -9,7 +9,15 @@
 # approve is restricted to the one signer. delete removes denied renewal
 # requests at once, so that a switch cannot hold a request name. The Switch
 # rules let the approver record status.enrolledProvisioningGeneration and
-# run the per-switch RBAC controller.
+# run the per-switch RBAC controller. The ClusterRole and ClusterRoleBinding
+# rules write, per switch, the grant to read and delete its own renewal
+# request (resourceNames: [sonic-switch-renewal-<name>]); RBAC lets the
+# approver grant only what it holds, which is the CSR rule above. create
+# cannot be restricted by name; the approver holds no bind or escalate, so
+# it can bind only roles whose permissions it holds itself. That would still
+# let it bind this ClusterRole to an identity that can create CSRs, or
+# delete any ClusterRole; approver_rbac_policy.yaml admits these writes only
+# in the shape of the per-switch objects and must be applied with this role.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -57,6 +65,16 @@ rules:
   - get
   - update
   - patch
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - clusterroles
+  - clusterrolebindings
+  verbs:
+  - get
+  - create
+  - update
+  - delete
 - apiGroups:
   - events.k8s.io
   resources:

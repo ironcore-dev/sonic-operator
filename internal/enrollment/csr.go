@@ -10,6 +10,8 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
@@ -63,9 +65,15 @@ func parseSwitchCSR(pemData string, wantCN string) ([]byte, error) {
 	if len(req.Subject.Organization) != 1 || req.Subject.Organization[0] != api.SwitchIdentityGroup {
 		return nil, fmt.Errorf("certificate request organization %q, want exactly [%q]", req.Subject.Organization, api.SwitchIdentityGroup)
 	}
-	s := req.Subject
-	if len(s.Country)+len(s.OrganizationalUnit)+len(s.Locality)+len(s.Province)+len(s.StreetAddress)+len(s.PostalCode)+len(s.ExtraNames) != 0 || s.SerialNumber != "" {
-		return nil, fmt.Errorf("certificate request subject has fields other than CN and O")
+	// The parsed fields hide what the raw subject may carry: parsing never
+	// fills ExtraNames, keeps only the last of several common names, and
+	// flattens multi-valued RDNs. Check the raw subject attribute by
+	// attribute instead.
+	if err := checkRawSubject(req.RawSubject, wantCN); err != nil {
+		return nil, err
+	}
+	if err := checkAttributes(req.RawTBSCertificateRequest); err != nil {
+		return nil, err
 	}
 	if len(req.DNSNames)+len(req.EmailAddresses)+len(req.IPAddresses)+len(req.URIs) != 0 {
 		return nil, fmt.Errorf("certificate request must not carry subject alternative names")
@@ -87,6 +95,74 @@ func parseSwitchCSR(pemData string, wantCN string) ([]byte, error) {
 		return nil, fmt.Errorf("certificate request uses an unsupported key type %T", req.PublicKey)
 	}
 	return block.Bytes, nil
+}
+
+// oidExtensionRequest is the PKCS#9 extensionRequest attribute, the only
+// CSR attribute allowed (and it may carry no extensions, see above).
+var oidExtensionRequest = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 14}
+
+// checkRawSubject requires the subject to be exactly two single-valued RDNs,
+// one CN equal to wantCN and one O equal to the switch group, in either
+// order, and nothing else.
+func checkRawSubject(raw []byte, wantCN string) error {
+	var rdns pkix.RDNSequence
+	rest, err := asn1.Unmarshal(raw, &rdns)
+	if err != nil || len(rest) != 0 {
+		return fmt.Errorf("certificate request subject does not parse")
+	}
+	if len(rdns) != 2 {
+		return fmt.Errorf("certificate request subject has %d RDNs, want exactly CN and O", len(rdns))
+	}
+	var cn, o int
+	for _, rdn := range rdns {
+		if len(rdn) != 1 {
+			return fmt.Errorf("certificate request subject has a multi-valued RDN")
+		}
+		v, ok := rdn[0].Value.(string)
+		switch {
+		case !ok:
+			return fmt.Errorf("certificate request subject attribute %v is not a string", rdn[0].Type)
+		case rdn[0].Type.Equal(oidCommonName) && v == wantCN:
+			cn++
+		case rdn[0].Type.Equal(oidOrganization) && v == api.SwitchIdentityGroup:
+			o++
+		default:
+			return fmt.Errorf("certificate request subject has an attribute other than CN %q and O %q", wantCN, api.SwitchIdentityGroup)
+		}
+	}
+	if cn != 1 || o != 1 {
+		return fmt.Errorf("certificate request subject must have exactly one CN and one O")
+	}
+	return nil
+}
+
+// checkAttributes rejects every CSR attribute except extensionRequest.
+// x509.CertificateRequest.Attributes silently skips attributes whose value
+// is not a set of AttributeTypeAndValue (challengePassword, for example),
+// so the attributes are read from the raw request.
+func checkAttributes(rawTBS []byte) error {
+	var tbs struct {
+		Version       int
+		Subject       asn1.RawValue
+		PublicKey     asn1.RawValue
+		RawAttributes []asn1.RawValue `asn1:"tag:0"`
+	}
+	if rest, err := asn1.Unmarshal(rawTBS, &tbs); err != nil || len(rest) != 0 {
+		return fmt.Errorf("certificate request does not parse")
+	}
+	for _, raw := range tbs.RawAttributes {
+		var attr struct {
+			Type   asn1.ObjectIdentifier
+			Values asn1.RawValue `asn1:"set"`
+		}
+		if rest, err := asn1.Unmarshal(raw.FullBytes, &attr); err != nil || len(rest) != 0 {
+			return fmt.Errorf("certificate request has an attribute that does not parse")
+		}
+		if !attr.Type.Equal(oidExtensionRequest) {
+			return fmt.Errorf("certificate request must not carry attribute %v", attr.Type)
+		}
+	}
+	return nil
 }
 
 func csrHash(der []byte) string {

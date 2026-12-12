@@ -7,6 +7,7 @@ package v1alpha1
 
 import (
 	apiv1alpha1 "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	v1 "k8s.io/client-go/applyconfigurations/meta/v1"
 )
 
 // SwitchEVPNSpecApplyConfiguration represents a declarative configuration of the SwitchEVPNSpec type for use
@@ -17,7 +18,14 @@ type SwitchEVPNSpecApplyConfiguration struct {
 	NetworkResourceSpecApplyConfiguration `json:",inline"`
 	Tunnel                                *apiv1alpha1.RedundancyName                `json:"tunnel,omitempty"`
 	MappingRefs                           []NetworkSwitchReferenceApplyConfiguration `json:"mappingRefs,omitempty"`
-	AdminState                            *apiv1alpha1.AdminState                    `json:"adminState,omitempty"`
+	// MappingSelector additionally selects, by label, the Manage
+	// SwitchVLANVNIs of this switch whose VNIs are advertised, for example
+	// those produced by the intent compiler (sonic.k8c.io/intent: Subnet). A
+	// selected mapping that is not compiled is left out without affecting the
+	// others. Only the SwitchConfig compiler honours it: the per-kind write
+	// path refuses an object that sets it.
+	MappingSelector *v1.LabelSelectorApplyConfiguration `json:"mappingSelector,omitempty"`
+	AdminState      *apiv1alpha1.AdminState             `json:"adminState,omitempty"`
 }
 
 // SwitchEVPNSpecApplyConfiguration constructs a declarative configuration of the SwitchEVPNSpec type for use with
@@ -60,6 +68,14 @@ func (b *SwitchEVPNSpecApplyConfiguration) WithMappingRefs(values ...*NetworkSwi
 		}
 		b.MappingRefs = append(b.MappingRefs, *values[i])
 	}
+	return b
+}
+
+// WithMappingSelector sets the MappingSelector field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the MappingSelector field is set to the value of the last call.
+func (b *SwitchEVPNSpecApplyConfiguration) WithMappingSelector(value *v1.LabelSelectorApplyConfiguration) *SwitchEVPNSpecApplyConfiguration {
+	b.MappingSelector = value
 	return b
 }
 

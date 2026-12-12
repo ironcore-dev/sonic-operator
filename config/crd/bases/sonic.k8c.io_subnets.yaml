@@ -1,0 +1,337 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.21.0
+  name: subnets.sonic.k8c.io
+spec:
+  group: sonic.k8c.io
+  names:
+    kind: Subnet
+    listKind: SubnetList
+    plural: subnets
+    singular: subnet
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.vpc
+      name: VPC
+      type: string
+    - jsonPath: .spec.prefix
+      name: Prefix
+      type: string
+    - jsonPath: .status.vlanID
+      name: VLAN
+      type: integer
+    - jsonPath: .status.vni
+      name: VNI
+      type: integer
+    - jsonPath: .status.conditions[?(@.type=="Compiled")].status
+      name: Compiled
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Applied")].status
+      name: Applied
+      type: string
+    - jsonPath: .status.routeTarget
+      name: RT
+      priority: 1
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          Subnet is a Layer-2 segment of a VPC, stretched over EVPN. The intent
+          compiler produces, per switch of the VPC, a SwitchVLAN and a SwitchVLANVNI,
+          in Manage policy and owned by the Subnet. It produces no gateway VLAN
+          interface while the switch agent does not support IRB (condition Gateway).
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: SubnetSpec is one Layer-2 segment inside a VPC.
+            properties:
+              attachments:
+                description: Attachments are the switch ports in the Subnet.
+                items:
+                  description: SubnetAttachment attaches one switch port or port channel
+                    to the Subnet.
+                  properties:
+                    interfaceName:
+                      description: InterfaceName is the canonical SONiC Ethernet or
+                        PortChannel name.
+                      pattern: ^(Ethernet(0|[1-9][0-9]*)|PortChannel(0|[1-9][0-9]{0,3}))$
+                      type: string
+                    switch:
+                      description: Switch is the name of a switch selected by the
+                        Subnet's VPC.
+                      maxLength: 253
+                      minLength: 1
+                      pattern: ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$
+                      type: string
+                    tagged:
+                      description: |-
+                        Tagged carries the Subnet's VLAN tagged. Otherwise it is the port's
+                        untagged VLAN.
+                      type: boolean
+                  required:
+                  - interfaceName
+                  - switch
+                  type: object
+                maxItems: 512
+                type: array
+                x-kubernetes-list-type: atomic
+              gateway:
+                description: |-
+                  Gateway is the anycast gateway address for the VLAN interface of every
+                  switch of the VPC. Defaults to the first address of the prefix. It is
+                  validated but not configured yet: the switch agent refuses a VLAN
+                  interface on a VLAN with an L2VNI (IRB is not supported), so the
+                  Subnet's Gateway condition is False with reason IRBNotSupported.
+                maxLength: 45
+                type: string
+                x-kubernetes-validations:
+                - message: must be an IPv4 or IPv6 address
+                  rule: isIP(self)
+              prefix:
+                description: Prefix is the Subnet's network prefix.
+                maxLength: 49
+                type: string
+                x-kubernetes-validations:
+                - message: prefix is immutable
+                  rule: self == oldSelf
+                - message: must be a canonical IPv4 or IPv6 network prefix
+                  rule: isCIDR(self) && self == string(cidr(self).masked())
+              vpc:
+                description: VPC is the name of the VPC the Subnet belongs to.
+                maxLength: 253
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: vpc is immutable
+                  rule: self == oldSelf
+            required:
+            - prefix
+            - vpc
+            type: object
+            x-kubernetes-validations:
+            - message: gateway must be inside prefix
+              rule: '!has(self.gateway) || cidr(self.prefix).containsIP(self.gateway)'
+            - message: gateway must match the prefix address family
+              rule: '!has(self.gateway) || ip(self.gateway).family() == cidr(self.prefix).ip().family()'
+          status:
+            description: SubnetStatus records the identifiers allocated to the Subnet.
+            properties:
+              conditions:
+                description: |-
+                  Conditions are Compiled and Applied. Each aggregates the condition of
+                  the same type of every produced device object; the message names the
+                  objects that are not yet True.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              deviceObjects:
+                description: |-
+                  DeviceObjects lists the device objects produced for this intent object,
+                  in kind and name order.
+                items:
+                  description: IntentDeviceObject names one device object an intent
+                    object produced.
+                  properties:
+                    kind:
+                      description: Kind is the device kind, for example SwitchVLAN.
+                      type: string
+                    name:
+                      description: Name is the device object's name.
+                      type: string
+                    switch:
+                      description: Switch is the switch the device object configures.
+                      type: string
+                  required:
+                  - kind
+                  - name
+                  - switch
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
+              observedGeneration:
+                description: ObservedGeneration is the generation the intent compiler
+                  last processed.
+                format: int64
+                type: integer
+              releasedVLANs:
+                description: |-
+                  ReleasedVLANs records the SwitchVLANs with members that the intent
+                  compiler released while the Subnet exists, for example because their
+                  switch left the VPC. Only the intent compiler writes the Subnet's
+                  status, so a record here proves that the SwitchVLAN object (by UID) is
+                  one the Subnet itself released. The Subnet takes such a SwitchVLAN back
+                  when its switch is in the VPC again and the object is unchanged since
+                  the release.
+                items:
+                  description: SubnetReleasedVLAN is a SwitchVLAN as the intent compiler
+                    released it.
+                  properties:
+                    members:
+                      description: Members of the SwitchVLAN when it was released.
+                      items:
+                        description: SwitchVLANMember declares a Layer-2 membership.
+                        properties:
+                          interfaceName:
+                            description: InterfaceName is the canonical SONiC Ethernet
+                              or PortChannel name, not an alias.
+                            pattern: ^(Ethernet(0|[1-9][0-9]*)|PortChannel(0|[1-9][0-9]{0,3}))$
+                            type: string
+                          taggingMode:
+                            description: TaggingMode can replace an existing mode
+                              only under Authoritative policy.
+                            enum:
+                            - tagged
+                            - untagged
+                            type: string
+                        required:
+                        - interfaceName
+                        - taggingMode
+                        type: object
+                      maxItems: 512
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    name:
+                      description: Name of the SwitchVLAN.
+                      type: string
+                    switch:
+                      description: Switch the SwitchVLAN is on.
+                      type: string
+                    uid:
+                      description: UID of the SwitchVLAN object.
+                      type: string
+                    vlanID:
+                      description: VLANID of the SwitchVLAN.
+                      format: int32
+                      type: integer
+                  required:
+                  - name
+                  - switch
+                  - uid
+                  - vlanID
+                  type: object
+                maxItems: 512
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              routeTarget:
+                description: |-
+                  RouteTarget is the import and export route target of the Subnet's
+                  L2VNI. Allocated like VLANID.
+                maxLength: 21
+                pattern: ^((0|[1-9][0-9]{0,9})|([0-9]{1,3}\.){3}[0-9]{1,3}):(0|[1-9][0-9]{0,9})$
+                type: string
+                x-kubernetes-validations:
+                - message: must be a valid ASN:number or IPv4:number RD/RT
+                  rule: 'self.split('':'').size() == 2 && (self.split('':'')[0].contains(''.'')
+                    ? (isIP(self.split('':'')[0]) && ip(self.split('':'')[0]).family()
+                    == 4 && int(self.split('':'')[1]) <= 65535) : (int(self.split('':'')[0])
+                    <= 4294967295 && int(self.split('':'')[1]) <= (int(self.split('':'')[0])
+                    <= 65535 ? 4294967295 : 65535)))'
+              switches:
+                description: |-
+                  Switches lists the switches the intent object is compiled for, in name
+                  order.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+              vlanID:
+                description: |-
+                  VLANID is the VLAN allocated to the Subnet on every switch of its VPC.
+                  It is allocated once and kept for the life of the Subnet, also across
+                  manager restarts.
+                format: int32
+                type: integer
+              vni:
+                description: VNI is the L2VNI allocated to the Subnet. Allocated like
+                  VLANID.
+                format: int32
+                type: integer
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

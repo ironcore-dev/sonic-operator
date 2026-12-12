@@ -78,6 +78,8 @@ export default withMermaid({
           { text: 'Switchlet', link: '/usage/switchlet' },
           { text: 'Commands and kubectl sonic', link: '/usage/switchcommand' },
           { text: 'Agent', link: '/usage/agent' },
+          { text: 'Staged rollout', link: '/usage/staged-rollout' },
+          { text: 'Tenant intent', link: '/usage/intent' },
           { text: 'Host resources', link: '/usage/host-resources' },
           { text: 'Site artifacts', link: '/site-artifacts' },
           { text: 'Layer-2 VLANs', link: '/usage/vlans' },

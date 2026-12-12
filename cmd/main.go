@@ -11,6 +11,9 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/releaseinfo"
 
@@ -71,6 +74,10 @@ func main() {
 	var switchConfigOwnership bool
 	var switchConfigRecoveryOnSwitch bool
 	var enableSwitchletDelivery bool
+	var switchConfigStagedRollout bool
+	var enableIntentCompiler bool
+	var intentVLANRange, intentVNIRange string
+	var intentRouteTargetASN uint
 	var allowHostConfig bool
 	var allowFRRMigration bool
 	var allowTrafficPolicy bool
@@ -117,6 +124,13 @@ func main() {
 		"Send each SwitchConfig generation with its ownership: the claims of every existing object of a delivered kind, spec.ownership and an operator's confirmation (annotation sonic.k8c.io/confirm-ownership=<generation>). An agent with --switchconfig-ownership-file then deletes the configuration of objects a generation drops, and refuses observed keys. Kinds whose write gates are closed are never deleted. Requires deliver-switchconfig=true.")
 	flag.BoolVar(&enableSwitchletDelivery, "enable-switchlet-delivery", false,
 		"Honour spec.configDelivery: Switchlet on Switches: the manager then never dials such a switch, skips its SwitchConfig delivery and its per-kind writes, mirrors the generations the switch's switchlet writes into the SwitchConfig status, and reports SwitchletConnected from the switch's Lease. Off, every Switch is delivered by push whatever the field says, and a Switch that asks for Switchlet reports SwitchletConnected False with reason SwitchletDeliveryDisabled.")
+	flag.BoolVar(&switchConfigStagedRollout, "switchconfig-staged-rollout", false,
+		"Release new SwitchConfig revisions of the switches of a Fabric with spec.rollout in batches (switches join a Fabric with the label sonic.k8c.io/fabric). The compiler holds a changed revision, and sends nothing to the switch, until the switch's batch is released; Switch status.pendingSwitchConfig shows the held revision. A batch completes when its switches report appliedGeneration == generation with Configured, Running and Persisted True, so it needs deliver-switchconfig or a switch that reports SwitchConfig status. Kinds still written by their per-kind reconcilers are not staged. Requires enable-switchconfig-compiler=true.")
+	flag.BoolVar(&enableIntentCompiler, "enable-intent-compiler", false,
+		"Compile the intent kinds VPC, Subnet, VPCPeering and External into device objects (SwitchVRF, SwitchVLAN, SwitchVLANVNI, SwitchL3Interface, SwitchBGP, SwitchBGPPeer) in Manage policy, owned by the intent object. The intent compiler never changes a device object it did not create. The produced objects pass through the same write gates as any other device object. Requires enable-switchconfig-compiler=true.")
+	flag.StringVar(&intentVLANRange, "intent-vlan-range", "1000-2999", "VLAN IDs the intent compiler allocates to Subnets, as min-max.")
+	flag.StringVar(&intentVNIRange, "intent-vni-range", "100000-199999", "VNIs the intent compiler allocates to Subnets, as min-max.")
+	flag.UintVar(&intentRouteTargetASN, "intent-route-target-asn", 65000, "Two-octet ASN of the route targets (<asn>:<vni>) the intent compiler allocates to Subnets.")
 	flag.BoolVar(&allowHostConfig, "allow-host-config", false, "Allow typed management and system configuration with switch-local management rollback; requires observe-only=false and per-resource Manage policy.")
 	flag.IntVar(&artifactConcurrency, "artifact-concurrency", 4, "Number of SwitchArtifacts (switches) reconciled in parallel.")
 	flag.BoolVar(&allowArtifacts, "allow-artifacts", false, "Allow immutable declared artifact lifecycle with an independently installed switch-local recovery supervisor.")
@@ -160,6 +174,14 @@ func main() {
 		os.Exit(1)
 	}
 	switchutil.EnableSwitchletDelivery(enableSwitchletDelivery)
+	if enableIntentCompiler && !enableSwitchConfigCompiler {
+		setupLog.Error(nil, "--enable-intent-compiler requires --enable-switchconfig-compiler")
+		os.Exit(1)
+	}
+	if switchConfigStagedRollout && !enableSwitchConfigCompiler {
+		setupLog.Error(nil, "--switchconfig-staged-rollout requires --enable-switchconfig-compiler")
+		os.Exit(1)
+	}
 	if observeOnly {
 		disableProvisionsingServer = true
 		setupLog.Info("observe-only mode disables the ZTP and ONIE provisioning server")
@@ -177,7 +199,9 @@ func main() {
 		"--allow-breakout": allowBreakout, "--allow-network-config": allowNetworkConfig, "--allow-host-config": allowHostConfig,
 		"--allow-artifacts": allowArtifacts, "--allow-frr-migration": allowFRRMigration,
 		"--allow-traffic-policy": allowTrafficPolicy, "--allow-redundancy": allowRedundancy,
-		"--enable-switchlet-delivery": enableSwitchletDelivery,
+		"--enable-switchlet-delivery":   enableSwitchletDelivery,
+		"--switchconfig-staged-rollout": switchConfigStagedRollout,
+		"--enable-intent-compiler":      enableIntentCompiler,
 	} {
 		if on {
 			otherFeatures = append(otherFeatures, name)
@@ -291,6 +315,17 @@ func main() {
 		setupLog.Error(err, "unable to start manager")
 		os.Exit(1)
 	}
+	// The intent CRDs are optional while the intent compiler is off: a
+	// manager updated without them must still start, so nothing watches
+	// Subnets unless the API server serves them.
+	subnetCRD, err := controller.SubnetCRDInstalled(mgr.GetRESTMapper())
+	if err != nil {
+		setupLog.Error(err, "unable to check whether the Subnet CRD is installed")
+		os.Exit(1)
+	}
+	if !subnetCRD {
+		setupLog.Info("the Subnet CRD is not installed; Subnets are not watched and the intent compiler cannot be enabled")
+	}
 
 	if err := (&controller.SwitchReconciler{
 		Client: mgr.GetClient(),
@@ -365,8 +400,52 @@ func main() {
 				RecoveryOnSwitch:   switchConfigRecoveryOnSwitch,
 			}, Ownership: switchConfigOwnership}
 		}
-		if err := (&controller.SwitchConfigReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Delivery: delivery}).SetupWithManager(mgr); err != nil {
+		if err := (&controller.SwitchConfigReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Delivery: delivery, StagedRollout: switchConfigStagedRollout,
+			WatchSubnets: subnetCRD}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "SwitchConfig")
+			os.Exit(1)
+		}
+		if switchConfigStagedRollout {
+			if err := (&controller.FabricRolloutReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), DeliversSwitchConfig: delivery != nil}).SetupWithManager(mgr); err != nil {
+				setupLog.Error(err, "unable to create controller", "controller", "FabricRollout")
+				os.Exit(1)
+			}
+		}
+		if enableIntentCompiler {
+			intent := &controller.IntentCompiler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader()}
+			var err error
+			if intent.VLANMin, intent.VLANMax, err = parseUintRange(intentVLANRange); err != nil {
+				setupLog.Error(err, "invalid --intent-vlan-range")
+				os.Exit(1)
+			}
+			if intent.VNIMin, intent.VNIMax, err = parseUintRange(intentVNIRange); err != nil {
+				setupLog.Error(err, "invalid --intent-vni-range")
+				os.Exit(1)
+			}
+			if intentRouteTargetASN > 65535 {
+				setupLog.Error(nil, "--intent-route-target-asn must be a two-octet ASN")
+				os.Exit(1)
+			}
+			intent.RouteTargetASN = uint32(intentRouteTargetASN)
+			if err := intent.SetupWithManager(mgr); err != nil {
+				setupLog.Error(err, "unable to create controller", "controller", "Intent")
+				os.Exit(1)
+			}
+		}
+	}
+	switch {
+	case enableIntentCompiler:
+	case !subnetCRD:
+		// Without the Subnet CRD there is no Subnet to finalize, and a watch
+		// on it would keep the manager from starting.
+		setupLog.Info("the Subnet CRD is not installed; the controller that finalizes Subnets while the intent compiler is disabled is skipped")
+	default:
+		// A Subnet that the intent compiler finalized must still be
+		// deletable after the intent compiler was disabled. This controller
+		// only reconciles Subnets that are being deleted and carry the
+		// intent finalizer, and never writes a device object.
+		if err := (&controller.IntentDisabledSubnetReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "unable to create controller", "controller", "IntentDisabledSubnet")
 			os.Exit(1)
 		}
 	}
@@ -388,9 +467,23 @@ func main() {
 			os.Exit(1)
 		}
 		if !disableProvisionsingServer {
+			// The server answers only requests it created itself, which
+			// kube-apiserver marks with its user name.
+			self, err := selfUsername(context.Background(), mgr.GetConfig())
+			if err != nil {
+				setupLog.Error(err, "determining the provisioning server's user name")
+				os.Exit(1)
+			}
+			rateLimit, err := enrollmentOpts.rateLimit()
+			if err != nil {
+				setupLog.Error(err, "invalid enrollment configuration")
+				os.Exit(1)
+			}
 			enrollmentServer = enrollment.NewServer(mgr.GetClient(), mgr.GetAPIReader(), enrollment.Options{
 				Namespace: enrollmentOpts.namespace,
 				Recorder:  mgr.GetEventRecorder("sonic-provisioning-server"),
+				Requester: self,
+				RateLimit: rateLimit,
 			})
 		}
 	}
@@ -479,7 +572,12 @@ func setupProvisioningServer(addr string, onieImagesDir string, onieConfigPath s
 	case "configmap":
 		ztp.RegisterConfigMap(mux, reader)
 	case "generated":
-		ztp.RegisterGenerated(mux, reader, ztp.GeneratedOptions{ControlKubeconfigFile: bootstrapControlKubeconfigFile, Enrollment: ztpEnrollment})
+		opts := ztp.GeneratedOptions{ControlKubeconfigFile: bootstrapControlKubeconfigFile, Enrollment: ztpEnrollment}
+		if enrollmentServer != nil {
+			// /ztp issues join tokens: it is limited like /enroll.
+			opts.RateLimit = enrollmentServer.Limit
+		}
+		ztp.RegisterGenerated(mux, reader, opts)
 	default:
 		return nil, fmt.Errorf("unsupported ztp mode %q (supported: templates, configmap, generated)", ztpMode)
 	}
@@ -488,8 +586,33 @@ func setupProvisioningServer(addr string, onieImagesDir string, onieConfigPath s
 		enrollmentServer.Register(mux)
 	}
 
-	return &http.Server{
-		Addr:    addr,
-		Handler: mux,
-	}, nil
+	srv := &http.Server{Addr: addr, Handler: mux}
+	if enrollmentServer != nil {
+		// With enrollment the server issues credentials to unauthenticated
+		// clients, so a client that sends its headers or body slowly must
+		// not hold a connection forever. There is no WriteTimeout: the
+		// server also serves ONIE installer images, whose download may take
+		// long. Without enrollment the server keeps its earlier settings.
+		srv.ReadHeaderTimeout = 10 * time.Second
+		srv.ReadTimeout = 30 * time.Second
+		srv.IdleTimeout = 2 * time.Minute
+	}
+	return srv, nil
+}
+
+// parseUintRange parses min-max.
+func parseUintRange(s string) (uint32, uint32, error) {
+	lo, hi, ok := strings.Cut(s, "-")
+	if !ok {
+		return 0, 0, fmt.Errorf("%q is not a min-max range", s)
+	}
+	a, err := strconv.ParseUint(lo, 10, 32)
+	if err != nil {
+		return 0, 0, fmt.Errorf("%q is not a min-max range: %w", s, err)
+	}
+	b, err := strconv.ParseUint(hi, 10, 32)
+	if err != nil {
+		return 0, 0, fmt.Errorf("%q is not a min-max range: %w", s, err)
+	}
+	return uint32(a), uint32(b), nil
 }

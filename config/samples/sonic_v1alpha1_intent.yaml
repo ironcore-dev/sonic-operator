@@ -1,0 +1,66 @@
+# Tenant intent for two tenants on the leaves labelled role=leaf. The intent
+# compiler acts on these objects only while the manager runs with
+# --enable-switchconfig-compiler and --enable-intent-compiler. The fabric
+# underlay (VXLAN tunnel, BGP, and a SwitchEVPN and SwitchEVPNPeers with
+# mappingSelector sonic.k8c.io/intent=Subnet) is provided per leaf by the
+# platform team; see docs/usage/intent.md.
+apiVersion: sonic.k8c.io/v1alpha1
+kind: VPC
+metadata:
+  name: tenant-a
+spec:
+  switchSelector:
+    matchLabels:
+      role: leaf
+---
+apiVersion: sonic.k8c.io/v1alpha1
+kind: VPC
+metadata:
+  name: tenant-b
+spec:
+  switchSelector:
+    matchLabels:
+      role: leaf
+---
+apiVersion: sonic.k8c.io/v1alpha1
+kind: Subnet
+metadata:
+  name: a-web
+spec:
+  vpc: tenant-a
+  prefix: 10.10.1.0/24
+  attachments:
+  - switch: leaf1
+    interfaceName: Ethernet0
+  - switch: leaf2
+    interfaceName: Ethernet0
+---
+apiVersion: sonic.k8c.io/v1alpha1
+kind: Subnet
+metadata:
+  name: b-web
+spec:
+  vpc: tenant-b
+  prefix: 10.20.1.0/24
+  gateway: 10.20.1.254
+  attachments:
+  - switch: leaf1
+    interfaceName: Ethernet4
+  - switch: leaf2
+    interfaceName: Ethernet4
+    tagged: true
+---
+apiVersion: sonic.k8c.io/v1alpha1
+kind: External
+metadata:
+  name: a-internet
+spec:
+  vpc: tenant-a
+  switch: leaf1
+  interfaceName: Ethernet48
+  address: 192.0.2.1/31
+  peer:
+    address: 192.0.2.0
+    asn: 64999
+  importPrefixes:
+  - 0.0.0.0/0

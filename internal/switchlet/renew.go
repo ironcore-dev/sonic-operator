@@ -5,57 +5,107 @@ package switchlet
 import (
 	"context"
 	"crypto"
-	"crypto/sha256"
-	"crypto/x509"
-	"encoding/hex"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"time"
 
 	certificatesv1 "k8s.io/api/certificates/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/ptr"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/enrollment"
 )
 
-// RenewalCSRName is the fixed name of a switch identity's renewal
-// CertificateSigningRequest. It is derived from the identity, so the
-// switch reuses one name for every renewal attempt of one identity, and a
-// per-switch grant can name it.
-func RenewalCSRName(username string) string {
-	sum := sha256.Sum256([]byte(username))
-	return "sonic-switch-renewal-" + hex.EncodeToString(sum[:])[:20]
+// RenewalCSRName is the fixed name of a switch's renewal
+// CertificateSigningRequest, sonic-switch-renewal-<switch>. The switch reuses
+// it for every renewal; the approver approves renewals only under it, and
+// the per-switch ClusterRole the approver writes lets the switch get, watch
+// and delete exactly this request (enrollment.RenewalCSRName).
+func RenewalCSRName(switchName string) string {
+	return enrollment.RenewalCSRName(switchName)
 }
 
-// ErrRenewalUnreadable means the renewal request was created, but the
-// switch may not read it back, so it cannot collect the certificate. Until
-// the cluster grants the switch get on its own renewal request (see
-// docs/design/target-architecture-revised.md, "The switchlet"), the switch
-// keeps its current certificate and re-enrolls through a new provisioning
-// window when it expires.
+// ErrRenewalUnreadable means the switch may not read its renewal request
+// back, so it cannot collect the certificate: its per-switch ClusterRole
+// and ClusterRoleBinding, which the approver writes together with its Role
+// and RoleBinding, are missing. Either its access was revoked, or the
+// approver predates that grant. The switch keeps its current certificate
+// and re-enrolls through a new provisioning window when it expires.
 var ErrRenewalUnreadable = errors.New("the renewal CertificateSigningRequest cannot be read back with the switch's identity")
 
 // errRenewalPending means the request is not issued yet.
 var errRenewalPending = errors.New("renewal request is pending")
 
-// renew runs one renewal attempt: it creates the renewal request for the
-// pending renewal key if there is none, and collects the certificate once it
-// is issued. It returns the PEM certificate chain.
-func renew(ctx context.Context, cs kubernetes.Interface, creds *Credentials, username string, lifetime time.Duration) ([]byte, error) {
-	key, err := creds.RenewalKey()
+// renewer runs renewal attempts. It remembers the request it created, so
+// that a request that disappears before it is issued (the approver denies
+// and deletes a renewal it refuses) is reported instead of being created
+// again at the polling interval.
+type renewer struct {
+	cs         kubernetes.Interface
+	creds      *Credentials
+	switchName string
+	// created is the UID of the request this switchlet created and has not
+	// collected yet.
+	created types.UID
+}
+
+// renew runs one renewal attempt for username, the identity of the current
+// certificate: it reads the switch's renewal request, removes one that is
+// not this identity's pending request for the renewal key (left over from
+// an earlier renewal, key or identity, or denied), creates the request if
+// there is none, and returns the PEM certificate chain once it is issued.
+func (r *renewer) renew(ctx context.Context, username string, lifetime time.Duration) ([]byte, error) {
+	key, err := r.creds.RenewalKey()
 	if err != nil {
 		return nil, err
 	}
+	name := RenewalCSRName(r.switchName)
+	csrs := r.cs.CertificatesV1().CertificateSigningRequests()
+	current, err := csrs.Get(ctx, name, metav1.GetOptions{})
+	switch {
+	case apierrors.IsForbidden(err):
+		// Checked before anything is created: a revoked switch keeps the
+		// group-wide create, and its requests would only be denied.
+		return nil, fmt.Errorf("%w (%s): %v", ErrRenewalUnreadable, name, err)
+	case apierrors.IsNotFound(err):
+		if r.created != "" {
+			r.created = ""
+			return nil, fmt.Errorf("renewal request %s disappeared before it was issued: the approver denies and deletes a renewal it refuses (see the Switch's events); requesting it again", name)
+		}
+		return nil, r.create(ctx, name, key, username, lifetime)
+	case err != nil:
+		return nil, fmt.Errorf("read renewal request %s: %w", name, err)
+	}
+	if stale := staleRenewal(current, key.Public(), username); stale != "" {
+		// The switch may delete its own renewal request; the precondition
+		// deletes exactly the request that was read.
+		uid := current.UID
+		if err := csrs.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}); err != nil && !apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("renewal request %s %s, and deleting it failed: %w", name, stale, err)
+		}
+		if current.UID == r.created {
+			r.created = ""
+			return nil, fmt.Errorf("renewal request %s %s; deleted it, the next attempt requests the renewal again", name, stale)
+		}
+		return nil, r.create(ctx, name, key, username, lifetime)
+	}
+	r.created = current.UID
+	if len(current.Status.Certificate) == 0 {
+		return nil, errRenewalPending
+	}
+	return current.Status.Certificate, nil
+}
+
+// create creates the renewal request and reports it pending.
+func (r *renewer) create(ctx context.Context, name string, key crypto.Signer, username string, lifetime time.Duration) error {
 	csrPEM, err := CertificateRequest(key, username)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	name := RenewalCSRName(username)
-	csrs := cs.CertificatesV1().CertificateSigningRequests()
 	seconds := int32(lifetime / time.Second)
 	if lifetime > enrollment.CertificateLifetime || lifetime <= 0 {
 		seconds = int32(enrollment.CertificateLifetime / time.Second)
@@ -72,48 +122,48 @@ func renew(ctx context.Context, cs kubernetes.Interface, creds *Credentials, use
 			Usages:            []certificatesv1.KeyUsage{certificatesv1.UsageDigitalSignature, certificatesv1.UsageClientAuth},
 		},
 	}
-	_, err = csrs.Create(ctx, req, metav1.CreateOptions{})
-	if err != nil && !apierrors.IsAlreadyExists(err) {
-		return nil, fmt.Errorf("create renewal request %s: %w", name, err)
+	created, err := r.cs.CertificatesV1().CertificateSigningRequests().Create(ctx, req, metav1.CreateOptions{})
+	if err != nil {
+		// AlreadyExists: someone else took the name in between; the next
+		// attempt reads it.
+		return fmt.Errorf("create renewal request %s: %w", name, err)
 	}
-	current, err := csrs.Get(ctx, name, metav1.GetOptions{})
-	switch {
-	case apierrors.IsForbidden(err):
-		return nil, fmt.Errorf("%w (%s): %v", ErrRenewalUnreadable, name, err)
-	case err != nil:
-		return nil, fmt.Errorf("read renewal request %s: %w", name, err)
-	}
-	if !requestForKey(current.Spec.Request, key.Public()) {
-		// An earlier attempt with a key the switch no longer holds. The
-		// switch may delete its own renewal request where the cluster
-		// grants that; otherwise the approver or the CSR garbage collector
-		// frees the name.
-		_ = csrs.Delete(ctx, name, metav1.DeleteOptions{})
-		return nil, fmt.Errorf("renewal request %s was created for another key", name)
-	}
-	for _, c := range current.Status.Conditions {
-		if (c.Type == certificatesv1.CertificateDenied || c.Type == certificatesv1.CertificateFailed) && c.Status != "False" {
-			// A denied request keeps its name until the approver deletes
-			// it; the next attempt creates a new one.
-			return nil, fmt.Errorf("renewal request %s was %s: %s", name, c.Type, c.Message)
-		}
-	}
-	if len(current.Status.Certificate) == 0 {
-		return nil, errRenewalPending
-	}
-	return current.Status.Certificate, nil
+	r.created = created.UID
+	return errRenewalPending
 }
 
-// requestForKey reports whether the PEM certificate request is for pub.
-func requestForKey(requestPEM []byte, pub crypto.PublicKey) bool {
-	block, _ := pem.Decode(requestPEM)
-	if block == nil {
-		return false
+// collected forgets the request whose certificate was installed and deletes
+// it, so that the name is free for the next renewal. A failed delete is
+// harmless: the next renewal removes the request as stale.
+func (r *renewer) collected(ctx context.Context) {
+	uid := r.created
+	r.created = ""
+	if uid == "" {
+		return
 	}
-	req, err := x509.ParseCertificateRequest(block.Bytes)
-	if err != nil {
-		return false
+	_ = r.cs.CertificatesV1().CertificateSigningRequests().Delete(ctx, RenewalCSRName(r.switchName),
+		metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
+}
+
+// staleRenewal returns why the request under the renewal name is not this
+// identity's pending request for the renewal key, or "".
+func staleRenewal(csr *certificatesv1.CertificateSigningRequest, pub crypto.PublicKey, username string) string {
+	switch {
+	case !csr.DeletionTimestamp.IsZero():
+		return "is being deleted"
+	case csr.Spec.Username != username:
+		// kube-apiserver sets spec.username to the creator: an earlier
+		// identity of this switch, or someone else.
+		return fmt.Sprintf("was created by %q, not by %s", csr.Spec.Username, username)
+	case !requestOf(csr.Spec.Request, pub, username):
+		return "was created for another key or identity"
+	case csr.Spec.SignerName != certificatesv1.KubeAPIServerClientSignerName:
+		return "is for signer " + csr.Spec.SignerName
 	}
-	k, ok := req.PublicKey.(interface{ Equal(crypto.PublicKey) bool })
-	return ok && k.Equal(pub)
+	for _, c := range csr.Status.Conditions {
+		if (c.Type == certificatesv1.CertificateDenied || c.Type == certificatesv1.CertificateFailed) && c.Status != corev1.ConditionFalse {
+			return fmt.Sprintf("was %s (%s: %s)", c.Type, c.Reason, c.Message)
+		}
+	}
+	return ""
 }
