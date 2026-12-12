@@ -34,6 +34,10 @@ resources:
 - bases/sonic.k8c.io_switchevpnpeers.yaml
 - bases/sonic.k8c.io_switchconfigs.yaml
 - bases/sonic.k8c.io_fabrics.yaml
+- bases/sonic.k8c.io_vpcs.yaml
+- bases/sonic.k8c.io_subnets.yaml
+- bases/sonic.k8c.io_vpcpeerings.yaml
+- bases/sonic.k8c.io_externals.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

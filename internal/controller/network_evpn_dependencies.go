@@ -10,6 +10,8 @@ import (
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -71,11 +73,18 @@ func (r *NetworkReconciler) resolveEVPNMappings(ctx context.Context, sw *api.Swi
 
 func (r *NetworkReconciler) resolveEVPNRequest(ctx context.Context, obj client.Object, sw *api.Switch, request *agent.NetworkRequest) (func() error, error) {
 	var refs []api.NetworkSwitchReference
+	var selector *metav1.LabelSelector
 	switch o := obj.(type) {
 	case *api.SwitchEVPNPeer:
-		refs = o.Spec.MappingRefs
+		refs, selector = o.Spec.MappingRefs, o.Spec.MappingSelector
 	case *api.SwitchEVPN:
-		refs = o.Spec.MappingRefs
+		refs, selector = o.Spec.MappingRefs, o.Spec.MappingSelector
+	}
+	if selector != nil {
+		// The selected set can change between the checks and the write, which
+		// the per-kind freshness check does not cover. Only the SwitchConfig
+		// compiler resolves selectors.
+		return nil, fmt.Errorf("mappingSelector is only supported by the SwitchConfig compiler; this write path writes nothing for this object")
 	}
 	if len(refs) == 0 {
 		return func() error { return nil }, nil
@@ -94,4 +103,20 @@ func (r *NetworkReconciler) resolveEVPNRequest(ctx context.Context, obj client.O
 	}
 	request.Spec, err = json.Marshal(fields)
 	return fresh, err
+}
+
+// mappingSelector parses the mappingSelector of a SwitchEVPN or
+// SwitchEVPNPeer. A nil selector selects nothing.
+func mappingSelector(s *metav1.LabelSelector) (labels.Selector, error) {
+	if s == nil {
+		return labels.Nothing(), nil
+	}
+	sel, err := metav1.LabelSelectorAsSelector(s)
+	if err != nil {
+		return nil, fmt.Errorf("invalid mappingSelector: %w", err)
+	}
+	if sel.Empty() {
+		return nil, fmt.Errorf("mappingSelector must not be empty: it would select every mapping of the switch")
+	}
+	return sel, nil
 }

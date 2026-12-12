@@ -118,3 +118,7 @@ With `--deliver-switchconfig` (off by default, requires `--enable-switchconfig-c
 ### Fabric
 
 A `Fabric` groups switches (label `sonic.k8c.io/fabric=<fabric>`) for fabric-wide operations. With `--switchconfig-staged-rollout` (off by default, requires `--enable-switchconfig-compiler`), `spec.rollout` releases new `SwitchConfig` revisions to the fabric's switches in batches. See [Staged rollout](/usage/staged-rollout).
+
+### VPC, Subnet, VPCPeering, External
+
+Tenant intent. With `--enable-intent-compiler` (off by default, requires `--enable-switchconfig-compiler`), a `VPC` becomes a `SwitchVRF` on each selected switch, a `Subnet` a `SwitchVLAN` and `SwitchVLANVNI` on each switch of its VPC (no gateway yet: the switch agent does not support IRB), and an `External` a routed port, a VRF `SwitchBGP` and an eBGP `SwitchBGPPeer` on its border switch. Produced objects are in `Manage` policy and owned by the intent object; `Compiled` and `Applied` on the intent object aggregate theirs. `VPCPeering` is validated only. See [Tenant intent](/usage/intent).

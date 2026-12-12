@@ -210,6 +210,57 @@ var schemaYAML = typed.YAMLObject(`types:
   scalar: string
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.BufferName
   scalar: string
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.External
+  map:
+    fields:
+    - name: apiVersion
+      type:
+        scalar: string
+    - name: kind
+      type:
+        scalar: string
+    - name: metadata
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta
+    - name: spec
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.ExternalSpec
+    - name: status
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.IntentStatus
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.ExternalPeer
+  map:
+    fields:
+    - name: address
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.NetworkIP
+    - name: asn
+      type:
+        scalar: numeric
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.ExternalSpec
+  map:
+    fields:
+    - name: address
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.NetworkInterfaceAddress
+    - name: importPrefixes
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.NetworkPrefix
+          elementRelationship: associative
+    - name: interfaceName
+      type:
+        scalar: string
+    - name: peer
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.ExternalPeer
+    - name: switch
+      type:
+        scalar: string
+    - name: vpc
+      type:
+        scalar: string
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.Fabric
   map:
     fields:
@@ -389,6 +440,44 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: namespace
       type:
         scalar: string
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.IntentDeviceObject
+  map:
+    fields:
+    - name: kind
+      type:
+        scalar: string
+    - name: name
+      type:
+        scalar: string
+    - name: switch
+      type:
+        scalar: string
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.IntentStatus
+  map:
+    fields:
+    - name: conditions
+      type:
+        list:
+          elementType:
+            namedType: io.k8s.apimachinery.pkg.apis.meta.v1.Condition
+          elementRelationship: associative
+          keys:
+          - type
+    - name: deviceObjects
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.IntentDeviceObject
+          elementRelationship: atomic
+    - name: observedGeneration
+      type:
+        scalar: numeric
+    - name: switches
+      type:
+        list:
+          elementType:
+            scalar: string
+          elementRelationship: associative
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.MLAGPortChannel
   scalar: string
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.ManagementAddress
@@ -511,6 +600,118 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: interfaceName
       type:
         scalar: string
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.Subnet
+  map:
+    fields:
+    - name: apiVersion
+      type:
+        scalar: string
+    - name: kind
+      type:
+        scalar: string
+    - name: metadata
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta
+    - name: spec
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SubnetSpec
+    - name: status
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SubnetStatus
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SubnetAttachment
+  map:
+    fields:
+    - name: interfaceName
+      type:
+        scalar: string
+    - name: switch
+      type:
+        scalar: string
+    - name: tagged
+      type:
+        scalar: boolean
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SubnetReleasedVLAN
+  map:
+    fields:
+    - name: members
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchVLANMember
+          elementRelationship: atomic
+    - name: name
+      type:
+        scalar: string
+    - name: switch
+      type:
+        scalar: string
+    - name: uid
+      type:
+        namedType: io.k8s.apimachinery.pkg.types.UID
+    - name: vlanID
+      type:
+        scalar: numeric
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SubnetSpec
+  map:
+    fields:
+    - name: attachments
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SubnetAttachment
+          elementRelationship: atomic
+    - name: gateway
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.NetworkIP
+    - name: prefix
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.NetworkPrefix
+    - name: vpc
+      type:
+        scalar: string
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SubnetStatus
+  map:
+    fields:
+    - name: conditions
+      type:
+        list:
+          elementType:
+            namedType: io.k8s.apimachinery.pkg.apis.meta.v1.Condition
+          elementRelationship: associative
+          keys:
+          - type
+    - name: deviceObjects
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.IntentDeviceObject
+          elementRelationship: atomic
+    - name: observedGeneration
+      type:
+        scalar: numeric
+    - name: releasedVLANs
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SubnetReleasedVLAN
+          elementRelationship: associative
+          keys:
+          - name
+    - name: routeTarget
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.RouteIdentifier
+    - name: switches
+      type:
+        list:
+          elementType:
+            scalar: string
+          elementRelationship: associative
+    - name: vlanID
+      type:
+        scalar: numeric
+    - name: vni
+      type:
+        scalar: numeric
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchACLBinding
   map:
     fields:
@@ -1924,6 +2125,9 @@ var schemaYAML = typed.YAMLObject(`types:
           elementRelationship: associative
           keys:
           - name
+    - name: mappingSelector
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.LabelSelector
     - name: remoteASN
       type:
         scalar: numeric
@@ -1957,6 +2161,9 @@ var schemaYAML = typed.YAMLObject(`types:
           elementRelationship: associative
           keys:
           - name
+    - name: mappingSelector
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.LabelSelector
     - name: switchRef
       type:
         namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.NetworkSwitchReference
@@ -2947,6 +3154,86 @@ var schemaYAML = typed.YAMLObject(`types:
   scalar: string
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.VLANReconcilePolicy
   scalar: string
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.VPC
+  map:
+    fields:
+    - name: apiVersion
+      type:
+        scalar: string
+    - name: kind
+      type:
+        scalar: string
+    - name: metadata
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta
+    - name: spec
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.VPCSpec
+    - name: status
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.VPCStatus
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.VPCPeering
+  map:
+    fields:
+    - name: apiVersion
+      type:
+        scalar: string
+    - name: kind
+      type:
+        scalar: string
+    - name: metadata
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta
+    - name: spec
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.VPCPeeringSpec
+    - name: status
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.IntentStatus
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.VPCPeeringSpec
+  map:
+    fields:
+    - name: vpcs
+      type:
+        list:
+          elementType:
+            scalar: string
+          elementRelationship: atomic
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.VPCSpec
+  map:
+    fields:
+    - name: switchSelector
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.LabelSelector
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.VPCStatus
+  map:
+    fields:
+    - name: conditions
+      type:
+        list:
+          elementType:
+            namedType: io.k8s.apimachinery.pkg.apis.meta.v1.Condition
+          elementRelationship: associative
+          keys:
+          - type
+    - name: deviceObjects
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.IntentDeviceObject
+          elementRelationship: atomic
+    - name: observedGeneration
+      type:
+        scalar: numeric
+    - name: switches
+      type:
+        list:
+          elementType:
+            scalar: string
+          elementRelationship: associative
+    - name: vrf
+      type:
+        scalar: string
 - name: io.k8s.api.core.v1.LocalObjectReference
   map:
     fields:

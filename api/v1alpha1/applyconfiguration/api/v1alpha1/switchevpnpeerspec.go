@@ -7,6 +7,7 @@ package v1alpha1
 
 import (
 	apiv1alpha1 "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	v1 "k8s.io/client-go/applyconfigurations/meta/v1"
 )
 
 // SwitchEVPNPeerSpecApplyConfiguration represents a declarative configuration of the SwitchEVPNPeerSpec type for use
@@ -29,6 +30,14 @@ type SwitchEVPNPeerSpecApplyConfiguration struct {
 	// MappingRefs selects the local VLAN/VNI policies permitted on this peer.
 	// Existing Down-only peers may omit this field; activation requires it.
 	MappingRefs []NetworkSwitchReferenceApplyConfiguration `json:"mappingRefs,omitempty"`
+	// MappingSelector additionally selects, by label, the Manage
+	// SwitchVLANVNIs of this switch whose route targets are permitted on this
+	// peer, for example those produced by the intent compiler
+	// (sonic.k8c.io/intent: Subnet). A selected mapping that is not compiled
+	// is left out without affecting the others. Only the SwitchConfig
+	// compiler honours it: the per-kind write path refuses an object that
+	// sets it. Leaf role only.
+	MappingSelector *v1.LabelSelectorApplyConfiguration `json:"mappingSelector,omitempty"`
 }
 
 // SwitchEVPNPeerSpecApplyConfiguration constructs a declarative configuration of the SwitchEVPNPeerSpec type for use with
@@ -131,5 +140,13 @@ func (b *SwitchEVPNPeerSpecApplyConfiguration) WithMappingRefs(values ...*Networ
 		}
 		b.MappingRefs = append(b.MappingRefs, *values[i])
 	}
+	return b
+}
+
+// WithMappingSelector sets the MappingSelector field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the MappingSelector field is set to the value of the last call.
+func (b *SwitchEVPNPeerSpecApplyConfiguration) WithMappingSelector(value *v1.LabelSelectorApplyConfiguration) *SwitchEVPNPeerSpecApplyConfiguration {
+	b.MappingSelector = value
 	return b
 }

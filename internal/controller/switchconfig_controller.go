@@ -183,6 +183,11 @@ type SwitchConfigReconciler struct {
 	// result. Set it together with DeliverThroughSwitchConfig on the per-kind
 	// NetworkReconcilers, so that delivered kinds have one writer.
 	Delivery *SwitchConfigDelivery
+	// WatchSubnets recompiles the switches of a Subnet's SwitchVLANVNIs when
+	// the Subnet's allocation changes or the Subnet goes, because a
+	// mappingSelector selects only mappings that the Subnet's status verifies
+	// (verifySubnetMapping). Set it only when the Subnet CRD is installed.
+	WatchSubnets bool
 	// StagedRollout holds back a new SwitchConfig revision of a switch whose
 	// Fabric has spec.rollout until the FabricRolloutReconciler releases the
 	// switch's batch. Without it, or for switches outside such a Fabric, the
@@ -400,7 +405,50 @@ func (r *SwitchConfigReconciler) listSources(ctx context.Context, switchName str
 			return nil, err
 		}
 	}
+	if err := markSubnetProducts(ctx, r.reader(), switchName, sources); err != nil {
+		return nil, err
+	}
 	return sources, nil
+}
+
+// markSubnetProducts sets SubnetProduct on the SwitchVLANVNIs of a switch
+// whose EVPN objects have a mappingSelector, when the mapping is a verified
+// Subnet product (verifySubnetMapping). The compiler and the staged rollout
+// both call it, so that the compile inputs digest of both covers it.
+func markSubnetProducts(ctx context.Context, reader client.Reader, switchName string, sources []compileSource) error {
+	if !selectsMappings(sources) {
+		return nil
+	}
+	for i := range sources {
+		m, ok := sources[i].Obj.(*api.SwitchVLANVNI)
+		if !ok {
+			continue
+		}
+		verified, err := verifySubnetMapping(ctx, reader, switchName, m)
+		if err != nil {
+			return fmt.Errorf("verify SwitchVLANVNI %s: %w", m.Name, err)
+		}
+		sources[i].SubnetProduct = verified
+	}
+	return nil
+}
+
+// selectsMappings reports whether an EVPN object of the switch has a
+// mappingSelector, so that its SwitchVLANVNIs need to be verified.
+func selectsMappings(sources []compileSource) bool {
+	for _, s := range sources {
+		switch o := s.Obj.(type) {
+		case *api.SwitchEVPN:
+			if o.Spec.MappingSelector != nil {
+				return true
+			}
+		case *api.SwitchEVPNPeer:
+			if o.Spec.MappingSelector != nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // resolveSecret reads one referenced key with the uncached reader. Errors are
@@ -633,6 +681,48 @@ var switchConfigCompileInputChanged = predicate.Funcs{
 	},
 }
 
+// mappingSelectionChanged passes SwitchVLANVNI updates that change what a
+// mappingSelector selects without a new generation: labels and owner
+// references (see verifySubnetMapping).
+var mappingSelectionChanged = predicate.Funcs{
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		return !maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) ||
+			!reflect.DeepEqual(e.ObjectOld.GetOwnerReferences(), e.ObjectNew.GetOwnerReferences())
+	},
+}
+
+// subnetAllocationChanged passes Subnet updates that change what
+// verifySubnetMapping compares a mapping with.
+var subnetAllocationChanged = predicate.Funcs{
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		o, ok1 := e.ObjectOld.(*api.Subnet)
+		n, ok2 := e.ObjectNew.(*api.Subnet)
+		return !ok1 || !ok2 || o.Status.VLANID != n.Status.VLANID || o.Status.VNI != n.Status.VNI || o.Status.RouteTarget != n.Status.RouteTarget ||
+			!o.DeletionTimestamp.Equal(n.DeletionTimestamp)
+	},
+}
+
+// subnetMappingSwitches maps a Subnet to the switches of the SwitchVLANVNIs
+// whose controller reference names it.
+func (r *SwitchConfigReconciler) subnetMappingSwitches(ctx context.Context, obj client.Object) []reconcile.Request {
+	list := &api.SwitchVLANVNIList{}
+	if err := r.List(ctx, list); err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var reqs []reconcile.Request
+	for i := range list.Items {
+		m := &list.Items[i]
+		ref := metav1.GetControllerOf(m)
+		if ref == nil || ref.Kind != intentKindSubnet || ref.Name != obj.GetName() || seen[m.Spec.SwitchRef.Name] {
+			continue
+		}
+		seen[m.Spec.SwitchRef.Name] = true
+		reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKey{Name: m.Spec.SwitchRef.Name}})
+	}
+	return reqs
+}
+
 func (r *SwitchConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
@@ -684,7 +774,15 @@ func (r *SwitchConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			b = b.Watches(obj, toSwitch, builder.WithPredicates(predicate.Or(sourceChangedPredicate, frrMigrationEvidenceChanged)))
 			continue
 		}
+		if kind == "VLANVNI" {
+			// A mappingSelector reads labels and owner references too.
+			b = b.Watches(obj, toSwitch, builder.WithPredicates(predicate.Or(sourceChangedPredicate, mappingSelectionChanged)))
+			continue
+		}
 		b = b.Watches(obj, toSwitch, builder.WithPredicates(sourceChangedPredicate))
+	}
+	if r.WatchSubnets {
+		b = b.Watches(&api.Subnet{}, handler.EnqueueRequestsFromMapFunc(r.subnetMappingSwitches), builder.WithPredicates(subnetAllocationChanged))
 	}
 	return b.Complete(r)
 }

@@ -755,7 +755,7 @@ func (r *FabricRolloutReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// The same objects, read through the same cache, that the compiler
 	// compiles: a digest that differs from the one recorded on the Switch
 	// means the compiler has not reached the switch's current inputs.
-	sources, err := listCompileSources(ctx, r.Client, func(sw string) bool { return in.members[sw] != nil })
+	sources, err := listCompileSources(ctx, r.Client, r.reader(), func(sw string) bool { return in.members[sw] != nil })
 	if err != nil {
 		return ctrl.Result{}, err
 	}

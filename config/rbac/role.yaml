@@ -35,9 +35,12 @@ rules:
 - apiGroups:
   - sonic.k8c.io
   resources:
+  - externals
   - fabrics
   - switchartifacts
   - switchconfigs
+  - vpcpeerings
+  - vpcs
   verbs:
   - get
   - list
@@ -45,7 +48,21 @@ rules:
 - apiGroups:
   - sonic.k8c.io
   resources:
+  - externals/finalizers
+  - subnets/finalizers
+  - switchcredentials/finalizers
+  - switches/finalizers
+  - switchinterfaces/finalizers
+  - switchvlans/finalizers
+  - vpcs/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - sonic.k8c.io
+  resources:
+  - externals/status
   - fabrics/status
+  - subnets/status
   - switchaclbindings/status
   - switchaclpolicies/status
   - switchartifacts/status
@@ -76,6 +93,8 @@ rules:
   - switchvlanvnis/status
   - switchvrfs/status
   - switchvxlantunnels/status
+  - vpcpeerings/status
+  - vpcs/status
   verbs:
   - get
   - patch
@@ -84,9 +103,15 @@ rules:
   - sonic.k8c.io
   resources:
   - interfaces
+  - switchbgppeers
+  - switchbgps
   - switchcredentials
   - switches
   - switchinterfaces
+  - switchl3interfaces
+  - switchvlans
+  - switchvlanvnis
+  - switchvrfs
   verbs:
   - create
   - delete
@@ -98,10 +123,17 @@ rules:
 - apiGroups:
   - sonic.k8c.io
   resources:
+  - subnets
+  verbs:
+  - get
+  - list
+  - update
+  - watch
+- apiGroups:
+  - sonic.k8c.io
+  resources:
   - switchaclbindings
   - switchaclpolicies
-  - switchbgppeers
-  - switchbgps
   - switchbufferpgs
   - switchbufferpools
   - switchbufferprofiles
@@ -110,7 +142,6 @@ rules:
   - switchevpnpeers
   - switchevpns
   - switchfrrmigrations
-  - switchl3interfaces
   - switchmanagements
   - switchmlags
   - switchportchannels
@@ -119,8 +150,6 @@ rules:
   - switchschedulers
   - switchstaticroutes
   - switchsystems
-  - switchvlanvnis
-  - switchvrfs
   - switchvxlantunnels
   verbs:
   - get
@@ -158,17 +187,7 @@ rules:
 - apiGroups:
   - sonic.k8c.io
   resources:
-  - switchcredentials/finalizers
-  - switches/finalizers
-  - switchinterfaces/finalizers
-  - switchvlans/finalizers
-  verbs:
-  - update
-- apiGroups:
-  - sonic.k8c.io
-  resources:
   - switchportbreakouts
-  - switchvlans
   verbs:
   - get
   - list

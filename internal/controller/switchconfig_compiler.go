@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"sort"
@@ -14,6 +15,8 @@ import (
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -54,6 +57,11 @@ var compileOrder = []string{
 type compileSource struct {
 	Kind string
 	Obj  client.Object
+	// SubnetProduct is set by the SwitchConfig reconciler on a SwitchVLANVNI
+	// that it verified as the product of an existing Subnet (see
+	// verifySubnetMapping). Only such mappings can be selected by a
+	// mappingSelector.
+	SubnetProduct bool
 }
 
 // compileOutcome is the result for one source object.
@@ -126,14 +134,17 @@ type compiler struct {
 	vxlan        *api.SwitchConfigVXLAN
 	evpnCompiled bool
 	evpnPeers    map[string]*api.SwitchConfigEVPNPeer
-	mlag         *api.SwitchConfigMLAG
-	acls         map[string]*api.SwitchConfigACLTable
-	qosMaps      map[string]*api.SwitchConfigQoSMap
-	schedulers   map[string]*api.SwitchConfigScheduler
-	pools        map[string]*api.SwitchConfigBufferPool
-	profiles     map[string]*api.SwitchConfigBufferProfile
-	observed     map[string]map[string]bool
-	observedAll  map[string]bool
+	// dropped holds selected mappings left out of the generation, with the
+	// reason.
+	dropped     map[string]string
+	mlag        *api.SwitchConfigMLAG
+	acls        map[string]*api.SwitchConfigACLTable
+	qosMaps     map[string]*api.SwitchConfigQoSMap
+	schedulers  map[string]*api.SwitchConfigScheduler
+	pools       map[string]*api.SwitchConfigBufferPool
+	profiles    map[string]*api.SwitchConfigBufferProfile
+	observed    map[string]map[string]bool
+	observedAll map[string]bool
 }
 
 // compileSwitchConfig compiles the device objects of one switch into a
@@ -150,6 +161,25 @@ func compileSwitchConfig(schemaVersion int32, sources []compileSource, resolve s
 	first.run(schemaVersion)
 	c := newCompiler(sources, resolve, false, first.claimants)
 	c.run(schemaVersion)
+	// A selected mapping that one EVPN peer has no room for is left out of
+	// the generation, but EVPN peers compiled before that peer may already
+	// permit its route targets. Compile again with the mappings left out from
+	// the start: they are not compiled at all, so no selector selects them
+	// and an explicit mappingRefs entry that names one is skipped (see
+	// addEVPNPeer). No peer then permits a route target of a VNI that is not
+	// configured. Leaving mappings out only frees route targets, so no new
+	// mapping is left out and this ends after one more pass; the loop is a
+	// guard.
+	for len(c.dropped) > 0 {
+		again := newCompiler(sources, resolve, false, first.claimants)
+		again.dropped = maps.Clone(c.dropped)
+		again.run(schemaVersion)
+		grew := len(again.dropped) > len(c.dropped)
+		c = again
+		if !grew {
+			break
+		}
+	}
 	return c.result
 }
 
@@ -177,6 +207,7 @@ func newCompiler(sources []compileSource, resolve secretResolver, collect bool, 
 		bgp:          map[string]*api.SwitchConfigBGP{},
 		bgpPeers:     map[string]*api.SwitchConfigBGPPeer{},
 		evpnPeers:    map[string]*api.SwitchConfigEVPNPeer{},
+		dropped:      map[string]string{},
 		acls:         map[string]*api.SwitchConfigACLTable{},
 		qosMaps:      map[string]*api.SwitchConfigQoSMap{},
 		schedulers:   map[string]*api.SwitchConfigScheduler{},
@@ -212,6 +243,15 @@ func (c *compiler) run(schemaVersion int32) {
 		for _, s := range c.sources[kind] {
 			c.compileOne(s)
 		}
+	}
+	for name, reason := range c.dropped {
+		if m := c.vniObjects[name]; m != nil {
+			if v := c.vlans[m.VLANID]; v != nil {
+				v.L2VNI = nil
+			}
+			delete(c.vniObjects, name)
+		}
+		c.result.Outcomes[sourceID("VLANVNI", name)] = compileOutcome{Reason: compiledReasonNotRepresentable, Message: "left out: " + reason}
 	}
 	c.result.Spec = c.assemble(schemaVersion)
 }
@@ -1004,7 +1044,7 @@ func (c *compiler) checkSharedNeighbor(s *api.SwitchBGPPeerSpec) error {
 		if canonicalIP(string(s.LocalAddress)) != string(e.LocalAddress) || s.RemoteASN != e.RemoteASN {
 			return excluded(compiledReasonConflict, "SwitchEVPNPeer %s disagrees on the shared neighbor's ASN or localAddress", evpn.Name)
 		}
-		if s.AdminState != api.AdminStateDown && ((len(e.MappingRefs) == 0 && e.Role != "Transit") || evpn.Spec.ManagementPolicy != api.NetworkManagementPolicyManage) {
+		if s.AdminState != api.AdminStateDown && ((len(e.MappingRefs) == 0 && e.Role != "Transit" && !c.selectsAnyMapping(e.MappingSelector)) || evpn.Spec.ManagementPolicy != api.NetworkManagementPolicyManage) {
 			return excluded(compiledReasonDependencyMissing, "shared BGP neighbor requires managed explicit EVPN policy before activation")
 		}
 	}
@@ -1012,6 +1052,11 @@ func (c *compiler) checkSharedNeighbor(s *api.SwitchBGPPeerSpec) error {
 }
 
 func (c *compiler) addVLANVNI(name string, s *api.SwitchVLANVNISpec) error {
+	if reason := c.dropped[name]; reason != "" {
+		// Left out of this generation by an earlier pass (see
+		// compileSwitchConfig); run reports it.
+		return excluded(compiledReasonNotRepresentable, "left out: %s", reason)
+	}
 	if c.vxlan == nil || string(c.vxlan.TunnelName) != string(s.Tunnel) {
 		return excluded(compiledReasonDependencyMissing, "VXLAN tunnel %s is not a managed SwitchVXLANTunnel on this switch", s.Tunnel)
 	}
@@ -1042,11 +1087,21 @@ func (c *compiler) addEVPN(s *api.SwitchEVPNSpec) error {
 	}
 	var mapped []*api.SwitchVLANVNISpec
 	for _, ref := range s.MappingRefs {
+		if c.dropped[ref.Name] != "" {
+			continue // left out of the whole generation; its L2VNI is not configured
+		}
 		m := c.vniObjects[ref.Name]
 		if m == nil {
 			return excluded(compiledReasonDependencyMissing, "mapping %s is not a compiled SwitchVLANVNI on this switch", ref.Name)
 		}
 		mapped = append(mapped, m)
+	}
+	selected, err := c.selectedMappings(s.MappingSelector, s.MappingRefs)
+	if err != nil {
+		return err
+	}
+	for _, name := range selected {
+		mapped = append(mapped, c.vniObjects[name])
 	}
 	for _, m := range mapped {
 		c.vlans[m.VLANID].L2VNI.Advertise = true
@@ -1068,9 +1123,17 @@ func (c *compiler) addEVPNPeer(s *api.SwitchEVPNPeerSpec) error {
 		return excluded(compiledReasonConflict, "SwitchBGPPeer disagrees on the shared neighbor's ASN or localAddress")
 	}
 	imports, exports := s.ImportRouteTargets, s.ExportRouteTargets
+	var skipped []string
 	if s.Role != "Transit" {
 		imports, exports = nil, nil
 		for _, ref := range s.MappingRefs {
+			if c.dropped[ref.Name] != "" {
+				// Left out of the whole generation (see compileSwitchConfig):
+				// its VNI is not configured, so no peer may permit its route
+				// targets, explicit reference or not.
+				skipped = append(skipped, ref.Name)
+				continue
+			}
 			m := c.vniObjects[ref.Name]
 			if m == nil {
 				return excluded(compiledReasonDependencyMissing, "mapping %s is not a compiled SwitchVLANVNI on this switch", ref.Name)
@@ -1083,11 +1146,120 @@ func (c *compiler) addEVPNPeer(s *api.SwitchEVPNPeerSpec) error {
 	if len(imports) > 16 || len(exports) > 16 {
 		return excluded(compiledReasonNotRepresentable, "an EVPN peer has at most 16 import and 16 export route targets in schema version 1")
 	}
+	if s.Role != "Transit" {
+		selected, err := c.selectedMappings(s.MappingSelector, s.MappingRefs)
+		if err != nil {
+			return err
+		}
+		// Selected mappings are added oldest first while they fit. One that
+		// does not fit is left out of the whole generation (see run), never
+		// the peer: a new tenant mapping must not take down the fabric's peer.
+		for _, name := range selected {
+			m := c.vniObjects[name]
+			i, e := sortedStrings(append(slices.Clone(imports), m.ImportRouteTargets...)), sortedStrings(append(slices.Clone(exports), m.ExportRouteTargets...))
+			i, e = slices.Compact(i), slices.Compact(e)
+			if len(i) > 16 || len(e) > 16 {
+				c.dropMapping(name, fmt.Sprintf("selected by SwitchEVPNPeer %s, which is at the schema version 1 limit of 16 import and 16 export route targets", s.Address))
+				continue
+			}
+			imports, exports = i, e
+		}
+	}
+	if s.Role != "Transit" && len(imports) == 0 && len(exports) == 0 {
+		// A selector that leaves no compiled mapping is no route target
+		// policy, and neither are mappingRefs whose mappings are all left out
+		// of the generation: never activate a peer with an empty one.
+		if len(skipped) > 0 {
+			return excluded(compiledReasonDependencyMissing, "every mapping of the EVPN peer is left out of this generation (%s), so it has no route target", strings.Join(skipped, ", "))
+		}
+		if len(s.MappingRefs) == 0 {
+			return excluded(compiledReasonDependencyMissing, "the EVPN peer has no mappingRefs and its mappingSelector selects no compiled Subnet mapping on this switch")
+		}
+	}
 	c.evpnPeers[string(s.Address)] = &api.SwitchConfigEVPNPeer{
 		Address: s.Address, LocalAddress: s.LocalAddress, Role: s.Role, AdminState: s.AdminState,
 		ImportRouteTargets: imports, ExportRouteTargets: exports,
 	}
 	return nil
+}
+
+// selectsAnyMapping reports whether a mappingSelector selects at least one
+// Manage SwitchVLANVNI of the switch that is a verified Subnet product. It
+// runs before the mappings are compiled (BGP peers are compiled first), so
+// that a selector that selects nothing never counts as an explicit EVPN
+// policy for a shared neighbor.
+func (c *compiler) selectsAnyMapping(selector *metav1.LabelSelector) bool {
+	if selector == nil {
+		return false
+	}
+	sel, err := mappingSelector(selector)
+	if err != nil {
+		return false
+	}
+	for _, src := range c.sources["VLANVNI"] {
+		m, ok := src.Obj.(*api.SwitchVLANVNI)
+		if ok && src.SubnetProduct && m.Spec.ManagementPolicy == api.NetworkManagementPolicyManage && sel.Matches(labels.Set(m.GetLabels())) {
+			return true
+		}
+	}
+	return false
+}
+
+// selectedMappings returns the compiled SwitchVLANVNIs of the switch that a
+// mappingSelector selects, other than those in refs, oldest first. Only
+// mappings that the SwitchConfig reconciler verified as the product of an
+// existing Subnet can be selected: a label alone, which anyone who can
+// create a SwitchVLANVNI can set, never adds a mapping to the platform's
+// EVPN policy. Selected
+// mappings that are not compiled, or not in Manage policy, are left out
+// without error: a selector must not let one broken mapping exclude the
+// EVPN object that every other mapping of the switch relies on.
+func (c *compiler) selectedMappings(selector *metav1.LabelSelector, refs []api.NetworkSwitchReference) ([]string, error) {
+	if selector == nil {
+		return nil, nil
+	}
+	sel, err := mappingSelector(selector)
+	if err != nil {
+		return nil, err
+	}
+	explicit := map[string]bool{}
+	for _, ref := range refs {
+		explicit[ref.Name] = true
+	}
+	var names []string
+	created := map[string]metav1.Time{}
+	for _, src := range c.sources["VLANVNI"] {
+		name := src.Obj.GetName()
+		if !src.SubnetProduct || explicit[name] || c.vniObjects[name] == nil || c.dropped[name] != "" || !sel.Matches(labels.Set(src.Obj.GetLabels())) {
+			continue
+		}
+		names = append(names, name)
+		created[name] = src.Obj.GetCreationTimestamp()
+	}
+	// Oldest first: when a peer runs out of route targets, the mapping
+	// created last is the one left out. Ordering by VLAN would let a new
+	// Subnet that is handed a freed low VLAN ID displace a running one.
+	sort.Slice(names, func(i, j int) bool {
+		ta, tb := created[names[i]], created[names[j]]
+		if !ta.Equal(&tb) {
+			return ta.Before(&tb)
+		}
+		a, b := c.vniObjects[names[i]], c.vniObjects[names[j]]
+		if a.VLANID != b.VLANID {
+			return a.VLANID < b.VLANID
+		}
+		return names[i] < names[j]
+	})
+	return names, nil
+}
+
+// dropMapping removes a selected mapping that cannot be included from the
+// generation. Its VLAN stays; its L2VNI is left out and the mapping is
+// reported NotRepresentable by run.
+func (c *compiler) dropMapping(name, reason string) {
+	if c.dropped[name] == "" {
+		c.dropped[name] = reason
+	}
 }
 
 func (c *compiler) addDHCPRelay(s *api.SwitchDHCPRelaySpec) error {

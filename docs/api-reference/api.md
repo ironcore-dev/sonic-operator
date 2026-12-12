@@ -15,7 +15,9 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-License-Identifier: Apache-2.0
 
 ### Resource Types
+- [External](#external)
 - [Fabric](#fabric)
+- [Subnet](#subnet)
 - [Switch](#switch)
 - [SwitchACLBinding](#switchaclbinding)
 - [SwitchACLPolicy](#switchaclpolicy)
@@ -47,6 +49,8 @@ SPDX-License-Identifier: Apache-2.0
 - [SwitchVLANVNI](#switchvlanvni)
 - [SwitchVRF](#switchvrf)
 - [SwitchVXLANTunnel](#switchvxlantunnel)
+- [VPC](#vpc)
+- [VPCPeering](#vpcpeering)
 
 
 
@@ -359,6 +363,68 @@ _Appears in:_
 | `Manual` | EnrollmentApprovalManual holds the request until an operator approves<br />it, for sites that do not trust the provisioning network.<br /> |
 
 
+#### External
+
+
+
+External connects a VPC to an external router over eBGP. The intent
+compiler produces, on the border switch, a SwitchL3Interface for the routed
+port, a SwitchBGP instance in the VPC's VRF that advertises the VPC's Subnet
+prefixes, and a SwitchBGPPeer for the external router, in Manage policy and
+owned by the External.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `sonic.k8c.io/v1alpha1` | | |
+| `kind` _string_ | `External` | | |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[ExternalSpec](#externalspec)_ |  |  |  |
+| `status` _[IntentStatus](#intentstatus)_ |  |  |  |
+
+
+#### ExternalPeer
+
+
+
+ExternalPeer is the external router's BGP session.
+
+
+
+_Appears in:_
+- [ExternalSpec](#externalspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `address` _[NetworkIP](#networkip)_ | Address is the external router's address on the link. |  | MaxLength: 45 <br /> |
+| `asn` _integer_ | ASN is the external router's autonomous system number. |  | Format: int64 <br />Maximum: 4.294967295e+09 <br />Minimum: 1 <br /> |
+
+
+#### ExternalSpec
+
+
+
+ExternalSpec connects one VPC to an external router through a routed port
+of one border switch.
+
+
+
+_Appears in:_
+- [External](#external)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `vpc` _string_ | VPC is the name of the VPC whose routes are exchanged. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
+| `switch` _string_ | Switch is the border switch. It must be selected by the VPC and have a<br />managed default-VRF SwitchBGP, whose ASN and router ID the VPC's BGP<br />instance uses. |  | MaxLength: 253 <br />MinLength: 1 <br />Pattern: `^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$` <br /> |
+| `interfaceName` _string_ | InterfaceName is the routed port towards the external router. It is<br />bound to the VPC's VRF. |  | Pattern: `^(Ethernet(0\|[1-9][0-9]*)\|PortChannel(0\|[1-9][0-9]\{0,3\}))$` <br /> |
+| `address` _[NetworkInterfaceAddress](#networkinterfaceaddress)_ | Address is the switch's interface address on the link, with its prefix<br />length. |  | MaxLength: 49 <br /> |
+| `peer` _[ExternalPeer](#externalpeer)_ | Peer is the external router's BGP session. |  |  |
+| `importPrefixes` _[NetworkPrefix](#networkprefix) array_ | ImportPrefixes are the prefixes accepted from the external router, for<br />example 0.0.0.0/0. Empty accepts nothing. |  | MaxItems: 256 <br />MaxLength: 49 <br /> |
+
+
 #### Fabric
 
 
@@ -583,6 +649,48 @@ _Appears in:_
 | `key` _string_ |  |  | MaxLength: 253 <br />MinLength: 1 <br /> |
 
 
+#### IntentDeviceObject
+
+
+
+IntentDeviceObject names one device object an intent object produced.
+
+
+
+_Appears in:_
+- [IntentStatus](#intentstatus)
+- [SubnetStatus](#subnetstatus)
+- [VPCStatus](#vpcstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `kind` _string_ | Kind is the device kind, for example SwitchVLAN. |  |  |
+| `name` _string_ | Name is the device object's name. |  |  |
+| `switch` _string_ | Switch is the switch the device object configures. |  |  |
+
+
+#### IntentStatus
+
+
+
+IntentStatus is shared by the intent kinds.
+
+
+
+_Appears in:_
+- [External](#external)
+- [SubnetStatus](#subnetstatus)
+- [VPCPeering](#vpcpeering)
+- [VPCStatus](#vpcstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `observedGeneration` _integer_ | ObservedGeneration is the generation the intent compiler last processed. |  |  |
+| `switches` _string array_ | Switches lists the switches the intent object is compiled for, in name<br />order. |  |  |
+| `deviceObjects` _[IntentDeviceObject](#intentdeviceobject) array_ | DeviceObjects lists the device objects produced for this intent object,<br />in kind and name order. |  |  |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#condition-v1-meta) array_ | Conditions are Compiled and Applied. Each aggregates the condition of<br />the same type of every produced device object; the message names the<br />objects that are not yet True. |  |  |
+
+
 #### MLAGPortChannel
 
 _Underlying type:_ _string_
@@ -680,8 +788,10 @@ _Validation:_
 - MaxLength: 45
 
 _Appears in:_
+- [ExternalPeer](#externalpeer)
 - [ManagementAddress](#managementaddress)
 - [StaticRouteNextHop](#staticroutenexthop)
+- [SubnetSpec](#subnetspec)
 - [SwitchBGPPeerSpec](#switchbgppeerspec)
 - [SwitchConfigBGPPeer](#switchconfigbgppeer)
 - [SwitchConfigEVPNPeer](#switchconfigevpnpeer)
@@ -699,6 +809,7 @@ _Validation:_
 - MaxLength: 49
 
 _Appears in:_
+- [ExternalSpec](#externalspec)
 - [ManagementAddress](#managementaddress)
 - [SwitchConfigL3Interface](#switchconfigl3interface)
 - [SwitchL3InterfaceSpec](#switchl3interfacespec)
@@ -759,6 +870,8 @@ _Validation:_
 
 _Appears in:_
 - [ACLRule](#aclrule)
+- [ExternalSpec](#externalspec)
+- [SubnetSpec](#subnetspec)
 - [SwitchBGPPeerSpec](#switchbgppeerspec)
 - [SwitchBGPSpec](#switchbgpspec)
 - [SwitchConfigBGP](#switchconfigbgp)
@@ -1144,6 +1257,7 @@ _Validation:_
 - Pattern: `^((0|[1-9][0-9]{0,9})|([0-9]{1,3}\.){3}[0-9]{1,3}):(0|[1-9][0-9]{0,9})$`
 
 _Appears in:_
+- [SubnetStatus](#subnetstatus)
 - [SwitchConfigEVPNPeer](#switchconfigevpnpeer)
 - [SwitchConfigL2VNI](#switchconfigl2vni)
 - [SwitchEVPNPeerSpec](#switchevpnpeerspec)
@@ -1168,6 +1282,108 @@ _Appears in:_
 | `address` _[NetworkIP](#networkip)_ |  |  | MaxLength: 45 <br /> |
 | `interfaceName` _string_ |  |  | MaxLength: 32 <br />Pattern: `^(Ethernet(0\|[1-9][0-9]*)\|PortChannel(0\|[1-9][0-9]\{0,3\})\|Vlan[1-9][0-9]\{0,3\})$` <br /> |
 | `distance` _integer_ |  | 1 | Maximum: 255 <br />Minimum: 1 <br /> |
+
+
+#### Subnet
+
+
+
+Subnet is a Layer-2 segment of a VPC, stretched over EVPN. The intent
+compiler produces, per switch of the VPC, a SwitchVLAN and a SwitchVLANVNI,
+in Manage policy and owned by the Subnet. It produces no gateway VLAN
+interface while the switch agent does not support IRB (condition Gateway).
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `sonic.k8c.io/v1alpha1` | | |
+| `kind` _string_ | `Subnet` | | |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[SubnetSpec](#subnetspec)_ |  |  |  |
+| `status` _[SubnetStatus](#subnetstatus)_ |  |  |  |
+
+
+#### SubnetAttachment
+
+
+
+SubnetAttachment attaches one switch port or port channel to the Subnet.
+
+
+
+_Appears in:_
+- [SubnetSpec](#subnetspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `switch` _string_ | Switch is the name of a switch selected by the Subnet's VPC. |  | MaxLength: 253 <br />MinLength: 1 <br />Pattern: `^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$` <br /> |
+| `interfaceName` _string_ | InterfaceName is the canonical SONiC Ethernet or PortChannel name. |  | Pattern: `^(Ethernet(0\|[1-9][0-9]*)\|PortChannel(0\|[1-9][0-9]\{0,3\}))$` <br /> |
+| `tagged` _boolean_ | Tagged carries the Subnet's VLAN tagged. Otherwise it is the port's<br />untagged VLAN. |  |  |
+
+
+#### SubnetReleasedVLAN
+
+
+
+SubnetReleasedVLAN is a SwitchVLAN as the intent compiler released it.
+
+
+
+_Appears in:_
+- [SubnetStatus](#subnetstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name of the SwitchVLAN. |  |  |
+| `uid` _[UID](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#uid-types-pkg)_ | UID of the SwitchVLAN object. |  |  |
+| `switch` _string_ | Switch the SwitchVLAN is on. |  |  |
+| `vlanID` _integer_ | VLANID of the SwitchVLAN. |  |  |
+| `members` _[SwitchVLANMember](#switchvlanmember) array_ | Members of the SwitchVLAN when it was released. |  | MaxItems: 512 <br /> |
+
+
+#### SubnetSpec
+
+
+
+SubnetSpec is one Layer-2 segment inside a VPC.
+
+
+
+_Appears in:_
+- [Subnet](#subnet)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `vpc` _string_ | VPC is the name of the VPC the Subnet belongs to. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
+| `prefix` _[NetworkPrefix](#networkprefix)_ | Prefix is the Subnet's network prefix. |  | MaxLength: 49 <br /> |
+| `gateway` _[NetworkIP](#networkip)_ | Gateway is the anycast gateway address for the VLAN interface of every<br />switch of the VPC. Defaults to the first address of the prefix. It is<br />validated but not configured yet: the switch agent refuses a VLAN<br />interface on a VLAN with an L2VNI (IRB is not supported), so the<br />Subnet's Gateway condition is False with reason IRBNotSupported. |  | MaxLength: 45 <br /> |
+| `attachments` _[SubnetAttachment](#subnetattachment) array_ | Attachments are the switch ports in the Subnet. |  | MaxItems: 512 <br /> |
+
+
+#### SubnetStatus
+
+
+
+SubnetStatus records the identifiers allocated to the Subnet.
+
+
+
+_Appears in:_
+- [Subnet](#subnet)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `observedGeneration` _integer_ | ObservedGeneration is the generation the intent compiler last processed. |  |  |
+| `switches` _string array_ | Switches lists the switches the intent object is compiled for, in name<br />order. |  |  |
+| `deviceObjects` _[IntentDeviceObject](#intentdeviceobject) array_ | DeviceObjects lists the device objects produced for this intent object,<br />in kind and name order. |  |  |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#condition-v1-meta) array_ | Conditions are Compiled and Applied. Each aggregates the condition of<br />the same type of every produced device object; the message names the<br />objects that are not yet True. |  |  |
+| `vlanID` _integer_ | VLANID is the VLAN allocated to the Subnet on every switch of its VPC.<br />It is allocated once and kept for the life of the Subnet, also across<br />manager restarts. |  |  |
+| `vni` _integer_ | VNI is the L2VNI allocated to the Subnet. Allocated like VLANID. |  |  |
+| `routeTarget` _[RouteIdentifier](#routeidentifier)_ | RouteTarget is the import and export route target of the Subnet's<br />L2VNI. Allocated like VLANID. |  | MaxLength: 21 <br />Pattern: `^((0\|[1-9][0-9]\{0,9\})\|([0-9]\{1,3\}\.)\{3\}[0-9]\{1,3\}):(0\|[1-9][0-9]\{0,9\})$` <br /> |
+| `releasedVLANs` _[SubnetReleasedVLAN](#subnetreleasedvlan) array_ | ReleasedVLANs records the SwitchVLANs with members that the intent<br />compiler released while the Subnet exists, for example because their<br />switch left the VPC. Only the intent compiler writes the Subnet's<br />status, so a record here proves that the SwitchVLAN object (by UID) is<br />one the Subnet itself released. The Subnet takes such a SwitchVLAN back<br />when its switch is in the VPC again and the object is unchanged since<br />the release. |  | MaxItems: 512 <br /> |
 
 
 #### Switch
@@ -2449,6 +2665,7 @@ _Appears in:_
 | `localAddress` _[NetworkIP](#networkip)_ |  |  | MaxLength: 45 <br /> |
 | `adminState` _[AdminState](#adminstate)_ | AdminState controls the EVPN address family, not shared neighbor fields. | Down | Enum: [Up Down] <br /> |
 | `mappingRefs` _[NetworkSwitchReference](#networkswitchreference) array_ | MappingRefs selects the local VLAN/VNI policies permitted on this peer.<br />Existing Down-only peers may omit this field; activation requires it. |  | MaxItems: 64 <br /> |
+| `mappingSelector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#labelselector-v1-meta)_ | MappingSelector additionally selects, by label, the Manage<br />SwitchVLANVNIs of this switch whose route targets are permitted on this<br />peer, for example those produced by the intent compiler<br />(sonic.k8c.io/intent: Subnet). A selected mapping that is not compiled<br />is left out without affecting the others. Only the SwitchConfig<br />compiler honours it: the per-kind write path refuses an object that<br />sets it. Leaf role only. |  |  |
 
 
 #### SwitchEVPNSpec
@@ -2468,6 +2685,7 @@ _Appears in:_
 | `managementPolicy` _[NetworkManagementPolicy](#networkmanagementpolicy)_ |  | Observe | Enum: [Observe Manage] <br /> |
 | `tunnel` _[RedundancyName](#redundancyname)_ |  |  | MaxLength: 32 <br />MinLength: 1 <br />Pattern: `^[A-Za-z][A-Za-z0-9_-]*$` <br /> |
 | `mappingRefs` _[NetworkSwitchReference](#networkswitchreference) array_ |  |  | MaxItems: 64 <br /> |
+| `mappingSelector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#labelselector-v1-meta)_ | MappingSelector additionally selects, by label, the Manage<br />SwitchVLANVNIs of this switch whose VNIs are advertised, for example<br />those produced by the intent compiler (sonic.k8c.io/intent: Subnet). A<br />selected mapping that is not compiled is left out without affecting the<br />others. Only the SwitchConfig compiler honours it: the per-kind write<br />path refuses an object that sets it. |  |  |
 | `adminState` _[AdminState](#adminstate)_ |  | Down | Enum: [Up Down] <br /> |
 
 
@@ -3231,6 +3449,7 @@ SwitchVLANMember declares a Layer-2 membership.
 
 
 _Appears in:_
+- [SubnetReleasedVLAN](#subnetreleasedvlan)
 - [SwitchVLANSpec](#switchvlanspec)
 
 | Field | Description | Default | Validation |
@@ -3585,6 +3804,101 @@ _Appears in:_
 | --- | --- |
 | `Additive` |  |
 | `Authoritative` |  |
+
+
+#### VPC
+
+
+
+VPC is a tenant network: a VRF on the selected switches. The intent
+compiler (manager flag --enable-intent-compiler) produces one SwitchVRF per
+selected switch, in Manage policy and owned by the VPC.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `sonic.k8c.io/v1alpha1` | | |
+| `kind` _string_ | `VPC` | | |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[VPCSpec](#vpcspec)_ |  |  |  |
+| `status` _[VPCStatus](#vpcstatus)_ |  |  |  |
+
+
+#### VPCPeering
+
+
+
+VPCPeering leaks routes between two VPCs. Schema version 1 of SwitchConfig
+cannot express route leaking between VRFs, so the intent compiler validates
+a VPCPeering and reports Compiled=False with reason NotRepresentable; it
+produces no device objects.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `sonic.k8c.io/v1alpha1` | | |
+| `kind` _string_ | `VPCPeering` | | |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[VPCPeeringSpec](#vpcpeeringspec)_ |  |  |  |
+| `status` _[IntentStatus](#intentstatus)_ |  |  |  |
+
+
+#### VPCPeeringSpec
+
+
+
+VPCPeeringSpec connects the routing domains of two VPCs.
+
+
+
+_Appears in:_
+- [VPCPeering](#vpcpeering)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `vpcs` _string array_ | VPCs names the two peered VPCs. |  | MaxItems: 2 <br />MinItems: 2 <br />items:MaxLength: 253 <br />items:MinLength: 1 <br /> |
+
+
+#### VPCSpec
+
+
+
+VPCSpec is a tenant's routing domain: one VRF on every selected switch.
+
+
+
+_Appears in:_
+- [VPC](#vpc)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `switchSelector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#labelselector-v1-meta)_ | SwitchSelector selects the switches (normally leaves) the VPC is<br />deployed to. Every Subnet of the VPC is configured on every selected<br />switch. |  |  |
+
+
+#### VPCStatus
+
+
+
+VPCStatus records the VRF allocated to the VPC.
+
+
+
+_Appears in:_
+- [VPC](#vpc)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `observedGeneration` _integer_ | ObservedGeneration is the generation the intent compiler last processed. |  |  |
+| `switches` _string array_ | Switches lists the switches the intent object is compiled for, in name<br />order. |  |  |
+| `deviceObjects` _[IntentDeviceObject](#intentdeviceobject) array_ | DeviceObjects lists the device objects produced for this intent object,<br />in kind and name order. |  |  |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#condition-v1-meta) array_ | Conditions are Compiled and Applied. Each aggregates the condition of<br />the same type of every produced device object; the message names the<br />objects that are not yet True. |  |  |
+| `vrf` _string_ | VRF is the VRF name allocated to the VPC on every switch. It is<br />allocated once and kept for the life of the VPC, also across manager<br />restarts. |  | MaxLength: 15 <br /> |
 
 
 #### Volume
