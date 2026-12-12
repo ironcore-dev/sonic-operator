@@ -177,7 +177,7 @@ A second tenant is a second `VPC` with its own `Subnet`s; it gets its own VRF, V
 
 ## Scale
 
-The produced device resources' status-only updates that cannot change their intent object's decision (anything but the `Compiled` and `Applied` conditions) do not re-run it; spec, label, annotation, owner reference and deletion changes and those two conditions do. Each run of a `Subnet` still lists `SwitchVLAN`s, `SwitchVLANVNI`s, `SwitchPortChannel`s, `SwitchL3Interface`s, `SwitchVRF`s and `Subnet`s cluster-wide from the API server (not the cache), so that an allocation or port check never acts on a stale view; with many Subnets this load grows with their number times the number of objects. Narrowing these reads (indexes, per-switch reads, cached reads for the checks that tolerate lag) is remaining work.
+The produced device resources' status-only updates that cannot change their intent object's decision (anything but the `Compiled` and `Applied` conditions) do not re-run it; spec, label, annotation, owner reference and deletion changes and those two conditions do. Each run of a `Subnet` still lists `SwitchVLAN`s, `SwitchPortChannel`s, `SwitchL3Interface`s and `Subnet`s cluster-wide from the API server, several of them more than once (and, while it allocates, `SwitchVLANVNI`s and `SwitchVRF`s too), so that an allocation or port check never acts on a stale view of the cache; with many Subnets this load grows with their number times the number of objects. Narrowing these reads (indexes, per-switch reads, cached reads for the checks that tolerate lag) is remaining work.
 
 ## Limits of schema version 1
 
