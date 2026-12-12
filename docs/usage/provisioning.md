@@ -267,10 +267,20 @@ useless. A window issues at most 33 tokens. Refused requests are counted in
 Switch are limited to one per minute per Switch and reason, so a client
 that floods the endpoint cannot flood the Switch's events.
 
+With `--enable-enrollment`, `GET /ztp` (it issues join tokens),
 `POST /enroll` and `GET /enroll/certificate/<name>` are rate limited, per
-client address (1 request per second, bursts of 10) and for all clients
-together (50 per second, bursts of 200); beyond that they answer `429` with
-`Retry-After` and count `RateLimited`. A client address is tracked only
+client address (`--enrollment-rate-per-source`, default 1 request per
+second, `--enrollment-rate-per-source-burst`, default bursts of 10) and for
+all clients together (`--enrollment-rate-global`, default 50 per second,
+`--enrollment-rate-global-burst`, default bursts of 200). A client's
+requests to all three count against the same limits. Beyond them the
+server answers `429` with `Retry-After` (the seconds until the exceeded
+limit admits one more request, at least 1) and counts `RateLimited`. The
+per-source limit is per address as the server sees it: switches behind
+one source NAT, or behind a proxy that does not preserve their addresses,
+share it, so many of them enrolling at once are refused and retry. Raise
+the per-source limit and burst for such a network. Without
+`--enable-enrollment`, `GET /ztp` is not rate limited. A client address is tracked only
 once the global limit let its first request through, so a client rotating
 through many addresses cannot fill the table of tracked addresses and lock
 out switches not seen before; it can only use up the global budget. With
@@ -293,7 +303,11 @@ Only a spec change opens a window. The annotation, not status, says which
 window was opened for the current spec; a status that reports anything else
 (wiped, restored from a backup without status, or written by someone else)
 opens and extends nothing. The manager restores it from the annotation and
-raises a `ProvisioningWindowRestored` event.
+raises a `ProvisioningWindowRestored` event. It reconciles a Switch as soon
+as `status.enrollment` or the window annotation changes, not only on spec
+changes, so the restore is prompt: until it, `GET /ztp` answers `503`,
+`POST /enroll` is refused, and the approver denies an enrollment request
+it checks in that moment (the switch then needs a new window).
 
 When the annotation does not record a window for the current spec, the
 manager looks for one before it opens a new window:
@@ -301,7 +315,16 @@ manager looks for one before it opens a new window:
 - The Switch's join token Secret. If a token was issued in a window for the
   current spec, that window is recorded again, as it was: a window that is
   spent stays spent, whatever status says, even if the annotation was lost
-  (`kubectl replace`, a GitOps apply or a restore that drops it).
+  (`kubectl replace`, a GitOps apply or a restore that drops it). If the
+  annotation records a window for another spec, the Secret counts only if
+  its window opened after the recorded one. A Secret of an earlier window
+  is left over (its delete failed, or a write from a stale read recreated
+  it); changing the spec after the recorded window always opens a new
+  window. The manager deletes a join token Secret whose window is not the
+  current one on every reconcile, not only when a window opens, and the
+  provisioning server stores a token only for the window the Switch
+  reports when it writes: if a new window opened meanwhile, it removes
+  the Secret it wrote and answers `503`.
 - Only if the Switch has no annotation at all: `status.enrollment`, as an
   earlier version wrote it, so that an enrollment in progress across the
   upgrade carries on. Anyone who can write `switches/status` can write this,
@@ -327,6 +350,23 @@ RBAC controller grants access from: whoever can write it can grant an
 identity of the current generation access to the switch's objects (an
 identity that holds a certificate only if one was approved), or revoke it.
 Grant `switches/status` only to the manager and the CSR approver.
+
+**Known residual risks.** These are not closed by the manager:
+
+- A writer of `switches/status` alone can open one fresh window of
+  `--provisioning-window` for a Switch whose window annotation was dropped
+  (by someone who can write the Switch) and for which no join token was
+  ever issued: with neither annotation nor token Secret, a status-only
+  window is adopted within the bounds of a window opened now, and the
+  manager cannot tell it from a new Switch. A window for which a token was
+  issued, or one the annotation records, can be neither reopened nor
+  extended through status.
+- A writer of `status.enrolledProvisioningGeneration` can turn a
+  certificate that was approved by mistake (for example a `kubectl
+  certificate approve` of a request the approver would have denied) into
+  API access: the per-switch RBAC controller grants access from that
+  field and does not re-check the certificate. The approver itself grants
+  only for requests that pass its checks.
 
 **`GET /ztp` when no token can be issued.** Once the window will issue no
 further token (it closed, its token was redeemed, or it ran out of
@@ -374,6 +414,10 @@ Enrollment flags:
 - `--csr-approver-enrollment-requester`: user name of the provisioning
   server, the only accepted creator of enrollment requests. Required with
   `--enable-csr-approver`.
+- `--enrollment-rate-per-source`, `--enrollment-rate-per-source-burst`,
+  `--enrollment-rate-global`, `--enrollment-rate-global-burst`: the rate
+  limits of `GET /ztp` and the enrollment endpoints (defaults 1/s, 10,
+  50/s, 200); see above.
 
 The provisioning network is still trusted on first use: an attacker on it
 during an open window can race the switch. Keep windows short, use
@@ -409,9 +453,10 @@ It holds:
   RoleBinding and Lease, read access to join token Secrets in
   `sonic-enrollment`, and its leader election Role. None of it can create
   CSRs;
-- the admission policy that confines the approver's ClusterRole and
-  ClusterRoleBinding writes to the per-switch renewal grants (see "Per-switch
-  RBAC" below; needs Kubernetes 1.30 or later);
+- the admission policy that admits the approver's writes of ClusterRoles,
+  ClusterRoleBindings, Roles, RoleBindings and Leases only in the shape of
+  the per-switch objects (see "Per-switch RBAC" below; needs Kubernetes
+  1.30 or later);
 - the switch group's `create` on CSRs for renewal, and the flow schema and
   priority level for switches.
 
@@ -480,18 +525,43 @@ ClusterRole and ClusterRoleBinding per switch, both named
 [sonic-switch-renewal-<name>]` and nothing else. The approver writes and
 revokes them together with the Role and RoleBinding; for that it holds
 `get, create, update, delete` on ClusterRoles and ClusterRoleBindings, and
-no `bind` or `escalate`, so it can grant only what it holds itself. RBAC
-cannot restrict `create` by name, so on its own this would let a compromised
-approver bind its own ClusterRole, which approves CSRs, to an identity that
-can create them (the switch group or the manager), create ClusterRoles with
-labels an aggregating ClusterRole selects, or delete any ClusterRole or
-ClusterRoleBinding in the cluster. The ValidatingAdmissionPolicy
-`sonic-operator-csr-approver-rbac` (`config/switch-access/approver_rbac_policy.yaml`,
-Kubernetes 1.30 or later) prevents that: for the approver's ServiceAccount
-it admits only creates, updates and deletes of objects named
-`sonic-switch-renewal-<name>`, a ClusterRole only with exactly the rule
-above and the controller's labels, and a ClusterRoleBinding only from that
-ClusterRole to one user `switch:<name>:...`. It fails closed.
+on Roles and RoleBindings in `sonic-switches`, and no `bind` or
+`escalate`, so it can grant only what it holds itself. RBAC cannot restrict
+`create` by name, so on its own this would let a compromised approver bind
+its own ClusterRole, which approves CSRs, to an identity that can create
+them (the switch group or the manager); bind its own Role in
+`sonic-switches`, which reads every Secret there, to the switch group;
+write a switch Role that grants everything it holds; create ClusterRoles
+with labels an aggregating ClusterRole selects; or delete any ClusterRole,
+ClusterRoleBinding, Role or RoleBinding it can reach, its own included.
+The ValidatingAdmissionPolicy `sonic-operator-csr-approver-rbac`
+(`config/switch-access/approver_rbac_policy.yaml`, Kubernetes 1.30 or
+later) prevents that. For the approver's ServiceAccount it admits creates,
+updates and deletes of ClusterRoles, ClusterRoleBindings, Roles and
+RoleBindings, and creates and updates of Leases in `sonic-switches`, only
+in exactly the shape the controller writes:
+
+- every object carries exactly the labels `sonic.k8c.io/switch=<name>`,
+  `app.kubernetes.io/component=switch-access` and
+  `app.kubernetes.io/managed-by=sonic-operator`, no annotations, no
+  finalizers, and a single owner reference, to the controlling Switch
+  `<name>`;
+- ClusterRoles and ClusterRoleBindings are named
+  `sonic-switch-renewal-<name>`, Roles, RoleBindings and Leases `<name>`;
+- a ClusterRole has exactly the renewal rule above, a Role exactly the six
+  rules in the table, each restricted to its own name;
+- a binding binds the role of its own name to exactly one subject, the user
+  `switch:<name>:...`;
+- an update or a delete is admitted only for an object that already
+  carries the per-switch labels of its name.
+
+It fails closed. What it does not enforce: the approver can delete the
+per-switch objects of every switch, which is its job (revoking a switch's
+access deletes them). It does not check the UID in the owner reference or
+a Lease's spec, and it checks that a RoleBinding binds the Role of its own
+name, not what that Role grants: a Role named like a switch that someone
+else created in `sonic-switches` could be bound to that switch's identity,
+so keep no other Roles there.
 The `SwitchCommand` rules are written already; they grant nothing until
 that kind is served.
 
