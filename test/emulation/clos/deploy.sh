@@ -94,8 +94,14 @@ kubectl create configmap --namespace kube-system kubevip \
   --from-literal range-global="${KIND_PREFIX}.1.10-${KIND_PREFIX}.1.250" || true
 
 #set up the kube-vip CLI
-KVVERSION=$(curl -sL https://api.github.com/repos/kube-vip/kube-vip/releases | \
-  jq -r ".[0].name")
+# The unauthenticated GitHub API is rate limited and then answers with an
+# error object instead of the release list, so fall back to a known release.
+KVVERSION="${KVVERSION:-$(curl -sL https://api.github.com/repos/kube-vip/kube-vip/releases | \
+  jq -r 'if type == "array" and length > 0 then .[0].name else empty end' 2>/dev/null || true)}"
+if [ -z "${KVVERSION}" ]; then
+  KVVERSION="v1.3.2"
+  echo "Could not read the latest kube-vip release from the GitHub API; using ${KVVERSION}."
+fi
 KUBEVIP="docker run --network host \
   --rm ghcr.io/kube-vip/kube-vip:$KVVERSION"
 #install kube-vip load balancer daemonset in ARP mode
