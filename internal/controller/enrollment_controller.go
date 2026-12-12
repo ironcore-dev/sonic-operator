@@ -8,6 +8,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -15,6 +16,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
@@ -87,8 +89,11 @@ func (r *EnrollmentReconciler) reader() client.Reader {
 }
 
 func (r *EnrollmentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	// Uncached: the controller also reconciles on its own annotation and
+	// status writes, and a cached read that has seen only the first of them
+	// would look like a status that needs restoring.
 	sw := &api.Switch{}
-	if err := r.Get(ctx, req.NamespacedName, sw); err != nil {
+	if err := r.reader().Get(ctx, req.NamespacedName, sw); err != nil {
 		// The join token Secret is garbage collected with the Switch.
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -360,8 +365,33 @@ func equalStatus(a, b *api.Switch) bool {
 // SetupWithManager sets up the controller with the Manager.
 func (r *EnrollmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		// Spec changes open windows; expiry is driven by RequeueAfter.
-		For(&api.Switch{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		For(&api.Switch{}, builder.WithPredicates(enrollmentPredicate())).
 		Named("enrollment").
 		Complete(r)
+}
+
+// enrollmentPredicate selects the Switch changes the enrollment controller
+// acts on. Spec changes open windows; expiry is driven by RequeueAfter. A
+// change of status.enrollment or of the window annotation is reconciled at
+// once too, so that a status wipe or forge, or a dropped annotation, is
+// restored promptly: until then /ztp answers 503, /enroll is refused, and a
+// pending enrollment request reconciled meanwhile is denied. This does not
+// loop: the controller's own writes trigger one more reconcile, which finds
+// the status reporting the recorded window and writes nothing, and writes
+// of conditions alone (window expiry) do not trigger.
+func enrollmentPredicate() predicate.Predicate {
+	return predicate.Or(predicate.GenerationChangedPredicate{}, predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			o, ok1 := e.ObjectOld.(*api.Switch)
+			n, ok2 := e.ObjectNew.(*api.Switch)
+			if !ok1 || !ok2 {
+				return true
+			}
+			return o.Annotations[enrollment.WindowAnnotation] != n.Annotations[enrollment.WindowAnnotation] ||
+				!equality.Semantic.DeepEqual(o.Status.Enrollment, n.Status.Enrollment)
+		},
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	})
 }
