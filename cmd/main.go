@@ -308,6 +308,17 @@ func main() {
 		setupLog.Error(err, "unable to start manager")
 		os.Exit(1)
 	}
+	// The intent CRDs are optional while the intent compiler is off: a
+	// manager updated without them must still start, so nothing watches
+	// Subnets unless the API server serves them.
+	subnetCRD, err := controller.SubnetCRDInstalled(mgr.GetRESTMapper())
+	if err != nil {
+		setupLog.Error(err, "unable to check whether the Subnet CRD is installed")
+		os.Exit(1)
+	}
+	if !subnetCRD {
+		setupLog.Info("the Subnet CRD is not installed; Subnets are not watched and the intent compiler cannot be enabled")
+	}
 
 	if err := (&controller.SwitchReconciler{
 		Client: mgr.GetClient(),
@@ -382,7 +393,8 @@ func main() {
 				RecoveryOnSwitch:   switchConfigRecoveryOnSwitch,
 			}, Ownership: switchConfigOwnership}
 		}
-		if err := (&controller.SwitchConfigReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Delivery: delivery, StagedRollout: switchConfigStagedRollout}).SetupWithManager(mgr); err != nil {
+		if err := (&controller.SwitchConfigReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Delivery: delivery, StagedRollout: switchConfigStagedRollout,
+			WatchSubnets: subnetCRD}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "SwitchConfig")
 			os.Exit(1)
 		}

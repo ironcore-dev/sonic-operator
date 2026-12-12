@@ -34,19 +34,25 @@ const compiledReasonRolloutPending = "RolloutPending"
 // depends on, other than the content of referenced Secrets: the schema
 // version and, for each source object, its identity, generation, whether it
 // is being deleted, the annotations the compiler reads and, for an
-// FRRMigration, the published evidence its approval gate reads. The
-// compiler records it on the Switch with each result; the staged rollout
-// computes it from the same objects to tell a switch the compiler has not
-// reached yet from one without a change. Only spec changes bump an
-// object's generation, so the compiler's own status writes on the sources
-// do not change it.
+// FRRMigration, the published evidence its approval gate reads. For a
+// SwitchVLANVNI that a mappingSelector of the switch may select, it also
+// covers what selection reads besides the spec: whether the mapping is a
+// verified Subnet product (its owner reference, name and labels and the
+// Subnet's status, see verifySubnetMapping) and, for a verified one, its
+// labels. The compiler records it on the Switch with each result; the
+// staged rollout computes it from the same objects to tell a switch the
+// compiler has not reached yet from one without a change. Only spec changes
+// bump an object's generation, so the compiler's own status writes on the
+// sources do not change it.
 func compileInputs(schemaVersion int32, sources []compileSource) string {
 	type input struct {
 		Kind, Name, UID string
 		Generation      int64
 		Deleting        bool
-		ManageAdmin     string `json:",omitempty"`
-		Evidence        string `json:",omitempty"`
+		ManageAdmin     string            `json:",omitempty"`
+		Evidence        string            `json:",omitempty"`
+		SubnetProduct   bool              `json:",omitempty"`
+		Labels          map[string]string `json:",omitempty"`
 	}
 	list := make([]input, 0, len(sources))
 	for _, s := range sources {
@@ -56,6 +62,9 @@ func compileInputs(schemaVersion int32, sources []compileSource) string {
 		in := input{
 			Kind: s.Kind, Name: s.Obj.GetName(), UID: string(s.Obj.GetUID()), Generation: s.Obj.GetGeneration(),
 			Deleting: !s.Obj.GetDeletionTimestamp().IsZero(), ManageAdmin: s.Obj.GetAnnotations()[interfaceManageAdminAnnotation],
+		}
+		if s.SubnetProduct {
+			in.SubnetProduct, in.Labels = true, s.Obj.GetLabels()
 		}
 		if m, ok := s.Obj.(*api.SwitchFRRMigration); ok {
 			st := m.Status
@@ -82,8 +91,9 @@ func compileInputs(schemaVersion int32, sources []compileSource) string {
 }
 
 // listCompileSources lists the compiler's source objects of the switches
-// keep accepts, by switch.
-func listCompileSources(ctx context.Context, c client.Reader, keep func(string) bool) (map[string][]compileSource, error) {
+// keep accepts, by switch, and verifies their selectable mappings with
+// verify as the compiler does (see markSubnetProducts).
+func listCompileSources(ctx context.Context, c, verify client.Reader, keep func(string) bool) (map[string][]compileSource, error) {
 	out := map[string][]compileSource{}
 	for _, kind := range compileSourceKinds {
 		_, list := compileObjects(kind)
@@ -97,6 +107,11 @@ func listCompileSources(ctx context.Context, c client.Reader, keep func(string) 
 			}
 			return nil
 		}); err != nil {
+			return nil, err
+		}
+	}
+	for sw := range out {
+		if err := markSubnetProducts(ctx, verify, sw, out[sw]); err != nil {
 			return nil, err
 		}
 	}

@@ -12,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -101,4 +102,15 @@ func (r *IntentDisabledSubnetReconciler) SetupWithManager(mgr ctrl.Manager) erro
 		WithOptions(crcontroller.Options{MaxConcurrentReconciles: 1}).
 		For(&api.Subnet{}, builder.WithPredicates(finalizing)).
 		Complete(r)
+}
+
+// SubnetCRDInstalled reports whether the API server serves the Subnet kind,
+// so that a manager that runs without the intent CRDs does not register
+// watches on it, which would keep it from starting.
+func SubnetCRDInstalled(mapper meta.RESTMapper) (bool, error) {
+	_, err := mapper.RESTMapping(schema.GroupKind{Group: api.GroupVersion.Group, Kind: intentKindSubnet}, api.GroupVersion.Version)
+	if meta.IsNoMatchError(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
