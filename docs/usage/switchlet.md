@@ -46,6 +46,13 @@ With the flag, for a `Switchlet` switch the manager:
   whatever controller asks for it;
 - skips SwitchConfig delivery. It still compiles the SwitchConfig and copies
   `status.appliedGeneration` into the Switch status;
+- sets `status.state` from the `SwitchletConnected` condition below, whatever
+  the state was under push: `Ready` while the switchlet renews its Lease,
+  `Pending` while the Lease is missing or was never renewed (the switch has
+  not enrolled yet), and `Failed` once the Lease lapsed or the certificate
+  expired. Whether a generation was applied is reported by the SwitchConfig
+  and `status.appliedSwitchConfigGeneration`, not by the state, as under
+  push;
 - sets the `SwitchletConnected` condition from the switch's Lease:
 
   | Reason | Meaning |
@@ -61,9 +68,14 @@ The manager reads Leases in `sonic-switches` with the Role
 (`get` only), so apply `config/switchconfig` for a Switchlet switch. Without
 it every Switchlet switch reports `LeaseMissing` with a `forbidden` message.
 
-Per-kind objects (`SwitchVRF` and so on) are still written by dialing the
-switch. Do not combine them with a `Switchlet` switch. The push path is
-unchanged for every other switch.
+Per-kind objects (`SwitchVRF`, `SwitchVLAN`, `SwitchInterface` and so on)
+of a `Switchlet` switch are not written: the manager does not dial the
+switch for them either, so each of their reconciles fails with
+`ErrSwitchlet` ("the switch receives its configuration as a switchlet …")
+and is retried with error backoff. The switchlet applies only its
+SwitchConfig, and only the sections listed in
+[What it applies](#what-it-applies). Do not combine per-kind objects with a
+`Switchlet` switch. The push path is unchanged for every other switch.
 
 ### Finalizers left by push delivery
 

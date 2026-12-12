@@ -3,6 +3,7 @@
 package controller
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -12,7 +13,9 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
+	switchUtil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
 )
 
 // An agent that runs as switchlet refuses a per-kind write from a manager
@@ -62,5 +65,27 @@ func TestNetworkWriteRefusedBySwitchlet(t *testing.T) {
 	a.writeErr = grpcstatus.Error(codes.FailedPrecondition, "something else")
 	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)}); err == nil {
 		t.Fatal("other write error swallowed")
+	}
+}
+
+// With --enable-switchlet-delivery a per-kind object of a Switchlet switch
+// is not written: the manager does not dial the switch, and every
+// reconcile fails with ErrSwitchlet.
+func TestNetworkObjectOfASwitchletSwitchIsNotWritten(t *testing.T) {
+	enableSwitchletDelivery(t, true)
+	obj, sw, a, c, r := networkFixture(t, "VRF", `{"name":"VrfBlue"}`)
+	sw.Spec.ConfigDelivery = api.ConfigDeliverySwitchlet
+	if err := c.Update(t.Context(), sw); err != nil {
+		t.Fatal(err)
+	}
+	r.NewAgentClient = nil
+	for range 3 {
+		_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+		if !errors.Is(err, switchUtil.ErrSwitchlet) {
+			t.Fatalf("reconcile: %v", err)
+		}
+	}
+	if len(a.requests) != 0 {
+		t.Fatalf("written: %v", a.requests)
 	}
 }
