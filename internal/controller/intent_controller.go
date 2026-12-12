@@ -702,15 +702,27 @@ func (c *IntentCompiler) selectedSwitches(ctx context.Context, vpc *api.VPC) ([]
 	return names, nil
 }
 
-// olderThan orders intent objects for duplicate resolution: the older one
-// keeps a contested value.
-func olderThan(a, b client.Object) bool {
+// precedes orders two intent objects that contest a value, a prefix or a
+// port: a keeps it against b. aRuns and bRuns tell whether each has
+// recorded products (status.deviceObjects, which only the manager writes).
+// An object with products is never refused in favour of one without, so
+// that a running tenant is never torn down for a newcomer. Otherwise the
+// older one wins; creation timestamps have one-second resolution, so
+// objects of the same second are ordered by UID, which, unlike the name,
+// nobody chooses.
+func precedes(a, b client.Object, aRuns, bRuns bool) bool {
+	if aRuns != bRuns {
+		return aRuns
+	}
 	ta, tb := a.GetCreationTimestamp(), b.GetCreationTimestamp()
 	if !ta.Equal(&tb) {
 		return ta.Before(&tb)
 	}
-	return a.GetName() < b.GetName()
+	return a.GetUID() < b.GetUID()
 }
+
+// runs reports whether an intent object has recorded products.
+func runs(status *api.IntentStatus) bool { return len(status.DeviceObjects) > 0 }
 
 // foreignValues collects values that device objects outside the intent
 // layer use on any switch.
@@ -775,14 +787,21 @@ func (r *VPCReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 	}
 	owner := intentOwner{kind: intentKindVPC, obj: vpc}
 	var problems []intentProblem
+	keep := false
 	if vpc.Status.VRF == "" {
-		vrf, err := r.allocateVRF(ctx, vpc)
-		if err != nil {
+		vrf, refusal, err := r.allocateVRF(ctx, vpc)
+		switch {
+		case err != nil:
 			return ctrl.Result{}, err
-		}
-		if vrf == "" {
+		case refusal != "":
+			// The status was lost and the VPC's own SwitchVRFs do not prove
+			// a VRF: never guess, never allocate anew (their name is
+			// immutable), and leave them as they are.
+			problems = append(problems, intentProblem{intentReasonConflict, refusal})
+			keep = true
+		case vrf == "":
 			problems = append(problems, intentProblem{intentReasonAllocationExhausted, "no free VRF name"})
-		} else {
+		default:
 			// Recorded before any device object refers to it.
 			vpc.Status.VRF = vrf
 			if err := r.Status().Update(ctx, vpc); err != nil {
@@ -792,7 +811,6 @@ func (r *VPCReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 	}
 	var desired []intentProduct
 	switches, err := r.selectedSwitches(ctx, vpc)
-	keep := false
 	if err != nil {
 		// An invalid selector leaves the running VPC as it is.
 		problems = append(problems, intentProblem{intentReasonInvalid, err.Error()})
@@ -801,7 +819,7 @@ func (r *VPCReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 	if dup, err := r.duplicateVRF(ctx, vpc); err != nil {
 		return ctrl.Result{}, err
 	} else if dup != "" {
-		problems = append(problems, intentProblem{intentReasonConflict, fmt.Sprintf("VRF %s is also recorded by the older VPC %s", vpc.Status.VRF, dup)})
+		problems = append(problems, intentProblem{intentReasonConflict, dup})
 		switches = nil
 	}
 	if vpc.Status.VRF != "" {
@@ -835,10 +853,21 @@ func (r *VPCReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 	return retryAfter(problems), nil
 }
 
-func (r *VPCReconciler) allocateVRF(ctx context.Context, vpc *api.VPC) (string, error) {
+// allocateVRF returns the VPC's VRF name, for a VPC whose status records
+// none.
+//
+// A VPC whose status was lost still has its SwitchVRFs, and their name cannot
+// be changed. When something claims to be the VPC's product (a SwitchVRF
+// whose controller reference names the VPC's UID), the VRF is re-learned
+// from it (relearnVRF) or, when that is refused, refusal says why and
+// nothing is allocated. Otherwise the VRF is the lowest free name: not
+// recorded by another VPC, not used by a product of another intent object
+// (whose status may be lost too), and not used by a device object outside the
+// intent layer.
+func (r *VPCReconciler) allocateVRF(ctx context.Context, vpc *api.VPC) (vrf, refusal string, err error) {
 	list := &api.VPCList{}
 	if err := r.reader().List(ctx, list); err != nil {
-		return "", err
+		return "", "", err
 	}
 	used := map[string]bool{}
 	for i := range list.Items {
@@ -846,21 +875,105 @@ func (r *VPCReconciler) allocateVRF(ctx context.Context, vpc *api.VPC) (string, 
 			used[list.Items[i].Status.VRF] = true
 		}
 	}
+	vrfs := &api.SwitchVRFList{}
+	if err := r.reader().List(ctx, vrfs); err != nil {
+		return "", "", err
+	}
+	var claimed []*api.SwitchVRF
+	for i := range vrfs.Items {
+		switch kind, uid := intentControllerOf(&vrfs.Items[i]); {
+		case kind == "":
+		case uid == vpc.UID:
+			claimed = append(claimed, &vrfs.Items[i])
+		default:
+			used[vrfs.Items[i].Spec.Name] = true
+		}
+	}
 	foreign, err := r.foreignValues(ctx)
 	if err != nil {
-		return "", err
+		return "", "", err
+	}
+	if len(claimed) > 0 {
+		vrf, refusal := r.relearnVRF(ctx, vpc, claimed, used, foreign)
+		if refusal != "" {
+			refusal = "the VPC records no VRF, and the SwitchVRFs that claim to be its products do not prove one: " + refusal +
+				"; nothing is allocated until they do (delete the SwitchVRFs that are not the VPC's)"
+		}
+		return vrf, refusal, nil
 	}
 	for i := 1; i <= intentVRFMax; i++ {
 		name := "VrfVpc" + strconv.Itoa(i)
 		if !used[name] && !foreign.vrfs[name] {
-			return name, nil
+			return name, "", nil
 		}
 	}
-	return "", nil
+	return "", "", nil
 }
 
-// duplicateVRF names an older VPC that records the same VRF, which can only
-// happen when status was restored or edited.
+// relearnVRF returns the VRF name that the VPC's own SwitchVRFs tell. A
+// re-learned value is evidence, never authority: owner references and labels
+// can be set by anyone who can create a SwitchVRF. It is accepted only when
+// every SwitchVRF that claims to be the VPC's product is exactly what the
+// intent compiler writes for it on a switch the VPC selects, they all name
+// the same VRF, the name is one the allocator hands out, and no other VPC
+// records it, no product of another intent object uses it and no device
+// object outside the intent layer uses it. Otherwise refusal says why.
+func (r *VPCReconciler) relearnVRF(ctx context.Context, vpc *api.VPC, claimed []*api.SwitchVRF, used map[string]bool, foreign *foreignValues) (string, string) {
+	switches, err := r.selectedSwitches(ctx, vpc)
+	if err != nil {
+		return "", fmt.Sprintf("the VPC's switches cannot be determined (%v)", err)
+	}
+	names := map[string]bool{}
+	for _, v := range claimed {
+		names[v.Spec.Name] = true
+	}
+	if len(names) != 1 {
+		return "", fmt.Sprintf("they disagree on it (%v)", sortedSet(names))
+	}
+	for _, v := range claimed {
+		sw := v.Spec.SwitchRef.Name
+		switch {
+		case !ownProductMeta(v, intentKindVPC, vpc.Name, intentObjectName("vpc", vpc.Name, sw)):
+			return "", fmt.Sprintf("SwitchVRF %s does not have the name, labels and owner reference the intent compiler writes for the VPC", v.Name)
+		case !slices.Contains(switches, sw):
+			return "", fmt.Sprintf("SwitchVRF %s is on switch %s, which the VPC does not select", v.Name, sw)
+		case v.Spec.NetworkResourceSpec != manageOn(sw):
+			return "", fmt.Sprintf("SwitchVRF %s is not in Manage policy", v.Name)
+		}
+	}
+	vrf := claimed[0].Spec.Name
+	switch {
+	case !allocatableVRF(vrf):
+		return "", fmt.Sprintf("VRF %s is not a name the allocator hands out", vrf)
+	case used[vrf]:
+		return "", fmt.Sprintf("VRF %s is recorded by another VPC or used by another intent object's device objects", vrf)
+	case foreign.vrfs[vrf]:
+		return "", fmt.Sprintf("VRF %s is used by a device object outside the intent layer", vrf)
+	}
+	return vrf, ""
+}
+
+// allocatableVRF reports whether allocateVRF can hand out the name.
+func allocatableVRF(name string) bool {
+	digits, ok := strings.CutPrefix(name, "VrfVpc")
+	n, err := strconv.Atoi(digits)
+	return ok && err == nil && n >= 1 && n <= intentVRFMax && strconv.Itoa(n) == digits
+}
+
+// ownProductMeta reports whether obj has the metadata the intent compiler
+// writes on a product of the intent object kind/name: its deterministic name,
+// both intent labels and a controller reference that names the object (the
+// caller has checked the UID).
+func ownProductMeta(obj client.Object, kind, name, productName string) bool {
+	ref := metav1.GetControllerOf(obj)
+	l := obj.GetLabels()
+	return ref != nil && ref.Kind == kind && ref.Name == name && obj.GetName() == productName &&
+		l[api.IntentKindLabel] == kind && l[api.IntentNameLabel] == intentLabelValue(name)
+}
+
+// duplicateVRF names a VPC that records the same VRF and keeps it against
+// this one (precedes), which can only happen when status was restored or
+// edited.
 func (r *VPCReconciler) duplicateVRF(ctx context.Context, vpc *api.VPC) (string, error) {
 	if vpc.Status.VRF == "" {
 		return "", nil
@@ -869,13 +982,18 @@ func (r *VPCReconciler) duplicateVRF(ctx context.Context, vpc *api.VPC) (string,
 	if err := r.reader().List(ctx, list); err != nil {
 		return "", err
 	}
-	for i := range list.Items {
-		other := &list.Items[i]
-		if other.UID != vpc.UID && other.Status.VRF == vpc.Status.VRF && olderThan(other, vpc) {
-			return other.Name, nil
+	return vpcDuplicate(list.Items, vpc), nil
+}
+
+// vpcDuplicate is duplicateVRF on a list of VPCs.
+func vpcDuplicate(vpcs []api.VPC, vpc *api.VPC) string {
+	for i := range vpcs {
+		other := &vpcs[i]
+		if other.UID != vpc.UID && other.Status.VRF == vpc.Status.VRF && precedes(other, vpc, runs(&other.Status.IntentStatus), runs(&vpc.Status.IntentStatus)) {
+			return fmt.Sprintf("VRF %s is also recorded by VPC %s, which keeps it (it has device objects and this VPC has none, or it is older)", vpc.Status.VRF, other.Name)
 		}
 	}
-	return "", nil
+	return ""
 }
 
 // ---------------------------------------------------------------------------
@@ -912,15 +1030,16 @@ func (r *SubnetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	var problems []intentProblem
 	keep := false // keep the current products unchanged
 	if subnet.Status.VLANID == 0 || subnet.Status.VNI == 0 || subnet.Status.RouteTarget == "" {
-		vlan, vni, rt, disagree, err := r.allocate(ctx, subnet)
+		vlan, vni, rt, refusal, err := r.allocate(ctx, subnet)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		if disagree != "" {
-			// The status was lost and the Subnet's own device objects do
-			// not tell one allocation: never guess, never allocate anew
-			// (their VLAN ID is immutable), and leave them as they are.
-			problems = append(problems, intentProblem{intentReasonConflict, disagree})
+		if refusal != "" {
+			// The status was lost and the device objects that claim to be
+			// the Subnet's do not prove one allocation: never guess, never
+			// allocate anew (their VLAN ID is immutable), and leave them as
+			// they are.
+			problems = append(problems, intentProblem{intentReasonConflict, refusal})
 			keep = true
 		} else if vlan == 0 || vni == 0 {
 			problems = append(problems, intentProblem{intentReasonAllocationExhausted, fmt.Sprintf("no free VLAN ID in %d-%d or VNI in %d-%d", r.VLANMin, r.VLANMax, r.VNIMin, r.VNIMax)})
@@ -1193,8 +1312,8 @@ func (r *SubnetReconciler) finalizeSubnet(ctx context.Context, owner intentOwner
 	return nil
 }
 
-// overlap names an older Subnet of the same VPC whose prefix overlaps this
-// one's: both gateways would be in the same VRF.
+// overlap names a Subnet of the same VPC whose prefix overlaps this one's
+// and that keeps it (subnetPrecedes): both gateways would be in the same VRF.
 func (r *SubnetReconciler) overlap(ctx context.Context, subnet *api.Subnet) (string, error) {
 	list := &api.SubnetList{}
 	if err := r.reader().List(ctx, list); err != nil {
@@ -1211,11 +1330,11 @@ func subnetOverlap(subnets []api.Subnet, subnet *api.Subnet) string {
 	}
 	for i := range subnets {
 		o := &subnets[i]
-		if o.UID == subnet.UID || o.Spec.VPC != subnet.Spec.VPC || !o.DeletionTimestamp.IsZero() || !olderThan(o, subnet) {
+		if o.UID == subnet.UID || o.Spec.VPC != subnet.Spec.VPC || !o.DeletionTimestamp.IsZero() || !subnetPrecedes(o, subnet) {
 			continue
 		}
 		if other, err := netip.ParsePrefix(string(o.Spec.Prefix)); err == nil && other.Overlaps(prefix) {
-			return fmt.Sprintf("prefix %s overlaps prefix %s of the older Subnet %s in the same VPC", prefix, other, o.Name)
+			return fmt.Sprintf("prefix %s overlaps prefix %s of Subnet %s in the same VPC, which keeps it (it has device objects and this Subnet has none, or it is older)", prefix, other, o.Name)
 		}
 	}
 	return ""
@@ -1511,13 +1630,14 @@ func (c *IntentCompiler) tunnels(ctx context.Context) (map[string]*api.SwitchVXL
 //
 // A Subnet whose status was lost (for example restored from a backup without
 // status) still has its device objects on the switches, and a SwitchVLAN's
-// VLAN ID cannot be changed. Such a Subnet re-learns its values from its own
-// products (see ownAllocation) instead of being allocated new ones; when its
-// products disagree, disagree says so and nothing is returned. Otherwise each
-// value is the lowest free one: not recorded by another Subnet, not used by a
-// product of another intent object (whose status may be lost too), and not
-// used by a device object outside the intent layer.
-func (r *SubnetReconciler) allocate(ctx context.Context, subnet *api.Subnet) (vlan, vni uint32, rt api.RouteIdentifier, disagree string, err error) {
+// VLAN ID cannot be changed. When something claims to be the Subnet's
+// product (a SwitchVLAN or SwitchVLANVNI whose controller reference names the
+// Subnet's UID), the values are re-learned from it (relearn) or, when that is
+// refused, refusal says why and nothing is returned. Otherwise each value is
+// the lowest free one: not recorded by another Subnet, not used by a product
+// of another intent object (whose status may be lost too), and not used by a
+// device object outside the intent layer.
+func (r *SubnetReconciler) allocate(ctx context.Context, subnet *api.Subnet) (vlan, vni uint32, rt api.RouteIdentifier, refusal string, err error) {
 	used, err := r.intentValues(ctx, subnet)
 	if err != nil {
 		return 0, 0, "", "", err
@@ -1527,14 +1647,14 @@ func (r *SubnetReconciler) allocate(ctx context.Context, subnet *api.Subnet) (vl
 	if err != nil {
 		return 0, 0, "", "", err
 	}
-	ownVLAN, ownVNI, ownRT, disagree := ownAllocation(subnet, used.subnetVLANs, used.subnetMappings)
-	if disagree != "" {
-		return 0, 0, "", disagree, nil
+	if own, claimed, refusal, err := r.relearn(ctx, subnet, used, foreign); err != nil || claimed {
+		if refusal != "" {
+			refusal = "the Subnet records no complete allocation, and the device objects that claim to be its products do not prove one: " + refusal +
+				"; nothing is allocated until they do (delete the objects that are not the Subnet's)"
+		}
+		return own.vlan, own.vni, own.rt, refusal, err
 	}
 	vlan = subnet.Status.VLANID
-	if vlan == 0 {
-		vlan = ownVLAN
-	}
 	if vlan == 0 {
 		for v := r.VLANMin; v <= r.VLANMax; v++ {
 			if !usedVLAN[v] && !foreign.vlans[v] {
@@ -1544,12 +1664,6 @@ func (r *SubnetReconciler) allocate(ctx context.Context, subnet *api.Subnet) (vl
 		}
 	}
 	vni, rt = subnet.Status.VNI, subnet.Status.RouteTarget
-	if vni == 0 && ownVNI != 0 {
-		vni = ownVNI
-		if rt == "" {
-			rt = ownRT
-		}
-	}
 	if vni == 0 {
 		for v := r.VNIMin; v <= r.VNIMax; v++ {
 			candidate := api.RouteIdentifier(fmt.Sprintf("%d:%d", r.RouteTargetASN, v))
@@ -1565,9 +1679,136 @@ func (r *SubnetReconciler) allocate(ctx context.Context, subnet *api.Subnet) (vl
 	return vlan, vni, rt, "", nil
 }
 
+// subnetAllocation is the VLAN ID, VNI and route target of a Subnet.
+type subnetAllocation struct {
+	vlan, vni uint32
+	rt        api.RouteIdentifier
+}
+
+// relearn returns the allocation that the Subnet's own products tell, and
+// whether anything claims to be its product at all (a SwitchVLAN or
+// SwitchVLANVNI whose controller reference names the Subnet's UID). Owner
+// references and labels can be set by anyone who can create a device object,
+// so a re-learned value is evidence, never authority. It is accepted only
+// when:
+//
+//   - every object that claims to be the Subnet's product is exactly what
+//     the intent compiler writes for it (name, labels, owner reference,
+//     policies, a single route target that is both import and export, and a
+//     route distinguisher that ends in the VLAN ID), on a switch of the
+//     Subnet's VPC;
+//   - they all agree on one VLAN ID, VNI and route target, and at least one
+//     switch has both the SwitchVLAN and the SwitchVLANVNI;
+//   - the values are inside the configured ranges, and the route target is
+//     <asn>:<vni> with the configured ASN;
+//   - no other Subnet records one of the values, no product of another intent
+//     object uses one, and no device object outside the intent layer uses
+//     one;
+//   - the values agree with the part of an allocation the status may still
+//     record.
+//
+// Otherwise refusal says why.
+//
+//nolint:gocyclo // One check per condition above.
+func (r *SubnetReconciler) relearn(ctx context.Context, subnet *api.Subnet, used *intentUse, foreign *foreignValues) (own subnetAllocation, claimed bool, refusal string, err error) {
+	var vlans []*api.SwitchVLAN
+	var mappings []*api.SwitchVLANVNI
+	for i := range used.subnetVLANs {
+		if _, uid := intentControllerOf(&used.subnetVLANs[i]); uid == subnet.UID {
+			vlans = append(vlans, &used.subnetVLANs[i])
+		}
+	}
+	for i := range used.subnetMappings {
+		if _, uid := intentControllerOf(&used.subnetMappings[i]); uid == subnet.UID {
+			mappings = append(mappings, &used.subnetMappings[i])
+		}
+	}
+	if len(vlans) == 0 && len(mappings) == 0 {
+		return subnetAllocation{}, false, "", nil
+	}
+	vlanIDs, vniIDs, rts := map[uint32]bool{}, map[uint32]bool{}, map[api.RouteIdentifier]bool{}
+	hasVLAN, hasMapping := map[string]bool{}, map[string]bool{}
+	for _, v := range vlans {
+		vlanIDs[v.Spec.VLANID] = true
+		hasVLAN[v.Spec.SwitchRef.Name] = true
+	}
+	for _, m := range mappings {
+		vlanIDs[m.Spec.VLANID], vniIDs[m.Spec.VNI] = true, true
+		for _, t := range append(slices.Clone(m.Spec.ImportRouteTargets), m.Spec.ExportRouteTargets...) {
+			rts[t] = true
+		}
+		hasMapping[m.Spec.SwitchRef.Name] = true
+	}
+	if len(vlanIDs) != 1 || len(vniIDs) > 1 || len(rts) > 1 || len(vniIDs) != len(rts) {
+		return subnetAllocation{}, true, fmt.Sprintf("its own SwitchVLANs and SwitchVLANVNIs disagree on it (VLAN IDs %v, VNIs %v, route targets %v)",
+			sortedSet(vlanIDs), sortedSet(vniIDs), sortedSet(rts)), nil
+	}
+	paired := false
+	for sw := range hasVLAN {
+		paired = paired || hasMapping[sw]
+	}
+	if !paired {
+		return subnetAllocation{}, true, "no switch has both its SwitchVLAN and its SwitchVLANVNI", nil
+	}
+	vpc := &api.VPC{}
+	if err := r.Get(ctx, client.ObjectKey{Name: subnet.Spec.VPC}, vpc); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return subnetAllocation{}, true, "", err
+		}
+		return subnetAllocation{}, true, fmt.Sprintf("VPC %s does not exist", subnet.Spec.VPC), nil
+	}
+	switches, err := r.selectedSwitches(ctx, vpc)
+	if err != nil || !vpc.DeletionTimestamp.IsZero() {
+		return subnetAllocation{}, true, fmt.Sprintf("the switches of VPC %s cannot be determined", vpc.Name), nil
+	}
+	shape := func(obj client.Object, sw string) string {
+		switch {
+		case !ownProductMeta(obj, intentKindSubnet, subnet.Name, intentObjectName("subnet", subnet.Name, sw)):
+			return "does not have the name, labels and owner reference the intent compiler writes for the Subnet"
+		case !slices.Contains(switches, sw):
+			return fmt.Sprintf("is on switch %s, which VPC %s does not select", sw, vpc.Name)
+		}
+		return ""
+	}
+	for _, v := range vlans {
+		reason := shape(v, v.Spec.SwitchRef.Name)
+		if reason == "" && (v.Spec.ManagementPolicy != api.VLANManagementPolicyManage || v.Spec.ReconcilePolicy != api.VLANReconcilePolicyAdditive || v.Spec.DeletionPolicy != api.VLANDeletionPolicyOrphan) {
+			reason = "does not have the policies the intent compiler writes"
+		}
+		if reason != "" {
+			return subnetAllocation{}, true, fmt.Sprintf("SwitchVLAN %s %s", v.Name, reason), nil
+		}
+	}
+	for _, m := range mappings {
+		reason := shape(m, m.Spec.SwitchRef.Name)
+		if reason == "" && (m.Spec.NetworkResourceSpec != manageOn(m.Spec.SwitchRef.Name) || len(m.Spec.ImportRouteTargets) != 1 || len(m.Spec.ExportRouteTargets) != 1 ||
+			!strings.HasSuffix(string(m.Spec.RouteDistinguisher), fmt.Sprintf(":%d", m.Spec.VLANID))) {
+			reason = "does not have the policy, route targets and route distinguisher the intent compiler writes"
+		}
+		if reason != "" {
+			return subnetAllocation{}, true, fmt.Sprintf("SwitchVLANVNI %s %s", m.Name, reason), nil
+		}
+	}
+	own = subnetAllocation{vlan: sortedSet(vlanIDs)[0], vni: sortedSet(vniIDs)[0], rt: sortedSet(rts)[0]}
+	switch {
+	case own.vlan < r.VLANMin || own.vlan > r.VLANMax || own.vni < r.VNIMin || own.vni > r.VNIMax:
+		return subnetAllocation{}, true, fmt.Sprintf("VLAN %d or VNI %d is outside the configured ranges", own.vlan, own.vni), nil
+	case own.rt != api.RouteIdentifier(fmt.Sprintf("%d:%d", r.RouteTargetASN, own.vni)):
+		return subnetAllocation{}, true, fmt.Sprintf("route target %s is not %d:%d", own.rt, r.RouteTargetASN, own.vni), nil
+	case used.vlans[own.vlan] || used.vnis[own.vni] || used.rts[own.rt]:
+		return subnetAllocation{}, true, fmt.Sprintf("VLAN %d, VNI %d or route target %s is recorded by another Subnet or used by another intent object's device objects", own.vlan, own.vni, own.rt), nil
+	case foreign.vlans[own.vlan] || foreign.vnis[own.vni] || foreign.rts[own.rt]:
+		return subnetAllocation{}, true, fmt.Sprintf("VLAN %d, VNI %d or route target %s is used by a device object outside the intent layer", own.vlan, own.vni, own.rt), nil
+	case (subnet.Status.VLANID != 0 && subnet.Status.VLANID != own.vlan) || (subnet.Status.VNI != 0 && subnet.Status.VNI != own.vni) ||
+		(subnet.Status.RouteTarget != "" && subnet.Status.RouteTarget != own.rt):
+		return subnetAllocation{}, true, "they contradict the part of the allocation the status records", nil
+	}
+	return own, true, "", nil
+}
+
 // intentUse is what other intent objects use: values their status records
 // and values their products use. subnetVLANs and subnetMappings are every
-// SwitchVLAN and SwitchVLANVNI, for ownAllocation.
+// SwitchVLAN and SwitchVLANVNI, for relearn.
 type intentUse struct {
 	vlans, vnis    map[uint32]bool
 	rts            map[api.RouteIdentifier]bool
@@ -1617,57 +1858,6 @@ func (r *SubnetReconciler) intentValues(ctx context.Context, subnet *api.Subnet)
 	return u, nil
 }
 
-// ownAllocation returns the VLAN ID, VNI and route target that the Subnet's
-// own products use. A product counts only when it is exactly what the intent
-// compiler writes for the Subnet: the Subnet (name and UID) is its controller,
-// it carries the Subnet's intent labels and its deterministic name for its
-// switch. A value is returned only when every such product agrees on it;
-// disagree explains products that do not. Zero values mean that no product
-// tells the value.
-func ownAllocation(subnet *api.Subnet, vlans []api.SwitchVLAN, mappings []api.SwitchVLANVNI) (vlan, vni uint32, rt api.RouteIdentifier, disagree string) {
-	own := func(obj client.Object, sw string) bool {
-		ref := metav1.GetControllerOf(obj)
-		if kind, uid := intentControllerOf(obj); kind != intentKindSubnet || uid != subnet.UID || ref.Name != subnet.Name {
-			return false
-		}
-		l := obj.GetLabels()
-		return l[api.IntentKindLabel] == intentKindSubnet && l[api.IntentNameLabel] == intentLabelValue(subnet.Name) && obj.GetName() == intentObjectName("subnet", subnet.Name, sw)
-	}
-	vlanIDs, vniIDs, rts := map[uint32]bool{}, map[uint32]bool{}, map[api.RouteIdentifier]bool{}
-	for i := range vlans {
-		if v := &vlans[i]; own(v, v.Spec.SwitchRef.Name) {
-			vlanIDs[v.Spec.VLANID] = true
-		}
-	}
-	for i := range mappings {
-		m := &mappings[i]
-		if !own(m, m.Spec.SwitchRef.Name) {
-			continue
-		}
-		vlanIDs[m.Spec.VLANID], vniIDs[m.Spec.VNI] = true, true
-		for _, t := range append(slices.Clone(m.Spec.ImportRouteTargets), m.Spec.ExportRouteTargets...) {
-			rts[t] = true
-		}
-		if len(m.Spec.ImportRouteTargets) != 1 || len(m.Spec.ExportRouteTargets) != 1 {
-			rts[""] = true // not written by the intent compiler: never learned
-		}
-	}
-	if len(vlanIDs) > 1 || len(vniIDs) > 1 || len(rts) > 1 || (len(vniIDs) == 1 && len(rts) != 1) {
-		return 0, 0, "", fmt.Sprintf("the Subnet records no allocation and its own SwitchVLANs and SwitchVLANVNIs disagree on it (VLAN IDs %v, VNIs %v, route targets %v); "+
-			"it is not allocated again until they agree", sortedSet(vlanIDs), sortedSet(vniIDs), sortedSet(rts))
-	}
-	for v := range vlanIDs {
-		vlan = v
-	}
-	for v := range vniIDs {
-		vni = v
-	}
-	for t := range rts {
-		rt = t
-	}
-	return vlan, vni, rt, ""
-}
-
 // sortedSet returns the members of a set in order.
 func sortedSet[K ~string | ~uint32](m map[K]bool) []K {
 	keys := slices.Collect(maps.Keys(m))
@@ -1675,8 +1865,11 @@ func sortedSet[K ~string | ~uint32](m map[K]bool) []K {
 	return keys
 }
 
-// duplicate reports an older Subnet that records the same VLAN, VNI or
-// route target, which can only happen when status was restored or edited.
+// duplicate reports a Subnet that records the same VLAN, VNI or route
+// target and keeps it against this one (subnetPrecedes). Allocation never
+// hands out a value another Subnet records, and a re-learned value is
+// refused when one does, so this only happens when status was restored or
+// edited.
 func (r *SubnetReconciler) duplicate(ctx context.Context, subnet *api.Subnet) (string, error) {
 	list := &api.SubnetList{}
 	if err := r.reader().List(ctx, list); err != nil {
@@ -1689,23 +1882,63 @@ func (r *SubnetReconciler) duplicate(ctx context.Context, subnet *api.Subnet) (s
 func subnetDuplicate(subnets []api.Subnet, subnet *api.Subnet) string {
 	for i := range subnets {
 		o := &subnets[i]
-		if o.UID == subnet.UID || !olderThan(o, subnet) {
+		if o.UID == subnet.UID || !subnetPrecedes(o, subnet) {
 			continue
 		}
-		if o.Status.VLANID == subnet.Status.VLANID || o.Status.VNI == subnet.Status.VNI || o.Status.RouteTarget == subnet.Status.RouteTarget {
-			return fmt.Sprintf("VLAN %d, VNI %d or route target %s is also recorded by the older Subnet %s", subnet.Status.VLANID, subnet.Status.VNI, subnet.Status.RouteTarget, o.Name)
+		if sharesAllocation(o, subnet) {
+			return fmt.Sprintf("VLAN %d, VNI %d or route target %s is also recorded by Subnet %s, which keeps it (it has device objects and this Subnet has none, or it is older)",
+				subnet.Status.VLANID, subnet.Status.VNI, subnet.Status.RouteTarget, o.Name)
 		}
 	}
 	return ""
 }
 
+// sharesAllocation reports whether two Subnets record a common value.
+func sharesAllocation(a, b *api.Subnet) bool {
+	return (a.Status.VLANID != 0 && a.Status.VLANID == b.Status.VLANID) || (a.Status.VNI != 0 && a.Status.VNI == b.Status.VNI) ||
+		(a.Status.RouteTarget != "" && a.Status.RouteTarget == b.Status.RouteTarget)
+}
+
+// subnetPrecedes reports whether Subnet a keeps a contested value or prefix
+// against b (see precedes): a Subnet with device objects is never refused in
+// favour of one without, so an existing allocation that runs is never
+// displaced by another Subnet that records the same values later.
+func subnetPrecedes(a, b *api.Subnet) bool {
+	return precedes(a, b, runs(&a.Status.IntentStatus), runs(&b.Status.IntentStatus))
+}
+
+// subnetsSharing returns the other Subnets whose decision may depend on
+// subnet: those that record one of its values or, in the same VPC, have an
+// overlapping prefix, in name order.
+func subnetsSharing(subnets []api.Subnet, subnet *api.Subnet) []reconcile.Request {
+	prefix, prefixErr := netip.ParsePrefix(string(subnet.Spec.Prefix))
+	var reqs []reconcile.Request
+	for i := range subnets {
+		o := &subnets[i]
+		if o.UID == subnet.UID {
+			continue
+		}
+		overlaps := false
+		if other, err := netip.ParsePrefix(string(o.Spec.Prefix)); err == nil && prefixErr == nil && o.Spec.VPC == subnet.Spec.VPC {
+			overlaps = other.Overlaps(prefix)
+		}
+		if overlaps || sharesAllocation(o, subnet) {
+			reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKey{Name: o.Name}})
+		}
+	}
+	sort.Slice(reqs, func(i, j int) bool { return reqs[i].Name < reqs[j].Name })
+	return reqs
+}
+
 // subnetRefused reports whether the intent layer refuses the whole Subnet:
 // it has no complete allocation (none free, or its lost status could not be
-// re-learned), or an older Subnet records the same values or has an
-// overlapping prefix in the same VPC. These depend only on the Subnets'
-// specs, allocations and ages, never on the state of switches or device
-// objects, so a Subnet that is not refused stays so while it is transiently
-// not compiled, and a newer Subnet never makes an older one refused.
+// re-learned), or another Subnet that keeps them (subnetPrecedes) records
+// the same values or has an overlapping prefix in the same VPC. These depend
+// only on what the Subnets' specs and statuses record (allocations, recorded
+// device objects) and their ages, never on the live state of switches or
+// device objects, so a Subnet that is not refused stays so while it is
+// transiently not compiled, and a newcomer never makes a running Subnet
+// refused.
 func subnetRefused(subnets []api.Subnet, subnet *api.Subnet) bool {
 	if subnet.Status.VLANID == 0 || subnet.Status.VNI == 0 || subnet.Status.RouteTarget == "" {
 		return true
@@ -1862,26 +2095,34 @@ func containsString(list []string, s string) bool {
 	return false
 }
 
-// duplicate reports an older External on the same switch for the same VPC
-// (one BGP instance per VRF) or the same interface.
+// duplicate reports an External on the same switch for the same VPC (one
+// BGP instance per VRF) or the same interface that keeps it against this one
+// (precedes).
 func (r *ExternalReconciler) duplicate(ctx context.Context, ext *api.External) (string, error) {
 	list := &api.ExternalList{}
 	if err := r.reader().List(ctx, list); err != nil {
 		return "", err
 	}
-	for i := range list.Items {
-		o := &list.Items[i]
-		if o.UID == ext.UID || o.Spec.Switch != ext.Spec.Switch || !o.DeletionTimestamp.IsZero() || !olderThan(o, ext) {
+	return externalDuplicate(list.Items, ext), nil
+}
+
+// externalDuplicate is duplicate on a list of Externals. An External with
+// device objects is never torn down for one without, whatever their names
+// and ages.
+func externalDuplicate(externals []api.External, ext *api.External) string {
+	for i := range externals {
+		o := &externals[i]
+		if o.UID == ext.UID || o.Spec.Switch != ext.Spec.Switch || !o.DeletionTimestamp.IsZero() || !precedes(o, ext, runs(&o.Status), runs(&ext.Status)) {
 			continue
 		}
 		if o.Spec.VPC == ext.Spec.VPC {
-			return fmt.Sprintf("the older External %s already connects VPC %s on switch %s", o.Name, ext.Spec.VPC, ext.Spec.Switch), nil
+			return fmt.Sprintf("External %s already connects VPC %s on switch %s", o.Name, ext.Spec.VPC, ext.Spec.Switch)
 		}
 		if o.Spec.InterfaceName == ext.Spec.InterfaceName {
-			return fmt.Sprintf("the older External %s already uses %s on switch %s", o.Name, ext.Spec.InterfaceName, ext.Spec.Switch), nil
+			return fmt.Sprintf("External %s already uses %s on switch %s", o.Name, ext.Spec.InterfaceName, ext.Spec.Switch)
 		}
 	}
-	return "", nil
+	return ""
 }
 
 // defaultBGP returns the switch's single managed default-VRF SwitchBGP that
@@ -2066,6 +2307,27 @@ func (c *IntentCompiler) SetupWithManager(mgr ctrl.Manager) error {
 			return ok1 && ok2 && (o.Status.VLANID != n.Status.VLANID || o.Status.VNI != n.Status.VNI || o.Status.RouteTarget != n.Status.RouteTarget)
 		},
 	}
+	// Whether a Subnet keeps a value or prefix depends on the Subnets that
+	// record the same value or have an overlapping prefix (subnetDuplicate,
+	// subnetOverlap): when one of them records values, gets or loses device
+	// objects, or comes or goes, they are reconciled too.
+	contestChanged := predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			o, ok1 := e.ObjectOld.(*api.Subnet)
+			n, ok2 := e.ObjectNew.(*api.Subnet)
+			return !ok1 || !ok2 || o.Status.VLANID != n.Status.VLANID || o.Status.VNI != n.Status.VNI || o.Status.RouteTarget != n.Status.RouteTarget ||
+				runs(&o.Status.IntentStatus) != runs(&n.Status.IntentStatus) || o.Spec.Prefix != n.Spec.Prefix || o.Spec.VPC != n.Spec.VPC ||
+				!o.DeletionTimestamp.Equal(n.DeletionTimestamp)
+		},
+	}
+	sharing := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+		s, ok := obj.(*api.Subnet)
+		list := &api.SubnetList{}
+		if !ok || c.List(ctx, list) != nil {
+			return nil
+		}
+		return subnetsSharing(list.Items, s)
+	})
 	one := crcontroller.Options{MaxConcurrentReconciles: 1}
 	if err := ctrl.NewControllerManagedBy(mgr).Named("intent-vpc").WithOptions(one).
 		For(&api.VPC{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
@@ -2079,6 +2341,7 @@ func (c *IntentCompiler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&api.Subnet{}, builder.WithPredicates(predicate.Or[client.Object](predicate.GenerationChangedPredicate{}, deletionStarted))).
 		Owns(&api.SwitchVLAN{}).Owns(&api.SwitchVLANVNI{}).Owns(&api.SwitchL3Interface{}).
 		Watches(&api.VPC{}, byVPC(&api.SubnetList{}, subnetOfVPC)).
+		Watches(&api.Subnet{}, sharing, builder.WithPredicates(contestChanged)).
 		Watches(&api.Switch{}, all(&api.SubnetList{}), switchMembership).
 		Watches(&api.SwitchVXLANTunnel{}, all(&api.SubnetList{}), builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Complete(&SubnetReconciler{c}); err != nil {

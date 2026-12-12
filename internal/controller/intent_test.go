@@ -484,7 +484,7 @@ var _ = Describe("Intent compiler", func() {
 		reconcileAll(c)
 		compiled = condition(get(&api.Subnet{}, "iso-a2").(*api.Subnet).Status.Conditions, api.IntentConditionCompiled)
 		Expect(compiled.Reason).To(Equal(intentReasonConflict))
-		Expect(compiled.Message).To(ContainSubstring("overlaps prefix 10.30.1.0/24 of the older Subnet iso-a1"))
+		Expect(compiled.Message).To(ContainSubstring("overlaps prefix 10.30.1.0/24 of Subnet iso-a1 in the same VPC, which keeps it"))
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: intentObjectName("subnet", "iso-a2", sw)}, &api.SwitchVLAN{})).NotTo(Succeed())
 		Expect(condition(get(&api.Subnet{}, "iso-b1").(*api.Subnet).Status.Conditions, api.IntentConditionCompiled).Message).NotTo(ContainSubstring("overlaps"), "the same prefix in another VPC is fine")
 
