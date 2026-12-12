@@ -123,8 +123,11 @@ const (
 // VLAN IDs, VNIs, route targets and VRF names are allocated once, written to
 // the intent object's status before any device object refers to them, and
 // never changed afterwards: they are stable across manager restarts. Each is
-// the lowest free value of its range that no other intent object records
-// and no device object outside the intent layer uses on any switch.
+// the lowest free value of its range that no other intent object records,
+// no product of another intent object uses, and no device object outside
+// the intent layer uses on any switch. A lost status is re-learned from the
+// object's own products only when that evidence holds (see relearn and
+// relearnVRF).
 type IntentCompiler struct {
 	client.Client
 	// APIReader reads intent objects for allocation without the cache, so
