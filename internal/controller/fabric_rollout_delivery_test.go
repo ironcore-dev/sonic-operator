@@ -29,7 +29,8 @@ var _ = Describe("Fabric staged rollout with SwitchConfig delivery", func() {
 	BeforeEach(ensureSwitchConfigNamespace)
 
 	var now time.Time
-	BeforeEach(func() { now = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC) })
+	// Ahead of the real clock, which the settle period is counted by.
+	BeforeEach(func() { now = time.Now().Add(time.Hour).Truncate(time.Second) })
 
 	type pushed struct {
 		agent    *switchConfigTestAgent

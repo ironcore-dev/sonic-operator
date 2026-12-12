@@ -30,7 +30,9 @@ var _ = Describe("Fabric staged rollout", func() {
 	BeforeEach(ensureSwitchConfigNamespace)
 
 	var now time.Time
-	BeforeEach(func() { now = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC) })
+	// The clock is ahead of the compiler's: the settle period counts from
+	// when the compiler first held a revision, by the real clock.
+	BeforeEach(func() { now = time.Now().Add(time.Hour).Truncate(time.Second) })
 
 	compiler := func() *SwitchConfigReconciler {
 		return &SwitchConfigReconciler{Client: k8sClient, APIReader: k8sClient, StagedRollout: true}
@@ -234,6 +236,82 @@ var _ = Describe("Fabric staged rollout", func() {
 		for _, sw := range all {
 			Expect(getSwitch(sw).Status.PendingSwitchConfig).To(BeNil())
 		}
+	})
+
+	It("releases no later stage while the compiler has not reached a switch of an earlier stage", func() {
+		const f = "ro-lag"
+		canary, leaf := f+"-a-canary", f+"-z-leaf"
+		newFabric(f, api.FabricRollout{Stages: []api.FabricRolloutStage{
+			{Name: "canary", Selector: metav1.LabelSelector{MatchLabels: map[string]string{"canary": "true"}}},
+		}})
+		newSwitch(canary, f, map[string]string{"canary": "true"})
+		newSwitch(leaf, f, nil)
+		converge(f, canary, leaf)
+
+		By("compiling a fabric-wide change for the leaf before the canary")
+		change("New", canary, leaf)
+		compile(leaf)
+		step(f)
+		st := fabricRollout(f)
+		Expect(st.Batch).To(BeEmpty(), "the canary stage is not compiled yet")
+		Expect(st.Phase).To(Equal(api.FabricRolloutProgressing))
+		Expect(st.Reason).To(Equal(api.FabricRolloutReasonWaitingForCompile))
+		Expect(st.Message).To(ContainSubstring(canary))
+
+		By("reporting a canary the compiler cannot write, instead of skipping it")
+		tooSmall := &SwitchConfigReconciler{Client: k8sClient, APIReader: k8sClient, StagedRollout: true, SizeBudget: 64}
+		_, err := tooSmall.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: canary}})
+		Expect(err).NotTo(HaveOccurred())
+		step(f)
+		st = fabricRollout(f)
+		Expect(st.Batch).To(BeEmpty())
+		Expect(st.Reason).To(Equal(api.FabricRolloutReasonWaitingForCompile))
+		Expect(st.Message).To(ContainSubstring(canary))
+		Expect(st.Message).To(ContainSubstring(compiledReasonTooLarge))
+
+		By("releasing the canary first once it is compiled")
+		compile(canary)
+		step(f)
+		Expect(batch(f)).To(Equal([]string{canary}))
+		compile(canary, leaf)
+		apply(canary)
+		step(f)
+		Expect(batch(f)).To(Equal([]string{leaf}))
+	})
+
+	It("sends no written revision after an abort, even to a switch the abort lists as stalled", func() {
+		const f = "ro-abort-unsent"
+		sws := []string{f + "-a", f + "-b"}
+		newFabric(f, api.FabricRollout{})
+		for _, sw := range sws {
+			newSwitch(sw, f, nil)
+		}
+		converge(f, sws...)
+		change("New", sws...)
+		compile(sws...)
+		step(f)
+		Expect(batch(f)).To(Equal([]string{sws[0]}))
+		compile(sws[0])
+		written := switchConfig(sws[0])
+		Expect(written.Status.AttemptedGeneration).To(BeNumerically("<", written.Generation), "written, not sent")
+
+		updateRollout(f, func(r *api.FabricRollout) { r.Abort = "stop" })
+		step(f)
+		st := fabricRollout(f)
+		Expect(st.Phase).To(Equal(api.FabricRolloutAborted))
+		Expect(st.Stalled).To(Equal([]string{sws[0]}))
+
+		delivering := &SwitchConfigReconciler{Client: k8sClient, APIReader: k8sClient, StagedRollout: true, Delivery: &SwitchConfigDelivery{}}
+		desired := written.DeepCopy()
+		_, held, err := delivering.rolloutDecision(ctx, getSwitch(sws[0]), written.DeepCopy(), true, desired)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(held).To(Equal(switchConfigRevision(&written.Spec)), "an abort holds a written revision that was never sent")
+
+		updateRollout(f, func(r *api.FabricRollout) { r.Resume = "go" })
+		step(f)
+		_, held, err = delivering.rolloutDecision(ctx, getSwitch(sws[0]), written.DeepCopy(), true, desired)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(held).To(BeEmpty(), "after a resume a stalled switch gets the revision it was released with")
 	})
 
 	It("pauses on a failed switch, keeps later batches on their previous config and continues on resume", func() {
@@ -472,7 +550,7 @@ var _ = Describe("Fabric staged rollout", func() {
 		racing := &SwitchConfigReconciler{Client: k8sClient, StagedRollout: true, APIReader: &afterFabricRead{Reader: k8sClient, fabric: f, then: func() {
 			updateRollout(f, func(r *api.FabricRollout) { r.Abort = "stop" })
 			step(f)
-			Expect(fabricRollout(f).Held).To(ContainElement(HaveField("Switch", sws[0])))
+			Expect(fabricRollout(f).Aborted).To(BeTrue())
 		}}}
 		_, err := racing.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: sws[0]}})
 		Expect(err).NotTo(HaveOccurred())
@@ -517,7 +595,7 @@ var _ = Describe("Fabric staged rollout", func() {
 		st := fabricRollout(f)
 		Expect(st.Phase).To(Equal(api.FabricRolloutInactive))
 		Expect(st.Reason).To(Equal(api.FabricRolloutReasonDisabled))
-		Expect(st.Held).To(BeEmpty())
+		Expect(st.Aborted).To(BeFalse())
 		Expect(st.ObservedAbort).To(Equal("stop"), "a manager with the flag again does not act on the same abort twice")
 		Expect(st.BatchNumber).To(Equal(before.BatchNumber))
 
@@ -540,8 +618,16 @@ var _ = Describe("Fabric staged rollout", func() {
 		By("continuing from the inactive status when the flag is on again")
 		step(f)
 		st = fabricRollout(f)
-		Expect(st.Phase).To(Equal(api.FabricRolloutComplete))
-		Expect(st.Held).To(BeEmpty(), "the abort value already acted on is not acted on again")
+		Expect(st.Reason).To(Equal(api.FabricRolloutReasonWaitingForCompile), "the switches lost their compiled inputs with the flag off")
+		compile(sws...) // a manager compiles every switch when it starts
+		step(f)
+		st = fabricRollout(f)
+		Expect(st.Aborted).To(BeFalse(), "the abort value already acted on is not acted on again")
+		Expect(st.Phase).To(Equal(api.FabricRolloutDegraded), "the revisions written with the flag off have not applied")
+		Expect(st.Stalled).To(ConsistOf(sws))
+		apply(sws...)
+		step(f)
+		Expect(fabricRollout(f).Phase).To(Equal(api.FabricRolloutComplete))
 	})
 
 	It("continues after a manager restart from the API objects alone", func() {
@@ -616,7 +702,7 @@ var _ = Describe("Fabric staged rollout", func() {
 		Expect(st.PendingSwitches).To(Equal(int32(1)))
 	})
 
-	It("holds every pending revision on abort and releases them on resume", func() {
+	It("holds every revision on abort, including later ones, and releases them in order on resume", func() {
 		const f = "ro-abort"
 		sws := []string{f + "-a", f + "-b", f + "-c"}
 		newFabric(f, api.FabricRollout{})
@@ -624,7 +710,7 @@ var _ = Describe("Fabric staged rollout", func() {
 			newSwitch(sw, f, nil)
 		}
 		converge(f, sws...)
-		change("New", sws...)
+		change("New", sws[0], sws[1])
 		compile(sws...)
 		step(f)
 		compile(sws...)
@@ -633,8 +719,8 @@ var _ = Describe("Fabric staged rollout", func() {
 		step(f)
 		st := fabricRollout(f)
 		Expect(st.Phase).To(Equal(api.FabricRolloutAborted))
+		Expect(st.Aborted).To(BeTrue())
 		Expect(st.Batch).To(BeEmpty())
-		Expect(releaseNames(st.Held)).To(Equal([]string{sws[1], sws[2]}))
 		Expect(vrfs(sws[0])).To(ContainElement("VrfNew"), "an abort does not revert an updated switch")
 		compile(sws...)
 		apply(sws[0])
@@ -642,24 +728,31 @@ var _ = Describe("Fabric staged rollout", func() {
 		Expect(fabricRollout(f).Phase).To(Equal(api.FabricRolloutAborted))
 		Expect(generation(sws[1])).To(Equal(int64(1)))
 
-		By("rolling out a newer change while the aborted revision stays held")
+		By("holding the same change compiled after the abort, and a newer one")
+		change("New", sws[2])
 		change("Other", sws[1])
-		compile(sws[1])
+		compile(sws...)
+		for range 2 {
+			step(f)
+			st = fabricRollout(f)
+			Expect(st.Phase).To(Equal(api.FabricRolloutAborted))
+			Expect(st.Batch).To(BeEmpty())
+			Expect(st.PendingSwitches).To(Equal(int32(2)))
+			compile(sws...)
+		}
+		Expect(generation(sws[1])).To(Equal(int64(1)))
+		Expect(generation(sws[2])).To(Equal(int64(1)))
+
+		By("releasing the held revisions in order on resume")
+		updateRollout(f, func(r *api.FabricRollout) { r.Resume = "go" })
 		step(f)
 		st = fabricRollout(f)
+		Expect(st.Aborted).To(BeFalse())
 		Expect(releaseNames(st.Batch)).To(Equal([]string{sws[1]}))
-		Expect(releaseNames(st.Held)).To(Equal([]string{sws[2]}))
 		compile(sws...)
 		apply(sws[1])
 		step(f)
-		Expect(fabricRollout(f).Phase).To(Equal(api.FabricRolloutAborted))
-		Expect(generation(sws[2])).To(Equal(int64(1)))
-
-		By("releasing the held revision on resume")
-		updateRollout(f, func(r *api.FabricRollout) { r.Resume = "go" })
-		step(f)
 		Expect(batch(f)).To(Equal([]string{sws[2]}))
-		Expect(fabricRollout(f).Held).To(BeEmpty())
 	})
 
 	It("releases no batch while paused", func() {
@@ -710,9 +803,18 @@ var _ = Describe("Fabric staged rollout", func() {
 	It("rolls out through the manager's watches alone", func() {
 		const f = "ro-manager"
 		sws := []string{f + "-a", f + "-b", f + "-c"}
-		newFabric(f, api.FabricRollout{BatchSize: 2})
+		// The canary comes last in name order, so the change reaches its
+		// objects last: the stage order must hold all the same.
+		canary := sws[2]
+		newFabric(f, api.FabricRollout{BatchSize: 2, SettleSeconds: ptrTo(int32(2)), Stages: []api.FabricRolloutStage{
+			{Name: "canary", Selector: metav1.LabelSelector{MatchLabels: map[string]string{"canary": "true"}}},
+		}})
 		for _, sw := range sws {
-			newSwitch(sw, f, nil)
+			var l map[string]string
+			if sw == canary {
+				l = map[string]string{"canary": "true"}
+			}
+			newSwitch(sw, f, l)
 		}
 		change("Base", sws...)
 
@@ -764,14 +866,17 @@ var _ = Describe("Fabric staged rollout", func() {
 			}
 			g.Expect(fabricRollout(f).Phase).To(Equal(api.FabricRolloutComplete))
 		}).WithTimeout(30 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
-		// The change reaches the switches one by one, so the first batch
-		// may be released before every switch is pending.
 		var released []string
-		for _, b := range order {
+		first := int64(-1)
+		for n, b := range order {
 			Expect(len(b)).To(BeNumerically("<=", 2))
 			released = append(released, b...)
+			if first < 0 || n < first {
+				first = n
+			}
 		}
 		Expect(released).To(ConsistOf(sws))
+		Expect(order[first]).To(Equal([]string{canary}), "the canary stage goes first, although the change reached it last")
 	})
 
 	It("accepts the sample Fabric", func() {

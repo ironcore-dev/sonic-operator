@@ -4,15 +4,20 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
 	"slices"
+	"sort"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -25,13 +30,87 @@ import (
 // newer revision waits for its rollout batch.
 const compiledReasonRolloutPending = "RolloutPending"
 
+// compileInputs is a digest of what the compiled SwitchConfig of a switch
+// depends on, other than the content of referenced Secrets: the schema
+// version and, for each source object, its identity, generation, whether it
+// is being deleted, the annotations the compiler reads and, for an
+// FRRMigration, the published evidence its approval gate reads. The
+// compiler records it on the Switch with each result; the staged rollout
+// computes it from the same objects to tell a switch the compiler has not
+// reached yet from one without a change. Only spec changes bump an
+// object's generation, so the compiler's own status writes on the sources
+// do not change it.
+func compileInputs(schemaVersion int32, sources []compileSource) string {
+	type input struct {
+		Kind, Name, UID string
+		Generation      int64
+		Deleting        bool
+		ManageAdmin     string `json:",omitempty"`
+		Evidence        string `json:",omitempty"`
+	}
+	list := make([]input, 0, len(sources))
+	for _, s := range sources {
+		if s.Obj == nil {
+			continue
+		}
+		in := input{
+			Kind: s.Kind, Name: s.Obj.GetName(), UID: string(s.Obj.GetUID()), Generation: s.Obj.GetGeneration(),
+			Deleting: !s.Obj.GetDeletionTimestamp().IsZero(), ManageAdmin: s.Obj.GetAnnotations()[interfaceManageAdminAnnotation],
+		}
+		if m, ok := s.Obj.(*api.SwitchFRRMigration); ok {
+			st := m.Status
+			sum := sha256.Sum256(st.Observed.Raw)
+			in.Evidence = fmt.Sprintf("%d/%t/%t/%t/%t/%x", st.ObservedGeneration, st.Exists, st.ConfigurationVerified, st.RuntimeVerified, st.PersistenceVerified, sum[:8])
+		}
+		list = append(list, in)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].Kind != list[j].Kind {
+			return list[i].Kind < list[j].Kind
+		}
+		return list[i].Name < list[j].Name
+	})
+	data, err := json.Marshal(struct {
+		SchemaVersion int32
+		Sources       []input
+	}{schemaVersion, list})
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+// listCompileSources lists the compiler's source objects of the switches
+// keep accepts, by switch.
+func listCompileSources(ctx context.Context, c client.Reader, keep func(string) bool) (map[string][]compileSource, error) {
+	out := map[string][]compileSource{}
+	for _, kind := range compileSourceKinds {
+		_, list := compileObjects(kind)
+		if err := c.List(ctx, list); err != nil {
+			return nil, fmt.Errorf("list %s: %w", kind, err)
+		}
+		if err := meta.EachListItem(list, func(item runtime.Object) error {
+			obj := item.(client.Object)
+			if sw := compileSourceSwitch(obj); sw != "" && keep(sw) {
+				out[sw] = append(out[sw], compileSource{Kind: kind, Obj: obj})
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // rolloutDecision returns the staged Fabric of the switch, or "", and the
 // revision the compiler must hold back, or "". Without StagedRollout both
 // are always empty. The first SwitchConfig of a switch has no previous
 // revision to keep, so only changes are staged. With Delivery, a written
 // generation that was never sent is staged like a change: it reaches the
 // switch only while it is released, or while the rollout lists the switch
-// as stalled after a resume. Whether a revision is released, and the
+// as stalled and is not aborted. While the rollout is aborted every change
+// and every unsent generation is held. Whether a revision is released, and the
 // current SwitchConfig it replaces, are read without the cache.
 func (r *SwitchConfigReconciler) rolloutDecision(ctx context.Context, sw *api.Switch, current *api.SwitchConfig, exists bool, desired *api.SwitchConfig) (string, string, error) {
 	if !r.StagedRollout {
@@ -77,7 +156,7 @@ func (r *SwitchConfigReconciler) rolloutDecision(ctx context.Context, sw *api.Sw
 	}
 	// Unchanged, desired is the current spec.
 	revision := switchConfigRevision(&desired.Spec)
-	if st := fabric.Status.Rollout; st != nil {
+	if st := fabric.Status.Rollout; st != nil && !st.Aborted {
 		if containsRelease(st.Batch, sw.Name, revision) || (!changed && slices.Contains(st.Stalled, sw.Name)) {
 			return name, "", nil
 		}
@@ -95,14 +174,14 @@ func (r *SwitchConfigReconciler) unsentGeneration(sc *api.SwitchConfig) bool {
 // to the switch, and reports the held revision. The delivery is skipped as
 // well: it stages the current source objects, which already carry the held
 // change.
-func (r *SwitchConfigReconciler) holdBack(ctx context.Context, sw *api.Switch, sources []compileSource, result compileResult, fabric, revision string, current *api.SwitchConfig) (ctrl.Result, error) {
+func (r *SwitchConfigReconciler) holdBack(ctx context.Context, sw *api.Switch, sources []compileSource, result compileResult, fabric, revision, inputs string, current *api.SwitchConfig) (ctrl.Result, error) {
 	pending := &api.PendingSwitchConfig{Revision: revision, Fabric: fabric, Since: metav1.Now()}
 	if p := sw.Status.PendingSwitchConfig; p != nil && p.Revision == revision && p.Fabric == fabric {
 		pending.Since = p.Since
 	}
 	held := rolloutSummary(fabric, revision)
 	errs := []error{
-		r.setSwitchRollout(ctx, sw, fabric, switchConfigRevision(&current.Spec), pending),
+		r.setSwitchRollout(ctx, sw, fabric, switchConfigRevision(&current.Spec), inputs, pending),
 		r.setSwitchCompiled(ctx, sw, metav1.ConditionTrue, compiledReasonRolloutPending,
 			fmt.Sprintf("The %s; SwitchConfig %s/%s keeps generation %d", held, current.Namespace, current.Name, current.Generation)),
 	}
@@ -120,18 +199,18 @@ func (r *SwitchConfigReconciler) holdBack(ctx context.Context, sw *api.Switch, s
 	return ctrl.Result{RequeueAfter: resyncAfter(result)}, errors.Join(errs...)
 }
 
-// setSwitchRollout records the revision of the switch's SwitchConfig and the
-// held revision, if any, on the Switch. Outside a staged Fabric it clears
-// both.
-func (r *SwitchConfigReconciler) setSwitchRollout(ctx context.Context, sw *api.Switch, fabric, revision string, pending *api.PendingSwitchConfig) error {
+// setSwitchRollout records the revision of the switch's SwitchConfig, the
+// digest of the inputs it was compiled from and the held revision, if any,
+// on the Switch, in one write. Outside a staged Fabric it clears them.
+func (r *SwitchConfigReconciler) setSwitchRollout(ctx context.Context, sw *api.Switch, fabric, revision, inputs string, pending *api.PendingSwitchConfig) error {
 	if fabric == "" {
-		revision, pending = "", nil
+		revision, inputs, pending = "", "", nil
 	}
-	if sw.Status.SwitchConfigRevision == revision && reflect.DeepEqual(sw.Status.PendingSwitchConfig, pending) {
+	if sw.Status.SwitchConfigRevision == revision && sw.Status.SwitchConfigInputs == inputs && reflect.DeepEqual(sw.Status.PendingSwitchConfig, pending) {
 		return nil
 	}
 	original := sw.DeepCopy()
-	sw.Status.SwitchConfigRevision, sw.Status.PendingSwitchConfig = revision, pending
+	sw.Status.SwitchConfigRevision, sw.Status.SwitchConfigInputs, sw.Status.PendingSwitchConfig = revision, inputs, pending
 	if err := r.Status().Patch(ctx, sw, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
 		return fmt.Errorf("update Switch rollout status: %w", err)
 	}
@@ -143,7 +222,7 @@ func (r *SwitchConfigReconciler) setSwitchRollout(ctx context.Context, sw *api.S
 // When the compiler wrote nothing, written comes from the cache, which may
 // still serve an older SwitchConfig; a revision that differs from the one
 // recorded is therefore read without the cache first.
-func (r *SwitchConfigReconciler) recordRollout(ctx context.Context, sw *api.Switch, fabric string, written *api.SwitchConfig) error {
+func (r *SwitchConfigReconciler) recordRollout(ctx context.Context, sw *api.Switch, fabric, inputs string, written *api.SwitchConfig) error {
 	if !r.StagedRollout {
 		return nil
 	}
@@ -155,7 +234,7 @@ func (r *SwitchConfigReconciler) recordRollout(ctx context.Context, sw *api.Swit
 		}
 		revision = switchConfigRevision(&fresh.Spec)
 	}
-	return r.setSwitchRollout(ctx, sw, fabric, revision, nil)
+	return r.setSwitchRollout(ctx, sw, fabric, revision, inputs, nil)
 }
 
 // clearRollout removes the rollout status a manager with StagedRollout
@@ -164,7 +243,7 @@ func (r *SwitchConfigReconciler) recordRollout(ctx context.Context, sw *api.Swit
 // StagedRollout, or for a Switch without that status, it does nothing, so a
 // cluster that never used staged rollout sees no new reads or writes.
 func (r *SwitchConfigReconciler) clearRollout(ctx context.Context, sw *api.Switch) error {
-	if r.StagedRollout || (sw.Status.SwitchConfigRevision == "" && sw.Status.PendingSwitchConfig == nil) {
+	if r.StagedRollout || (sw.Status.SwitchConfigRevision == "" && sw.Status.SwitchConfigInputs == "" && sw.Status.PendingSwitchConfig == nil) {
 		return nil
 	}
 	var fabrics []string
@@ -181,7 +260,7 @@ func (r *SwitchConfigReconciler) clearRollout(ctx context.Context, sw *api.Switc
 			return err
 		}
 	}
-	return r.setSwitchRollout(ctx, sw, "", "", nil)
+	return r.setSwitchRollout(ctx, sw, "", "", "", nil)
 }
 
 // deactivateRollout replaces a Fabric's rollout status with phase Inactive.

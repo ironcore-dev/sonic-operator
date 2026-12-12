@@ -32,22 +32,27 @@ type FabricRolloutStatusApplyConfiguration struct {
 	BatchNumber *int64 `json:"batchNumber,omitempty"`
 	// BatchStartedAt is when the current batch was released, or resumed.
 	BatchStartedAt *v1.Time `json:"batchStartedAt,omitempty"`
-	// PendingSwitches counts the switches that wait for a newer revision,
-	// including held ones.
+	// PendingSwitches counts the switches that wait for a newer revision.
 	PendingSwitches *int32 `json:"pendingSwitches,omitempty"`
 	// Failed lists switches that rolled back the revision they were
 	// released with, until the switch's revision changes.
 	Failed []FabricRolloutReleaseApplyConfiguration `json:"failed,omitempty"`
-	// Stalled lists switches that were released and have not applied their
-	// revision, and that the rollout does not wait for: those of a batch
-	// that passed the progress deadline or was paused as Superseded, and
-	// those an abort found written but not converged. A resume keeps them
-	// here; a switch leaves the list when it applies its revision, rolls it
-	// back (it is then listed in failed), is released again or leaves the
-	// fabric.
+	// Stalled lists switches that were sent a revision and have not applied
+	// it, and that the rollout does not wait for: those of a batch that
+	// passed the progress deadline or was paused as Superseded, those an
+	// abort took out of the batch, and any other switch whose written
+	// revision (other than its first) has not converged. A resume keeps
+	// them here; a switch leaves the list when it applies its revision, rolls
+	// it back (it is then listed in failed), is released again or leaves the
+	// fabric. It lists at most 500 switches; stalledNotListed counts the
+	// others.
 	Stalled []string `json:"stalled,omitempty"`
-	// Held lists the revisions an abort holds back.
-	Held []FabricRolloutReleaseApplyConfiguration `json:"held,omitempty"`
+	// StalledNotListed counts the stalled switches that do not fit into
+	// stalled.
+	StalledNotListed *int32 `json:"stalledNotListed,omitempty"`
+	// Aborted is set by a new spec.rollout.abort value and cleared by a new
+	// spec.rollout.resume value. While it is set no revision is released.
+	Aborted *bool `json:"aborted,omitempty"`
 	// ObservedResume is the spec.rollout.resume value last acted on.
 	ObservedResume *string `json:"observedResume,omitempty"`
 	// ObservedAbort is the spec.rollout.abort value last acted on.
@@ -144,16 +149,19 @@ func (b *FabricRolloutStatusApplyConfiguration) WithStalled(values ...string) *F
 	return b
 }
 
-// WithHeld adds the given value to the Held field in the declarative configuration
-// and returns the receiver, so that objects can be build by chaining "With" function invocations.
-// If called multiple times, values provided by each call will be appended to the Held field.
-func (b *FabricRolloutStatusApplyConfiguration) WithHeld(values ...*FabricRolloutReleaseApplyConfiguration) *FabricRolloutStatusApplyConfiguration {
-	for i := range values {
-		if values[i] == nil {
-			panic("nil value passed to WithHeld")
-		}
-		b.Held = append(b.Held, *values[i])
-	}
+// WithStalledNotListed sets the StalledNotListed field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the StalledNotListed field is set to the value of the last call.
+func (b *FabricRolloutStatusApplyConfiguration) WithStalledNotListed(value int32) *FabricRolloutStatusApplyConfiguration {
+	b.StalledNotListed = &value
+	return b
+}
+
+// WithAborted sets the Aborted field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Aborted field is set to the value of the last call.
+func (b *FabricRolloutStatusApplyConfiguration) WithAborted(value bool) *FabricRolloutStatusApplyConfiguration {
+	b.Aborted = &value
 	return b
 }
 

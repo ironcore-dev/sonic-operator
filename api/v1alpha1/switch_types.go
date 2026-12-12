@@ -400,6 +400,16 @@ type SwitchStatus struct {
 	// +kubebuilder:validation:MaxLength=64
 	SwitchConfigRevision string `json:"switchConfigRevision,omitempty"`
 
+	// SwitchConfigInputs is a digest of the inputs the compiler last
+	// compiled for this switch (its device objects and the schema version),
+	// whether it wrote the result or holds it as pendingSwitchConfig. The
+	// staged rollout compares it with the digest of the current inputs to
+	// tell a switch the compiler has not reached yet from one without a
+	// change. It is written only while switchConfigRevision is.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	SwitchConfigInputs string `json:"switchConfigInputs,omitempty"`
+
 	// PendingSwitchConfig is set while the compiler holds back a newer
 	// revision of the switch's SwitchConfig until the switch's batch of the
 	// Fabric's staged rollout is released. The switch keeps its current

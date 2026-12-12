@@ -303,6 +303,10 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: resume
       type:
         scalar: string
+    - name: settleSeconds
+      type:
+        scalar: numeric
+      default: 10
     - name: spineSelector
       type:
         namedType: io.k8s.apimachinery.pkg.apis.meta.v1.LabelSelector
@@ -335,6 +339,9 @@ var schemaYAML = typed.YAMLObject(`types:
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.FabricRolloutStatus
   map:
     fields:
+    - name: aborted
+      type:
+        scalar: boolean
     - name: batch
       type:
         list:
@@ -348,12 +355,6 @@ var schemaYAML = typed.YAMLObject(`types:
       type:
         namedType: io.k8s.apimachinery.pkg.apis.meta.v1.Time
     - name: failed
-      type:
-        list:
-          elementType:
-            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.FabricRolloutRelease
-          elementRelationship: atomic
-    - name: held
       type:
         list:
           elementType:
@@ -383,6 +384,9 @@ var schemaYAML = typed.YAMLObject(`types:
           elementType:
             scalar: string
           elementRelationship: atomic
+    - name: stalledNotListed
+      type:
+        scalar: numeric
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.FabricSpec
   map:
     fields:
