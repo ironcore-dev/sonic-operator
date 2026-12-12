@@ -1081,24 +1081,29 @@ func (r *SubnetReconciler) finalizeSubnet(ctx context.Context, owner intentOwner
 // overlap names an older Subnet of the same VPC whose prefix overlaps this
 // one's: both gateways would be in the same VRF.
 func (r *SubnetReconciler) overlap(ctx context.Context, subnet *api.Subnet) (string, error) {
-	prefix, err := netip.ParsePrefix(string(subnet.Spec.Prefix))
-	if err != nil {
-		return "", nil // reported as an invalid prefix
-	}
 	list := &api.SubnetList{}
 	if err := r.reader().List(ctx, list); err != nil {
 		return "", err
 	}
-	for i := range list.Items {
-		o := &list.Items[i]
+	return subnetOverlap(list.Items, subnet), nil
+}
+
+// subnetOverlap is overlap on a list of Subnets.
+func subnetOverlap(subnets []api.Subnet, subnet *api.Subnet) string {
+	prefix, err := netip.ParsePrefix(string(subnet.Spec.Prefix))
+	if err != nil {
+		return "" // reported as an invalid prefix
+	}
+	for i := range subnets {
+		o := &subnets[i]
 		if o.UID == subnet.UID || o.Spec.VPC != subnet.Spec.VPC || !o.DeletionTimestamp.IsZero() || !olderThan(o, subnet) {
 			continue
 		}
 		if other, err := netip.ParsePrefix(string(o.Spec.Prefix)); err == nil && other.Overlaps(prefix) {
-			return fmt.Sprintf("prefix %s overlaps prefix %s of the older Subnet %s in the same VPC", prefix, other, o.Name), nil
+			return fmt.Sprintf("prefix %s overlaps prefix %s of the older Subnet %s in the same VPC", prefix, other, o.Name)
 		}
 	}
-	return "", nil
+	return ""
 }
 
 // portUse is what else uses the ports of the switches.
@@ -1432,16 +1437,35 @@ func (r *SubnetReconciler) duplicate(ctx context.Context, subnet *api.Subnet) (s
 	if err := r.reader().List(ctx, list); err != nil {
 		return "", err
 	}
-	for i := range list.Items {
-		o := &list.Items[i]
+	return subnetDuplicate(list.Items, subnet), nil
+}
+
+// subnetDuplicate is duplicate on a list of Subnets.
+func subnetDuplicate(subnets []api.Subnet, subnet *api.Subnet) string {
+	for i := range subnets {
+		o := &subnets[i]
 		if o.UID == subnet.UID || !olderThan(o, subnet) {
 			continue
 		}
 		if o.Status.VLANID == subnet.Status.VLANID || o.Status.VNI == subnet.Status.VNI || o.Status.RouteTarget == subnet.Status.RouteTarget {
-			return fmt.Sprintf("VLAN %d, VNI %d or route target %s is also recorded by the older Subnet %s", subnet.Status.VLANID, subnet.Status.VNI, subnet.Status.RouteTarget, o.Name), nil
+			return fmt.Sprintf("VLAN %d, VNI %d or route target %s is also recorded by the older Subnet %s", subnet.Status.VLANID, subnet.Status.VNI, subnet.Status.RouteTarget, o.Name)
 		}
 	}
-	return "", nil
+	return ""
+}
+
+// subnetRefused reports whether the intent layer refuses the whole Subnet:
+// it has no complete allocation (none free, or its lost status could not be
+// re-learned), or an older Subnet records the same values or has an
+// overlapping prefix in the same VPC. These depend only on the Subnets'
+// specs, allocations and ages, never on the state of switches or device
+// objects, so a Subnet that is not refused stays so while it is transiently
+// not compiled, and a newer Subnet never makes an older one refused.
+func subnetRefused(subnets []api.Subnet, subnet *api.Subnet) bool {
+	if subnet.Status.VLANID == 0 || subnet.Status.VNI == 0 || subnet.Status.RouteTarget == "" {
+		return true
+	}
+	return subnetDuplicate(subnets, subnet) != "" || subnetOverlap(subnets, subnet) != ""
 }
 
 // ---------------------------------------------------------------------------
@@ -1639,7 +1663,11 @@ func (r *ExternalReconciler) defaultBGP(ctx context.Context, sw string) (*api.Sw
 	return found, nil
 }
 
-// vpcPrefixes returns the canonical prefixes of the VPC's Subnets.
+// vpcPrefixes returns the canonical prefixes of the VPC's Subnets that the
+// intent layer does not refuse (see subnetRefused). A refused Subnet has no
+// VLAN on any switch, so its prefix is not advertised. Whether a Subnet is
+// compiled at the moment does not matter: a working Subnet whose switch is
+// transiently missing a dependency keeps its route.
 func (r *ExternalReconciler) vpcPrefixes(ctx context.Context, vpc string) ([]api.NetworkPrefix, error) {
 	list := &api.SubnetList{}
 	if err := r.List(ctx, list); err != nil {
@@ -1649,7 +1677,7 @@ func (r *ExternalReconciler) vpcPrefixes(ctx context.Context, vpc string) ([]api
 	var out []api.NetworkPrefix
 	for i := range list.Items {
 		s := &list.Items[i]
-		if s.Spec.VPC != vpc || !s.DeletionTimestamp.IsZero() || seen[s.Spec.Prefix] {
+		if s.Spec.VPC != vpc || !s.DeletionTimestamp.IsZero() || seen[s.Spec.Prefix] || subnetRefused(list.Items, s) {
 			continue
 		}
 		seen[s.Spec.Prefix] = true
@@ -1784,6 +1812,15 @@ func (c *IntentCompiler) SetupWithManager(mgr ctrl.Manager) error {
 			return !e.ObjectOld.GetDeletionTimestamp().Equal(e.ObjectNew.GetDeletionTimestamp())
 		},
 	}
+	// An External advertises only Subnets with an allocation, which is
+	// recorded in status (no new generation).
+	allocationChanged := predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			o, ok1 := e.ObjectOld.(*api.Subnet)
+			n, ok2 := e.ObjectNew.(*api.Subnet)
+			return ok1 && ok2 && (o.Status.VLANID != n.Status.VLANID || o.Status.VNI != n.Status.VNI || o.Status.RouteTarget != n.Status.RouteTarget)
+		},
+	}
 	one := crcontroller.Options{MaxConcurrentReconciles: 1}
 	if err := ctrl.NewControllerManagedBy(mgr).Named("intent-vpc").WithOptions(one).
 		For(&api.VPC{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
@@ -1807,7 +1844,7 @@ func (c *IntentCompiler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&api.External{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Owns(&api.SwitchL3Interface{}).Owns(&api.SwitchBGP{}).Owns(&api.SwitchBGPPeer{}).
 		Watches(&api.VPC{}, byVPC(&api.ExternalList{}, externalOfVPC)).
-		Watches(&api.Subnet{}, byVPC(&api.ExternalList{}, externalOfVPC), builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&api.Subnet{}, byVPC(&api.ExternalList{}, externalOfVPC), builder.WithPredicates(predicate.Or[client.Object](predicate.GenerationChangedPredicate{}, allocationChanged))).
 		Watches(&api.Switch{}, all(&api.ExternalList{}), switchMembership).
 		Watches(&api.SwitchBGP{}, all(&api.ExternalList{}), builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Complete(&ExternalReconciler{c}); err != nil {

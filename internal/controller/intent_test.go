@@ -724,6 +724,56 @@ var _ = Describe("Intent compiler", func() {
 		Expect(get(&api.Subnet{}, "restore-2").(*api.Subnet).Status.VNI).To(Equal(second.VNI))
 	})
 
+	It("advertises only the prefixes of Subnets that the intent layer does not refuse", func() {
+		const sw = "prefix-leaf"
+		labels := map[string]string{"intent-test": "prefix"}
+		Expect(k8sClient.Create(ctx, &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: sw, Labels: labels}})).To(Succeed())
+		for _, obj := range []client.Object{
+			&api.SwitchVXLANTunnel{ObjectMeta: metav1.ObjectMeta{Name: sw + "-vtep"}, Spec: api.SwitchVXLANTunnelSpec{NetworkResourceSpec: manage(sw), Name: "vtep", SourceAddress: "10.255.5.1", EVPNNVO: "nvo"}},
+			&api.SwitchBGP{ObjectMeta: metav1.ObjectMeta{Name: sw + "-bgp"}, Spec: api.SwitchBGPSpec{NetworkResourceSpec: manage(sw), LocalASN: 65150, RouterID: "10.255.5.1"}},
+			&api.VPC{ObjectMeta: metav1.ObjectMeta{Name: "prefix-a"}, Spec: api.VPCSpec{SwitchSelector: metav1.LabelSelector{MatchLabels: labels}}},
+			&api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "prefix-1"}, Spec: api.SubnetSpec{VPC: "prefix-a", Prefix: "10.90.1.0/24"}},
+			&api.External{ObjectMeta: metav1.ObjectMeta{Name: "prefix-ext"}, Spec: api.ExternalSpec{VPC: "prefix-a", Switch: sw, InterfaceName: "Ethernet48",
+				Address: "192.0.2.41/31", Peer: api.ExternalPeer{Address: "192.0.2.40", ASN: 64999}}},
+		} {
+			Expect(k8sClient.Create(ctx, obj)).To(Succeed())
+		}
+		// Two VLAN IDs only, so that a third Subnet finds none.
+		c := &IntentCompiler{Client: k8sClient, APIReader: k8sClient, VLANMin: 3700, VLANMax: 3701, VNIMin: 7500000, VNIMax: 7500009, RouteTargetASN: 65000}
+		Expect(c.Validate()).To(Succeed())
+		reconcileAll(c)
+		advertised := func() []api.NetworkPrefix {
+			GinkgoHelper()
+			return get(&api.SwitchBGP{}, intentObjectName("external", "prefix-ext")).(*api.SwitchBGP).Spec.Prefixes
+		}
+		Expect(advertised()).To(Equal([]api.NetworkPrefix{"10.90.1.0/24"}))
+
+		By("leaving out an overlapping Subnet and one that found no free VLAN ID")
+		for _, obj := range []client.Object{
+			&api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "prefix-2-overlap"}, Spec: api.SubnetSpec{VPC: "prefix-a", Prefix: "10.90.0.0/16"}},
+			&api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "prefix-3-exhausted"}, Spec: api.SubnetSpec{VPC: "prefix-a", Prefix: "10.91.0.0/24"}},
+		} {
+			Expect(k8sClient.Create(ctx, obj)).To(Succeed())
+		}
+		reconcileAll(c)
+		Expect(condition(get(&api.Subnet{}, "prefix-2-overlap").(*api.Subnet).Status.Conditions, api.IntentConditionCompiled)).To(HaveField("Reason", intentReasonConflict))
+		Expect(condition(get(&api.Subnet{}, "prefix-3-exhausted").(*api.Subnet).Status.Conditions, api.IntentConditionCompiled)).To(HaveField("Reason", intentReasonAllocationExhausted))
+		Expect(advertised()).To(Equal([]api.NetworkPrefix{"10.90.1.0/24"}))
+
+		By("keeping the prefix of a working Subnet while it is transiently not compiled")
+		Expect(k8sClient.Delete(ctx, get(&api.SwitchVXLANTunnel{}, sw+"-vtep"))).To(Succeed())
+		reconcileAll(c)
+		Expect(condition(get(&api.Subnet{}, "prefix-1").(*api.Subnet).Status.Conditions, api.IntentConditionCompiled)).To(HaveField("Reason", intentReasonDependencyMissing))
+		Expect(advertised()).To(Equal([]api.NetworkPrefix{"10.90.1.0/24"}))
+
+		By("advertising a Subnet once it is no longer refused")
+		Expect(k8sClient.Delete(ctx, get(&api.Subnet{}, "prefix-1"))).To(Succeed())
+		reconcileAll(c)
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "prefix-1"}, &api.Subnet{})).NotTo(Succeed())
+		reconcileAll(c)
+		Expect(advertised()).To(ConsistOf(api.NetworkPrefix("10.90.0.0/16")), "the overlap is gone; the exhausted Subnet still has no allocation")
+	})
+
 	It("accepts the sample intent objects", func() {
 		data, err := os.ReadFile(filepath.Join("..", "..", "config", "samples", "sonic_v1alpha1_intent.yaml"))
 		Expect(err).NotTo(HaveOccurred())
