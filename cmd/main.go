@@ -372,7 +372,7 @@ func main() {
 			os.Exit(1)
 		}
 		if switchConfigStagedRollout {
-			if err := (&controller.FabricRolloutReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
+			if err := (&controller.FabricRolloutReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), DeliversSwitchConfig: delivery != nil}).SetupWithManager(mgr); err != nil {
 				setupLog.Error(err, "unable to create controller", "controller", "FabricRollout")
 				os.Exit(1)
 			}

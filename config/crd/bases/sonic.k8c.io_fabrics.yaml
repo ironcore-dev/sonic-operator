@@ -260,8 +260,8 @@ spec:
                       Batch lists the switches and revisions of the current batch. The
                       compiler writes a held revision only while it is listed here. A
                       switch leaves the batch when it has applied the revision with
-                      healthy conditions, when a newer revision supersedes it, or when it
-                      leaves the fabric.
+                      healthy conditions, when a newer revision supersedes it before the
+                      revision was sent to the switch, or when it leaves the fabric.
                     items:
                       description: FabricRolloutRelease names one switch and one revision
                         of its SwitchConfig.
@@ -358,15 +358,21 @@ spec:
                     format: int32
                     type: integer
                   phase:
-                    description: Phase is Complete, Progressing, Paused or Aborted.
+                    description: Phase is Complete, Progressing, Paused, Aborted,
+                      Degraded or Inactive.
                     type: string
                   reason:
                     description: Reason explains the phase.
                     type: string
                   stalled:
                     description: |-
-                      Stalled lists the switches of the batch that had not converged when
-                      the progress deadline passed.
+                      Stalled lists switches that were released and have not applied their
+                      revision, and that the rollout does not wait for: those of a batch
+                      that passed the progress deadline or was paused as Superseded, and
+                      those an abort found written but not converged. A resume keeps them
+                      here; a switch leaves the list when it applies its revision, rolls it
+                      back (it is then listed in failed), is released again or leaves the
+                      fabric.
                     items:
                       type: string
                     maxItems: 500

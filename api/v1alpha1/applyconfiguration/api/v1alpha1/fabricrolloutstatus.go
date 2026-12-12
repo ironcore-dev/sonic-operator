@@ -16,7 +16,7 @@ import (
 // FabricRolloutStatus is the state of a Fabric's staged rollout. It is all
 // the state the rollout has: a restarted manager continues from it.
 type FabricRolloutStatusApplyConfiguration struct {
-	// Phase is Complete, Progressing, Paused or Aborted.
+	// Phase is Complete, Progressing, Paused, Aborted, Degraded or Inactive.
 	Phase *apiv1alpha1.FabricRolloutPhase `json:"phase,omitempty"`
 	// Reason explains the phase.
 	Reason *string `json:"reason,omitempty"`
@@ -25,8 +25,8 @@ type FabricRolloutStatusApplyConfiguration struct {
 	// Batch lists the switches and revisions of the current batch. The
 	// compiler writes a held revision only while it is listed here. A
 	// switch leaves the batch when it has applied the revision with
-	// healthy conditions, when a newer revision supersedes it, or when it
-	// leaves the fabric.
+	// healthy conditions, when a newer revision supersedes it before the
+	// revision was sent to the switch, or when it leaves the fabric.
 	Batch []FabricRolloutReleaseApplyConfiguration `json:"batch,omitempty"`
 	// BatchNumber counts the batches released by this Fabric.
 	BatchNumber *int64 `json:"batchNumber,omitempty"`
@@ -38,8 +38,13 @@ type FabricRolloutStatusApplyConfiguration struct {
 	// Failed lists switches that rolled back the revision they were
 	// released with, until the switch's revision changes.
 	Failed []FabricRolloutReleaseApplyConfiguration `json:"failed,omitempty"`
-	// Stalled lists the switches of the batch that had not converged when
-	// the progress deadline passed.
+	// Stalled lists switches that were released and have not applied their
+	// revision, and that the rollout does not wait for: those of a batch
+	// that passed the progress deadline or was paused as Superseded, and
+	// those an abort found written but not converged. A resume keeps them
+	// here; a switch leaves the list when it applies its revision, rolls it
+	// back (it is then listed in failed), is released again or leaves the
+	// fabric.
 	Stalled []string `json:"stalled,omitempty"`
 	// Held lists the revisions an abort holds back.
 	Held []FabricRolloutReleaseApplyConfiguration `json:"held,omitempty"`
