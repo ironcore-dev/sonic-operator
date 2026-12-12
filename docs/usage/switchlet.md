@@ -113,7 +113,7 @@ agent --switchlet --switchconfig-transactions \
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--switchlet` | `false` | Run as switchlet. The gRPC `ApplySwitchConfig` is then refused with `FailedPrecondition`. Without `--tls-cert-file` no gRPC server is started. |
+| `--switchlet` | `false` | Run as switchlet. Every state-changing gRPC request is then refused with `FailedPrecondition`; see [gRPC in switchlet mode](#grpc-in-switchlet-mode). Without `--tls-cert-file` no gRPC server is started. |
 | `--switchlet-bootstrap-file` | `/etc/sonic-operator/enrollment/bootstrap.json` | Bootstrap written by the ZTP script. Must be mode `0600`. |
 | `--switchlet-credentials-dir` | `/var/lib/sonic-operator/switchlet` | Directory (mode `0700`, created by the operator) for the switch's private key and certificate. |
 | `--switchlet-serial-number` | | Serial number the join token is bound to. |
@@ -123,6 +123,32 @@ agent --switchlet --switchconfig-transactions \
 
 The write ceiling, the per-kind gates and observe-only mode apply to
 switchlet generations exactly as they apply to gRPC requests.
+
+### gRPC in switchlet mode
+
+With `--switchlet` and `--tls-cert-file` the agent still serves gRPC, but
+only the read-only requests: `GetDeviceInfo`, `ListInterfaces`,
+`GetInterface`, `GetInterfaceNeighbor`, `ListPorts`, `GetVLAN`,
+`GetVLANAuthority`, `GetPortBreakout`, `GetNetworkResource`, the host
+service's `Get` and the artifact service's `GetCapabilities` and `Observe`.
+Every other request (`EnsureNetworkResource`, `RecoverNetworkResource`,
+`ApplySwitchConfig`, VLAN, VLAN authority, breakout, interface and
+`SaveConfig` writes, host `Ensure` and `Confirm`, and the artifact writes) is
+refused with `FailedPrecondition` and a message that starts with
+`the agent runs as switchlet`, before any write gate or handler runs. A
+request the agent does not classify as read-only, for example one added in
+a later release, is refused too.
+
+So a manager that still delivers the switch by push (it runs without
+`--enable-switchlet-delivery`, or the Switch is `Push`) writes nothing next
+to the switchlet and leaves no push-delivery record that would make the
+switchlet refuse every generation with `PushDeliveryState`. The manager
+reports the refusal on the per-kind network objects (`SwitchVRF` and so on)
+with reason `SwitchletRefusesPush` on `Ready` and the other conditions, and
+tries again every five minutes. Every other controller that writes to the
+switch gets the same error and retries with its error backoff.
+Set `spec.configDelivery: Switchlet` and run the manager with
+`--enable-switchlet-delivery`, or run the agent without `--switchlet`.
 
 ### What it does
 

@@ -25,7 +25,7 @@ import (
 )
 
 var (
-	switchletMode           = flag.Bool("switchlet", false, "Run as switchlet: watch this switch's SwitchConfig in kube-apiserver with the client certificate from enrollment, apply each generation through the transaction engine and confirm it by writing status over a new connection. The gRPC ApplySwitchConfig is then refused. Requires --switchconfig-transactions. Without --tls-cert-file no gRPC server is started")
+	switchletMode           = flag.Bool("switchlet", false, "Run as switchlet: watch this switch's SwitchConfig in kube-apiserver with the client certificate from enrollment, apply each generation through the transaction engine and confirm it by writing status over a new connection. Every state-changing gRPC RPC (writes, recovery, ApplySwitchConfig, host and artifact writes) is then refused with FailedPrecondition; read RPCs stay served. Requires --switchconfig-transactions. Without --tls-cert-file no gRPC server is started")
 	switchletBootstrapFile  = flag.String("switchlet-bootstrap-file", enrollment.BootstrapPath, "Bootstrap written by the generated ZTP script: switch name, identity, join token, kube-apiserver URL and CA")
 	switchletCredentialsDir = flag.String("switchlet-credentials-dir", "/var/lib/sonic-operator/switchlet", "Private (0700) directory of the switch's private key and client certificate; the key is generated here and never leaves the switch")
 	switchletSerialNumber   = flag.String("switchlet-serial-number", "", "Serial number the join token is bound to (Switch spec.serialNumber)")

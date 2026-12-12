@@ -42,5 +42,5 @@ func newGRPCServerWithRedundancy(certFile, keyFile, clientCAFile string, readOnl
 // newGRPCServerWithTLSProof builds the server from the deprecated write gate
 // flags.
 func newGRPCServerWithTLSProof(certFile, keyFile, clientCAFile string, readOnly, allowAuthoritative, allowBreakout, allowNetwork, allowMigration, allowTraffic, allowRedundancy bool) (*grpc.Server, *transport.LoadedTLS, error) {
-	return newGRPCServerWithCeiling(certFile, keyFile, clientCAFile, ceiling.FromLegacy(ceiling.Legacy{ReadOnly: readOnly, AuthoritativeVLANs: allowAuthoritative, Breakout: allowBreakout, Network: allowNetwork, FRRMigration: allowMigration, TrafficPolicy: allowTraffic, Redundancy: allowRedundancy}))
+	return newGRPCServerWithCeiling(certFile, keyFile, clientCAFile, ceiling.FromLegacy(ceiling.Legacy{ReadOnly: readOnly, AuthoritativeVLANs: allowAuthoritative, Breakout: allowBreakout, Network: allowNetwork, FRRMigration: allowMigration, TrafficPolicy: allowTraffic, Redundancy: allowRedundancy}), false)
 }
