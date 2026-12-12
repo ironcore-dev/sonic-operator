@@ -151,6 +151,9 @@ type Switchlet struct {
 	uid types.UID
 	// renewalProblem is the last rotation problem, for logs and tests.
 	renewalProblem error
+	// refusedReconnect is when a refused request last dropped the
+	// connections.
+	refusedReconnect time.Time
 }
 
 // New validates cfg and builds the switchlet. It does not contact the API.
@@ -189,6 +192,14 @@ func New(cfg Config) (*Switchlet, error) {
 	s := &Switchlet{cfg: cfg, clients: clients, wake: make(chan struct{}, 1)}
 	lw := cache.NewListWatchFromClient(clients.switchConfigs, "switchconfigs", cfg.Namespace, fields.OneTermEqualSelector("metadata.name", cfg.Name))
 	s.informer = cache.NewSharedIndexInformer(lw, &api.SwitchConfig{}, 10*time.Minute, cache.Indexers{})
+	// A watch or list refused with 401 while the store holds a valid
+	// certificate ran over a connection that still presents an old one.
+	if err := s.informer.SetWatchErrorHandlerWithContext(func(ctx context.Context, r *cache.Reflector, err error) {
+		cache.DefaultWatchErrorHandler(ctx, r, err)
+		s.reconnectIfRefused(err)
+	}); err != nil {
+		return nil, err
+	}
 	notify := func(any) { s.poke() }
 	if _, err := s.informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    notify,
@@ -638,6 +649,7 @@ func (s *Switchlet) heartbeat(ctx context.Context) {
 	for {
 		if err := s.RenewLease(ctx); err != nil && ctx.Err() == nil {
 			s.cfg.Logf("renewing Lease %s/%s: %v", s.cfg.Namespace, s.cfg.Name, err)
+			s.reconnectIfRefused(err)
 		}
 		select {
 		case <-ctx.Done():
@@ -701,8 +713,9 @@ func (s *Switchlet) rotate(ctx context.Context) {
 				if !sleep(ctx, retry) {
 					return
 				}
+				continue
 			}
-			s.clients.close()
+			s.reconnect("re-enrolled")
 			continue
 		}
 		if wait := RenewAt(leaf).Sub(now); wait > 0 {
@@ -723,9 +736,7 @@ func (s *Switchlet) rotate(ctx context.Context) {
 		case err == nil:
 			_, leaf = s.cfg.Credentials.Current()
 			s.cfg.Logf("client certificate renewed; valid until %s", leaf.NotAfter.UTC().Format(time.RFC3339))
-			// New connections use the new certificate; open watches keep
-			// theirs until they end.
-			s.clients.close()
+			s.reconnect("renewed the client certificate")
 			continue
 		case errors.Is(err, ErrRenewalUnreadable):
 			s.cfg.Logf("certificate renewal blocked: %v; keeping the current certificate until %s", err, leaf.NotAfter.UTC().Format(time.RFC3339))
@@ -743,6 +754,54 @@ func (s *Switchlet) rotate(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// reconnect drops every connection of the switchlet's pool, also the one
+// that carries the open watch, so that the watch, the Lease renewals and
+// every later request handshake again with the certificate the store holds
+// now. A connection keeps the certificate of its handshake, and
+// kube-apiserver does not end an established watch when that certificate
+// expires: without this, a renewed or re-enrolled switch would keep using
+// the old certificate on its multiplexed HTTP/2 connection, which the
+// heartbeat keeps from ever idling out.
+//
+// Nothing on the switch changes: the informer keeps its cache and resumes
+// the watch on a new connection, Sync applies a generation only when the
+// transaction engine has not applied it, and a deleted SwitchConfig is never
+// an instruction to remove configuration. A request in flight on a dropped
+// connection fails and is retried like any other failed request; Confirm
+// and probe use pools of their own.
+func (s *Switchlet) reconnect(why string) {
+	s.cfg.Logf("%s; reconnecting to kube-apiserver with the current client certificate", why)
+	s.clients.close()
+}
+
+// refusedReconnectInterval bounds how often a refused request drops the
+// switchlet's connections.
+const refusedReconnectInterval = 30 * time.Second
+
+// reconnectIfRefused reconnects when kube-apiserver refused a request with
+// 401 Unauthorized although the store holds a currently valid certificate:
+// the request may have run over a connection that still presents an
+// earlier one. It reconnects at most once per refusedReconnectInterval, so
+// that a certificate the cluster refuses for another reason does not drop
+// the connections on every request.
+func (s *Switchlet) reconnectIfRefused(err error) {
+	if !apierrors.IsUnauthorized(err) {
+		return
+	}
+	if _, leaf := s.cfg.Credentials.Current(); !Valid(leaf, s.cfg.Now()) {
+		return
+	}
+	s.mu.Lock()
+	now := time.Now()
+	if !s.refusedReconnect.IsZero() && now.Sub(s.refusedReconnect) < refusedReconnectInterval {
+		s.mu.Unlock()
+		return
+	}
+	s.refusedReconnect = now
+	s.mu.Unlock()
+	s.reconnect("kube-apiserver refused a request although the client certificate is valid")
 }
 
 // Username returns the switch identity: the subject of the current client
