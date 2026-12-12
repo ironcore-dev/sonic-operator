@@ -18,3 +18,4 @@ spec:
         role: spine
     pauseOnFailure: true
     progressDeadlineSeconds: 600
+    settleSeconds: 10
