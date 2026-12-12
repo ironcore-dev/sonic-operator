@@ -273,10 +273,25 @@ re-enroll:
    with its existing key and its stored request. With manual approval, an
    operator approves the request as for the first enrollment.
 
-The switchlet does not fetch a join token itself. If the switch is
-re-enrolled under a new identity (a bumped `spec.provisioningGeneration`),
-the switchlet renews its Lease and requests renewals as the identity of the
-new certificate.
+The switchlet does not fetch a join token itself.
+
+### New identity
+
+Bumping `spec.provisioningGeneration` gives the switch a new identity and
+revokes the old one, also while the old certificate is still valid: every
+request of the switchlet is then refused with `403 Forbidden`. After ZTP
+ran again and wrote the new identity's bootstrap, the switchlet re-enrolls
+as the new identity with its existing key, without an agent restart. It
+reads the bootstrap (with the same `0600` checks as at start) every minute
+and at once when kube-apiserver refuses a request with `401` or `403`, and
+re-enrolls only if the bootstrap names another identity of the same
+switch; a bootstrap for another switch name is logged and needs an agent
+restart. A failed enrollment is retried every minute. Re-enrolling changes
+only the certificate: the transaction engine keeps its applied generation,
+so nothing is applied again or reverted. From then on the switchlet renews
+its Lease and requests renewals as the new identity. This needs
+`--switchlet-renew-certificate` (default `true`), like re-enrollment after
+expiry.
 
 ## Known gaps
 

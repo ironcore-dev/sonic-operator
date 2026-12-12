@@ -238,7 +238,17 @@ func startSwitchlet(ctx context.Context, server *proxyServer, writes ceiling.Cei
 	}
 	var renewal *switchlet.RenewalConfig
 	if o.Renewal {
-		renewal = &switchlet.RenewalConfig{Reenroll: func(ctx context.Context) error { return retryUntil(ctx, enroll, o.Logf) }}
+		renewal = &switchlet.RenewalConfig{
+			Reenroll: func(ctx context.Context) error { return retryUntil(ctx, enroll, o.Logf) },
+			// The bootstrap is read with the same 0600 checks as at start.
+			Identity: func() (string, string, error) {
+				b, err := switchlet.LoadBootstrap(o.BootstrapFile)
+				if err != nil {
+					return "", "", err
+				}
+				return b.Switch, b.Username, nil
+			},
+		}
 	}
 	s, err := switchlet.New(switchlet.Config{
 		Endpoint: switchlet.EndpointOf(b), Credentials: creds, Name: b.Switch, Username: b.Username,

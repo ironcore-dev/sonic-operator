@@ -136,6 +136,11 @@ type RenewalConfig struct {
 	// Reenroll re-enrolls once the certificate expired. It blocks until a
 	// new certificate is installed or ctx ends.
 	Reenroll func(ctx context.Context) error
+	// Identity returns the switch name and identity that the enrollment
+	// bootstrap names now. nil disables the check.
+	Identity func() (switchName, username string, err error)
+	// IdentityInterval is how often Identity is checked. Default 1m.
+	IdentityInterval time.Duration
 }
 
 // Switchlet runs the watch, the apply loop, the heartbeat and rotation.
@@ -145,6 +150,11 @@ type Switchlet struct {
 
 	informer cache.SharedIndexInformer
 	wake     chan struct{}
+	// identityWake asks rotation to read the bootstrap's identity now.
+	identityWake chan struct{}
+	// identityProblem is the last bootstrap identity problem logged, so
+	// that it is logged once.
+	identityProblem string
 
 	mu sync.Mutex
 	// uid is the UID of the SwitchConfig a generation is applied for.
@@ -189,14 +199,14 @@ func New(cfg Config) (*Switchlet, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Switchlet{cfg: cfg, clients: clients, wake: make(chan struct{}, 1)}
+	s := &Switchlet{cfg: cfg, clients: clients, wake: make(chan struct{}, 1), identityWake: make(chan struct{}, 1)}
 	lw := cache.NewListWatchFromClient(clients.switchConfigs, "switchconfigs", cfg.Namespace, fields.OneTermEqualSelector("metadata.name", cfg.Name))
 	s.informer = cache.NewSharedIndexInformer(lw, &api.SwitchConfig{}, 10*time.Minute, cache.Indexers{})
 	// A watch or list refused with 401 while the store holds a valid
 	// certificate ran over a connection that still presents an old one.
 	if err := s.informer.SetWatchErrorHandlerWithContext(func(ctx context.Context, r *cache.Reflector, err error) {
 		cache.DefaultWatchErrorHandler(ctx, r, err)
-		s.reconnectIfRefused(err)
+		s.refused(err)
 	}); err != nil {
 		return nil, err
 	}
@@ -649,7 +659,7 @@ func (s *Switchlet) heartbeat(ctx context.Context) {
 	for {
 		if err := s.RenewLease(ctx); err != nil && ctx.Err() == nil {
 			s.cfg.Logf("renewing Lease %s/%s: %v", s.cfg.Namespace, s.cfg.Name, err)
-			s.reconnectIfRefused(err)
+			s.refused(err)
 		}
 		select {
 		case <-ctx.Done():
@@ -685,20 +695,58 @@ func (s *Switchlet) RenewLease(ctx context.Context) error {
 	return err
 }
 
-// rotate renews the client certificate at two thirds of its lifetime, and
-// re-enrolls once it expired.
+// rotate renews the client certificate at two thirds of its lifetime,
+// re-enrolls once it expired, and re-enrolls when the enrollment bootstrap
+// names a new identity for this switch.
 func (s *Switchlet) rotate(ctx context.Context) {
 	r := s.cfg.Renewal
-	retry, blocked := r.Retry, r.BlockedRetry
+	retry, blocked, interval := r.Retry, r.BlockedRetry, r.IdentityInterval
 	if retry <= 0 {
 		retry = time.Minute
 	}
 	if blocked <= 0 {
 		blocked = time.Hour
 	}
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	// wait waits d, but no longer than the identity interval, and returns
+	// early when a refused request asks for an identity check. It returns
+	// false once ctx ended.
+	wait := func(d time.Duration) bool {
+		if r.Identity != nil {
+			d = min(d, interval)
+		}
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.C:
+		case <-s.identityWake:
+		}
+		return true
+	}
 	for {
 		_, leaf := s.cfg.Credentials.Current()
 		now := s.cfg.Now()
+		if !Expired(leaf, now) && r.Reenroll != nil {
+			if username, changed := s.bootstrapIdentityChanged(leaf.Subject.CommonName); changed {
+				s.cfg.Logf("the enrollment bootstrap names identity %s, the client certificate is for %s: the cluster replaced this switch's identity (spec.provisioningGeneration); re-enrolling as %s with the existing key", username, leaf.Subject.CommonName, username)
+				if err := r.Reenroll(ctx); err != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					s.cfg.Logf("re-enrollment as %s: %v", username, err)
+					if !sleep(ctx, retry) {
+						return
+					}
+					continue
+				}
+				s.reconnect("re-enrolled as " + s.Username())
+				continue
+			}
+		}
 		if NotYetValid(leaf, now) {
 			// Clock skew, not expiry: re-enrolling would fetch the same
 			// certificate. Keep it and look again once the clock may have
@@ -708,7 +756,7 @@ func (s *Switchlet) rotate(ctx context.Context) {
 			s.renewalProblem = problem
 			s.mu.Unlock()
 			s.cfg.Logf("%v", problem)
-			if !sleep(ctx, min(leaf.NotBefore.Sub(now), retry)) {
+			if !wait(min(leaf.NotBefore.Sub(now), retry)) {
 				return
 			}
 			continue
@@ -736,8 +784,8 @@ func (s *Switchlet) rotate(ctx context.Context) {
 			s.reconnect("re-enrolled")
 			continue
 		}
-		if wait := RenewAt(leaf).Sub(now); wait > 0 {
-			if !sleep(ctx, min(wait, leaf.NotAfter.Sub(now))) {
+		if d := RenewAt(leaf).Sub(now); d > 0 {
+			if !wait(min(d, leaf.NotAfter.Sub(now))) {
 				return
 			}
 			continue
@@ -758,7 +806,7 @@ func (s *Switchlet) rotate(ctx context.Context) {
 			continue
 		case errors.Is(err, ErrRenewalUnreadable):
 			s.cfg.Logf("certificate renewal blocked: %v; keeping the current certificate until %s", err, leaf.NotAfter.UTC().Format(time.RFC3339))
-			if !sleep(ctx, min(blocked, max(leaf.NotAfter.Sub(s.cfg.Now()), time.Second))) {
+			if !wait(min(blocked, max(leaf.NotAfter.Sub(s.cfg.Now()), time.Second))) {
 				return
 			}
 		case errors.Is(err, errRenewalPending):
@@ -770,6 +818,54 @@ func (s *Switchlet) rotate(ctx context.Context) {
 			if !sleep(ctx, retry) {
 				return
 			}
+		}
+	}
+}
+
+// bootstrapIdentityChanged reads the enrollment bootstrap and reports the
+// identity it names when that is another identity of this switch than
+// current, the identity of the certificate. ZTP writes such a bootstrap
+// after the operator bumped spec.provisioningGeneration, which revokes
+// current: every request is then refused with 403, and only re-enrolling
+// as the new identity lets the switchlet reach kube-apiserver again. A
+// bootstrap that cannot be read or names another switch is logged once and
+// changes nothing.
+func (s *Switchlet) bootstrapIdentityChanged(current string) (string, bool) {
+	r := s.cfg.Renewal
+	if r.Identity == nil {
+		return "", false
+	}
+	name, username, err := r.Identity()
+	problem := ""
+	switch {
+	case err != nil:
+		problem = fmt.Sprintf("reading the enrollment bootstrap's identity: %v", err)
+	case name != s.cfg.Name:
+		problem = fmt.Sprintf("the enrollment bootstrap names switch %q, this switchlet runs for %q; restart the agent to run as the bootstrap's switch", name, s.cfg.Name)
+	}
+	s.mu.Lock()
+	logProblem := problem != "" && problem != s.identityProblem
+	s.identityProblem = problem
+	s.mu.Unlock()
+	if logProblem {
+		s.cfg.Logf("%s", problem)
+	}
+	if problem != "" || username == "" || username == current {
+		return "", false
+	}
+	return username, true
+}
+
+// refused handles an error of a request to kube-apiserver: a 401 may have
+// run over a connection with an earlier certificate, and a 401 or 403 may
+// mean that the cluster replaced this switch's identity, so rotation reads
+// the bootstrap's identity at once.
+func (s *Switchlet) refused(err error) {
+	s.reconnectIfRefused(err)
+	if apierrors.IsUnauthorized(err) || apierrors.IsForbidden(err) {
+		select {
+		case s.identityWake <- struct{}{}:
+		default:
 		}
 	}
 }
