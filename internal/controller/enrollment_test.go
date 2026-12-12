@@ -4,6 +4,7 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -28,6 +29,7 @@ import (
 	certificatesv1 "k8s.io/api/certificates/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -71,6 +73,21 @@ func (r *recordedEvents) has(switchName, reason string) bool {
 		}
 	}
 	return false
+}
+
+// notes returns the notes of a switch's events with the given reason.
+func (r *recordedEvents) notes(switchName, reason string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for _, e := range r.events {
+		if strings.HasPrefix(e, switchName+" ") {
+			if _, note, ok := strings.Cut(e, " "+reason+": "); ok {
+				out = append(out, note)
+			}
+		}
+	}
+	return out
 }
 
 // fakeSwitch plays a switch: it fetches its generated ZTP script from its
@@ -161,6 +178,7 @@ var _ = Describe("Switch enrollment", Ordered, func() {
 		clock         = func() time.Time { return now }
 		handler       http.Handler
 		reconciler    *EnrollmentReconciler
+		server        *enrollment.Server
 		caBundle      []byte
 	)
 
@@ -200,7 +218,7 @@ var _ = Describe("Switch enrollment", Ordered, func() {
 		now = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 		recorder = &recordedEvents{}
 		reconciler = &EnrollmentReconciler{Client: managerClient, APIReader: managerClient, Recorder: recorder, Now: clock}
-		server := enrollment.NewServer(managerClient, managerClient, enrollment.Options{Recorder: recorder, Now: clock})
+		server = enrollment.NewServer(managerClient, managerClient, enrollment.Options{Recorder: recorder, Requester: managerUser, Now: clock})
 		mux := http.NewServeMux()
 		ztp.RegisterGenerated(mux, managerClient, ztp.GeneratedOptions{Enrollment: &ztp.EnrollmentOptions{
 			Issuer:            server,
@@ -250,9 +268,10 @@ var _ = Describe("Switch enrollment", Ordered, func() {
 	It("enrolls a switch from first boot with no credential in the ZTP script, and refuses and reports a second redemption", func() {
 		s := newEnrollingSwitch("enroll-leaf-1", "192.0.2.11", "")
 
-		// Before the controller opened the window, no token is served.
+		// Before the controller opened the window, no token is served; the
+		// switch is told to retry.
 		rec := s.do(http.MethodGet, "/ztp", nil)
-		Expect(rec.Code).To(Equal(http.StatusForbidden), rec.Body.String())
+		Expect(rec.Code).To(Equal(http.StatusServiceUnavailable), rec.Body.String())
 
 		res := reconcile(s.name)
 		Expect(res.RequeueAfter).To(BeNumerically("~", enrollment.DefaultWindow, 2*time.Second))
@@ -342,9 +361,14 @@ var _ = Describe("Switch enrollment", Ordered, func() {
 		Expect(rec.Code).To(Equal(http.StatusAccepted))
 
 		// A captured ZTP script is useless: no new token is served, and its
-		// token cannot be redeemed again. The attempt is refused and reported.
+		// token cannot be redeemed again. Fetching ZTP again after
+		// redemption is reported as a conflict; the rest of the script is
+		// still served, without a bootstrap.
 		rec = s.do(http.MethodGet, "/ztp", nil)
-		Expect(rec.Code).To(Equal(http.StatusConflict), rec.Body.String())
+		Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
+		Expect(rec.Body.String()).NotTo(ContainSubstring(enrollment.BootstrapPath))
+		Expect(rec.Header().Get(ztp.EnrollmentHeader)).To(Equal(enrollment.ReasonAlreadyRedeemed))
+		Expect(meta.IsStatusConditionTrue(getSwitch(s.name).Status.Conditions, api.SwitchConditionEnrollmentConflict)).To(BeTrue())
 		attacker := newSwitchKey()
 		rec = s.enroll(b, b.JoinToken, attacker)
 		Expect(rec.Code).To(Equal(http.StatusConflict), rec.Body.String())
@@ -407,7 +431,12 @@ var _ = Describe("Switch enrollment", Ordered, func() {
 		Expect(reconcile(s.name).RequeueAfter).To(BeZero())
 		sw := getSwitch(s.name)
 		Expect(meta.FindStatusCondition(sw.Status.Conditions, api.SwitchConditionProvisioningWindowOpen).Reason).To(Equal("Expired"))
-		Expect(s.do(http.MethodGet, "/ztp", nil).Code).To(Equal(http.StatusForbidden))
+		// After the window closed, ZTP still works, without a bootstrap.
+		rec = s.do(http.MethodGet, "/ztp", nil)
+		Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
+		Expect(rec.Body.String()).To(ContainSubstring("config hostname"))
+		Expect(rec.Body.String()).NotTo(ContainSubstring(enrollment.BootstrapPath))
+		Expect(rec.Header().Get(ztp.EnrollmentHeader)).To(Equal(enrollment.ReasonWindowClosed))
 
 		// Reopening the window lets the switch re-enroll with its existing
 		// key and the same identity, without an ONIE reinstall.
@@ -446,6 +475,303 @@ var _ = Describe("Switch enrollment", Ordered, func() {
 		Expect(apierrors.IsInvalid(k8sClient.Update(ctx, sw))).To(BeTrue())
 	})
 
+	It("does not reopen or extend a window when the Switch's status is wiped or forged", func() {
+		s := newEnrollingSwitch("enroll-leaf-wipe", "192.0.2.16", "")
+		reconcile(s.name)
+		opened := getSwitch(s.name).Status.Enrollment.WindowOpenedAt
+		expires := getSwitch(s.name).Status.Enrollment.WindowExpiresAt
+		now = now.Add(enrollment.DefaultWindow + time.Second)
+		reconcile(s.name)
+
+		// A status wipe, or a restore from a backup without status, leaves
+		// the closed window closed.
+		sw := getSwitch(s.name)
+		sw.Status = api.SwitchStatus{}
+		Expect(k8sClient.Status().Update(ctx, sw)).To(Succeed())
+		reconcile(s.name)
+		got := getSwitch(s.name)
+		Expect(got.Status.Enrollment).NotTo(BeNil())
+		Expect(got.Status.Enrollment.WindowOpenedAt.Equal(opened)).To(BeTrue(), "window reopened at %v", got.Status.Enrollment.WindowOpenedAt)
+		Expect(got.Status.Enrollment.WindowExpiresAt.Equal(expires)).To(BeTrue())
+		Expect(meta.FindStatusCondition(got.Status.Conditions, api.SwitchConditionProvisioningWindowOpen).Reason).To(Equal("Expired"))
+		Expect(s.do(http.MethodGet, "/ztp", nil).Body.String()).NotTo(ContainSubstring(enrollment.BootstrapPath))
+
+		// A writer of switches/status cannot extend the window either.
+		sw = getSwitch(s.name)
+		sw.Status.Enrollment.WindowExpiresAt = &metav1.Time{Time: now.Add(time.Hour)}
+		Expect(k8sClient.Status().Update(ctx, sw)).To(Succeed())
+		Expect(s.do(http.MethodGet, "/ztp", nil).Body.String()).NotTo(ContainSubstring(enrollment.BootstrapPath))
+		reconcile(s.name)
+		Expect(getSwitch(s.name).Status.Enrollment.WindowExpiresAt.Equal(expires)).To(BeTrue())
+		Expect(recorder.has(s.name, "ProvisioningWindowRestored")).To(BeTrue())
+
+		// A window an earlier version kept in status only is recorded as it
+		// is, but never longer than a window lasts.
+		legacy := newEnrollingSwitch("enroll-leaf-legacywin", "192.0.2.17", "")
+		sw = getSwitch(legacy.name)
+		sw.Status.Enrollment = &api.SwitchEnrollmentStatus{ProvisioningGeneration: 1,
+			WindowOpenedAt: &metav1.Time{Time: now}, WindowExpiresAt: &metav1.Time{Time: now.Add(24 * time.Hour)}}
+		Expect(k8sClient.Status().Update(ctx, sw)).To(Succeed())
+		reconcile(legacy.name)
+		got = getSwitch(legacy.name)
+		Expect(got.Annotations).To(HaveKey(enrollment.WindowAnnotation))
+		Expect(got.Status.Enrollment.WindowOpenedAt.Unix()).To(Equal(now.Unix()))
+		Expect(got.Status.Enrollment.WindowExpiresAt.Unix()).To(Equal(now.Add(enrollment.DefaultWindow).Unix()))
+	})
+
+	It("never adopts a status-only window that opens later or lasts longer than one opened now, nor reopens a spent one", func() {
+		forge := func(name string, opened, expires time.Time) {
+			GinkgoHelper()
+			sw := getSwitch(name)
+			sw.Status.Enrollment = &api.SwitchEnrollmentStatus{ProvisioningGeneration: sw.Spec.ProvisioningGeneration,
+				WindowOpenedAt: &metav1.Time{Time: opened}, WindowExpiresAt: &metav1.Time{Time: expires}}
+			Expect(k8sClient.Status().Update(ctx, sw)).To(Succeed())
+		}
+		dropAnnotation := func(name string) {
+			GinkgoHelper()
+			sw := getSwitch(name)
+			delete(sw.Annotations, enrollment.WindowAnnotation)
+			Expect(k8sClient.Update(ctx, sw)).To(Succeed())
+		}
+
+		// A status writer cannot open a window that starts in the future and
+		// so outlasts --provisioning-window: no version of the controller
+		// writes one. It is recorded as closed.
+		future := newEnrollingSwitch("enroll-leaf-futurewin", "192.0.2.41", "")
+		forge(future.name, now.Add(30*24*time.Hour), now.Add(31*24*time.Hour))
+		reconcile(future.name)
+		got := getSwitch(future.name)
+		Expect(got.Annotations).To(HaveKey(enrollment.WindowAnnotation))
+		Expect(enrollment.WindowOpen(got, now)).To(BeFalse())
+		Expect(enrollment.WindowOpen(got, now.Add(20*24*time.Hour))).To(BeFalse())
+		Expect(got.Status.Enrollment.WindowExpiresAt.Time).NotTo(BeTemporally(">", now.Add(enrollment.DefaultWindow)))
+		Expect(meta.FindStatusCondition(got.Status.Conditions, api.SwitchConditionProvisioningWindowOpen).Reason).To(Equal("Expired"))
+		Expect(recorder.has(future.name, "ProvisioningWindowRefused")).To(BeTrue())
+		Expect(future.do(http.MethodGet, "/ztp", nil).Body.String()).NotTo(ContainSubstring(enrollment.BootstrapPath))
+		// Nor a later status write.
+		forge(future.name, now, now.Add(enrollment.DefaultWindow))
+		reconcile(future.name)
+		Expect(enrollment.WindowOpen(getSwitch(future.name), now)).To(BeFalse())
+
+		// A window that opened in the past ends no later than it would
+		// have, and never later than status says.
+		past := newEnrollingSwitch("enroll-leaf-pastwin", "192.0.2.42", "")
+		forge(past.name, now.Add(-10*time.Minute), now.Add(31*24*time.Hour))
+		reconcile(past.name)
+		got = getSwitch(past.name)
+		Expect(got.Status.Enrollment.WindowExpiresAt.Unix()).To(Equal(now.Add(-10 * time.Minute).Add(enrollment.DefaultWindow).Unix()))
+		Expect(enrollment.WindowOpen(got, now)).To(BeTrue())
+		Expect(enrollment.WindowOpen(got, now.Add(enrollment.DefaultWindow))).To(BeFalse())
+		short := newEnrollingSwitch("enroll-leaf-shortwin", "192.0.2.43", "")
+		forge(short.name, now.Add(-10*time.Minute), now.Add(5*time.Minute))
+		reconcile(short.name)
+		Expect(getSwitch(short.name).Status.Enrollment.WindowExpiresAt.Unix()).To(Equal(now.Add(5 * time.Minute).Unix()))
+
+		// A spent window stays spent when the annotation is lost (kubectl
+		// replace, GitOps) and status is rewritten or wiped: the join token
+		// Secret of that window is the evidence.
+		spent := newEnrollingSwitch("enroll-leaf-spentwin", "192.0.2.44", "")
+		reconcile(spent.name)
+		_, _ = spent.fetchBootstrap()
+		opened := getSwitch(spent.name).Status.Enrollment.WindowOpenedAt.Time
+		expires := getSwitch(spent.name).Status.Enrollment.WindowExpiresAt.Time
+		now = now.Add(enrollment.DefaultWindow + time.Second)
+		reconcile(spent.name)
+		dropAnnotation(spent.name)
+		forge(spent.name, now, now.Add(enrollment.DefaultWindow))
+		reconcile(spent.name)
+		got = getSwitch(spent.name)
+		Expect(enrollment.WindowOpen(got, now)).To(BeFalse())
+		Expect(got.Status.Enrollment.WindowOpenedAt.Unix()).To(Equal(opened.Unix()))
+		Expect(got.Status.Enrollment.WindowExpiresAt.Unix()).To(Equal(expires.Unix()))
+
+		dropAnnotation(spent.name)
+		sw := getSwitch(spent.name)
+		sw.Status = api.SwitchStatus{}
+		Expect(k8sClient.Status().Update(ctx, sw)).To(Succeed())
+		reconcile(spent.name)
+		got = getSwitch(spent.name)
+		Expect(enrollment.WindowOpen(got, now)).To(BeFalse())
+		Expect(got.Status.Enrollment.WindowOpenedAt.Unix()).To(Equal(opened.Unix()))
+		Expect(spent.do(http.MethodGet, "/ztp", nil).Body.String()).NotTo(ContainSubstring(enrollment.BootstrapPath))
+	})
+
+	It("opens a new window on a spec change even when a join token Secret of an earlier window was left behind", func() {
+		s := newEnrollingSwitch("enroll-leaf-stalesecret", "192.0.2.45", "")
+		tokenKey := client.ObjectKey{Namespace: enrollment.DefaultNamespace, Name: s.name}
+		reconcile(s.name)
+		_, _ = s.fetchBootstrap()
+		w1 := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, tokenKey, w1)).To(Succeed())
+
+		// The spec writer sets reopenWindow; deleting the first window's
+		// Secret fails once (the provisioning server wrote it at the same
+		// moment). The retry deletes it, although the window is open by then.
+		now = now.Add(time.Minute)
+		bump(s.name, func(sw *api.Switch) { sw.Spec.Enrollment = &api.SwitchEnrollment{ReopenWindow: "b"} })
+		failing := &EnrollmentReconciler{Client: &conflictingSecretDeletes{Client: managerClient, n: 1}, APIReader: managerClient, Recorder: recorder, Now: clock}
+		_, err := failing.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: s.name}})
+		Expect(apierrors.IsConflict(err)).To(BeTrue(), "%v", err)
+		Expect(enrollment.WindowOpen(getSwitch(s.name), now)).To(BeTrue())
+		Expect(k8sClient.Get(ctx, tokenKey, &corev1.Secret{})).To(Succeed())
+		reconcile(s.name)
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, tokenKey, &corev1.Secret{}))).To(BeTrue(), "the stale join token Secret was not deleted")
+
+		// Both windows close. Even if the first window's Secret reappears (a
+		// write from a stale read), removing reopenWindow is a spec change
+		// after the recorded window and opens a new one; the earlier, spent
+		// window is not adopted from the Secret.
+		now = now.Add(enrollment.DefaultWindow + time.Second)
+		reconcile(s.name)
+		Expect(enrollment.WindowOpen(getSwitch(s.name), now)).To(BeFalse())
+		stale := w1.DeepCopy()
+		stale.ResourceVersion, stale.UID, stale.CreationTimestamp = "", "", metav1.Time{}
+		Expect(k8sClient.Create(ctx, stale)).To(Succeed())
+		bump(s.name, func(sw *api.Switch) { sw.Spec.Enrollment = nil })
+		reconcile(s.name)
+		got := getSwitch(s.name)
+		Expect(enrollment.WindowOpen(got, now)).To(BeTrue(), "no window opened for the spec change; status %+v", got.Status.Enrollment)
+		Expect(got.Status.Enrollment.WindowOpenedAt.Unix()).To(Equal(now.Unix()))
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, tokenKey, &corev1.Secret{}))).To(BeTrue())
+		_, b := s.fetchBootstrap()
+		Expect(s.enroll(b, b.JoinToken, newSwitchKey()).Code).To(Equal(http.StatusCreated))
+
+		// The same spec never reopens its spent window, however often the
+		// controller runs.
+		now = now.Add(enrollment.DefaultWindow + time.Second)
+		reconcile(s.name)
+		reconcile(s.name)
+		Expect(enrollment.WindowOpen(getSwitch(s.name), now)).To(BeFalse())
+	})
+
+	It("never stores a join token for a window that a newer one replaced while the token was issued", func() {
+		s := newEnrollingSwitch("enroll-leaf-staleissue", "192.0.2.46", "")
+		tokenKey := client.ObjectKey{Namespace: enrollment.DefaultNamespace, Name: s.name}
+		reconcile(s.name)
+		stale := getSwitch(s.name)
+
+		// A new window opens while the provisioning server works on the read
+		// of the first one.
+		now = now.Add(time.Minute)
+		bump(s.name, func(sw *api.Switch) { sw.Spec.Enrollment = &api.SwitchEnrollment{ReopenWindow: "b"} })
+		reconcile(s.name)
+		_, err := server.IssueToken(ctx, stale)
+		Expect(err).To(HaveOccurred())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, tokenKey, &corev1.Secret{}))).To(BeTrue(), "a join token Secret of the replaced window was stored")
+
+		// Nor does it overwrite the current window's token.
+		_, b := s.fetchBootstrap()
+		before := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, tokenKey, before)).To(Succeed())
+		_, err = server.IssueToken(ctx, stale)
+		Expect(err).To(HaveOccurred())
+		after := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, tokenKey, after)).To(Succeed())
+		Expect(after.Data).To(Equal(before.Data))
+		Expect(s.enroll(b, b.JoinToken, newSwitchKey()).Code).To(Equal(http.StatusCreated))
+	})
+
+	It("rejects a Switch whose identity would not fit a certificate common name", func() {
+		// switch:<name>:<12-character tag>:<generation> has at most 64
+		// characters, so name and generation digits share 43.
+		mk := func(name string, gen int64) *api.Switch {
+			return &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: api.SwitchSpec{MacAddress: "aa:bb:cc:00:00:20", ProvisioningGeneration: gen}}
+		}
+		name42, name43 := strings.Repeat("a", 42), strings.Repeat("b", 43)
+		Expect(api.SwitchIdentityUsername(name42, "uid", 9)).To(HaveLen(api.SwitchIdentityMaxLength))
+
+		err := k8sClient.Create(ctx, mk(name43, 1))
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "%v", err)
+		Expect(err.Error()).To(ContainSubstring("64"))
+		Expect(k8sClient.Create(ctx, mk(name42, 9))).To(Succeed())
+		// Names of switches that do not enroll are not limited.
+		Expect(k8sClient.Create(ctx, mk(name43, 0))).To(Succeed())
+		// Neither enrolling a long name nor a generation that grows by a
+		// digit is accepted.
+		sw := getSwitch(name43)
+		sw.Spec.ProvisioningGeneration = 1
+		Expect(apierrors.IsInvalid(k8sClient.Update(ctx, sw))).To(BeTrue())
+		sw = getSwitch(name42)
+		sw.Spec.ProvisioningGeneration = 10
+		Expect(apierrors.IsInvalid(k8sClient.Update(ctx, sw))).To(BeTrue())
+	})
+
+	It("keeps a Switch that predates the CN rule writable and deletable", func() {
+		// The CN-length rule must not lock out a Switch created before it
+		// existed: status, label and finalizer writes and the deletion
+		// must still work, or every reconciler fails and the Switch stays
+		// Terminating. Only a change of spec.provisioningGeneration is
+		// checked again.
+		crdScheme := runtime.NewScheme()
+		Expect(apiextensionsv1.AddToScheme(crdScheme)).To(Succeed())
+		crdClient, err := client.New(cfg, client.Options{Scheme: crdScheme})
+		Expect(err).NotTo(HaveOccurred())
+		crdKey := client.ObjectKey{Name: "switches." + api.GroupVersion.Group}
+		setRootRules := func(rules apiextensionsv1.ValidationRules) {
+			GinkgoHelper()
+			Eventually(func() error {
+				crd := &apiextensionsv1.CustomResourceDefinition{}
+				if err := crdClient.Get(ctx, crdKey, crd); err != nil {
+					return err
+				}
+				crd.Spec.Versions[0].Schema.OpenAPIV3Schema.XValidations = rules
+				return crdClient.Update(ctx, crd)
+			}).Should(Succeed())
+		}
+		crd := &apiextensionsv1.CustomResourceDefinition{}
+		Expect(crdClient.Get(ctx, crdKey, crd)).To(Succeed())
+		Expect(crd.Spec.Versions).To(HaveLen(1))
+		shipped := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.XValidations
+		Expect(shipped).NotTo(BeEmpty())
+		DeferCleanup(func() { setRootRules(shipped) })
+
+		// A Switch created under a CRD without the rule.
+		setRootRules(nil)
+		legacy := "leaf-rack01-row02-pod03-dc-frankfurt-north1"
+		Expect(legacy).To(HaveLen(43))
+		mk := func(name string) *api.Switch {
+			return &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: name, Finalizers: []string{"sonic.k8c.io/test"}},
+				Spec: api.SwitchSpec{MacAddress: "aa:bb:cc:00:00:21", ProvisioningGeneration: 1}}
+		}
+		Eventually(func() error { return k8sClient.Create(ctx, mk(legacy)) }).Should(Succeed())
+
+		// The rule is back: a new Switch like it is refused.
+		setRootRules(shipped)
+		Eventually(func() bool {
+			probe := mk(strings.Repeat("c", 43))
+			probe.Finalizers = nil
+			err := k8sClient.Create(ctx, probe)
+			if err == nil {
+				Expect(k8sClient.Delete(ctx, probe)).To(Succeed())
+			}
+			return apierrors.IsInvalid(err)
+		}).Should(BeTrue())
+
+		// The existing one still takes status, label and finalizer writes.
+		sw := getSwitch(legacy)
+		patched := sw.DeepCopy()
+		patched.Status.SwitchConfigGeneration = 7
+		Expect(k8sClient.Status().Patch(ctx, patched, client.MergeFrom(sw))).To(Succeed())
+		sw = getSwitch(legacy)
+		patched = sw.DeepCopy()
+		patched.Labels = map[string]string{"rack": "01"}
+		Expect(k8sClient.Patch(ctx, patched, client.MergeFrom(sw))).To(Succeed())
+		// A generation bump is checked again and refused.
+		sw = getSwitch(legacy)
+		sw.Spec.ProvisioningGeneration = 2
+		err = k8sClient.Update(ctx, sw)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "%v", err)
+		Expect(err.Error()).To(ContainSubstring("64"))
+		// It can be deleted.
+		Expect(k8sClient.Delete(ctx, getSwitch(legacy))).To(Succeed())
+		sw = getSwitch(legacy)
+		sw.Finalizers = nil
+		Expect(k8sClient.Update(ctx, sw)).To(Succeed())
+		Eventually(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: legacy}, &api.Switch{}))
+		}).Should(BeTrue())
+	})
+
 	It("does not open a window without serial number and MAC address, and leaves non-enrolling switches alone", func() {
 		sw := &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: "enroll-leaf-noserial"}, Spec: api.SwitchSpec{
 			MacAddress: "aa:bb:cc:00:00:14", ZTP: &api.ZTP{SourceAddress: "192.0.2.14"}, ProvisioningGeneration: 1,
@@ -475,4 +801,27 @@ func mustRequestBody(s *fakeSwitch, b *enrollment.Bootstrap, csrPEM []byte) []by
 		CertificateSigningRequest: string(csrPEM)})
 	Expect(err).NotTo(HaveOccurred())
 	return body
+}
+
+// conflictingSecretDeletes fails the next n Secret deletes with a Conflict,
+// as when the provisioning server writes the Secret at the same moment.
+type conflictingSecretDeletes struct {
+	client.Client
+	mu sync.Mutex
+	n  int
+}
+
+func (c *conflictingSecretDeletes) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if _, ok := obj.(*corev1.Secret); ok {
+		c.mu.Lock()
+		fail := c.n > 0
+		if fail {
+			c.n--
+		}
+		c.mu.Unlock()
+		if fail {
+			return apierrors.NewConflict(corev1.Resource("secrets"), obj.GetName(), fmt.Errorf("injected conflict"))
+		}
+	}
+	return c.Client.Delete(ctx, obj, opts...)
 }

@@ -19,6 +19,7 @@ resources:
 - approver_service_account.yaml
 - approver_role.yaml
 - approver_role_binding.yaml
+- approver_rbac_policy.yaml
 - approver_enrollment_role.yaml
 - approver_leader_election_role.yaml
 - access_role.yaml

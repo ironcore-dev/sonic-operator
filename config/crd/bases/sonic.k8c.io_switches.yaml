@@ -550,6 +550,16 @@ spec:
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: 'the switch identity switch:<name>:<tag>:<provisioningGeneration>
+            must fit the 64 characters of a certificate common name: metadata.name
+            and the digits of spec.provisioningGeneration may have at most 43 characters
+            together (42 for generations 1 to 9)'
+          optionalOldSelf: true
+          rule: (oldSelf.hasValue() && oldSelf.value().?spec.?provisioningGeneration.orValue(0)
+            == self.?spec.?provisioningGeneration.orValue(0)) || self.?spec.?provisioningGeneration.orValue(0)
+            == 0 || size(self.metadata.name) + size(string(self.spec.provisioningGeneration))
+            <= 43
     served: true
     storage: true
     subresources:

@@ -3,6 +3,9 @@
 package enrollment
 
 import (
+	"crypto/x509"
+	"encoding/asn1"
+	"encoding/pem"
 	"fmt"
 	"slices"
 	"strconv"
@@ -23,6 +26,12 @@ import (
 // client authentication only, and a bounded lifetime
 // (docs/design/spikes/k8s-mechanics.md, Q2 and Q3).
 
+// Subject attribute types.
+var (
+	oidCommonName   = asn1.ObjectIdentifier{2, 5, 4, 3}
+	oidOrganization = asn1.ObjectIdentifier{2, 5, 4, 10}
+)
+
 // MinCertificateLifetime is the shortest lifetime kube-apiserver accepts in
 // spec.expirationSeconds.
 const MinCertificateLifetime = 10 * time.Minute
@@ -40,6 +49,10 @@ const (
 	// certificate. Every request from the switch group is one, and it is
 	// either approved as a renewal or denied.
 	CSRRenewal
+	// CSRForeignSwitchIdentity is a request from anyone else that asks for
+	// a switch identity or a switch group. It is always denied: left
+	// pending, one mistaken manual approval would grant a switch's access.
+	CSRForeignSwitchIdentity
 )
 
 func (k CSRKind) String() string {
@@ -48,6 +61,8 @@ func (k CSRKind) String() string {
 		return "enrollment"
 	case CSRRenewal:
 		return "renewal"
+	case CSRForeignSwitchIdentity:
+		return "foreign"
 	default:
 		return "other"
 	}
@@ -58,16 +73,85 @@ func (k CSRKind) String() string {
 // cannot be forged by the client. enrollmentRequester is the user name of the
 // provisioning server.
 func ClassifyCSR(csr *certificatesv1.CertificateSigningRequest, enrollmentRequester string) CSRKind {
+	fromSwitch := slices.Contains(csr.Spec.Groups, api.SwitchIdentityGroup)
+	if IsRenewalCSRName(csr.Name) && (!fromSwitch || csr.Spec.SignerName != certificatesv1.KubeAPIServerClientSignerName) {
+		// Renewal names are reserved for switch renewals with the
+		// kube-apiserver-client signer. Any other request under one, from
+		// anyone else or from a switch with another signer, would block a
+		// switch's renewal. The approver cannot deny a request for another
+		// signer, so these are deleted.
+		return CSRForeignSwitchIdentity
+	}
 	if csr.Spec.SignerName != certificatesv1.KubeAPIServerClientSignerName {
 		return CSRNotOurs
 	}
-	if slices.Contains(csr.Spec.Groups, api.SwitchIdentityGroup) {
+	if fromSwitch {
 		return CSRRenewal
 	}
 	if enrollmentRequester != "" && csr.Spec.Username == enrollmentRequester && csr.Labels[CSRLabelEnrollment] == labelTrue {
 		return CSREnrollment
 	}
+	if AsksForSwitchIdentity(csr.Spec.Request) {
+		return CSRForeignSwitchIdentity
+	}
 	return CSRNotOurs
+}
+
+// RequestedSwitchName returns the switch name of the first switch identity
+// a PEM PKCS#10 request asks for (the <name> in CN switch:<name>:...), or ""
+// if there is none.
+func RequestedSwitchName(pemData []byte) string {
+	block, _ := pem.Decode(pemData)
+	if block == nil {
+		return ""
+	}
+	req, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		return ""
+	}
+	for _, n := range req.Subject.Names {
+		if v, ok := n.Value.(string); ok && n.Type.Equal(oidCommonName) {
+			if rest, found := strings.CutPrefix(v, "switch:"); found {
+				name, _, _ := strings.Cut(rest, ":")
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+// switchGroupPrefix is the prefix of every group the operator issues
+// certificates for (sonic-operator:switches, and the planned
+// sonic-operator:switch-containers).
+const switchGroupPrefix = "sonic-operator:"
+
+// AsksForSwitchIdentity reports whether a PEM PKCS#10 request asks for a
+// switch identity: any common name starting with switch: or any
+// organization starting with sonic-operator:. It looks at every subject
+// attribute, so a second CN or O cannot hide one. A request that does not
+// parse asks for nothing the signer would issue.
+func AsksForSwitchIdentity(pemData []byte) bool {
+	block, _ := pem.Decode(pemData)
+	if block == nil {
+		return false
+	}
+	req, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		return false
+	}
+	for _, n := range req.Subject.Names {
+		v, ok := n.Value.(string)
+		if !ok {
+			continue
+		}
+		switch {
+		case n.Type.Equal(oidCommonName) && strings.HasPrefix(v, "switch:"):
+			return true
+		case n.Type.Equal(oidOrganization) && strings.HasPrefix(v, switchGroupPrefix):
+			return true
+		}
+	}
+	return false
 }
 
 // SwitchIdentity is a parsed switch user name
@@ -173,15 +257,34 @@ func checkSpec(csr *certificatesv1.CertificateSigningRequest) error {
 	return nil
 }
 
+// RenewalCSRPrefix starts the fixed name of every switch's renewal request.
+const RenewalCSRPrefix = "sonic-switch-renewal-"
+
+// RenewalCSRName is the fixed name under which a switch creates its renewal
+// request. It is the only CertificateSigningRequest the switch can read
+// back and delete (per-switch ClusterRole, resourceNames), so it can collect
+// the issued certificate and renew again under the same name.
+func RenewalCSRName(switchName string) string {
+	return RenewalCSRPrefix + switchName
+}
+
+// IsRenewalCSRName reports whether a request name is reserved for renewals.
+func IsRenewalCSRName(name string) bool {
+	return strings.HasPrefix(name, RenewalCSRPrefix)
+}
+
 // CheckRenewal checks a renewal request against the requester's identity:
-// the requester must be a switch identity, and the request must ask for
-// exactly that identity. Whether the identity still has access (Switch at
+// the requester must be a switch identity, the request must ask for exactly
+// that identity, under the switch's renewal name. Whether the identity still has access (Switch at
 // that generation, RoleBinding present) is checked by the caller. It returns
 // the requester's identity.
 func CheckRenewal(csr *certificatesv1.CertificateSigningRequest) (SwitchIdentity, error) {
 	id, ok := ParseSwitchUsername(csr.Spec.Username)
 	if !ok {
 		return SwitchIdentity{}, fmt.Errorf("requester %q in group %s is not a switch identity switch:<name>:<tag>:<generation>", csr.Spec.Username, api.SwitchIdentityGroup)
+	}
+	if csr.Name != RenewalCSRName(id.Name) {
+		return id, fmt.Errorf("renewal request %s is not named %s, the only request switch %q can read back", csr.Name, RenewalCSRName(id.Name), id.Name)
 	}
 	if err := checkSpec(csr); err != nil {
 		return id, err

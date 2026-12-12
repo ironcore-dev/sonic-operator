@@ -46,6 +46,10 @@ config save -y
 # no Kubernetes credential.
 install -d -m 0700 {{ shellQuote .Enrollment.Dir }}
 (umask 077 && printf '%s' {{ shellQuote .Enrollment.EncodedBootstrap }} | base64 -d >{{ shellQuote .Enrollment.Path }})
+{{ end }}{{ if .EnrollmentSkipped }}
+# No enrollment bootstrap: this provisioning window issues no further join
+# token. An existing bootstrap and key on the switch are left alone.
+echo {{ shellQuote (printf "sonic-operator: no enrollment bootstrap: %s" .EnrollmentSkipped) }} >&2
 {{ end }}{{ if .Containers }}
 # containers
 {{ range .Containers }}if ! (

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kubermatic-labs/sonic-operator/internal/enrollment"
 )
 
 func testCA(t *testing.T) []byte {
@@ -119,5 +121,39 @@ func TestCSRApproverFlags(t *testing.T) {
 	}
 	if f.enrollmentRequester != "system:serviceaccount:ns:prov" {
 		t.Fatalf("requester %q", f.enrollmentRequester)
+	}
+}
+
+func TestEnrollmentRateLimitFlags(t *testing.T) {
+	parse := func(args ...string) *enrollmentFlags {
+		t.Helper()
+		f := &enrollmentFlags{}
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		f.bind(fs)
+		if err := fs.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	want := enrollment.RateLimit{
+		PerSource: enrollment.DefaultRatePerSource, PerSourceBurst: enrollment.DefaultRatePerSourceBurst,
+		Global: enrollment.DefaultRateGlobal, GlobalBurst: enrollment.DefaultRateGlobalBurst,
+	}
+	if got, err := parse().rateLimit(); err != nil || got != want {
+		t.Fatalf("defaults: %+v, %v; want %+v", got, err, want)
+	}
+	want = enrollment.RateLimit{PerSource: 5, PerSourceBurst: 40, Global: 200, GlobalBurst: 800}
+	got, err := parse("--enrollment-rate-per-source=5", "--enrollment-rate-per-source-burst=40",
+		"--enrollment-rate-global=200", "--enrollment-rate-global-burst=800").rateLimit()
+	if err != nil || got != want {
+		t.Fatalf("got %+v, %v; want %+v", got, err, want)
+	}
+	for _, arg := range []string{
+		"--enrollment-rate-per-source=0", "--enrollment-rate-per-source-burst=0",
+		"--enrollment-rate-global=-1", "--enrollment-rate-global-burst=0",
+	} {
+		if _, err := parse(arg).rateLimit(); err == nil {
+			t.Errorf("accepted %s", arg)
+		}
 	}
 }

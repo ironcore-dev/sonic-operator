@@ -29,6 +29,11 @@ type enrollmentFlags struct {
 
 	csrApprover         bool
 	enrollmentRequester string
+
+	ratePerSource      float64
+	ratePerSourceBurst int
+	rateGlobal         float64
+	rateGlobalBurst    int
 }
 
 func (f *enrollmentFlags) bind(fs *flag.FlagSet) {
@@ -44,6 +49,15 @@ func (f *enrollmentFlags) bind(fs *flag.FlagSet) {
 	fs.StringVar(&f.switchletURL, "switchlet-artifact-url", "", "Download URL of the switchlet artifact, written into the enrollment bootstrap.")
 	fs.StringVar(&f.switchletDigest, "switchlet-artifact-digest", "", "Digest (sha256:<hex>) of the switchlet artifact, written into the enrollment bootstrap.")
 	fs.StringVar(&f.switchletKeyFile, "switchlet-artifact-signing-key-file", "", "PEM public key that verifies the switchlet artifact signature, written into the enrollment bootstrap.")
+	fs.Float64Var(&f.ratePerSource, "enrollment-rate-per-source", enrollment.DefaultRatePerSource,
+		"Requests per second that /ztp and the enrollment endpoints accept from one source address, with --enable-enrollment. "+
+			"Switches behind one source NAT share this limit; raise it (and the burst) for them.")
+	fs.IntVar(&f.ratePerSourceBurst, "enrollment-rate-per-source-burst", enrollment.DefaultRatePerSourceBurst,
+		"Requests one source address may send at once before --enrollment-rate-per-source applies.")
+	fs.Float64Var(&f.rateGlobal, "enrollment-rate-global", enrollment.DefaultRateGlobal,
+		"Requests per second that /ztp and the enrollment endpoints accept from all sources together, with --enable-enrollment.")
+	fs.IntVar(&f.rateGlobalBurst, "enrollment-rate-global-burst", enrollment.DefaultRateGlobalBurst,
+		"Requests all sources together may send at once before --enrollment-rate-global applies.")
 	fs.BoolVar(&f.csrApprover, "enable-csr-approver", false,
 		"Run this process as the CSR approver and nothing else: approve switch client certificates and write per-switch RBAC in the sonic-switches namespace. "+
 			"Enrollment requests are approved only inside an open provisioning window (or by an operator with spec.enrollment.approval: Manual), renewals only for the "+
@@ -54,6 +68,18 @@ func (f *enrollmentFlags) bind(fs *flag.FlagSet) {
 	fs.StringVar(&f.enrollmentRequester, "csr-approver-enrollment-requester", "",
 		"User name of the provisioning server (the manager running with --enable-enrollment), the only creator of enrollment requests the approver accepts, "+
 			"e.g. system:serviceaccount:sonic-operator-system:sonic-operator-controller-manager. Required with --enable-csr-approver; it must not be the approver's own user name.")
+}
+
+// rateLimit returns the rate limit of /ztp and the enrollment endpoints.
+// Zero or negative values are refused rather than taken as the defaults.
+func (f *enrollmentFlags) rateLimit() (enrollment.RateLimit, error) {
+	if f.ratePerSource <= 0 || f.ratePerSourceBurst <= 0 || f.rateGlobal <= 0 || f.rateGlobalBurst <= 0 {
+		return enrollment.RateLimit{}, fmt.Errorf("--enrollment-rate-per-source, --enrollment-rate-per-source-burst, --enrollment-rate-global and --enrollment-rate-global-burst must be positive")
+	}
+	return enrollment.RateLimit{
+		PerSource: f.ratePerSource, PerSourceBurst: f.ratePerSourceBurst,
+		Global: f.rateGlobal, GlobalBurst: f.rateGlobalBurst,
+	}, nil
 }
 
 // validateApprover checks the CSR approver flags. The approver can get
