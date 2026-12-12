@@ -65,6 +65,43 @@ Per-kind objects (`SwitchVRF` and so on) are still written by dialing the
 switch. Do not combine them with a `Switchlet` switch. The push path is
 unchanged for every other switch.
 
+### Finalizers left by push delivery
+
+An object written by push carries a finalizer that only a connection to the
+switch can release: `sonic.k8c.io/network-recovery` on the network kinds,
+with the operation recorded in the annotation `sonic.k8c.io/network-request`,
+and `sonic.k8c.io/vlan-authority` on an authoritative `SwitchVLAN`. Such an
+object exists on a `Switchlet` switch only if the switch was delivered by
+push before: it was moved to `Switchlet`, or the manager ran without
+`--enable-switchlet-delivery`. The manager never binds an object of a
+`Switchlet` switch, so it adds neither finalizer there.
+
+The manager does not dial a `Switchlet` switch to release these finalizers,
+and it does not drop them either: only the switch knows whether the recorded
+operation is still pending in its network journal, or whether it still holds
+the VLAN's ownership. Removing the finalizer without asking the switch could
+leave a pending operation, or ownership, that nothing in the cluster records
+any more. So the finalizer stays, also on a deleted object, and the object
+reports it without error retries:
+
+- network kinds: `Ready`, `Synced` and the other conditions `Unknown` with
+  reason `SwitchletRecoveryPending`;
+- `SwitchVLAN`: `Ready` and `Synced` `False` with reason
+  `SwitchletAuthorityPending`.
+
+The message names the finalizer and the Switch. To release the finalizer,
+either:
+
+1. set `spec.configDelivery` of the Switch back to `Push`. The manager then
+   recovers the recorded operation (or releases the VLAN authority) through
+   the agent as before, and removes the finalizer; or
+2. reprovision the switch, which clears its journals, and then remove the
+   finalizer by hand. This is the same step the switchlet asks for: it
+   refuses a switch whose journals hold push-delivery records with reason
+   `PushDeliveryState`.
+
+Without `--enable-switchlet-delivery` recovery is unchanged.
+
 ## The agent
 
 ```sh

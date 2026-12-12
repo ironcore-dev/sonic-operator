@@ -99,6 +99,10 @@ const (
 	// networkReasonNotInSwitchConfig means the compiler left the object out
 	// of the switch's SwitchConfig, so nothing writes it.
 	networkReasonNotInSwitchConfig = "NotInSwitchConfig"
+	// networkReasonSwitchletRecoveryPending: the object carries the recovery
+	// finalizer of an operation recorded by push, and its switch is now
+	// delivered by its switchlet, which the manager never dials.
+	networkReasonSwitchletRecoveryPending = "SwitchletRecoveryPending"
 )
 
 // awaitSwitchConfig is the stage of the per-kind reconciler for kinds that
@@ -166,6 +170,12 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 		if !controllerutil.ContainsFinalizer(obj, networkRecoveryFinalizer) {
 			return result, nil
 		}
+		if message, held, err := r.switchletHoldsRecovery(ctx, obj); err != nil || held {
+			if err != nil {
+				return result, err
+			}
+			return ctrl.Result{RequeueAfter: time.Minute}, r.networkRecoveryHeld(ctx, obj, message)
+		}
 		if err := r.recoverNetwork(ctx, obj); err != nil {
 			return ctrl.Result{}, r.networkRecoveryFailed(ctx, obj, err)
 		}
@@ -220,6 +230,13 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 	// Resolve the recorded operation before validating a newer desired spec.
 	// Recovery never applies that newer spec or replaces durable ownership.
 	if controllerutil.ContainsFinalizer(obj, networkRecoveryFinalizer) {
+		if heldMessage, held, err := r.switchletHoldsRecovery(ctx, obj); err != nil || held {
+			if err != nil {
+				return result, err
+			}
+			reason, message = networkReasonSwitchletRecoveryPending, heldMessage
+			return result, nil
+		}
 		if err := r.recoverNetwork(ctx, obj); err != nil {
 			reason = "RecoveryBlocked"
 			return result, err
