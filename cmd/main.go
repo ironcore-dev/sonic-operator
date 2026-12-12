@@ -426,7 +426,13 @@ func main() {
 			}
 		}
 	}
-	if !enableIntentCompiler {
+	switch {
+	case enableIntentCompiler:
+	case !subnetCRD:
+		// Without the Subnet CRD there is no Subnet to finalize, and a watch
+		// on it would keep the manager from starting.
+		setupLog.Info("the Subnet CRD is not installed; the controller that finalizes Subnets while the intent compiler is disabled is skipped")
+	default:
 		// A Subnet that the intent compiler finalized must still be
 		// deletable after the intent compiler was disabled. This controller
 		// only reconciles Subnets that are being deleted and carry the

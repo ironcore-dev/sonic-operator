@@ -6,6 +6,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -96,5 +97,16 @@ var _ = Describe("Compile inputs of selected Subnet mappings", func() {
 		Expect(mappingSelectionChanged.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: relabelled})).To(BeTrue())
 		Expect(mappingSelectionChanged.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: reowned})).To(BeTrue())
 		Expect(mappingSelectionChanged.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: statusOnly})).To(BeFalse())
+	})
+})
+
+var _ = Describe("Subnet CRD detection", func() {
+	It("tells whether the API server serves Subnets", func() {
+		installed, err := SubnetCRDInstalled(k8sClient.RESTMapper())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(installed).To(BeTrue())
+		installed, err = SubnetCRDInstalled(meta.NewDefaultRESTMapper(nil))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(installed).To(BeFalse(), "a manager without the intent CRDs skips what watches Subnets")
 	})
 })
