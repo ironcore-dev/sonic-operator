@@ -10,7 +10,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 )
@@ -108,5 +110,20 @@ var _ = Describe("Subnet CRD detection", func() {
 		installed, err = SubnetCRDInstalled(meta.NewDefaultRESTMapper(nil))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(installed).To(BeFalse(), "a manager without the intent CRDs skips what watches Subnets")
+	})
+})
+
+var _ = Describe("Intent controller registration", func() {
+	It("registers the intent controllers and the Subnet watches with their predicates", func() {
+		mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+			Scheme:                 k8sClient.Scheme(),
+			Metrics:                metricsserver.Options{BindAddress: "0"},
+			HealthProbeBindAddress: "0",
+			Controller:             ctrlconfig.Controller{SkipNameValidation: ptrTo(true)},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect((&IntentCompiler{Client: mgr.GetClient()}).SetupWithManager(mgr)).To(Succeed())
+		Expect((&SwitchConfigReconciler{Client: mgr.GetClient(), WatchSubnets: true}).SetupWithManager(mgr)).To(Succeed())
+		Expect((&IntentDisabledSubnetReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr)).To(Succeed())
 	})
 })

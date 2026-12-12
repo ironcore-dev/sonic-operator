@@ -2275,6 +2275,34 @@ func (r *VPCPeeringReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 // ---------------------------------------------------------------------------
 // Setup
 
+// intentProductChanged passes the events of a produced device object that
+// can change its intent object's decision or status: creation, deletion,
+// and updates of the spec (generation), labels, annotations, owner
+// references, deletion timestamp, or the Compiled and Applied conditions
+// that aggregate reads (status, reason, message, observed generation).
+// Other status updates, which the per-kind reconcilers and the delivery
+// write often, are dropped.
+var intentProductChanged = predicate.Funcs{
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		o, n := e.ObjectOld, e.ObjectNew
+		if o.GetGeneration() != n.GetGeneration() || !maps.Equal(o.GetLabels(), n.GetLabels()) || !maps.Equal(o.GetAnnotations(), n.GetAnnotations()) ||
+			!equality.Semantic.DeepEqual(o.GetOwnerReferences(), n.GetOwnerReferences()) || !o.GetDeletionTimestamp().Equal(n.GetDeletionTimestamp()) {
+			return true
+		}
+		before, after := compileSourceConditions(o), compileSourceConditions(n)
+		for _, t := range []string{ConditionCompiled, ConditionApplied} {
+			a, b := meta.FindStatusCondition(*before, t), meta.FindStatusCondition(*after, t)
+			if (a == nil) != (b == nil) {
+				return true
+			}
+			if a != nil && (a.Status != b.Status || a.Reason != b.Reason || a.Message != b.Message || a.ObservedGeneration != b.ObservedGeneration) {
+				return true
+			}
+		}
+		return false
+	},
+}
+
 // SetupWithManager registers the VPC, Subnet, External and VPCPeering
 // controllers. Each runs one worker, so allocations of one kind are
 // serialized; allocation reads go to the API server, not the cache.
@@ -2358,10 +2386,14 @@ func (c *IntentCompiler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 		return subnetsSharing(list.Items, s)
 	})
+	// Status-only updates of a product that do not change what the intent
+	// object reads do not re-run it (each run lists several kinds cluster-wide
+	// from the API server).
+	products := builder.WithPredicates(intentProductChanged)
 	one := crcontroller.Options{MaxConcurrentReconciles: 1}
 	if err := ctrl.NewControllerManagedBy(mgr).Named("intent-vpc").WithOptions(one).
 		For(&api.VPC{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
-		Owns(&api.SwitchVRF{}).
+		Owns(&api.SwitchVRF{}, products).
 		Watches(&api.Switch{}, all(&api.VPCList{}), switchMembership).
 		Complete(&VPCReconciler{c}); err != nil {
 		return err
@@ -2369,7 +2401,7 @@ func (c *IntentCompiler) SetupWithManager(mgr ctrl.Manager) error {
 	subnetOfVPC := func(o runtime.Object) string { return o.(*api.Subnet).Spec.VPC }
 	if err := ctrl.NewControllerManagedBy(mgr).Named("intent-subnet").WithOptions(one).
 		For(&api.Subnet{}, builder.WithPredicates(predicate.Or[client.Object](predicate.GenerationChangedPredicate{}, deletionStarted))).
-		Owns(&api.SwitchVLAN{}).Owns(&api.SwitchVLANVNI{}).Owns(&api.SwitchL3Interface{}).
+		Owns(&api.SwitchVLAN{}, products).Owns(&api.SwitchVLANVNI{}, products).Owns(&api.SwitchL3Interface{}, products).
 		Watches(&api.VPC{}, byVPC(&api.SubnetList{}, subnetOfVPC)).
 		Watches(&api.Subnet{}, sharing, builder.WithPredicates(contestChanged)).
 		Watches(&api.Switch{}, all(&api.SubnetList{}), switchMembership).
@@ -2380,7 +2412,7 @@ func (c *IntentCompiler) SetupWithManager(mgr ctrl.Manager) error {
 	externalOfVPC := func(o runtime.Object) string { return o.(*api.External).Spec.VPC }
 	if err := ctrl.NewControllerManagedBy(mgr).Named("intent-external").WithOptions(one).
 		For(&api.External{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
-		Owns(&api.SwitchL3Interface{}).Owns(&api.SwitchBGP{}).Owns(&api.SwitchBGPPeer{}).
+		Owns(&api.SwitchL3Interface{}, products).Owns(&api.SwitchBGP{}, products).Owns(&api.SwitchBGPPeer{}, products).
 		Watches(&api.VPC{}, byVPC(&api.ExternalList{}, externalOfVPC)).
 		Watches(&api.Subnet{}, byVPC(&api.ExternalList{}, externalOfVPC), builder.WithPredicates(predicate.Or[client.Object](predicate.GenerationChangedPredicate{}, allocationChanged))).
 		Watches(&api.Switch{}, all(&api.ExternalList{}), switchMembership).

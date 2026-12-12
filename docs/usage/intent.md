@@ -175,6 +175,10 @@ spec:
 
 A second tenant is a second `VPC` with its own `Subnet`s; it gets its own VRF, VLANs, VNIs and route targets.
 
+## Scale
+
+The produced device resources' status-only updates that cannot change their intent object's decision (anything but the `Compiled` and `Applied` conditions) do not re-run it; spec, label, annotation, owner reference and deletion changes and those two conditions do. Each run of a `Subnet` still lists `SwitchVLAN`s, `SwitchVLANVNI`s, `SwitchPortChannel`s, `SwitchL3Interface`s, `SwitchVRF`s and `Subnet`s cluster-wide from the API server (not the cache), so that an allocation or port check never acts on a stale view; with many Subnets this load grows with their number times the number of objects. Narrowing these reads (indexes, per-switch reads, cached reads for the checks that tolerate lag) is remaining work.
+
 ## Limits of schema version 1
 
 - **No gateway (no IRB).** The switch agent refuses a VLAN interface on an L2VNI VLAN, so Subnets have no gateway (see [No gateway yet](#no-gateway-yet)). Once the agent supports it, schema version 1 still has no L3VNI, so only asymmetric IRB is possible: every Subnet of a VPC is configured on every switch of the VPC.
