@@ -15,6 +15,7 @@ package switchlet
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -796,17 +797,7 @@ func (s *Switchlet) rotate(ctx context.Context) {
 			}
 			continue
 		}
-		username := s.Username()
-		pem, err := renewals.renew(ctx, username, leaf.NotAfter.Sub(leaf.NotBefore))
-		if err == nil {
-			err = s.cfg.Credentials.InstallRenewal(pem, username)
-		}
-		if err == nil {
-			renewals.collected(ctx)
-		}
-		s.mu.Lock()
-		s.renewalProblem = err
-		s.mu.Unlock()
+		err := s.renewOnce(ctx, renewals, leaf)
 		switch {
 		case err == nil:
 			_, leaf = s.cfg.Credentials.Current()
@@ -829,6 +820,23 @@ func (s *Switchlet) rotate(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// renewOnce runs one renewal attempt for the current certificate leaf and
+// installs the renewed certificate once it is issued.
+func (s *Switchlet) renewOnce(ctx context.Context, renewals *renewer, leaf *x509.Certificate) error {
+	username := s.Username()
+	pem, err := renewals.renew(ctx, username, leaf.NotAfter.Sub(leaf.NotBefore))
+	if err == nil {
+		err = s.cfg.Credentials.InstallRenewal(pem, username)
+	}
+	if err == nil {
+		renewals.collected(ctx)
+	}
+	s.mu.Lock()
+	s.renewalProblem = err
+	s.mu.Unlock()
+	return err
 }
 
 // reenrollAsNewIdentity re-enrolls when the enrollment bootstrap names
