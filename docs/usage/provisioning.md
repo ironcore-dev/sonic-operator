@@ -293,11 +293,33 @@ Only a spec change opens a window. The annotation, not status, says which
 window was opened for the current spec; a status that reports anything else
 (wiped, restored from a backup without status, or written by someone else)
 opens and extends nothing. The manager restores it from the annotation and
-raises a `ProvisioningWindowRestored` event. A window that an earlier
-version recorded in status only is adopted once, capped at
-`--provisioning-window`. Removing the annotation needs write access to the
-Switch itself, which can open a window through `spec.enrollment.reopenWindow`
-anyway.
+raises a `ProvisioningWindowRestored` event.
+
+When the annotation does not record a window for the current spec, the
+manager looks for one before it opens a new window:
+
+- The Switch's join token Secret. If a token was issued in a window for the
+  current spec, that window is recorded again, as it was: a window that is
+  spent stays spent, whatever status says, even if the annotation was lost
+  (`kubectl replace`, a GitOps apply or a restore that drops it).
+- Only if the Switch has no annotation at all: `status.enrollment`, as an
+  earlier version wrote it, so that an enrollment in progress across the
+  upgrade carries on. Anyone who can write `switches/status` can write this,
+  so it is adopted only within the bounds of a window opened now: one that
+  opens later than now is refused, recorded as closed and raises a
+  `ProvisioningWindowRefused` event (set `spec.enrollment.reopenWindow` to
+  open a new one); an adopted window ends at its reported expiry or at its
+  opening plus `--provisioning-window`, whichever is earlier, so never later
+  than now plus `--provisioning-window`.
+
+In both cases the result is written to the annotation, and from then on
+status can no longer change it. If there is neither, a new window opens, as
+for a new Switch. A Switch whose annotation is lost before a token was ever
+issued for its window, and whose status is then wiped or rewritten, can
+therefore get one fresh window of `--provisioning-window`; the manager has
+no record left to tell it apart from a new Switch. Removing the annotation
+needs write access to the Switch itself, which can open a window through
+`spec.enrollment.reopenWindow` anyway.
 
 Write access to `switches/status` is security-relevant. Besides the window
 report it holds `status.enrolledProvisioningGeneration`, which the per-switch
@@ -321,7 +343,8 @@ ZTP on the switch. Before the window for the current spec has opened (just
 after the Switch was created or its generation bumped), `GET /ztp` answers
 `503` so that the switch retries. A script that carries the control
 kubeconfig (`injectControlKubeconfig`) is still refused while no token can
-be issued.
+be issued; for a closed window it is refused with `403`, and the
+`JoinTokenRefused` event says so instead of saying the script was served.
 
 To re-enroll after the certificate expired, without an ONIE reinstall, set
 `spec.enrollment.reopenWindow` to a new value (for example a timestamp). This
@@ -425,7 +448,9 @@ waits for an operator (`kubectl certificate approve <name>`). Before
 approving, the approver sets `status.enrolledProvisioningGeneration` and
 writes the switch's Lease, Role and RoleBinding in `sonic-switches`, so the
 new certificate works at once; if writing the RBAC fails, it takes the
-generation back and leaves the request pending to try again. An operator's
+generation back and leaves the request pending to try again, and raises an
+`EnrollmentAccessFailed` warning on the Switch with the cause (at most once
+every 5 minutes per Switch while the failure persists). An operator's
 approval is followed by the same RBAC only if the request passes the same
 checks. A pending request is checked again whenever its Switch's spec or
 annotations change, so bumping `spec.provisioningGeneration`, reopening the

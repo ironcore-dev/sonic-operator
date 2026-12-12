@@ -250,7 +250,7 @@ func (h *generatedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var refusal *enrollment.Error
 		switch {
 		case err == nil:
-		case errors.As(err, &refusal) && refusal.WindowSpent() && !injectsControlKubeconfig(matched):
+		case errors.As(err, &refusal) && refusal.WindowSpent() && !enrollment.InjectsControlKubeconfig(matched):
 			// The window issues no further token until a spec change opens
 			// a new one, so the rest of the script is served instead of
 			// being withheld. Conflicts (a fetch after redemption) were
@@ -278,18 +278,6 @@ func (h *generatedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // EnrollmentHeader carries the reason when a generated script that would
 // enroll the switch is served without the enrollment bootstrap.
 const EnrollmentHeader = "X-Sonic-Enrollment"
-
-// injectsControlKubeconfig reports whether the switch's script carries the
-// control kubeconfig. Such a script is never served without a token: a spent
-// window must not start handing out a credential it used to withhold.
-func injectsControlKubeconfig(sw *networkingv1alpha1.Switch) bool {
-	for _, c := range sw.Spec.Containers {
-		if c.InjectControlKubeconfig {
-			return true
-		}
-	}
-	return false
-}
 
 func matchingSwitch(r *http.Request, reader client.Reader) (*networkingv1alpha1.Switch, error) {
 	ap, err := netip.ParseAddrPort(r.RemoteAddr)

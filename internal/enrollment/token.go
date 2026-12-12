@@ -230,3 +230,32 @@ func IsEarlierSwitchTokenSecret(s *corev1.Secret, sw *api.Switch) bool {
 func TokenSecretWindow(s *corev1.Secret) string {
 	return string(s.Data[keyWindow])
 }
+
+// TokenSecretWindowRecord returns the window a join token Secret was issued
+// for: the provisioning generation, reopenWindow value and opening time from
+// its window key, and the expiry status reported when the token was issued.
+// Only the manager writes these Secrets, so the record shows that a window
+// was opened for that spec even after the Switch's window annotation and
+// status were lost or rewritten.
+func TokenSecretWindowRecord(s *corev1.Secret) (WindowRecord, bool) {
+	parts := strings.SplitN(TokenSecretWindow(s), "/", 3)
+	if len(parts) != 3 {
+		return WindowRecord{}, false
+	}
+	gen, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || gen <= 0 {
+		return WindowRecord{}, false
+	}
+	opened, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil {
+		return WindowRecord{}, false
+	}
+	r, err := decodeTokenSecret(s)
+	if err != nil || r.ProvisioningGeneration != gen || r.ExpiresAt.IsZero() {
+		return WindowRecord{}, false
+	}
+	return WindowRecord{
+		ProvisioningGeneration: gen, ReopenWindow: parts[2],
+		OpenedAt: time.Unix(opened, 0).UTC(), ExpiresAt: r.ExpiresAt.UTC(),
+	}, true
+}

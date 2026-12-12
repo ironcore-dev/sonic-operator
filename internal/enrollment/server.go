@@ -305,6 +305,19 @@ func (s *Server) getTokenSecret(ctx context.Context, sw *api.Switch) (*corev1.Se
 	return secret, nil
 }
 
+// InjectsControlKubeconfig reports whether the switch's ZTP script carries
+// the control kubeconfig. Such a script is never served without a join
+// token: a spent window must not start handing out a credential it used to
+// withhold.
+func InjectsControlKubeconfig(sw *api.Switch) bool {
+	for _, c := range sw.Spec.Containers {
+		if c.InjectControlKubeconfig {
+			return true
+		}
+	}
+	return false
+}
+
 // IssueToken mints a join token for a switch whose provisioning window is
 // open, stores its hash and returns the token. Each call replaces a token
 // that was not redeemed yet, so that a ZTP retry works; the reissue is
@@ -325,9 +338,13 @@ func (s *Server) IssueToken(ctx context.Context, sw *api.Switch) (string, error)
 		return "", refuse(http.StatusServiceUnavailable, ReasonWindowNotOpen, "provisioning window of switch %q is not open yet; retry", sw.Name)
 	}
 	if !WindowOpen(sw, now) {
+		served := "Served the ZTP script without a join token"
+		if InjectsControlKubeconfig(sw) {
+			served = "Refused the ZTP script with 403 Forbidden: it injects the control kubeconfig and is never served without a join token"
+		}
 		s.event(sw, corev1.EventTypeWarning, "JoinTokenRefused", "IssueJoinToken",
-			"Served the ZTP script without a join token: the provisioning window closed at %s. Set spec.enrollment.reopenWindow to a new value (same identity) or bump spec.provisioningGeneration (new identity), then rerun ZTP on the switch",
-			sw.Status.Enrollment.WindowExpiresAt.UTC().Format(time.RFC3339))
+			"%s: the provisioning window closed at %s. Set spec.enrollment.reopenWindow to a new value (same identity) or bump spec.provisioningGeneration (new identity), then rerun ZTP on the switch",
+			served, sw.Status.Enrollment.WindowExpiresAt.UTC().Format(time.RFC3339))
 		return "", refuse(http.StatusForbidden, ReasonWindowClosed, "provisioning window of switch %q has closed; bump spec.provisioningGeneration or set spec.enrollment.reopenWindow to open a new one", sw.Name)
 	}
 	serial, mac, err := identityBinding(sw)

@@ -777,6 +777,13 @@ var _ = Describe("Switch API access", Ordered, func() {
 		Expect(getCSR(name).Status.Conditions).To(BeEmpty())
 		Expect(getSwitch(f.name).Status.EnrolledProvisioningGeneration).To(BeZero())
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: f.name}, &rbacv1.Role{})).To(Satisfy(apierrors.IsNotFound))
+		// The failure is reported on the Switch with its cause, once per
+		// interval however often the request is retried.
+		Expect(recorder.has(f.name, "EnrollmentAccessFailed")).To(BeTrue())
+		Expect(recorder.notes(f.name, "EnrollmentAccessFailed")).To(ConsistOf(ContainSubstring("injected")))
+		_, err = failingApprover.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
+		Expect(err).To(HaveOccurred())
+		Expect(recorder.notes(f.name, "EnrollmentAccessFailed")).To(HaveLen(1))
 
 		// Once writing works, the request is approved and recorded.
 		reconcileCSR(name)

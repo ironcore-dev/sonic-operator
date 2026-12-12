@@ -458,6 +458,55 @@ func TestIssueAndRedeemRespectTheWindow(t *testing.T) {
 	}
 }
 
+// The event for a ZTP fetch after the window closed says whether the script
+// was served without a token or refused because it carries the control
+// kubeconfig.
+func TestWindowClosedEventSaysWhatHappened(t *testing.T) {
+	for _, inject := range []bool{false, true} {
+		f := newFixture(t)
+		rec := events.NewFakeRecorder(10)
+		f.server = NewServer(f.c, f.c, Options{Requester: fixtureRequester, Recorder: rec, Now: func() time.Time { return f.now }})
+		if inject {
+			f.sw.Spec.Containers = []api.Container{{Name: "wirelet", InjectControlKubeconfig: true}}
+		}
+		f.now = f.now.Add(DefaultWindow)
+		if _, err := f.server.IssueToken(context.Background(), f.sw); status(err) != http.StatusForbidden {
+			t.Fatalf("issue after the window: %v", err)
+		}
+		if len(rec.Events) != 1 {
+			t.Fatalf("%d events, want 1", len(rec.Events))
+		}
+		e := <-rec.Events
+		want, notWant := "Served the ZTP script without a join token", "Refused the ZTP script"
+		if inject {
+			want, notWant = notWant, want
+		}
+		if !strings.Contains(e, "JoinTokenRefused") || !strings.Contains(e, want) || strings.Contains(e, notWant) {
+			t.Fatalf("inject=%v: event %q", inject, e)
+		}
+	}
+}
+
+// A join token Secret records the window it was issued in.
+func TestTokenSecretWindowRecord(t *testing.T) {
+	f := newFixture(t)
+	f.issue(t)
+	secret := &corev1.Secret{}
+	if err := f.c.Get(context.Background(), client.ObjectKey{Namespace: DefaultNamespace, Name: f.sw.Name}, secret); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := TokenSecretWindowRecord(secret)
+	want, _ := RecordedWindow(f.sw)
+	if !ok || got.ProvisioningGeneration != want.ProvisioningGeneration || got.ReopenWindow != want.ReopenWindow ||
+		!got.OpenedAt.Equal(want.OpenedAt) || !got.ExpiresAt.Equal(want.ExpiresAt) {
+		t.Fatalf("got %+v, %v; want %+v", got, ok, want)
+	}
+	secret.Data["window"] = []byte("garbage")
+	if _, ok := TokenSecretWindowRecord(secret); ok {
+		t.Fatal("parsed a malformed window key")
+	}
+}
+
 // Only the window recorded on the Switch counts. A status that reports
 // another one (forged by a writer of switches/status, or wiped) opens and
 // extends nothing.

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	certificatesv1 "k8s.io/api/certificates/v1"
@@ -82,6 +84,37 @@ type CSRApproverReconciler struct {
 	Access *SwitchAccessReconciler
 	// Recorder emits events on Switches. Optional.
 	Recorder events.EventRecorder
+}
+
+// grantFailureEvents rate-limits the warning about a failing RBAC write, per
+// Switch UID: the request is retried with backoff, and each retry would
+// otherwise add an event. A persistent failure is reported every
+// grantFailureEventInterval.
+var grantFailureEvents = &eventLimiter{interval: grantFailureEventInterval, last: map[string]time.Time{}}
+
+const grantFailureEventInterval = 5 * time.Minute
+
+// eventLimiter lets an event through once per interval and key.
+type eventLimiter struct {
+	mu       sync.Mutex
+	interval time.Duration
+	last     map[string]time.Time
+}
+
+func (l *eventLimiter) allow(key string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if t, ok := l.last[key]; ok && now.Sub(t) < l.interval {
+		return false
+	}
+	for k, t := range l.last {
+		// Forget keys that would be let through anyway.
+		if now.Sub(t) >= l.interval {
+			delete(l.last, k)
+		}
+	}
+	l.last[key] = now
+	return true
 }
 
 // The approver's own permissions (list, watch and delete of CSRs, update of
@@ -314,6 +347,11 @@ func (r *CSRApproverReconciler) grant(ctx context.Context, sw *api.Switch) error
 	}
 	granted := sw
 	if err := r.Access.Grant(ctx, granted); err != nil {
+		if grantFailureEvents.allow(string(granted.UID), time.Now()) {
+			r.event(granted, corev1.EventTypeWarning, "EnrollmentAccessFailed",
+				"Could not write the API access (Lease, Role, RoleBinding) of %s, so its enrollment request is not approved yet and is retried: %v",
+				api.SwitchIdentityUsername(granted.Name, granted.UID, granted.Spec.ProvisioningGeneration), err)
+		}
 		if recorded {
 			return errors.Join(err, r.ungrant(ctx, granted, previous))
 		}

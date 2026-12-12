@@ -101,23 +101,18 @@ func (r *EnrollmentReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// for the current spec: a status wipe, a restore without status, or a
 	// writer of switches/status must neither reopen nor extend a window.
 	rec, recorded := enrollment.RecordedWindow(sw)
-	switch {
-	case recorded && rec.ForSpec(sw):
-	case !recorded && legacyWindowCurrent(sw):
-		// Opened by a version that kept the window in status only. Record
-		// it, but never longer than a window lasts.
-		rec = enrollment.WindowRecord{
-			ProvisioningGeneration: sw.Status.Enrollment.ProvisioningGeneration, ReopenWindow: sw.Status.Enrollment.ReopenWindow,
-			OpenedAt: sw.Status.Enrollment.WindowOpenedAt.UTC(), ExpiresAt: sw.Status.Enrollment.WindowExpiresAt.UTC(),
-		}
-		if limit := rec.OpenedAt.Add(r.window()); rec.ExpiresAt.After(limit) {
-			rec.ExpiresAt = limit
-		}
-		if err := r.recordWindow(ctx, sw, rec); err != nil {
+	if !recorded || !rec.ForSpec(sw) {
+		adopted, found, err := r.unrecordedWindow(ctx, sw, now)
+		if err != nil {
 			return ctrl.Result{}, err
 		}
-	default:
-		return r.openWindow(ctx, sw, now)
+		if !found {
+			return r.openWindow(ctx, sw, now)
+		}
+		if err := r.recordWindow(ctx, sw, adopted); err != nil {
+			return ctrl.Result{}, err
+		}
+		rec = adopted
 	}
 
 	var restored *api.SwitchEnrollmentStatus
@@ -158,6 +153,74 @@ func (r *EnrollmentReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 	}
 	return result, nil
+}
+
+// unrecordedWindow looks for a window opened for the current spec that the
+// window annotation does not record: the annotation was lost (kubectl
+// replace, a GitOps apply, a restore) or the window was opened by a version
+// that kept it in status only. found is false if there is none, and a new
+// window is opened.
+//
+// The evidence, strongest first:
+//   - The Switch's join token Secret, issued in a window for the current
+//     spec. Only the manager writes it, so a spent window stays spent
+//     whatever status says.
+//   - Without an annotation at all, status alone, as written before the
+//     annotation existed. This keeps an enrollment that is in progress
+//     across the upgrade going. Anyone who can write switches/status can
+//     write it, so it gains nothing over a window opened now: a window that
+//     opens later than now is refused and recorded as closed, and an
+//     adopted one ends no later than its own expiry and its opening plus
+//     the window length.
+func (r *EnrollmentReconciler) unrecordedWindow(ctx context.Context, sw *api.Switch, now time.Time) (rec enrollment.WindowRecord, found bool, err error) {
+	source := ""
+	secret := &corev1.Secret{}
+	err = r.reader().Get(ctx, client.ObjectKey{Namespace: r.namespace(), Name: sw.Name}, secret)
+	switch {
+	case apierrors.IsNotFound(err):
+	case err != nil:
+		return rec, false, err
+	case enrollment.IsTokenSecret(secret, sw):
+		if w, ok := enrollment.TokenSecretWindowRecord(secret); ok && w.ForSpec(sw) {
+			rec, source = w, "the join token Secret"
+		}
+	}
+	_, annotated := sw.Annotations[enrollment.WindowAnnotation]
+	if source == "" && !annotated && legacyWindowCurrent(sw) {
+		st := sw.Status.Enrollment
+		rec = enrollment.WindowRecord{
+			ProvisioningGeneration: st.ProvisioningGeneration, ReopenWindow: st.ReopenWindow,
+			OpenedAt: st.WindowOpenedAt.UTC(), ExpiresAt: st.WindowExpiresAt.UTC(),
+		}
+		source = "status.enrollment"
+	}
+	if source == "" {
+		return rec, false, nil
+	}
+	// Status never extends what the token Secret recorded.
+	if st := sw.Status.Enrollment; st != nil && st.WindowOpenedAt != nil && st.WindowExpiresAt != nil &&
+		st.WindowOpenedAt.Unix() == rec.OpenedAt.Unix() && st.WindowExpiresAt.Before(&metav1.Time{Time: rec.ExpiresAt}) {
+		rec.ExpiresAt = st.WindowExpiresAt.UTC()
+	}
+
+	if rec.OpenedAt.After(now) {
+		// No version of the controller opens a window in the future.
+		refused := enrollment.NewWindowRecord(sw, now, 0)
+		logf.FromContext(ctx).Info("Refusing a provisioning window that opens in the future; recording it as closed",
+			"source", source, "openedAt", rec.OpenedAt, "expiresAt", rec.ExpiresAt)
+		if r.Recorder != nil {
+			r.Recorder.Eventf(sw, nil, corev1.EventTypeWarning, "ProvisioningWindowRefused", "RecordProvisioningWindow",
+				"Refused the provisioning window that %s reports opened at %s, in the future; it is recorded as closed. Set spec.enrollment.reopenWindow to a new value to open a window",
+				source, rec.OpenedAt.Format(time.RFC3339))
+		}
+		return refused, true, nil
+	}
+	if limit := rec.OpenedAt.Add(r.window()); rec.ExpiresAt.After(limit) {
+		rec.ExpiresAt = limit
+	}
+	logf.FromContext(ctx).Info("Recording a provisioning window the window annotation did not record",
+		"source", source, "openedAt", rec.OpenedAt, "expiresAt", rec.ExpiresAt)
+	return rec, true, nil
 }
 
 // legacyWindowCurrent reports whether status alone describes a window for

@@ -74,6 +74,21 @@ func (r *recordedEvents) has(switchName, reason string) bool {
 	return false
 }
 
+// notes returns the notes of a switch's events with the given reason.
+func (r *recordedEvents) notes(switchName, reason string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for _, e := range r.events {
+		if strings.HasPrefix(e, switchName+" ") {
+			if _, note, ok := strings.Cut(e, " "+reason+": "); ok {
+				out = append(out, note)
+			}
+		}
+	}
+	return out
+}
+
 // fakeSwitch plays a switch: it fetches its generated ZTP script from its
 // ZTP source address, generates a key on the device, and redeems the join
 // token at the enrollment endpoint.
@@ -500,6 +515,83 @@ var _ = Describe("Switch enrollment", Ordered, func() {
 		Expect(got.Annotations).To(HaveKey(enrollment.WindowAnnotation))
 		Expect(got.Status.Enrollment.WindowOpenedAt.Unix()).To(Equal(now.Unix()))
 		Expect(got.Status.Enrollment.WindowExpiresAt.Unix()).To(Equal(now.Add(enrollment.DefaultWindow).Unix()))
+	})
+
+	It("never adopts a status-only window that opens later or lasts longer than one opened now, nor reopens a spent one", func() {
+		forge := func(name string, opened, expires time.Time) {
+			GinkgoHelper()
+			sw := getSwitch(name)
+			sw.Status.Enrollment = &api.SwitchEnrollmentStatus{ProvisioningGeneration: sw.Spec.ProvisioningGeneration,
+				WindowOpenedAt: &metav1.Time{Time: opened}, WindowExpiresAt: &metav1.Time{Time: expires}}
+			Expect(k8sClient.Status().Update(ctx, sw)).To(Succeed())
+		}
+		dropAnnotation := func(name string) {
+			GinkgoHelper()
+			sw := getSwitch(name)
+			delete(sw.Annotations, enrollment.WindowAnnotation)
+			Expect(k8sClient.Update(ctx, sw)).To(Succeed())
+		}
+
+		// A status writer cannot open a window that starts in the future and
+		// so outlasts --provisioning-window: no version of the controller
+		// writes one. It is recorded as closed.
+		future := newEnrollingSwitch("enroll-leaf-futurewin", "192.0.2.41", "")
+		forge(future.name, now.Add(30*24*time.Hour), now.Add(31*24*time.Hour))
+		reconcile(future.name)
+		got := getSwitch(future.name)
+		Expect(got.Annotations).To(HaveKey(enrollment.WindowAnnotation))
+		Expect(enrollment.WindowOpen(got, now)).To(BeFalse())
+		Expect(enrollment.WindowOpen(got, now.Add(20*24*time.Hour))).To(BeFalse())
+		Expect(got.Status.Enrollment.WindowExpiresAt.Time).NotTo(BeTemporally(">", now.Add(enrollment.DefaultWindow)))
+		Expect(meta.FindStatusCondition(got.Status.Conditions, api.SwitchConditionProvisioningWindowOpen).Reason).To(Equal("Expired"))
+		Expect(recorder.has(future.name, "ProvisioningWindowRefused")).To(BeTrue())
+		Expect(future.do(http.MethodGet, "/ztp", nil).Body.String()).NotTo(ContainSubstring(enrollment.BootstrapPath))
+		// Nor a later status write.
+		forge(future.name, now, now.Add(enrollment.DefaultWindow))
+		reconcile(future.name)
+		Expect(enrollment.WindowOpen(getSwitch(future.name), now)).To(BeFalse())
+
+		// A window that opened in the past ends no later than it would
+		// have, and never later than status says.
+		past := newEnrollingSwitch("enroll-leaf-pastwin", "192.0.2.42", "")
+		forge(past.name, now.Add(-10*time.Minute), now.Add(31*24*time.Hour))
+		reconcile(past.name)
+		got = getSwitch(past.name)
+		Expect(got.Status.Enrollment.WindowExpiresAt.Unix()).To(Equal(now.Add(-10 * time.Minute).Add(enrollment.DefaultWindow).Unix()))
+		Expect(enrollment.WindowOpen(got, now)).To(BeTrue())
+		Expect(enrollment.WindowOpen(got, now.Add(enrollment.DefaultWindow))).To(BeFalse())
+		short := newEnrollingSwitch("enroll-leaf-shortwin", "192.0.2.43", "")
+		forge(short.name, now.Add(-10*time.Minute), now.Add(5*time.Minute))
+		reconcile(short.name)
+		Expect(getSwitch(short.name).Status.Enrollment.WindowExpiresAt.Unix()).To(Equal(now.Add(5 * time.Minute).Unix()))
+
+		// A spent window stays spent when the annotation is lost (kubectl
+		// replace, GitOps) and status is rewritten or wiped: the join token
+		// Secret of that window is the evidence.
+		spent := newEnrollingSwitch("enroll-leaf-spentwin", "192.0.2.44", "")
+		reconcile(spent.name)
+		_, _ = spent.fetchBootstrap()
+		opened := getSwitch(spent.name).Status.Enrollment.WindowOpenedAt.Time
+		expires := getSwitch(spent.name).Status.Enrollment.WindowExpiresAt.Time
+		now = now.Add(enrollment.DefaultWindow + time.Second)
+		reconcile(spent.name)
+		dropAnnotation(spent.name)
+		forge(spent.name, now, now.Add(enrollment.DefaultWindow))
+		reconcile(spent.name)
+		got = getSwitch(spent.name)
+		Expect(enrollment.WindowOpen(got, now)).To(BeFalse())
+		Expect(got.Status.Enrollment.WindowOpenedAt.Unix()).To(Equal(opened.Unix()))
+		Expect(got.Status.Enrollment.WindowExpiresAt.Unix()).To(Equal(expires.Unix()))
+
+		dropAnnotation(spent.name)
+		sw := getSwitch(spent.name)
+		sw.Status = api.SwitchStatus{}
+		Expect(k8sClient.Status().Update(ctx, sw)).To(Succeed())
+		reconcile(spent.name)
+		got = getSwitch(spent.name)
+		Expect(enrollment.WindowOpen(got, now)).To(BeFalse())
+		Expect(got.Status.Enrollment.WindowOpenedAt.Unix()).To(Equal(opened.Unix()))
+		Expect(spent.do(http.MethodGet, "/ztp", nil).Body.String()).NotTo(ContainSubstring(enrollment.BootstrapPath))
 	})
 
 	It("rejects a Switch whose identity would not fit a certificate common name", func() {
