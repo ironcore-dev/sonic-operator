@@ -559,6 +559,87 @@ var _ = Describe("Intent compiler", func() {
 		Expect(condition(get(&api.Subnet{}, "race-b1").(*api.Subnet).Status.Conditions, api.IntentConditionCompiled).Message).To(ContainSubstring("Ethernet8 is a routed interface"))
 	})
 
+	It("keeps a switch's products unchanged while its VXLAN tunnel is missing or ambiguous", func() {
+		const sw = "tunnel-leaf"
+		labels := map[string]string{"intent-test": "tunnel"}
+		Expect(k8sClient.Create(ctx, &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: sw, Labels: labels}})).To(Succeed())
+		vtep := func(name string) *api.SwitchVXLANTunnel {
+			return &api.SwitchVXLANTunnel{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: api.SwitchVXLANTunnelSpec{NetworkResourceSpec: manage(sw), Name: "vtep", SourceAddress: "10.255.7.1", EVPNNVO: "nvo"}}
+		}
+		for _, obj := range []client.Object{
+			vtep(sw + "-vtep"),
+			&api.VPC{ObjectMeta: metav1.ObjectMeta{Name: "tunnel-a"}, Spec: api.VPCSpec{SwitchSelector: metav1.LabelSelector{MatchLabels: labels}}},
+			&api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "tunnel-a1"}, Spec: api.SubnetSpec{VPC: "tunnel-a", Prefix: "10.60.1.0/24", Attachments: []api.SubnetAttachment{
+				{Switch: sw, InterfaceName: "Ethernet0"},
+			}}},
+		} {
+			Expect(k8sClient.Create(ctx, obj)).To(Succeed())
+		}
+		c := newCompiler()
+		reconcileSubnet := func() {
+			GinkgoHelper()
+			_, err := (&SubnetReconciler{c}).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: "tunnel-a1"}})
+			Expect(err).NotTo(HaveOccurred())
+		}
+		reconcileAll(c)
+		name := intentObjectName("subnet", "tunnel-a1", sw)
+		vlan := get(&api.SwitchVLAN{}, name).(*api.SwitchVLAN)
+		mapping := get(&api.SwitchVLANVNI{}, name).(*api.SwitchVLANVNI)
+		Expect(vlan.Spec.Members).To(Equal([]api.SwitchVLANMember{{InterfaceName: "Ethernet0", TaggingMode: "untagged"}}))
+		expectUnchanged := func(why string) {
+			GinkgoHelper()
+			v := get(&api.SwitchVLAN{}, name).(*api.SwitchVLAN)
+			Expect(v.ResourceVersion).To(Equal(vlan.ResourceVersion), "SwitchVLAN %s", why)
+			Expect(v.Annotations).NotTo(HaveKey(IntentReleasedAnnotation), why)
+			Expect(v.Spec.ManagementPolicy).To(Equal(api.VLANManagementPolicyManage), why)
+			Expect(metav1.GetControllerOf(v)).NotTo(BeNil(), why)
+			Expect(get(&api.SwitchVLANVNI{}, name).GetResourceVersion()).To(Equal(mapping.ResourceVersion), "SwitchVLANVNI %s", why)
+			s := get(&api.Subnet{}, "tunnel-a1").(*api.Subnet)
+			Expect(s.Status.DeviceObjects).To(HaveLen(2), why)
+			Expect(s.Status.Switches).To(Equal([]string{sw}), why)
+		}
+		expectCompiles := func() {
+			GinkgoHelper()
+			compile(sw)
+			reconcileSubnet()
+			compiled := condition(get(&api.Subnet{}, "tunnel-a1").(*api.Subnet).Status.Conditions, api.IntentConditionCompiled)
+			Expect(compiled).To(HaveField("Status", metav1.ConditionTrue), compiled.Message)
+			Expect(metav1.GetControllerOf(get(&api.SwitchVLAN{}, name))).NotTo(BeNil())
+		}
+		expectCompiles()
+		vlan = get(&api.SwitchVLAN{}, name).(*api.SwitchVLAN)
+		mapping = get(&api.SwitchVLANVNI{}, name).(*api.SwitchVLANVNI)
+
+		By("keeping the products while the tunnel is deleted and being replaced")
+		Expect(k8sClient.Delete(ctx, get(&api.SwitchVXLANTunnel{}, sw+"-vtep"))).To(Succeed())
+		reconcileSubnet()
+		reconcileSubnet()
+		expectUnchanged("after the tunnel was deleted")
+		compiled := condition(get(&api.Subnet{}, "tunnel-a1").(*api.Subnet).Status.Conditions, api.IntentConditionCompiled)
+		Expect(compiled.Status).To(Equal(metav1.ConditionFalse))
+		Expect(compiled.Reason).To(Equal(intentReasonDependencyMissing))
+		Expect(compiled.Message).To(ContainSubstring("switch %s has no managed SwitchVXLANTunnel", sw))
+		Expect(compiled.Message).To(ContainSubstring("kept unchanged"))
+
+		By("compiling cleanly again once the tunnel is back")
+		Expect(k8sClient.Create(ctx, vtep(sw+"-vtep"))).To(Succeed())
+		reconcileSubnet()
+		expectUnchanged("after the tunnel came back")
+		expectCompiles()
+
+		By("keeping the products while a second Manage tunnel exists")
+		Expect(k8sClient.Create(ctx, vtep(sw+"-vtep2"))).To(Succeed())
+		reconcileSubnet()
+		expectUnchanged("while two tunnels exist")
+		compiled = condition(get(&api.Subnet{}, "tunnel-a1").(*api.Subnet).Status.Conditions, api.IntentConditionCompiled)
+		Expect(compiled.Status).To(Equal(metav1.ConditionFalse))
+		Expect(compiled.Message).To(ContainSubstring("switch %s has 2 managed SwitchVXLANTunnels", sw))
+		Expect(k8sClient.Delete(ctx, get(&api.SwitchVXLANTunnel{}, sw+"-vtep2"))).To(Succeed())
+		reconcileSubnet()
+		expectUnchanged("after the second tunnel was removed")
+		expectCompiles()
+	})
+
 	It("accepts the sample intent objects", func() {
 		data, err := os.ReadFile(filepath.Join("..", "..", "config", "samples", "sonic_v1alpha1_intent.yaml"))
 		Expect(err).NotTo(HaveOccurred())

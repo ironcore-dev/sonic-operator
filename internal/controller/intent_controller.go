@@ -319,10 +319,13 @@ type writeResult struct {
 // writeProducts creates or updates the owner's device objects and deletes
 // those it no longer needs. It never touches an object the owner does not
 // control, and leaves out a product whose target a foreign device object
-// claims on the same switch.
+// claims on the same switch. The owner's existing objects on a switch in
+// keepOn are left exactly as they are, neither updated nor deleted nor
+// released: the caller could not build that switch's products because of a
+// transient problem, and desired holds none for it.
 //
 //nolint:gocyclo // One pass over desired, existing and foreign objects.
-func (c *IntentCompiler) writeProducts(ctx context.Context, owner intentOwner, kinds []string, desired []intentProduct) ([]writeResult, []intentProblem, error) {
+func (c *IntentCompiler) writeProducts(ctx context.Context, owner intentOwner, kinds []string, desired []intentProduct, keepOn map[string]bool) ([]writeResult, []intentProblem, error) {
 	var problems []intentProblem
 	existing := map[string][]client.Object{}
 	for _, kind := range kinds {
@@ -418,6 +421,10 @@ func (c *IntentCompiler) writeProducts(ctx context.Context, owner intentOwner, k
 	for _, kind := range kinds {
 		for _, obj := range existing[kind] {
 			if _, uid := intentControllerOf(obj); uid != owner.obj.GetUID() || want[kind+"/"+obj.GetName()] || !obj.GetDeletionTimestamp().IsZero() {
+				continue
+			}
+			if sw := compileSourceSwitch(obj); keepOn[sw] {
+				results = append(results, writeResult{product: intentProduct{kind: kind, sw: sw, object: obj}, current: obj})
 				continue
 			}
 			if err := c.removeProduct(ctx, owner, obj); err != nil {
@@ -710,7 +717,7 @@ func (r *VPCReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 		switches = vpc.Status.Switches
 	} else {
 		var writeProblems []intentProblem
-		if results, writeProblems, err = r.writeProducts(ctx, owner, vpcProductKinds, desired); err != nil {
+		if results, writeProblems, err = r.writeProducts(ctx, owner, vpcProductKinds, desired, nil); err != nil {
 			return ctrl.Result{}, err
 		}
 		problems = append(problems, writeProblems...)
@@ -842,7 +849,8 @@ func (r *SubnetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	var desired []intentProduct
 	var gatewayAddress string
 	vpc := &api.VPC{}
-	keep := false // keep the current products unchanged
+	keep := false               // keep the current products unchanged
+	keepOn := map[string]bool{} // keep the current products of these switches unchanged
 	if err := r.Get(ctx, client.ObjectKey{Name: subnet.Spec.VPC}, vpc); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, err
@@ -872,14 +880,25 @@ func (r *SubnetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			return ctrl.Result{}, err
 		}
 		problems = append(problems, attachProblems...)
-		tunnels, err := r.tunnels(ctx)
+		tunnels, tunnelCount, err := r.tunnels(ctx)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		for _, sw := range switches {
 			tunnel := tunnels[sw]
 			if tunnel == nil {
-				problems = append(problems, intentProblem{intentReasonDependencyMissing, fmt.Sprintf("switch %s has no single managed SwitchVXLANTunnel", sw)})
+				// A tunnel that is deleted, being replaced, or doubled is a
+				// transient state of the underlay, not a decision to remove
+				// the Subnet from the switch: deleting the SwitchVLANVNI would
+				// take the L2VNI off the switch, and a released SwitchVLAN is
+				// never taken back. The switch's products stay as they are.
+				keepOn[sw] = true
+				have := "no managed SwitchVXLANTunnel"
+				if n := tunnelCount[sw]; n > 1 {
+					have = fmt.Sprintf("%d managed SwitchVXLANTunnels", n)
+				}
+				problems = append(problems, intentProblem{intentReasonDependencyMissing, fmt.Sprintf(
+					"switch %s has %s (exactly one is needed); its existing SwitchVLAN and SwitchVLANVNI are kept unchanged until it has one", sw, have)})
 				continue
 			}
 			name := intentObjectName("subnet", subnet.Name, sw)
@@ -918,7 +937,7 @@ func (r *SubnetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	} else {
 		var writeProblems []intentProblem
 		var err error
-		results, writeProblems, err = r.writeProducts(ctx, owner, subnetProductKinds, desired)
+		results, writeProblems, err = r.writeProducts(ctx, owner, subnetProductKinds, desired, keepOn)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -1227,11 +1246,12 @@ func (r *SubnetReconciler) checkMembers(ctx context.Context, subnet *api.Subnet,
 	return out, problems, nil
 }
 
-// tunnels returns the single managed VXLAN tunnel of each switch.
-func (c *IntentCompiler) tunnels(ctx context.Context) (map[string]*api.SwitchVXLANTunnel, error) {
+// tunnels returns the single managed VXLAN tunnel of each switch, and the
+// number of managed tunnels of each switch.
+func (c *IntentCompiler) tunnels(ctx context.Context) (map[string]*api.SwitchVXLANTunnel, map[string]int, error) {
 	list := &api.SwitchVXLANTunnelList{}
 	if err := c.List(ctx, list); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	count := map[string]int{}
 	out := map[string]*api.SwitchVXLANTunnel{}
@@ -1248,7 +1268,7 @@ func (c *IntentCompiler) tunnels(ctx context.Context) (map[string]*api.SwitchVXL
 			delete(out, sw)
 		}
 	}
-	return out, nil
+	return out, count, nil
 }
 
 // allocate returns the lowest free VLAN ID and the lowest free VNI whose
@@ -1435,7 +1455,7 @@ func (r *ExternalReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		switches = ext.Status.Switches
 	} else {
 		var writeProblems []intentProblem
-		results, writeProblems, err = r.writeProducts(ctx, owner, externalProductKinds, desired)
+		results, writeProblems, err = r.writeProducts(ctx, owner, externalProductKinds, desired, nil)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
