@@ -3,6 +3,7 @@
 package enrollment
 
 import (
+	"math"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -12,9 +13,11 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// RateLimit bounds the requests the enrollment endpoints accept. They answer
-// unauthenticated clients, and every request costs uncached reads of the
-// Switch and its join token Secret. Zero values take the defaults.
+// RateLimit bounds the requests that /ztp and the enrollment endpoints
+// accept. They answer unauthenticated clients, and every request costs
+// uncached reads of the Switch and its join token Secret. Zero values take
+// the defaults. The per-source limit is per client address: switches behind
+// one source NAT share it, so raise it for them.
 type RateLimit struct {
 	// PerSource and PerSourceBurst limit each client address, in requests
 	// per second.
@@ -80,7 +83,8 @@ func newLimiter(cfg RateLimit, now func() time.Time) *limiter {
 	}
 }
 
-// allow reports whether a request from addr may be served now. For a known
+// allow reports whether a request from addr may be served now, and if not,
+// after how many seconds to retry. For a known
 // source the per-source limit is checked first, so a single flooding source
 // does not use up the global budget. A new source starts with a full bucket,
 // so only the global limit decides its first request, and it is tracked only
@@ -89,30 +93,40 @@ func newLimiter(cfg RateLimit, now func() time.Time) *limiter {
 // addresses (an IPv6 /64, for example) cannot fill the table and lock out
 // switches that have not been seen yet; it can only use up the global
 // budget, which bounds every client together anyway.
-func (l *limiter) allow(addr netip.Addr) bool {
+func (l *limiter) allow(addr netip.Addr) (ok bool, retryAfter int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
+	perSource, global := retrySeconds(l.cfg.PerSource), retrySeconds(l.cfg.Global)
 	if src, ok := l.sources[addr]; ok {
 		src.seen = now
 		if !src.limiter.AllowN(now, 1) {
-			return false
+			return false, perSource
 		}
-		return l.global.AllowN(now, 1)
+		if !l.global.AllowN(now, 1) {
+			return false, global
+		}
+		return true, 0
 	}
 	if len(l.sources) >= maxRateSources {
 		l.forgetIdle(now)
 	}
 	if len(l.sources) >= maxRateSources {
-		return false
+		return false, perSource
 	}
 	if !l.global.AllowN(now, 1) {
-		return false
+		return false, global
 	}
 	src := &sourceLimiter{limiter: rate.NewLimiter(rate.Limit(l.cfg.PerSource), l.cfg.PerSourceBurst), seen: now}
 	src.limiter.AllowN(now, 1)
 	l.sources[addr] = src
-	return true
+	return true, 0
+}
+
+// retrySeconds is how long a refused client waits for one more request at
+// the given rate, in whole seconds, at least one.
+func retrySeconds(perSecond float64) int {
+	return int(max(1, math.Ceil(1/perSecond)))
 }
 
 // forgetIdle drops sources whose bucket has refilled; they are recreated
@@ -133,9 +147,9 @@ func (l *limiter) limit(next http.HandlerFunc) http.HandlerFunc {
 		if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
 			addr = ap.Addr().Unmap()
 		}
-		if !l.allow(addr) {
+		if ok, retryAfter := l.allow(addr); !ok {
 			enrollmentRejections.WithLabelValues(ReasonRateLimited).Inc()
-			w.Header().Set("Retry-After", strconv.Itoa(int(max(1, 1/l.cfg.PerSource))))
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many enrollment requests; retry later"})
 			return
 		}

@@ -237,6 +237,13 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+CertificatePath+"{name}", s.limiter.limit(s.serveCertificate))
 }
 
+// Limit wraps another handler of the provisioning server, the generated
+// /ztp, with the rate limit of the enrollment endpoints. A client's requests
+// to all of them count against the same limits.
+func (s *Server) Limit(h http.Handler) http.Handler {
+	return s.limiter.limit(h.ServeHTTP)
+}
+
 // event raises an event on the Switch, at most once per eventInterval for
 // the same Switch and reason.
 func (s *Server) event(sw *api.Switch, eventType, reason, action, note string, args ...any) {

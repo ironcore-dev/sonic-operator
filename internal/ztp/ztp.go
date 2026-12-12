@@ -102,6 +102,11 @@ type GeneratedOptions struct {
 	// Enrollment, when set, adds the enrollment bootstrap to the script of
 	// every Switch with a positive spec.provisioningGeneration.
 	Enrollment *EnrollmentOptions
+
+	// RateLimit, when set, wraps the /ztp handler. With enrollment /ztp
+	// issues join tokens to unauthenticated clients and is limited like the
+	// enrollment endpoints.
+	RateLimit func(http.Handler) http.Handler
 }
 
 // TokenIssuer issues a join token for a switch whose provisioning window is open.
@@ -151,11 +156,15 @@ func RegisterConfigMap(mux *http.ServeMux, reader client.Reader) {
 // object. Unlike configmap mode, no user-provided ZTP script is read or
 // modified.
 func RegisterGenerated(mux *http.ServeMux, reader client.Reader, options GeneratedOptions) {
-	mux.Handle("GET /ztp", &generatedHandler{
+	var h http.Handler = &generatedHandler{
 		reader:                    reader,
 		controlKubeconfigFilePath: options.ControlKubeconfigFile,
 		enrollment:                options.Enrollment,
-	})
+	}
+	if options.RateLimit != nil {
+		h = options.RateLimit(h)
+	}
+	mux.Handle("GET /ztp", h)
 }
 
 // interfacePrefix takes the interface ID and the /64 prefix of the switch and

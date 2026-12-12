@@ -557,6 +557,14 @@ func TestEnrollmentEndpointsAreRateLimited(t *testing.T) {
 	if code := post("192.0.2.4"); code != http.StatusTooManyRequests {
 		t.Fatalf("global limit: %d, want 429", code)
 	}
+	// Every refusal says when to retry.
+	req := httptest.NewRequest(http.MethodGet, CertificatePath+"x", nil)
+	req.RemoteAddr = "192.0.2.1:40000"
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("certificate poll beyond the limit: %d, Retry-After %q", rec.Code, rec.Header().Get("Retry-After"))
+	}
 }
 
 // A client rotating through many source addresses must not fill the
@@ -580,7 +588,7 @@ func TestManySourcesDoNotLockOutNewSwitches(t *testing.T) {
 	// One second later the global bucket has refilled a little; a switch
 	// that was never seen before gets through.
 	now = now.Add(time.Second)
-	if !l.allow(netip.MustParseAddr("192.0.2.77")) {
+	if ok, _ := l.allow(netip.MustParseAddr("192.0.2.77")); !ok {
 		t.Fatal("a new switch was refused after a flood of other source addresses")
 	}
 }

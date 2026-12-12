@@ -390,10 +390,16 @@ func main() {
 				setupLog.Error(err, "determining the provisioning server's user name")
 				os.Exit(1)
 			}
+			rateLimit, err := enrollmentOpts.rateLimit()
+			if err != nil {
+				setupLog.Error(err, "invalid enrollment configuration")
+				os.Exit(1)
+			}
 			enrollmentServer = enrollment.NewServer(mgr.GetClient(), mgr.GetAPIReader(), enrollment.Options{
 				Namespace: enrollmentOpts.namespace,
 				Recorder:  mgr.GetEventRecorder("sonic-provisioning-server"),
 				Requester: self,
+				RateLimit: rateLimit,
 			})
 		}
 	}
@@ -482,7 +488,12 @@ func setupProvisioningServer(addr string, onieImagesDir string, onieConfigPath s
 	case "configmap":
 		ztp.RegisterConfigMap(mux, reader)
 	case "generated":
-		ztp.RegisterGenerated(mux, reader, ztp.GeneratedOptions{ControlKubeconfigFile: bootstrapControlKubeconfigFile, Enrollment: ztpEnrollment})
+		opts := ztp.GeneratedOptions{ControlKubeconfigFile: bootstrapControlKubeconfigFile, Enrollment: ztpEnrollment}
+		if enrollmentServer != nil {
+			// /ztp issues join tokens: it is limited like /enroll.
+			opts.RateLimit = enrollmentServer.Limit
+		}
+		ztp.RegisterGenerated(mux, reader, opts)
 	default:
 		return nil, fmt.Errorf("unsupported ztp mode %q (supported: templates, configmap, generated)", ztpMode)
 	}
