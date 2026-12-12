@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	certificatesv1 "k8s.io/api/certificates/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -20,6 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	"github.com/kubermatic-labs/sonic-operator/internal/enrollment"
 )
 
 // Labels on the per-switch Role, RoleBinding and Lease. Together with the
@@ -127,6 +129,30 @@ func switchRules(name string) []rbacv1.PolicyRule {
 	}
 }
 
+// switchRenewalRBACName names the per-switch ClusterRole and
+// ClusterRoleBinding that let a switch read its renewal request.
+func switchRenewalRBACName(name string) string {
+	return enrollment.RenewalCSRName(name)
+}
+
+// renewalRules let a switch read back and delete its own renewal request,
+// under its fixed name, and no other request
+// (docs/design/target-architecture-revised.md, "The switchlet";
+// docs/design/spikes/k8s-mechanics.md, Q3). CSRs are cluster-scoped, so this
+// is a ClusterRole per switch.
+func renewalRules(name string) []rbacv1.PolicyRule {
+	return []rbacv1.PolicyRule{{
+		APIGroups: []string{certificatesv1.GroupName}, Resources: []string{"certificatesigningrequests"},
+		ResourceNames: []string{enrollment.RenewalCSRName(name)}, Verbs: []string{"get", "list", "watch", "delete"},
+	}}
+}
+
+func (r *SwitchAccessReconciler) clusterObjectMeta(sw *api.Switch) metav1.ObjectMeta {
+	m := r.objectMeta(sw)
+	m.Name, m.Namespace = switchRenewalRBACName(sw.Name), ""
+	return m
+}
+
 func (r *SwitchAccessReconciler) objectMeta(sw *api.Switch) metav1.ObjectMeta {
 	return metav1.ObjectMeta{
 		Name: sw.Name, Namespace: r.namespace(),
@@ -168,7 +194,67 @@ func (r *SwitchAccessReconciler) Grant(ctx context.Context, sw *api.Switch) erro
 	if err := retryAlreadyExists(func() error { return r.ensureRole(ctx, sw) }); err != nil {
 		return err
 	}
-	return retryAlreadyExists(func() error { return r.ensureRoleBinding(ctx, sw) })
+	if err := retryAlreadyExists(func() error { return r.ensureRoleBinding(ctx, sw) }); err != nil {
+		return err
+	}
+	if err := retryAlreadyExists(func() error { return r.ensureClusterRole(ctx, sw) }); err != nil {
+		return err
+	}
+	return retryAlreadyExists(func() error { return r.ensureClusterRoleBinding(ctx, sw) })
+}
+
+func (r *SwitchAccessReconciler) ensureClusterRole(ctx context.Context, sw *api.Switch) error {
+	desired := &rbacv1.ClusterRole{ObjectMeta: r.clusterObjectMeta(sw), Rules: renewalRules(sw.Name)}
+	current := &rbacv1.ClusterRole{}
+	err := r.reader().Get(ctx, client.ObjectKeyFromObject(desired), current)
+	switch {
+	case apierrors.IsNotFound(err):
+		return r.Create(ctx, desired)
+	case err != nil:
+		return err
+	case !ownedBy(current, sw.Name, string(sw.UID)):
+		if !ownedBy(current, sw.Name, "") {
+			return fmt.Errorf("clusterrole %s exists and is not controlled by Switch %s; refusing to take it over", current.Name, sw.Name)
+		}
+		if err := r.deleteExact(ctx, current); err != nil {
+			return err
+		}
+		return r.Create(ctx, desired)
+	case equality.Semantic.DeepEqual(current.Rules, desired.Rules) && current.AggregationRule == nil:
+		return nil
+	}
+	current.Rules, current.AggregationRule = desired.Rules, nil
+	return r.Update(ctx, current)
+}
+
+func (r *SwitchAccessReconciler) ensureClusterRoleBinding(ctx context.Context, sw *api.Switch) error {
+	desired := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: r.clusterObjectMeta(sw),
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: switchRenewalRBACName(sw.Name)},
+		Subjects: []rbacv1.Subject{{
+			Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName,
+			Name: api.SwitchIdentityUsername(sw.Name, sw.UID, sw.Spec.ProvisioningGeneration),
+		}},
+	}
+	current := &rbacv1.ClusterRoleBinding{}
+	err := r.reader().Get(ctx, client.ObjectKeyFromObject(desired), current)
+	switch {
+	case apierrors.IsNotFound(err):
+		return r.Create(ctx, desired)
+	case err != nil:
+		return err
+	case !ownedBy(current, sw.Name, string(sw.UID)) && !ownedBy(current, sw.Name, ""):
+		return fmt.Errorf("clusterrolebinding %s exists and is not controlled by Switch %s; refusing to take it over", current.Name, sw.Name)
+	case !ownedBy(current, sw.Name, string(sw.UID)) || current.RoleRef != desired.RoleRef:
+		if err := r.deleteExact(ctx, current); err != nil {
+			return err
+		}
+		return r.Create(ctx, desired)
+	case equality.Semantic.DeepEqual(current.Subjects, desired.Subjects):
+		return nil
+	}
+	current.Subjects = desired.Subjects
+	return r.Update(ctx, current)
 }
 
 // retryAlreadyExists runs ensure once more when its create lost a race with
@@ -270,8 +356,9 @@ func (r *SwitchAccessReconciler) ensureRoleBinding(ctx context.Context, sw *api.
 	return r.Update(ctx, current)
 }
 
-// Revoke deletes the switch's RoleBinding and then its Role. Deleting the
-// RoleBinding denies every new request of the switch's identity at once. uid,
+// Revoke deletes the switch's RoleBinding and ClusterRoleBinding and then
+// its Role and ClusterRole. Deleting the RoleBinding denies every new
+// request of the switch's identity at once. uid,
 // when set, is the UID of the Switch the objects must be controlled by; it
 // is empty when the Switch is already gone. The Lease stays; the next
 // enrolled identity of the same switch uses it.
@@ -297,14 +384,40 @@ func (r *SwitchAccessReconciler) Revoke(ctx context.Context, name string, uid st
 		logf.FromContext(ctx).Info("RoleBinding named after the switch is not controlled by it; leaving it alone",
 			"rolebinding", client.ObjectKeyFromObject(binding))
 	}
+	clusterBinding := &rbacv1.ClusterRoleBinding{}
+	err = r.reader().Get(ctx, client.ObjectKey{Name: switchRenewalRBACName(name)}, clusterBinding)
+	switch {
+	case apierrors.IsNotFound(err):
+	case err != nil:
+		return err
+	case ownedBy(clusterBinding, name, ""):
+		// Of this Switch or of an earlier one with the same name.
+		if err := r.deleteExact(ctx, clusterBinding); err != nil {
+			return err
+		}
+	default:
+		logf.FromContext(ctx).Info("ClusterRoleBinding named after the switch's renewal request is not controlled by it; leaving it alone",
+			"clusterrolebinding", clusterBinding.Name)
+	}
 	role := &rbacv1.Role{}
-	if err := r.reader().Get(ctx, client.ObjectKey{Namespace: r.namespace(), Name: name}, role); err != nil {
+	err = r.reader().Get(ctx, client.ObjectKey{Namespace: r.namespace(), Name: name}, role)
+	switch {
+	case apierrors.IsNotFound(err):
+	case err != nil:
+		return err
+	case ownedBy(role, name, ""):
+		if err := r.deleteExact(ctx, role); err != nil {
+			return err
+		}
+	}
+	clusterRole := &rbacv1.ClusterRole{}
+	if err := r.reader().Get(ctx, client.ObjectKey{Name: switchRenewalRBACName(name)}, clusterRole); err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	if !ownedBy(role, name, "") {
+	if !ownedBy(clusterRole, name, "") {
 		return nil
 	}
-	return r.deleteExact(ctx, role)
+	return r.deleteExact(ctx, clusterRole)
 }
 
 func subjectNames(subjects []rbacv1.Subject) []string {

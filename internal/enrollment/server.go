@@ -3,6 +3,7 @@
 package enrollment
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -50,6 +52,7 @@ const (
 	ReasonUnknownSwitch   = "UnknownSwitch"
 	ReasonNotEnrolling    = "NotEnrolling"
 	ReasonWindowClosed    = "WindowClosed"
+	ReasonWindowNotOpen   = "WindowNotOpen"
 	ReasonNoToken         = "NoToken"
 	ReasonInvalidToken    = "InvalidToken"
 	ReasonBindingMismatch = "BindingMismatch"
@@ -58,7 +61,16 @@ const (
 	ReasonAlreadyRedeemed = "AlreadyRedeemed"
 	ReasonMissingIdentity = "MissingIdentity"
 	ReasonTooManyTokens   = "TooManyTokens"
+	ReasonRateLimited     = "RateLimited"
+	// ReasonTokenSecretConflict: a Secret under the switch's join token
+	// name exists that the manager did not create for any Switch.
+	ReasonTokenSecretConflict = "TokenSecretConflict"
 )
+
+// eventInterval is how often the same event is raised at most per switch.
+// Refused requests are counted in the metrics one by one; an event per
+// refusal would let any client flood the Switch's events.
+const eventInterval = time.Minute
 
 var (
 	enrollmentConflicts = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -90,6 +102,19 @@ func (e *Error) Error() string { return e.Msg }
 
 // HTTPStatus returns the HTTP status code for the error.
 func (e *Error) HTTPStatus() int { return e.Status }
+
+// WindowSpent reports whether the refusal means that the switch's current
+// provisioning window will issue no further token: it closed, its token was
+// redeemed, or it ran out of reissues. Only a new window (a spec change)
+// changes that, so the ZTP script is served without the bootstrap instead
+// of being withheld. A window that is not open yet is not spent.
+func (e *Error) WindowSpent() bool {
+	switch e.Reason {
+	case ReasonWindowClosed, ReasonAlreadyRedeemed, ReasonTooManyTokens:
+		return true
+	}
+	return false
+}
 
 func refuse(status int, reason, format string, args ...any) *Error {
 	enrollmentRejections.WithLabelValues(reason).Inc()
@@ -141,6 +166,15 @@ func (w secretWriter) Update(ctx context.Context, s *corev1.Secret) error {
 	return w.c.Update(ctx, s)
 }
 
+// DeleteExact deletes exactly the Secret that was read.
+func (w secretWriter) DeleteExact(ctx context.Context, s *corev1.Secret) error {
+	if s.Namespace != w.namespace {
+		return fmt.Errorf("refusing to delete Secret outside %s", w.namespace)
+	}
+	uid, rv := s.UID, s.ResourceVersion
+	return client.IgnoreNotFound(w.c.Delete(ctx, s, client.Preconditions{UID: &uid, ResourceVersion: &rv}))
+}
+
 // Server issues join tokens for generated ZTP scripts and redeems them at
 // the enrollment endpoint.
 type Server struct {
@@ -150,7 +184,17 @@ type Server struct {
 	csrs      CSRCreator
 	recorder  events.EventRecorder
 	namespace string
+	requester string
 	now       func() time.Time
+	limiter   *limiter
+
+	eventsMu   sync.Mutex
+	lastEvents map[eventKey]time.Time
+}
+
+type eventKey struct {
+	uid    string
+	reason string
 }
 
 // Options configures a Server.
@@ -159,6 +203,12 @@ type Options struct {
 	Namespace string
 	// Recorder emits events on Switches. Optional.
 	Recorder events.EventRecorder
+	// Requester is the provisioning server's own user name, which
+	// kube-apiserver records as spec.username of every request it creates.
+	// Requests by anyone else are never answered as a switch's.
+	Requester string
+	// RateLimit bounds the requests the enrollment endpoints accept.
+	RateLimit RateLimit
 	// Now overrides the clock in tests.
 	Now func() time.Time
 }
@@ -176,20 +226,47 @@ func NewServer(c client.Client, reader client.Reader, o Options) *Server {
 	}
 	return &Server{
 		reader: reader, secrets: secretWriter{c: c, namespace: ns}, status: c.Status(),
-		csrs: csrCreator{c: c, r: reader}, recorder: o.Recorder, namespace: ns, now: now,
+		csrs: csrCreator{c: c, r: reader}, recorder: o.Recorder, namespace: ns, requester: o.Requester, now: now,
+		limiter: newLimiter(o.RateLimit, now), lastEvents: map[eventKey]time.Time{},
 	}
 }
 
 // Register adds the enrollment endpoint to the provisioning server's mux.
 func (s *Server) Register(mux *http.ServeMux) {
-	mux.HandleFunc("POST "+EnrollPath, s.serveEnroll)
-	mux.HandleFunc("GET "+CertificatePath+"{name}", s.serveCertificate)
+	mux.HandleFunc("POST "+EnrollPath, s.limiter.limit(s.serveEnroll))
+	mux.HandleFunc("GET "+CertificatePath+"{name}", s.limiter.limit(s.serveCertificate))
 }
 
+// Limit wraps another handler of the provisioning server, the generated
+// /ztp, with the rate limit of the enrollment endpoints. A client's requests
+// to all of them count against the same limits.
+func (s *Server) Limit(h http.Handler) http.Handler {
+	return s.limiter.limit(h.ServeHTTP)
+}
+
+// event raises an event on the Switch, at most once per eventInterval for
+// the same Switch and reason.
 func (s *Server) event(sw *api.Switch, eventType, reason, action, note string, args ...any) {
-	if s.recorder != nil {
-		s.recorder.Eventf(sw, nil, eventType, reason, action, note, args...)
+	if s.recorder == nil {
+		return
 	}
+	now := s.now()
+	key := eventKey{uid: string(sw.UID), reason: reason}
+	s.eventsMu.Lock()
+	if last, ok := s.lastEvents[key]; ok && now.Sub(last) < eventInterval {
+		s.eventsMu.Unlock()
+		return
+	}
+	if len(s.lastEvents) > maxRateSources {
+		for k, t := range s.lastEvents {
+			if now.Sub(t) >= eventInterval {
+				delete(s.lastEvents, k)
+			}
+		}
+	}
+	s.lastEvents[key] = now
+	s.eventsMu.Unlock()
+	s.recorder.Eventf(sw, nil, eventType, reason, action, note, args...)
 }
 
 // identityBinding returns the normalized serial and MAC a switch's tokens
@@ -197,6 +274,10 @@ func (s *Server) event(sw *api.Switch, eventType, reason, action, note string, a
 func identityBinding(sw *api.Switch) (serial, mac string, err error) {
 	if sw.UID == "" {
 		return "", "", fmt.Errorf("switch %q has no UID", sw.Name)
+	}
+	// Admission rejects such a Switch; this also covers a CRD without the rule.
+	if id := api.SwitchIdentityUsername(sw.Name, sw.UID, sw.Spec.ProvisioningGeneration); len(id) > api.SwitchIdentityMaxLength {
+		return "", "", fmt.Errorf("switch identity %s is longer than the %d characters of a certificate common name; shorten the Switch name", id, api.SwitchIdentityMaxLength)
 	}
 	serial = strings.TrimSpace(sw.Spec.SerialNumber)
 	if serial == "" {
@@ -209,15 +290,39 @@ func identityBinding(sw *api.Switch) (serial, mac string, err error) {
 	return serial, mac, nil
 }
 
+// errEarlierSwitchToken marks the join token Secret of an earlier Switch of
+// the same name.
+var errEarlierSwitchToken = errors.New("join token Secret of an earlier Switch object")
+
 func (s *Server) getTokenSecret(ctx context.Context, sw *api.Switch) (*corev1.Secret, error) {
 	secret := &corev1.Secret{}
 	if err := s.reader.Get(ctx, client.ObjectKey{Namespace: s.namespace, Name: sw.Name}, secret); err != nil {
 		return nil, err
 	}
+	if IsEarlierSwitchTokenSecret(secret, sw) {
+		return secret, errEarlierSwitchToken
+	}
 	if !IsTokenSecret(secret, sw) {
-		return nil, fmt.Errorf("secret %s/%s exists but is not this switch's join token; refusing to use it", s.namespace, sw.Name)
+		s.event(sw, corev1.EventTypeWarning, ReasonTokenSecretConflict, "IssueJoinToken",
+			"Secret %s/%s exists but is not a join token Secret the manager created for this or an earlier Switch; it is left alone and the switch cannot enroll until it is removed",
+			s.namespace, sw.Name)
+		return nil, refuse(http.StatusConflict, ReasonTokenSecretConflict,
+			"secret %s/%s exists but is not this switch's join token; refusing to use it", s.namespace, sw.Name)
 	}
 	return secret, nil
+}
+
+// InjectsControlKubeconfig reports whether the switch's ZTP script carries
+// the control kubeconfig. Such a script is never served without a join
+// token: a spent window must not start handing out a credential it used to
+// withhold.
+func InjectsControlKubeconfig(sw *api.Switch) bool {
+	for _, c := range sw.Spec.Containers {
+		if c.InjectControlKubeconfig {
+			return true
+		}
+	}
+	return false
 }
 
 // IssueToken mints a join token for a switch whose provisioning window is
@@ -235,9 +340,18 @@ func (s *Server) IssueToken(ctx context.Context, sw *api.Switch) (string, error)
 	}
 	now := s.now()
 	if !WindowCurrent(sw) {
-		return "", refuse(http.StatusForbidden, ReasonWindowClosed, "provisioning window of switch %q is not open yet", sw.Name)
+		// The enrollment controller has not opened the window for the
+		// current spec yet; the switch should retry.
+		return "", refuse(http.StatusServiceUnavailable, ReasonWindowNotOpen, "provisioning window of switch %q is not open yet; retry", sw.Name)
 	}
 	if !WindowOpen(sw, now) {
+		served := "Served the ZTP script without a join token"
+		if InjectsControlKubeconfig(sw) {
+			served = "Refused the ZTP script with 403 Forbidden: it injects the control kubeconfig and is never served without a join token"
+		}
+		s.event(sw, corev1.EventTypeWarning, "JoinTokenRefused", "IssueJoinToken",
+			"%s: the provisioning window closed at %s. Set spec.enrollment.reopenWindow to a new value (same identity) or bump spec.provisioningGeneration (new identity), then rerun ZTP on the switch",
+			served, sw.Status.Enrollment.WindowExpiresAt.UTC().Format(time.RFC3339))
 		return "", refuse(http.StatusForbidden, ReasonWindowClosed, "provisioning window of switch %q has closed; bump spec.provisioningGeneration or set spec.enrollment.reopenWindow to open a new one", sw.Name)
 	}
 	serial, mac, err := identityBinding(sw)
@@ -245,11 +359,17 @@ func (s *Server) IssueToken(ctx context.Context, sw *api.Switch) (string, error)
 		return "", refuse(http.StatusForbidden, ReasonMissingIdentity, "%s", err)
 	}
 
+	window := WindowKey(sw)
+	// The caller's read of the Switch may predate a newer window. A token
+	// is stored only for the window the Switch reports now.
+	if err := s.checkWindowUnchanged(ctx, sw, window); err != nil {
+		return "", err
+	}
+
 	token, hash, err := newToken()
 	if err != nil {
 		return "", err
 	}
-	window := WindowKey(sw)
 	record := &tokenRecord{
 		TokenHash: hash, SerialNumber: serial, MACAddress: mac,
 		ProvisioningGeneration: sw.Spec.ProvisioningGeneration, Window: window,
@@ -257,7 +377,19 @@ func (s *Server) IssueToken(ctx context.Context, sw *api.Switch) (string, error)
 	}
 
 	reissue := false
+	var written *corev1.Secret
 	existing, err := s.getTokenSecret(ctx, sw)
+	if errors.Is(err, errEarlierSwitchToken) {
+		// Left over from an earlier Switch of the same name: never reused,
+		// replaced by this Switch's. The delete is conditional on the
+		// version read.
+		s.event(sw, corev1.EventTypeNormal, "JoinTokenSecretReplaced", "IssueJoinToken",
+			"Replaced the join token Secret of an earlier Switch object named %s", sw.Name)
+		if err := s.secrets.DeleteExact(ctx, existing); err != nil {
+			return "", fmt.Errorf("removing the join token Secret of an earlier Switch %q: %w", sw.Name, err)
+		}
+		existing, err = nil, apierrors.NewNotFound(corev1.Resource("secrets"), sw.Name)
+	}
 	switch {
 	case apierrors.IsNotFound(err):
 		secret := newTokenSecret(s.namespace, sw)
@@ -265,9 +397,15 @@ func (s *Server) IssueToken(ctx context.Context, sw *api.Switch) (string, error)
 		if err := s.secrets.Create(ctx, secret); err != nil {
 			return "", fmt.Errorf("storing join token of switch %q: %w", sw.Name, err)
 		}
+		written = secret
 	case err != nil:
 		return "", err
 	default:
+		if TokenSecretWindow(existing) != window && !tokenSecretOlderThan(existing, sw.Status.Enrollment.WindowOpenedAt.Time) {
+			// The Secret belongs to a window that opened no earlier than
+			// the one this read of the Switch reports: the read is stale.
+			return "", refuse(http.StatusServiceUnavailable, ReasonWindowNotOpen, "provisioning window of switch %q changed; retry", sw.Name)
+		}
 		if TokenSecretWindow(existing) == window {
 			old, err := decodeTokenSecret(existing)
 			if err != nil {
@@ -294,6 +432,17 @@ func (s *Server) IssueToken(ctx context.Context, sw *api.Switch) (string, error)
 		if err := s.secrets.Update(ctx, existing); err != nil {
 			return "", fmt.Errorf("storing join token of switch %q: %w", sw.Name, err)
 		}
+		written = existing
+	}
+	// The enrollment controller writes a new window's status before it
+	// deletes the earlier window's Secret. If a new window opened between
+	// the check above and the write, the Secret written here is the earlier
+	// window's: it is removed again and no token is handed out.
+	if err := s.checkWindowUnchanged(ctx, sw, window); err != nil {
+		if delErr := s.secrets.DeleteExact(ctx, written); delErr != nil {
+			slog.Error("removing a join token Secret written for a replaced window", "switch", sw.Name, "err", delErr)
+		}
+		return "", err
 	}
 
 	if reissue {
@@ -306,6 +455,28 @@ func (s *Server) IssueToken(ctx context.Context, sw *api.Switch) (string, error)
 		st.Enrollment.TokenIssuedAt = &metav1.Time{Time: now}
 	})
 	return token, nil
+}
+
+// checkWindowUnchanged reads the Switch again and refuses, for a retry, if
+// it no longer reports the given window as current.
+func (s *Server) checkWindowUnchanged(ctx context.Context, sw *api.Switch, window string) error {
+	fresh := &api.Switch{}
+	if err := s.reader.Get(ctx, client.ObjectKey{Name: sw.Name}, fresh); err != nil {
+		return err
+	}
+	if fresh.UID != sw.UID || fresh.Spec.ProvisioningGeneration != sw.Spec.ProvisioningGeneration ||
+		!WindowCurrent(fresh) || WindowKey(fresh) != window {
+		return refuse(http.StatusServiceUnavailable, ReasonWindowNotOpen, "provisioning window of switch %q changed; retry", sw.Name)
+	}
+	return nil
+}
+
+// tokenSecretOlderThan reports whether a join token Secret was issued for a
+// window that opened before opened. A Secret whose window cannot be read is
+// treated as older: it is the manager's own and is replaced.
+func tokenSecretOlderThan(secret *corev1.Secret, opened time.Time) bool {
+	w, ok := TokenSecretWindowRecord(secret)
+	return !ok || w.OpenedAt.Before(opened.Truncate(time.Second))
 }
 
 // EnrollRequest is the body of POST /enroll.
@@ -363,6 +534,27 @@ func (s *Server) serveEnroll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, resp)
 }
 
+// windowToken returns the join token Secret of the switch's current window
+// and its record, or refuses with ReasonNoToken.
+func (s *Server) windowToken(ctx context.Context, sw *api.Switch, refused string) (*corev1.Secret, *tokenRecord, error) {
+	secret, err := s.getTokenSecret(ctx, sw)
+	var refusal *Error
+	if apierrors.IsNotFound(err) || errors.Is(err, errEarlierSwitchToken) || errors.As(err, &refusal) {
+		return nil, nil, refuse(http.StatusForbidden, ReasonNoToken, "%s", refused)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	record, err := decodeTokenSecret(secret)
+	if err != nil {
+		return nil, nil, err
+	}
+	if record.Window != WindowKey(sw) || record.ProvisioningGeneration != sw.Spec.ProvisioningGeneration {
+		return nil, nil, refuse(http.StatusForbidden, ReasonNoToken, "%s", refused)
+	}
+	return secret, record, nil
+}
+
 // Redeem validates a join token and creates the switch's
 // CertificateSigningRequest. Every token can be redeemed once. Presenting a
 // redeemed token again with a different request is refused and reported as
@@ -385,21 +577,11 @@ func (s *Server) Redeem(ctx context.Context, req *EnrollRequest) (*EnrollRespons
 	if sw.Spec.ProvisioningGeneration <= 0 || !WindowCurrent(sw) {
 		return nil, 0, refuse(http.StatusForbidden, ReasonNotEnrolling, refused)
 	}
-	secret, err := s.getTokenSecret(ctx, sw)
-	if apierrors.IsNotFound(err) {
-		return nil, 0, refuse(http.StatusForbidden, ReasonNoToken, refused)
-	}
-	if err != nil {
-		return nil, 0, err
-	}
-	record, err := decodeTokenSecret(secret)
+	secret, record, err := s.windowToken(ctx, sw, refused)
 	if err != nil {
 		return nil, 0, err
 	}
 	window := WindowKey(sw)
-	if record.Window != window || record.ProvisioningGeneration != sw.Spec.ProvisioningGeneration {
-		return nil, 0, refuse(http.StatusForbidden, ReasonNoToken, refused)
-	}
 	if !tokenMatches(req.Token, record.TokenHash) {
 		if record.superseded(req.Token) {
 			// A token this window's ZTP handed out and a later ZTP response
@@ -487,7 +669,8 @@ func (s *Server) ensureCSR(ctx context.Context, sw *api.Switch, name string, der
 		Username:                      api.SwitchIdentityUsername(sw.Name, sw.UID, sw.Spec.ProvisioningGeneration),
 		Approval:                      Approval(sw),
 	}
-	err := s.csrs.Create(ctx, newCSR(sw, name, der, *sw.Status.Enrollment.WindowExpiresAt))
+	want := newCSR(sw, name, der, *sw.Status.Enrollment.WindowExpiresAt)
+	err := s.csrs.Create(ctx, want.DeepCopy())
 	switch {
 	case err == nil:
 		return resp, http.StatusCreated, nil
@@ -496,13 +679,25 @@ func (s *Server) ensureCSR(ctx context.Context, sw *api.Switch, name string, der
 		if err != nil {
 			return nil, 0, err
 		}
-		if existing.Annotations[CSRAnnotationSwitch] != sw.Name || existing.Labels[CSRLabelEnrollment] != labelTrue {
-			return nil, 0, fmt.Errorf("CertificateSigningRequest %s exists but was not created for switch %q", name, sw.Name)
+		// Labels and annotations are the creator's to choose. Only
+		// spec.username, which kube-apiserver sets, and the request itself
+		// show that this is the object the server created for this request.
+		if !s.createdByUs(existing) || !bytes.Equal(existing.Spec.Request, want.Spec.Request) ||
+			existing.Spec.SignerName != want.Spec.SignerName || existing.Annotations[CSRAnnotationSwitch] != sw.Name {
+			s.reportConflict(ctx, sw, WindowKey(sw), conflictForeignRequest)
+			return nil, 0, refuse(http.StatusConflict, ReasonConflict,
+				"CertificateSigningRequest %s exists but is not the request the provisioning server created for switch %q", name, sw.Name)
 		}
 		return resp, http.StatusOK, nil
 	default:
 		return nil, 0, fmt.Errorf("creating CertificateSigningRequest for switch %q: %w", sw.Name, err)
 	}
+}
+
+// createdByUs reports whether the provisioning server created a request.
+// Without its own user name it trusts no existing request.
+func (s *Server) createdByUs(csr *certificatesv1.CertificateSigningRequest) bool {
+	return s.requester != "" && csr.Spec.Username == s.requester
 }
 
 // Causes of an EnrollmentConflict.
@@ -512,6 +707,7 @@ const (
 	conflictRedeemedTwice conflictCause = iota
 	conflictSupersededToken
 	conflictIssueAfterRedemption
+	conflictForeignRequest
 )
 
 func (c conflictCause) describe() string {
@@ -520,6 +716,8 @@ func (c conflictCause) describe() string {
 		return "A join token that a later ZTP response of this provisioning window replaced was presented"
 	case conflictIssueAfterRedemption:
 		return "The ZTP script was requested again after this provisioning window's join token had been redeemed"
+	case conflictForeignRequest:
+		return "Someone else created a CertificateSigningRequest under the name of this provisioning window's enrollment request"
 	default:
 		return "A join token of this provisioning window was presented again after it had been redeemed"
 	}
@@ -588,7 +786,7 @@ func (s *Server) updateStatus(ctx context.Context, name, window string, mutate f
 func (s *Server) serveCertificate(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	csr, err := s.csrs.Get(r.Context(), name)
-	if apierrors.IsNotFound(err) || (err == nil && csr.Labels[CSRLabelEnrollment] != labelTrue) {
+	if apierrors.IsNotFound(err) || (err == nil && (csr.Labels[CSRLabelEnrollment] != labelTrue || !s.createdByUs(csr))) {
 		writeError(w, &Error{Status: http.StatusNotFound, Msg: "no such enrollment request"})
 		return
 	}

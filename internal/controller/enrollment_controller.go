@@ -8,6 +8,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -15,6 +16,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
@@ -52,7 +54,8 @@ type EnrollmentReconciler struct {
 
 // Join token Secrets of earlier windows are deleted in their namespace only,
 // by the Role in config/enrollment.
-// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switches,verbs=get;list;watch
+// The window annotation is written with patch on switches.
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switches,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=sonic.k8c.io,resources=switches/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
@@ -86,8 +89,11 @@ func (r *EnrollmentReconciler) reader() client.Reader {
 }
 
 func (r *EnrollmentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	// Uncached: the controller also reconciles on its own annotation and
+	// status writes, and a cached read that has seen only the first of them
+	// would look like a status that needs restoring.
 	sw := &api.Switch{}
-	if err := r.Get(ctx, req.NamespacedName, sw); err != nil {
+	if err := r.reader().Get(ctx, req.NamespacedName, sw); err != nil {
 		// The join token Secret is garbage collected with the Switch.
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -96,11 +102,46 @@ func (r *EnrollmentReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 	now := r.now()
 
-	if !enrollment.WindowCurrent(sw) {
-		return r.openWindow(ctx, sw, now)
+	// The window annotation, not status, says whether a window was opened
+	// for the current spec: a status wipe, a restore without status, or a
+	// writer of switches/status must neither reopen nor extend a window.
+	rec, recorded := enrollment.RecordedWindow(sw)
+	if !recorded || !rec.ForSpec(sw) {
+		var annotated *enrollment.WindowRecord
+		if recorded {
+			annotated = &rec
+		}
+		adopted, found, err := r.unrecordedWindow(ctx, sw, annotated, now)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if !found {
+			return r.openWindow(ctx, sw, now)
+		}
+		if err := r.recordWindow(ctx, sw, adopted); err != nil {
+			return ctrl.Result{}, err
+		}
+		rec = adopted
 	}
 
-	expires := sw.Status.Enrollment.WindowExpiresAt.Time
+	var restored *api.SwitchEnrollmentStatus
+	if !rec.Reported(sw.Status.Enrollment) {
+		// Status was wiped, restored from elsewhere or written by someone
+		// else: report the recorded window again, never a new one.
+		restored = rec.Status()
+		if old := sw.Status.Enrollment; old != nil && old.ProvisioningGeneration == rec.ProvisioningGeneration && old.ReopenWindow == rec.ReopenWindow &&
+			old.WindowOpenedAt != nil && old.WindowOpenedAt.Unix() == rec.OpenedAt.Unix() {
+			restored.TokenIssuedAt, restored.RedeemedAt, restored.CertificateSigningRequest = old.TokenIssuedAt, old.RedeemedAt, old.CertificateSigningRequest
+		}
+		logf.FromContext(ctx).Info("Switch status does not report its recorded provisioning window; restoring it", "provisioningGeneration", rec.ProvisioningGeneration, "expires", rec.ExpiresAt)
+		if r.Recorder != nil {
+			r.Recorder.Eventf(sw, nil, corev1.EventTypeWarning, "ProvisioningWindowRestored", "RestoreProvisioningWindow",
+				"status.enrollment did not report the provisioning window opened at %s; restored it. A status wipe or write never opens or extends a window",
+				rec.OpenedAt.Format(time.RFC3339))
+		}
+	}
+
+	expires := rec.ExpiresAt
 	cond := metav1.Condition{
 		Type: api.SwitchConditionProvisioningWindowOpen, Status: metav1.ConditionTrue, Reason: windowReasonOpened,
 		ObservedGeneration: sw.Generation,
@@ -111,10 +152,108 @@ func (r *EnrollmentReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		cond.Status, cond.Reason, result = metav1.ConditionFalse, windowReasonExpired, ctrl.Result{}
 		cond.Message = fmt.Sprintf("The provisioning window closed at %s. Set spec.enrollment.reopenWindow to a new value to re-enroll with the same identity, or bump spec.provisioningGeneration to replace it", expires.UTC().Format(time.RFC3339))
 	}
-	if err := r.setConditions(ctx, sw, nil, cond); err != nil {
+	if err := r.setConditions(ctx, sw, restored, cond); err != nil {
+		return ctrl.Result{}, err
+	}
+	// On every reconcile, not only when a window opens: a delete that failed
+	// once (a Conflict with the provisioning server's write) is retried, and
+	// a join token Secret written for an earlier window from a stale read is
+	// removed. A Secret the manager did not create is reported only when a
+	// window opens.
+	if err := r.deleteStaleToken(ctx, sw, restored != nil); err != nil {
 		return ctrl.Result{}, err
 	}
 	return result, nil
+}
+
+// unrecordedWindow looks for a window opened for the current spec that the
+// window annotation does not record: the annotation was lost (kubectl
+// replace, a GitOps apply, a restore) or the window was opened by a version
+// that kept it in status only. found is false if there is none, and a new
+// window is opened.
+//
+// The evidence, strongest first:
+//   - The Switch's join token Secret, issued in a window for the current
+//     spec. Only the manager writes it, so a spent window stays spent
+//     whatever status says. When the annotation records a window for
+//     another spec, the Secret counts only if its window opened after the
+//     recorded one: the spec was changed after the recorded window opened,
+//     and that change opens a new window. A Secret of an earlier window is
+//     one whose delete failed or that a write from a stale read left
+//     behind, never evidence for the current spec.
+//   - Without an annotation at all, status alone, as written before the
+//     annotation existed. This keeps an enrollment that is in progress
+//     across the upgrade going. Anyone who can write switches/status can
+//     write it, so it gains nothing over a window opened now: a window that
+//     opens later than now is refused and recorded as closed, and an
+//     adopted one ends no later than its own expiry and its opening plus
+//     the window length.
+//
+// annotated is the window the annotation records for another spec, or nil.
+func (r *EnrollmentReconciler) unrecordedWindow(ctx context.Context, sw *api.Switch, annotated *enrollment.WindowRecord, now time.Time) (rec enrollment.WindowRecord, found bool, err error) {
+	source := ""
+	secret := &corev1.Secret{}
+	err = r.reader().Get(ctx, client.ObjectKey{Namespace: r.namespace(), Name: sw.Name}, secret)
+	switch {
+	case apierrors.IsNotFound(err):
+	case err != nil:
+		return rec, false, err
+	case enrollment.IsTokenSecret(secret, sw):
+		if w, ok := enrollment.TokenSecretWindowRecord(secret); ok && w.ForSpec(sw) && (annotated == nil || w.OpenedAt.After(annotated.OpenedAt)) {
+			rec, source = w, "the join token Secret"
+		}
+	}
+	_, hasAnnotation := sw.Annotations[enrollment.WindowAnnotation]
+	if source == "" && !hasAnnotation && legacyWindowCurrent(sw) {
+		st := sw.Status.Enrollment
+		rec = enrollment.WindowRecord{
+			ProvisioningGeneration: st.ProvisioningGeneration, ReopenWindow: st.ReopenWindow,
+			OpenedAt: st.WindowOpenedAt.UTC(), ExpiresAt: st.WindowExpiresAt.UTC(),
+		}
+		source = "status.enrollment"
+	}
+	if source == "" {
+		return rec, false, nil
+	}
+	// Status never extends what the token Secret recorded.
+	if st := sw.Status.Enrollment; st != nil && st.WindowOpenedAt != nil && st.WindowExpiresAt != nil &&
+		st.WindowOpenedAt.Unix() == rec.OpenedAt.Unix() && st.WindowExpiresAt.Before(&metav1.Time{Time: rec.ExpiresAt}) {
+		rec.ExpiresAt = st.WindowExpiresAt.UTC()
+	}
+
+	if rec.OpenedAt.After(now) {
+		// No version of the controller opens a window in the future.
+		refused := enrollment.NewWindowRecord(sw, now, 0)
+		logf.FromContext(ctx).Info("Refusing a provisioning window that opens in the future; recording it as closed",
+			"source", source, "openedAt", rec.OpenedAt, "expiresAt", rec.ExpiresAt)
+		if r.Recorder != nil {
+			r.Recorder.Eventf(sw, nil, corev1.EventTypeWarning, "ProvisioningWindowRefused", "RecordProvisioningWindow",
+				"Refused the provisioning window that %s reports opened at %s, in the future; it is recorded as closed. Set spec.enrollment.reopenWindow to a new value to open a window",
+				source, rec.OpenedAt.Format(time.RFC3339))
+		}
+		return refused, true, nil
+	}
+	if limit := rec.OpenedAt.Add(r.window()); rec.ExpiresAt.After(limit) {
+		rec.ExpiresAt = limit
+	}
+	logf.FromContext(ctx).Info("Recording a provisioning window the window annotation did not record",
+		"source", source, "openedAt", rec.OpenedAt, "expiresAt", rec.ExpiresAt)
+	return rec, true, nil
+}
+
+// legacyWindowCurrent reports whether status alone describes a window for
+// the current spec, as written before the window annotation existed.
+func legacyWindowCurrent(sw *api.Switch) bool {
+	st := sw.Status.Enrollment
+	return st != nil && st.ProvisioningGeneration == sw.Spec.ProvisioningGeneration && st.ReopenWindow == enrollment.ReopenWindow(sw) &&
+		st.WindowOpenedAt != nil && st.WindowExpiresAt != nil
+}
+
+// recordWindow writes the window annotation, conditional on the version read.
+func (r *EnrollmentReconciler) recordWindow(ctx context.Context, sw *api.Switch, rec enrollment.WindowRecord) error {
+	original := sw.DeepCopy()
+	rec.Annotate(sw)
+	return r.Patch(ctx, sw, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))
 }
 
 func (r *EnrollmentReconciler) openWindow(ctx context.Context, sw *api.Switch, now time.Time) (ctrl.Result, error) {
@@ -134,16 +273,14 @@ func (r *EnrollmentReconciler) openWindow(ctx context.Context, sw *api.Switch, n
 		})
 	}
 
-	// metav1.Time is serialized in whole seconds.
-	opened := now.Truncate(time.Second)
-	expires := opened.Add(r.window())
-	st := &api.SwitchEnrollmentStatus{
-		ProvisioningGeneration: sw.Spec.ProvisioningGeneration,
-		ReopenWindow:           enrollment.ReopenWindow(sw),
-		WindowOpenedAt:         &metav1.Time{Time: opened},
-		WindowExpiresAt:        &metav1.Time{Time: expires},
+	// The annotation first: once it is written, a failed status write is
+	// completed from it and never opens a second window.
+	rec := enrollment.NewWindowRecord(sw, now, r.window())
+	if err := r.recordWindow(ctx, sw, rec); err != nil {
+		return ctrl.Result{}, err
 	}
-	err := r.setConditions(ctx, sw, st,
+	expires := rec.ExpiresAt
+	err := r.setConditions(ctx, sw, rec.Status(),
 		metav1.Condition{
 			Type: api.SwitchConditionProvisioningWindowOpen, Status: metav1.ConditionTrue, Reason: windowReasonOpened,
 			ObservedGeneration: sw.Generation,
@@ -159,7 +296,7 @@ func (r *EnrollmentReconciler) openWindow(ctx context.Context, sw *api.Switch, n
 	}
 	// Tokens of earlier windows are already useless because they are bound
 	// to their window; deleting them removes even their hashes.
-	if err := r.deleteStaleToken(ctx, sw); err != nil {
+	if err := r.deleteStaleToken(ctx, sw, true); err != nil {
 		return ctrl.Result{}, err
 	}
 	log.Info("Opened provisioning window", "provisioningGeneration", sw.Spec.ProvisioningGeneration, "expires", expires)
@@ -170,16 +307,30 @@ func (r *EnrollmentReconciler) openWindow(ctx context.Context, sw *api.Switch, n
 	return ctrl.Result{RequeueAfter: r.window() + time.Second}, nil
 }
 
-func (r *EnrollmentReconciler) deleteStaleToken(ctx context.Context, sw *api.Switch) error {
+// deleteStaleToken deletes the switch's join token Secret unless it was
+// issued for the window status reports. reportForeign reports a Secret
+// under the join token name that the manager did not create, and fails.
+func (r *EnrollmentReconciler) deleteStaleToken(ctx context.Context, sw *api.Switch, reportForeign bool) error {
 	secret := &corev1.Secret{}
 	if err := r.reader().Get(ctx, client.ObjectKey{Namespace: r.namespace(), Name: sw.Name}, secret); err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	if !enrollment.IsTokenSecret(secret, sw) {
+	switch {
+	case enrollment.IsEarlierSwitchTokenSecret(secret, sw):
+		// Left over from an earlier Switch of the same name, waiting for
+		// garbage collection or orphaned. It is never reused; deleting it
+		// lets the provisioning server issue this Switch's token.
+	case !enrollment.IsTokenSecret(secret, sw):
 		// Never delete a Secret this controller did not create.
+		if !reportForeign {
+			return nil
+		}
+		if r.Recorder != nil {
+			r.Recorder.Eventf(sw, nil, corev1.EventTypeWarning, enrollment.ReasonTokenSecretConflict, "OpenProvisioningWindow",
+				"Secret %s/%s exists but is not a join token Secret the manager created; the switch cannot enroll until it is removed", secret.Namespace, secret.Name)
+		}
 		return fmt.Errorf("secret %s/%s exists but is not a join token of switch %q", secret.Namespace, secret.Name, sw.Name)
-	}
-	if enrollment.TokenSecretWindow(secret) == enrollment.WindowKey(sw) {
+	case enrollment.TokenSecretWindow(secret) == enrollment.WindowKey(sw):
 		return nil
 	}
 	err := r.Delete(ctx, secret, client.Preconditions{UID: &secret.UID, ResourceVersion: &secret.ResourceVersion})
@@ -214,8 +365,33 @@ func equalStatus(a, b *api.Switch) bool {
 // SetupWithManager sets up the controller with the Manager.
 func (r *EnrollmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		// Spec changes open windows; expiry is driven by RequeueAfter.
-		For(&api.Switch{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		For(&api.Switch{}, builder.WithPredicates(enrollmentPredicate())).
 		Named("enrollment").
 		Complete(r)
+}
+
+// enrollmentPredicate selects the Switch changes the enrollment controller
+// acts on. Spec changes open windows; expiry is driven by RequeueAfter. A
+// change of status.enrollment or of the window annotation is reconciled at
+// once too, so that a status wipe or forge, or a dropped annotation, is
+// restored promptly: until then /ztp answers 503, /enroll is refused, and a
+// pending enrollment request reconciled meanwhile is denied. This does not
+// loop: the controller's own writes trigger one more reconcile, which finds
+// the status reporting the recorded window and writes nothing, and writes
+// of conditions alone (window expiry) do not trigger.
+func enrollmentPredicate() predicate.Predicate {
+	return predicate.Or(predicate.GenerationChangedPredicate{}, predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			o, ok1 := e.ObjectOld.(*api.Switch)
+			n, ok2 := e.ObjectNew.(*api.Switch)
+			if !ok1 || !ok2 {
+				return true
+			}
+			return o.Annotations[enrollment.WindowAnnotation] != n.Annotations[enrollment.WindowAnnotation] ||
+				!equality.Semantic.DeepEqual(o.Status.Enrollment, n.Status.Enrollment)
+		},
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	})
 }

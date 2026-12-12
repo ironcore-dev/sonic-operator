@@ -5,7 +5,12 @@
 # holds every verb the per-switch Role grants (without resourceNames), plus
 # the writes of the per-switch Role, RoleBinding and Lease. The switch can
 # never create its Lease, because create cannot be restricted by
-# resourceNames; the approver creates it before the RoleBinding.
+# resourceNames; the approver creates it before the RoleBinding. RBAC alone
+# would let the approver bind this Role, which reads every Secret here, to
+# any subject, or write and delete any Role and RoleBinding here;
+# approver_rbac_policy.yaml admits its Role, RoleBinding and Lease writes
+# only in the shape of the per-switch objects. It may still delete the
+# per-switch objects of every switch: that is how access is revoked.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
