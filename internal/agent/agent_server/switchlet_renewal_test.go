@@ -551,3 +551,54 @@ func TestSwitchletRenewsItsCertificateThroughTheApprover(t *testing.T) {
 		t.Fatalf("renewal problem: %v", p)
 	}
 }
+
+// A Switch deleted and created again under the same name keeps its Lease,
+// which the earlier switchlet annotated with its certificate's expiry. The
+// approver hands the Lease over to the new Switch; the shipped admission
+// policy admits an approver write only without annotations, so the
+// hand-over drops the earlier holder's annotation with its record, and the
+// new switch is granted its access.
+func TestApproverHandsOverAnAnnotatedLease(t *testing.T) {
+	e := newAccessEnv(t)
+	ctx := t.Context()
+	const name = "lease-leaf"
+	first := e.enrolledSwitch(name)
+
+	// The switch renews its Lease with its own identity, as the
+	// switchlet's heartbeat does, with the certificate-expiry annotation.
+	user, err := e.env.AddUser(envtest.User{Name: api.SwitchIdentityUsername(name, first.UID, 1), Groups: []string{api.SwitchIdentityGroup}}, e.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	switchClient, err := client.New(user.Config(), client.Options{Scheme: e.admin.Scheme()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &coordinationv1.Lease{}
+	if err := switchClient.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: name}, l); err != nil {
+		t.Fatal(err)
+	}
+	l.Annotations = map[string]string{api.LeaseAnnotationClientCertificateNotAfter: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)}
+	l.Spec.HolderIdentity = ptr.To(user.Config().Username)
+	if err := switchClient.Update(ctx, l); err != nil {
+		t.Fatalf("the switch's own Lease write: %v", err)
+	}
+
+	// The Switch is deleted and created again. envtest runs no garbage
+	// collector, so the Lease stays, as it does until garbage collection
+	// gets to it.
+	if err := e.admin.Delete(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the earlier switch's access is revoked", func() bool {
+		return apierrors.IsNotFound(e.admin.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: name}, &rbacv1.RoleBinding{}))
+	})
+	second := e.enrolledSwitch(name)
+	handed := e.lease(name)
+	if !metav1.IsControlledBy(handed, second) {
+		t.Fatalf("the Lease was not handed to the new Switch: %+v", handed.OwnerReferences)
+	}
+	if _, ok := handed.Annotations[api.LeaseAnnotationClientCertificateNotAfter]; ok || handed.Spec.HolderIdentity != nil {
+		t.Fatalf("the earlier holder's record was kept: %v %+v", handed.Annotations, handed.Spec)
+	}
+}
