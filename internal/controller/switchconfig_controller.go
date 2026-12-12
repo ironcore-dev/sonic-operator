@@ -184,6 +184,16 @@ type SwitchConfigReconciler struct {
 	// result. Set it together with DeliverThroughSwitchConfig on the per-kind
 	// NetworkReconcilers, so that delivered kinds have one writer.
 	Delivery *SwitchConfigDelivery
+	// WatchSubnets recompiles the switches of a Subnet's SwitchVLANVNIs when
+	// the Subnet's allocation changes or the Subnet goes, because a
+	// mappingSelector selects only mappings that the Subnet's status verifies
+	// (verifySubnetMapping). Set it only when the Subnet CRD is installed.
+	WatchSubnets bool
+	// StagedRollout holds back a new SwitchConfig revision of a switch whose
+	// Fabric has spec.rollout until the FabricRolloutReconciler releases the
+	// switch's batch. Without it, or for switches outside such a Fabric, the
+	// compiler writes every revision at once.
+	StagedRollout bool
 }
 
 // The compiler writes SwitchConfigs and Secrets only in sonic-switches. Those
@@ -235,6 +245,9 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if !sw.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
 	}
+	if err := r.clearRollout(ctx, sw); err != nil {
+		return ctrl.Result{}, err
+	}
 	sources, err := r.listSources(ctx, sw.Name)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -260,16 +273,19 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	switchConfigSizeBytes.WithLabelValues(sw.Name).Set(float64(size))
 
-	if !supported {
-		return r.reject(ctx, sw, sources, result, compiledReasonUnsupportedSchema,
-			fmt.Sprintf("the switch supports schema versions %v; the compiler emits at most %d", current.Status.SupportedSchemaVersions, api.SwitchConfigSchemaVersion))
+	if reason, message := r.unwritable(current, desired, supported, size); reason != "" {
+		return r.reject(ctx, sw, sources, result, reason, message)
 	}
-	if err := checkSwitchConfigLimits(&desired.Spec); err != nil {
-		return r.reject(ctx, sw, sources, result, compiledReasonNotRepresentable, err.Error()+"; the previous SwitchConfig is kept")
+
+	fabric, held, err := r.rolloutDecision(ctx, sw, current, exists, desired)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
-	if size > r.budget() {
-		return r.reject(ctx, sw, sources, result, compiledReasonTooLarge,
-			fmt.Sprintf("compiled SwitchConfig is %d bytes, above the budget of %d bytes; the previous SwitchConfig is kept", size, r.budget()))
+	// The rollout compares this with the digest of the current inputs: a
+	// switch whose Switch records another one is not compiled yet.
+	inputs := compileInputs(version, sources)
+	if held != "" {
+		return r.holdBack(ctx, sw, sources, result, fabric, held, inputs, current)
 	}
 
 	// Values are added before the SwitchConfig that refers to them and
@@ -293,6 +309,11 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 	if err := r.writeSecret(ctx, sw, result.Secret, false); err != nil {
+		return ctrl.Result{}, err
+	}
+	// Recorded after the SwitchConfig is written: the rollout reads a
+	// revision on the Switch as written.
+	if err := r.recordRollout(ctx, sw, fabric, inputs, written); err != nil {
 		return ctrl.Result{}, err
 	}
 	requeue := resyncAfter(result)
@@ -337,6 +358,23 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	return ctrl.Result{RequeueAfter: requeue}, errors.Join(errs...)
 }
 
+// unwritable returns the reason and message why a compiled SwitchConfig
+// must not be written, or "" when it may be.
+func (r *SwitchConfigReconciler) unwritable(current, desired *api.SwitchConfig, supported bool, size int) (string, string) {
+	if !supported {
+		return compiledReasonUnsupportedSchema,
+			fmt.Sprintf("the switch supports schema versions %v; the compiler emits at most %d", current.Status.SupportedSchemaVersions, api.SwitchConfigSchemaVersion)
+	}
+	if err := checkSwitchConfigLimits(&desired.Spec); err != nil {
+		return compiledReasonNotRepresentable, err.Error() + "; the previous SwitchConfig is kept"
+	}
+	if size > r.budget() {
+		return compiledReasonTooLarge,
+			fmt.Sprintf("compiled SwitchConfig is %d bytes, above the budget of %d bytes; the previous SwitchConfig is kept", size, r.budget())
+	}
+	return "", ""
+}
+
 // reject keeps the previous SwitchConfig and reports why on the Switch and on
 // every object that would otherwise have been compiled.
 func (r *SwitchConfigReconciler) reject(ctx context.Context, sw *api.Switch, sources []compileSource, result compileResult, reason, message string) (ctrl.Result, error) {
@@ -371,7 +409,50 @@ func (r *SwitchConfigReconciler) listSources(ctx context.Context, switchName str
 			return nil, err
 		}
 	}
+	if err := markSubnetProducts(ctx, r.reader(), switchName, sources); err != nil {
+		return nil, err
+	}
 	return sources, nil
+}
+
+// markSubnetProducts sets SubnetProduct on the SwitchVLANVNIs of a switch
+// whose EVPN objects have a mappingSelector, when the mapping is a verified
+// Subnet product (verifySubnetMapping). The compiler and the staged rollout
+// both call it, so that the compile inputs digest of both covers it.
+func markSubnetProducts(ctx context.Context, reader client.Reader, switchName string, sources []compileSource) error {
+	if !selectsMappings(sources) {
+		return nil
+	}
+	for i := range sources {
+		m, ok := sources[i].Obj.(*api.SwitchVLANVNI)
+		if !ok {
+			continue
+		}
+		verified, err := verifySubnetMapping(ctx, reader, switchName, m)
+		if err != nil {
+			return fmt.Errorf("verify SwitchVLANVNI %s: %w", m.Name, err)
+		}
+		sources[i].SubnetProduct = verified
+	}
+	return nil
+}
+
+// selectsMappings reports whether an EVPN object of the switch has a
+// mappingSelector, so that its SwitchVLANVNIs need to be verified.
+func selectsMappings(sources []compileSource) bool {
+	for _, s := range sources {
+		switch o := s.Obj.(type) {
+		case *api.SwitchEVPN:
+			if o.Spec.MappingSelector != nil {
+				return true
+			}
+		case *api.SwitchEVPNPeer:
+			if o.Spec.MappingSelector != nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // resolveSecret reads one referenced key with the uncached reader. Errors are
@@ -604,6 +685,48 @@ var switchConfigCompileInputChanged = predicate.Funcs{
 	},
 }
 
+// mappingSelectionChanged passes SwitchVLANVNI updates that change what a
+// mappingSelector selects without a new generation: labels and owner
+// references (see verifySubnetMapping).
+var mappingSelectionChanged = predicate.Funcs{
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		return !maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) ||
+			!reflect.DeepEqual(e.ObjectOld.GetOwnerReferences(), e.ObjectNew.GetOwnerReferences())
+	},
+}
+
+// subnetAllocationChanged passes Subnet updates that change what
+// verifySubnetMapping compares a mapping with.
+var subnetAllocationChanged = predicate.Funcs{
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		o, ok1 := e.ObjectOld.(*api.Subnet)
+		n, ok2 := e.ObjectNew.(*api.Subnet)
+		return !ok1 || !ok2 || o.Status.VLANID != n.Status.VLANID || o.Status.VNI != n.Status.VNI || o.Status.RouteTarget != n.Status.RouteTarget ||
+			!o.DeletionTimestamp.Equal(n.DeletionTimestamp)
+	},
+}
+
+// subnetMappingSwitches maps a Subnet to the switches of the SwitchVLANVNIs
+// whose controller reference names it.
+func (r *SwitchConfigReconciler) subnetMappingSwitches(ctx context.Context, obj client.Object) []reconcile.Request {
+	list := &api.SwitchVLANVNIList{}
+	if err := r.List(ctx, list); err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var reqs []reconcile.Request
+	for i := range list.Items {
+		m := &list.Items[i]
+		ref := metav1.GetControllerOf(m)
+		if ref == nil || ref.Kind != intentKindSubnet || ref.Name != obj.GetName() || seen[m.Spec.SwitchRef.Name] {
+			continue
+		}
+		seen[m.Spec.SwitchRef.Name] = true
+		reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKey{Name: m.Spec.SwitchRef.Name}})
+	}
+	return reqs
+}
+
 func (r *SwitchConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
@@ -632,14 +755,22 @@ func (r *SwitchConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// wrote.
 		switchConfigPredicates = append(switchConfigPredicates, predicate.Or(switchConfigCompileInputChanged, switchletStatusChanged(mgr.GetClient())))
 	}
+	switchPredicate := predicate.Predicate(predicate.GenerationChangedPredicate{})
+	if r.StagedRollout {
+		// A switch joins or leaves a Fabric through its label.
+		switchPredicate = predicate.Or(switchPredicate, predicate.LabelChangedPredicate{})
+	}
 	b := ctrl.NewControllerManagedBy(mgr).Named("switchconfig").
-		For(&api.Switch{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		For(&api.Switch{}, builder.WithPredicates(switchPredicate)).
 		Watches(&api.SwitchConfig{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
 			if obj.GetNamespace() != r.namespace() {
 				return nil
 			}
 			return []reconcile.Request{{NamespacedName: client.ObjectKey{Name: obj.GetName()}}}
 		}), builder.WithPredicates(switchConfigPredicates...))
+	if r.StagedRollout {
+		b = b.Watches(&api.Fabric{}, r.enqueueFabricSwitches())
+	}
 	for _, kind := range compileSourceKinds {
 		obj, _ := compileObjects(kind)
 		if kind == "FRRMigration" {
@@ -648,7 +779,15 @@ func (r *SwitchConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			b = b.Watches(obj, toSwitch, builder.WithPredicates(predicate.Or(sourceChangedPredicate, frrMigrationEvidenceChanged)))
 			continue
 		}
+		if kind == "VLANVNI" {
+			// A mappingSelector reads labels and owner references too.
+			b = b.Watches(obj, toSwitch, builder.WithPredicates(predicate.Or(sourceChangedPredicate, mappingSelectionChanged)))
+			continue
+		}
 		b = b.Watches(obj, toSwitch, builder.WithPredicates(sourceChangedPredicate))
+	}
+	if r.WatchSubnets {
+		b = b.Watches(&api.Subnet{}, handler.EnqueueRequestsFromMapFunc(r.subnetMappingSwitches), builder.WithPredicates(subnetAllocationChanged))
 	}
 	return b.Complete(r)
 }

@@ -33,10 +33,34 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &apiv1alpha1.ArtifactHostRecoverySpecApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("ArtifactMACHookSpec"):
 		return &apiv1alpha1.ArtifactMACHookSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("External"):
+		return &apiv1alpha1.ExternalApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ExternalPeer"):
+		return &apiv1alpha1.ExternalPeerApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ExternalSpec"):
+		return &apiv1alpha1.ExternalSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("Fabric"):
+		return &apiv1alpha1.FabricApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("FabricRollout"):
+		return &apiv1alpha1.FabricRolloutApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("FabricRolloutRelease"):
+		return &apiv1alpha1.FabricRolloutReleaseApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("FabricRolloutStage"):
+		return &apiv1alpha1.FabricRolloutStageApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("FabricRolloutStatus"):
+		return &apiv1alpha1.FabricRolloutStatusApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("FabricSpec"):
+		return &apiv1alpha1.FabricSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("FabricStatus"):
+		return &apiv1alpha1.FabricStatusApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("HostResourceStatus"):
 		return &apiv1alpha1.HostResourceStatusApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("HostSecretKeyReference"):
 		return &apiv1alpha1.HostSecretKeyReferenceApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("IntentDeviceObject"):
+		return &apiv1alpha1.IntentDeviceObjectApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("IntentStatus"):
+		return &apiv1alpha1.IntentStatusApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("ManagementAddress"):
 		return &apiv1alpha1.ManagementAddressApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("Neighbor"):
@@ -55,6 +79,16 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &apiv1alpha1.QoSQueueBindingApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("StaticRouteNextHop"):
 		return &apiv1alpha1.StaticRouteNextHopApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("Subnet"):
+		return &apiv1alpha1.SubnetApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SubnetAttachment"):
+		return &apiv1alpha1.SubnetAttachmentApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SubnetReleasedVLAN"):
+		return &apiv1alpha1.SubnetReleasedVLANApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SubnetSpec"):
+		return &apiv1alpha1.SubnetSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SubnetStatus"):
+		return &apiv1alpha1.SubnetStatusApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("SwitchACLBinding"):
 		return &apiv1alpha1.SwitchACLBindingApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("SwitchACLBindingSpec"):
@@ -267,6 +301,16 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &apiv1alpha1.SystemSNMPApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("SystemSNMPUser"):
 		return &apiv1alpha1.SystemSNMPUserApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("VPC"):
+		return &apiv1alpha1.VPCApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("VPCPeering"):
+		return &apiv1alpha1.VPCPeeringApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("VPCPeeringSpec"):
+		return &apiv1alpha1.VPCPeeringSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("VPCSpec"):
+		return &apiv1alpha1.VPCSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("VPCStatus"):
+		return &apiv1alpha1.VPCStatusApplyConfiguration{}
 
 	}
 	return nil

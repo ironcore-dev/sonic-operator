@@ -198,7 +198,7 @@ type SwitchVLANVNIList struct {
 
 // SwitchEVPNPeerSpec owns the EVPN AF of an existing shared BGP neighbor.
 // +kubebuilder:validation:XValidation:rule="ip(self.address).family() == ip(self.localAddress).family()",message="localAddress must match peer address family"
-// +kubebuilder:validation:XValidation:rule="self.role != 'Transit' || ((!has(self.mappingRefs) || size(self.mappingRefs) == 0) && has(self.importRouteTargets) && size(self.importRouteTargets) > 0 && has(self.exportRouteTargets) && size(self.exportRouteTargets) > 0)",message="Transit requires explicit RT sets and no local mapping references"
+// +kubebuilder:validation:XValidation:rule="self.role != 'Transit' || ((!has(self.mappingRefs) || size(self.mappingRefs) == 0) && !has(self.mappingSelector) && has(self.importRouteTargets) && size(self.importRouteTargets) > 0 && has(self.exportRouteTargets) && size(self.exportRouteTargets) > 0)",message="Transit requires explicit RT sets and no local mapping references"
 // +kubebuilder:validation:XValidation:rule="self.role != 'Leaf' || ((!has(self.importRouteTargets) || size(self.importRouteTargets) == 0) && (!has(self.exportRouteTargets) || size(self.exportRouteTargets) == 0))",message="Leaf RT policy comes from mapping references"
 type SwitchEVPNPeerSpec struct {
 	NetworkResourceSpec `json:",inline"`
@@ -244,6 +244,15 @@ type SwitchEVPNPeerSpec struct {
 	// +listType=map
 	// +listMapKey=name
 	MappingRefs []NetworkSwitchReference `json:"mappingRefs,omitempty"`
+	// MappingSelector additionally selects, by label, the Manage
+	// SwitchVLANVNIs of this switch whose route targets are permitted on this
+	// peer, for example those produced by the intent compiler
+	// (sonic.k8c.io/intent: Subnet). A selected mapping that is not compiled
+	// is left out without affecting the others. Only the SwitchConfig
+	// compiler honours it: the per-kind write path refuses an object that
+	// sets it. Leaf role only.
+	// +optional
+	MappingSelector *metav1.LabelSelector `json:"mappingSelector,omitempty"`
 }
 
 // +kubebuilder:object:root=true

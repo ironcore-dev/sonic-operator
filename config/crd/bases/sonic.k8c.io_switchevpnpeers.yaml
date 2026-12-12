@@ -169,6 +169,59 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              mappingSelector:
+                description: |-
+                  MappingSelector additionally selects, by label, the Manage
+                  SwitchVLANVNIs of this switch whose route targets are permitted on this
+                  peer, for example those produced by the intent compiler
+                  (sonic.k8c.io/intent: Subnet). A selected mapping that is not compiled
+                  is left out without affecting the others. Only the SwitchConfig
+                  compiler honours it: the per-kind write path refuses an object that
+                  sets it. Leaf role only.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
               remoteASN:
                 format: int64
                 maximum: 4294967295
@@ -221,9 +274,9 @@ spec:
               rule: ip(self.address).family() == ip(self.localAddress).family()
             - message: Transit requires explicit RT sets and no local mapping references
               rule: self.role != 'Transit' || ((!has(self.mappingRefs) || size(self.mappingRefs)
-                == 0) && has(self.importRouteTargets) && size(self.importRouteTargets)
-                > 0 && has(self.exportRouteTargets) && size(self.exportRouteTargets)
-                > 0)
+                == 0) && !has(self.mappingSelector) && has(self.importRouteTargets)
+                && size(self.importRouteTargets) > 0 && has(self.exportRouteTargets)
+                && size(self.exportRouteTargets) > 0)
             - message: Leaf RT policy comes from mapping references
               rule: self.role != 'Leaf' || ((!has(self.importRouteTargets) || size(self.importRouteTargets)
                 == 0) && (!has(self.exportRouteTargets) || size(self.exportRouteTargets)

@@ -117,7 +117,7 @@ func redundancyDesired(spec any) (string, error) {
 			return "", fmt.Errorf("invalid EVPN peer role")
 		}
 		if s.Role == "Transit" {
-			if len(s.MappingRefs) != 0 {
+			if len(s.MappingRefs) != 0 || s.MappingSelector != nil {
 				return "", fmt.Errorf("transit peers cannot reference local mappings")
 			}
 			for _, targets := range [][]api.RouteIdentifier{s.ImportRouteTargets, s.ExportRouteTargets} {
@@ -137,6 +137,9 @@ func redundancyDesired(spec any) (string, error) {
 		}
 		if len(s.MappingRefs) > 64 {
 			return "", fmt.Errorf("EVPN permits at most 64 mapping references")
+		}
+		if _, err := mappingSelector(s.MappingSelector); err != nil {
+			return "", err
 		}
 		seen := map[string]bool{}
 		for _, ref := range s.MappingRefs {

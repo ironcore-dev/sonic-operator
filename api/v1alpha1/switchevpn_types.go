@@ -8,7 +8,7 @@ import (
 )
 
 // SwitchEVPNSpec owns global L2 advertisement on one switch.
-// +kubebuilder:validation:XValidation:rule="self.adminState != 'Up' || (has(self.mappingRefs) && size(self.mappingRefs) > 0)",message="Up requires explicit mappings"
+// +kubebuilder:validation:XValidation:rule="self.adminState != 'Up' || (has(self.mappingRefs) && size(self.mappingRefs) > 0) || has(self.mappingSelector)",message="Up requires explicit mappings or a mapping selector"
 type SwitchEVPNSpec struct {
 	NetworkResourceSpec `json:",inline"`
 	// +required
@@ -19,6 +19,14 @@ type SwitchEVPNSpec struct {
 	// +listType=map
 	// +listMapKey=name
 	MappingRefs []NetworkSwitchReference `json:"mappingRefs,omitempty"`
+	// MappingSelector additionally selects, by label, the Manage
+	// SwitchVLANVNIs of this switch whose VNIs are advertised, for example
+	// those produced by the intent compiler (sonic.k8c.io/intent: Subnet). A
+	// selected mapping that is not compiled is left out without affecting the
+	// others. Only the SwitchConfig compiler honours it: the per-kind write
+	// path refuses an object that sets it.
+	// +optional
+	MappingSelector *metav1.LabelSelector `json:"mappingSelector,omitempty"`
 	// +optional
 	// +kubebuilder:default=Down
 	// +kubebuilder:validation:Enum=Up;Down

@@ -222,8 +222,11 @@ func networkDesired(kind string, obj client.Object) (*agent.NetworkRequest, stri
 		if s.AdminState != api.AdminStateDown && s.AdminState != api.AdminStateUp {
 			return nil, "", fmt.Errorf("invalid EVPN admin state")
 		}
-		if s.AdminState == api.AdminStateUp && len(s.MappingRefs) == 0 {
+		if s.AdminState == api.AdminStateUp && len(s.MappingRefs) == 0 && s.MappingSelector == nil {
 			return nil, "", fmt.Errorf("EVPN Up requires mappings")
+		}
+		if _, err := mappingSelector(s.MappingSelector); err != nil {
+			return nil, "", err
 		}
 		seen := map[string]bool{}
 		for _, ref := range s.MappingRefs {

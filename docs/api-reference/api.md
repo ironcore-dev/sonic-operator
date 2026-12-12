@@ -15,6 +15,9 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-License-Identifier: Apache-2.0
 
 ### Resource Types
+- [External](#external)
+- [Fabric](#fabric)
+- [Subnet](#subnet)
 - [Switch](#switch)
 - [SwitchACLBinding](#switchaclbinding)
 - [SwitchACLPolicy](#switchaclpolicy)
@@ -46,6 +49,8 @@ SPDX-License-Identifier: Apache-2.0
 - [SwitchVLANVNI](#switchvlanvni)
 - [SwitchVRF](#switchvrf)
 - [SwitchVXLANTunnel](#switchvxlantunnel)
+- [VPC](#vpc)
+- [VPCPeering](#vpcpeering)
 
 
 
@@ -375,6 +380,232 @@ _Appears in:_
 | `Manual` | EnrollmentApprovalManual holds the request until an operator approves<br />it, for sites that do not trust the provisioning network.<br /> |
 
 
+#### External
+
+
+
+External connects a VPC to an external router over eBGP. The intent
+compiler produces, on the border switch, a SwitchL3Interface for the routed
+port, a SwitchBGP instance in the VPC's VRF that advertises the VPC's Subnet
+prefixes, and a SwitchBGPPeer for the external router, in Manage policy and
+owned by the External.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `sonic.k8c.io/v1alpha1` | | |
+| `kind` _string_ | `External` | | |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[ExternalSpec](#externalspec)_ |  |  |  |
+| `status` _[IntentStatus](#intentstatus)_ |  |  |  |
+
+
+#### ExternalPeer
+
+
+
+ExternalPeer is the external router's BGP session.
+
+
+
+_Appears in:_
+- [ExternalSpec](#externalspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `address` _[NetworkIP](#networkip)_ | Address is the external router's address on the link. |  | MaxLength: 45 <br /> |
+| `asn` _integer_ | ASN is the external router's autonomous system number. |  | Format: int64 <br />Maximum: 4.294967295e+09 <br />Minimum: 1 <br /> |
+
+
+#### ExternalSpec
+
+
+
+ExternalSpec connects one VPC to an external router through a routed port
+of one border switch.
+
+
+
+_Appears in:_
+- [External](#external)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `vpc` _string_ | VPC is the name of the VPC whose routes are exchanged. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
+| `switch` _string_ | Switch is the border switch. It must be selected by the VPC and have a<br />managed default-VRF SwitchBGP, whose ASN and router ID the VPC's BGP<br />instance uses. |  | MaxLength: 253 <br />MinLength: 1 <br />Pattern: `^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$` <br /> |
+| `interfaceName` _string_ | InterfaceName is the routed port towards the external router. It is<br />bound to the VPC's VRF. |  | Pattern: `^(Ethernet(0\|[1-9][0-9]*)\|PortChannel(0\|[1-9][0-9]\{0,3\}))$` <br /> |
+| `address` _[NetworkInterfaceAddress](#networkinterfaceaddress)_ | Address is the switch's interface address on the link, with its prefix<br />length. |  | MaxLength: 49 <br /> |
+| `peer` _[ExternalPeer](#externalpeer)_ | Peer is the external router's BGP session. |  |  |
+| `importPrefixes` _[NetworkPrefix](#networkprefix) array_ | ImportPrefixes are the prefixes accepted from the external router, for<br />example 0.0.0.0/0. Empty accepts nothing. |  | MaxItems: 256 <br />MaxLength: 49 <br /> |
+
+
+#### Fabric
+
+
+
+Fabric groups switches for fabric-wide operations, today the staged
+rollout of SwitchConfig revisions. A Switch belongs to the Fabric named by
+its label sonic.k8c.io/fabric.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `sonic.k8c.io/v1alpha1` | | |
+| `kind` _string_ | `Fabric` | | |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[FabricSpec](#fabricspec)_ | spec defines the desired state of the Fabric. |  |  |
+| `status` _[FabricStatus](#fabricstatus)_ | status defines the observed state of the Fabric. |  |  |
+
+
+#### FabricRollout
+
+
+
+FabricRollout releases new SwitchConfig revisions to the switches of a
+fabric in batches. A switch whose batch is not released keeps its current
+SwitchConfig.
+
+
+
+_Appears in:_
+- [FabricSpec](#fabricspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `batchSize` _integer_ | BatchSize is the largest number of switches released together. | 1 | Maximum: 500 <br />Minimum: 1 <br /> |
+| `stages` _[FabricRolloutStage](#fabricrolloutstage) array_ | Stages orders the rollout. Every switch of a stage is updated before<br />any switch of a later stage; switches that no stage selects come last.<br />Within a stage, switches are released in name order. A batch is<br />released only when every switch of its stage and of earlier stages<br />has been compiled against its current inputs. The two members of an<br />MLAG pair (from SwitchMLAG objects) are never released in the same<br />batch, and a switch is not released while its MLAG peer has not<br />applied its revision or rolled it back. |  | MaxItems: 16 <br /> |
+| `spineSelector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#labelselector-v1-meta)_ | SpineSelector selects the spines. At most one of them is released per<br />batch, and none while another spine has not applied its revision or<br />rolled it back. |  |  |
+| `pauseOnFailure` _boolean_ | PauseOnFailure pauses the rollout when a switch of the fabric rolls<br />back a revision it was released with (failedGeneration), whether it<br />is in the current batch or listed as stalled. Later batches then keep<br />their previous SwitchConfig until an operator resumes the rollout; a<br />failure resumed past does not pause the rollout again. Without it a<br />failed switch is recorded and the rollout continues. | true |  |
+| `progressDeadlineSeconds` _integer_ | ProgressDeadlineSeconds is how long a batch may take to converge. A<br />batch that has not converged by then, for example because a switch is<br />unreachable, pauses the rollout with reason ProgressDeadlineExceeded<br />and lists the switches in status.rollout.stalled. | 600 | Maximum: 86400 <br />Minimum: 1 <br /> |
+| `settleSeconds` _integer_ | SettleSeconds is how long the rollout waits, before it releases a<br />batch, after the newest pending revision of the fabric appeared. The<br />objects of one change reach the API server one by one; without this<br />wait the first switch compiled could be released before the change<br />reached an earlier stage. Objects of one change that are applied more<br />than SettleSeconds apart are two changes to the rollout. | 10 | Maximum: 3600 <br />Minimum: 0 <br /> |
+| `paused` _boolean_ | Paused stops the release of further batches while it is true. A batch<br />that is already released still converges. |  |  |
+| `resume` _string_ | Resume continues a rollout paused by a failure, the progress deadline<br />or a superseded revision, and ends an abort, when it is set to a new<br />value, for example a timestamp. The failed and stalled switches of the<br />current batch are left as they are. |  | MaxLength: 63 <br /> |
+| `abort` _string_ | Abort stops the rollout when it is set to a new value. Until the<br />rollout is resumed, no batch is released, including revisions compiled<br />after the abort, and no written revision that was never sent to its<br />switch is sent. Switches that were already sent their new revision<br />keep it; to undo it, revert the change and resume. |  | MaxLength: 63 <br /> |
+
+
+#### FabricRolloutPhase
+
+_Underlying type:_ _string_
+
+FabricRolloutPhase is the state of a Fabric's staged rollout.
+
+
+
+_Appears in:_
+- [FabricRolloutStatus](#fabricrolloutstatus)
+
+| Field | Description |
+| --- | --- |
+| `Complete` | FabricRolloutComplete means no switch of the fabric waits for a newer<br />SwitchConfig revision.<br /> |
+| `Progressing` | FabricRolloutProgressing means a batch is released or the next batch<br />is about to be.<br /> |
+| `Paused` | FabricRolloutPaused means no further batch is released until the<br />cause clears (Manual) or an operator resumes the rollout (Failed,<br />ProgressDeadlineExceeded, Superseded).<br /> |
+| `Degraded` | FabricRolloutDegraded means no switch waits for a batch, but a switch<br />listed in status.rollout.stalled or status.rollout.failed has not<br />applied the revision it was released with.<br /> |
+| `Inactive` | FabricRolloutInactive means the manager runs without<br />--switchconfig-staged-rollout: every revision is written at once and<br />the rest of the status is no longer kept.<br /> |
+| `Aborted` | FabricRolloutAborted means an operator aborted the rollout: no<br />revision is released, and no written revision that was never sent is<br />sent, until the rollout is resumed.<br /> |
+
+
+#### FabricRolloutRelease
+
+
+
+FabricRolloutRelease names one switch and one revision of its SwitchConfig.
+
+
+
+_Appears in:_
+- [FabricRolloutStatus](#fabricrolloutstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `switch` _string_ | Switch is the name of the Switch. |  | MaxLength: 253 <br /> |
+| `revision` _string_ | Revision is the SwitchConfig revision (see Switch<br />status.switchConfigRevision). |  | MaxLength: 64 <br /> |
+
+
+#### FabricRolloutStage
+
+
+
+FabricRolloutStage selects the switches of one rollout stage.
+
+
+
+_Appears in:_
+- [FabricRollout](#fabricrollout)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name identifies the stage in status and events. |  | MaxLength: 63 <br />MinLength: 1 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$` <br /> |
+| `selector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#labelselector-v1-meta)_ | Selector selects the switches of this stage by label. A switch belongs<br />to the first stage whose selector matches it. |  |  |
+
+
+#### FabricRolloutStatus
+
+
+
+FabricRolloutStatus is the state of a Fabric's staged rollout. It is all
+the state the rollout has: a restarted manager continues from it.
+
+
+
+_Appears in:_
+- [FabricStatus](#fabricstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `phase` _[FabricRolloutPhase](#fabricrolloutphase)_ | Phase is Complete, Progressing, Paused, Aborted, Degraded or Inactive. |  |  |
+| `reason` _string_ | Reason explains the phase. |  |  |
+| `message` _string_ | Message describes the phase for humans. |  |  |
+| `batch` _[FabricRolloutRelease](#fabricrolloutrelease) array_ | Batch lists the switches and revisions of the current batch. The<br />compiler writes a held revision only while it is listed here. A<br />switch leaves the batch when it has applied the revision with<br />healthy conditions, when a newer revision supersedes it before the<br />revision was sent to the switch, or when it leaves the fabric. |  | MaxItems: 500 <br /> |
+| `batchNumber` _integer_ | BatchNumber counts the batches released by this Fabric. |  |  |
+| `batchStartedAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#time-v1-meta)_ | BatchStartedAt is when the current batch was released, or resumed. |  |  |
+| `pendingSwitches` _integer_ | PendingSwitches counts the switches that wait for a newer revision. |  |  |
+| `failed` _[FabricRolloutRelease](#fabricrolloutrelease) array_ | Failed lists switches that rolled back the revision they were<br />released with, until the switch's revision changes. |  | MaxItems: 5000 <br /> |
+| `stalled` _string array_ | Stalled lists switches that were sent a revision and have not applied<br />it, and that the rollout does not wait for: those of a batch that<br />passed the progress deadline or was paused as Superseded, those an<br />abort took out of the batch, and any other switch whose written<br />revision (other than its first) has not converged. A resume keeps<br />them here; a switch leaves the list when it applies its revision, rolls<br />it back (it is then listed in failed), is released again or leaves the<br />fabric. It lists at most 500 switches; stalledNotListed counts the<br />others. |  | MaxItems: 500 <br /> |
+| `stalledNotListed` _integer_ | StalledNotListed counts the stalled switches that do not fit into<br />stalled. |  |  |
+| `aborted` _boolean_ | Aborted is set by a new spec.rollout.abort value and cleared by a new<br />spec.rollout.resume value. While it is set no revision is released. |  |  |
+| `observedResume` _string_ | ObservedResume is the spec.rollout.resume value last acted on. |  |  |
+| `observedAbort` _string_ | ObservedAbort is the spec.rollout.abort value last acted on. |  |  |
+
+
+#### FabricSpec
+
+
+
+FabricSpec defines the desired state of a Fabric. Switches join a Fabric
+with the label sonic.k8c.io/fabric=<fabric name>.
+
+
+
+_Appears in:_
+- [Fabric](#fabric)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `rollout` _[FabricRollout](#fabricrollout)_ | Rollout releases new SwitchConfig revisions in batches. Without it,<br />each switch gets a new revision as soon as it is compiled. It takes<br />effect only while the manager runs with --switchconfig-staged-rollout. |  |  |
+
+
+#### FabricStatus
+
+
+
+FabricStatus defines the observed state of a Fabric.
+
+
+
+_Appears in:_
+- [Fabric](#fabric)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `rollout` _[FabricRolloutStatus](#fabricrolloutstatus)_ | Rollout reports the staged rollout. It is written only while the<br />manager runs with --switchconfig-staged-rollout and spec.rollout is set. |  |  |
+
+
 #### HostPathVolumeSource
 
 
@@ -433,6 +664,48 @@ _Appears in:_
 | `namespace` _string_ |  |  | MaxLength: 63 <br />MinLength: 1 <br /> |
 | `name` _string_ |  |  | MaxLength: 253 <br />MinLength: 1 <br /> |
 | `key` _string_ |  |  | MaxLength: 253 <br />MinLength: 1 <br /> |
+
+
+#### IntentDeviceObject
+
+
+
+IntentDeviceObject names one device object an intent object produced.
+
+
+
+_Appears in:_
+- [IntentStatus](#intentstatus)
+- [SubnetStatus](#subnetstatus)
+- [VPCStatus](#vpcstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `kind` _string_ | Kind is the device kind, for example SwitchVLAN. |  |  |
+| `name` _string_ | Name is the device object's name. |  |  |
+| `switch` _string_ | Switch is the switch the device object configures. |  |  |
+
+
+#### IntentStatus
+
+
+
+IntentStatus is shared by the intent kinds.
+
+
+
+_Appears in:_
+- [External](#external)
+- [SubnetStatus](#subnetstatus)
+- [VPCPeering](#vpcpeering)
+- [VPCStatus](#vpcstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `observedGeneration` _integer_ | ObservedGeneration is the generation the intent compiler last processed. |  |  |
+| `switches` _string array_ | Switches lists the switches the intent object is compiled for, in name<br />order. |  |  |
+| `deviceObjects` _[IntentDeviceObject](#intentdeviceobject) array_ | DeviceObjects lists the device objects produced for this intent object,<br />in kind and name order. |  |  |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#condition-v1-meta) array_ | Conditions are Compiled and Applied. Each aggregates the condition of<br />the same type of every produced device object; the message names the<br />objects that are not yet True. |  |  |
 
 
 #### MLAGPortChannel
@@ -532,8 +805,10 @@ _Validation:_
 - MaxLength: 45
 
 _Appears in:_
+- [ExternalPeer](#externalpeer)
 - [ManagementAddress](#managementaddress)
 - [StaticRouteNextHop](#staticroutenexthop)
+- [SubnetSpec](#subnetspec)
 - [SwitchBGPPeerSpec](#switchbgppeerspec)
 - [SwitchConfigBGPPeer](#switchconfigbgppeer)
 - [SwitchConfigEVPNPeer](#switchconfigevpnpeer)
@@ -551,6 +826,7 @@ _Validation:_
 - MaxLength: 49
 
 _Appears in:_
+- [ExternalSpec](#externalspec)
 - [ManagementAddress](#managementaddress)
 - [SwitchConfigL3Interface](#switchconfigl3interface)
 - [SwitchL3InterfaceSpec](#switchl3interfacespec)
@@ -611,6 +887,8 @@ _Validation:_
 
 _Appears in:_
 - [ACLRule](#aclrule)
+- [ExternalSpec](#externalspec)
+- [SubnetSpec](#subnetspec)
 - [SwitchBGPPeerSpec](#switchbgppeerspec)
 - [SwitchBGPSpec](#switchbgpspec)
 - [SwitchConfigBGP](#switchconfigbgp)
@@ -840,6 +1118,25 @@ _Appears in:_
 
 
 
+#### PendingSwitchConfig
+
+
+
+PendingSwitchConfig describes a SwitchConfig revision that waits for its
+rollout batch.
+
+
+
+_Appears in:_
+- [SwitchStatus](#switchstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `revision` _string_ | Revision is the held revision. |  | MaxLength: 64 <br /> |
+| `fabric` _string_ | Fabric is the Fabric whose rollout holds it. |  | MaxLength: 253 <br /> |
+| `since` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#time-v1-meta)_ | Since is when the compiler first held this revision. |  |  |
+
+
 #### PortSpec
 
 
@@ -977,6 +1274,7 @@ _Validation:_
 - Pattern: `^((0|[1-9][0-9]{0,9})|([0-9]{1,3}\.){3}[0-9]{1,3}):(0|[1-9][0-9]{0,9})$`
 
 _Appears in:_
+- [SubnetStatus](#subnetstatus)
 - [SwitchConfigEVPNPeer](#switchconfigevpnpeer)
 - [SwitchConfigL2VNI](#switchconfigl2vni)
 - [SwitchEVPNPeerSpec](#switchevpnpeerspec)
@@ -1001,6 +1299,108 @@ _Appears in:_
 | `address` _[NetworkIP](#networkip)_ |  |  | MaxLength: 45 <br /> |
 | `interfaceName` _string_ |  |  | MaxLength: 32 <br />Pattern: `^(Ethernet(0\|[1-9][0-9]*)\|PortChannel(0\|[1-9][0-9]\{0,3\})\|Vlan[1-9][0-9]\{0,3\})$` <br /> |
 | `distance` _integer_ |  | 1 | Maximum: 255 <br />Minimum: 1 <br /> |
+
+
+#### Subnet
+
+
+
+Subnet is a Layer-2 segment of a VPC, stretched over EVPN. The intent
+compiler produces, per switch of the VPC, a SwitchVLAN and a SwitchVLANVNI,
+in Manage policy and owned by the Subnet. It produces no gateway VLAN
+interface while the switch agent does not support IRB (condition Gateway).
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `sonic.k8c.io/v1alpha1` | | |
+| `kind` _string_ | `Subnet` | | |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[SubnetSpec](#subnetspec)_ |  |  |  |
+| `status` _[SubnetStatus](#subnetstatus)_ |  |  |  |
+
+
+#### SubnetAttachment
+
+
+
+SubnetAttachment attaches one switch port or port channel to the Subnet.
+
+
+
+_Appears in:_
+- [SubnetSpec](#subnetspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `switch` _string_ | Switch is the name of a switch selected by the Subnet's VPC. |  | MaxLength: 253 <br />MinLength: 1 <br />Pattern: `^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$` <br /> |
+| `interfaceName` _string_ | InterfaceName is the canonical SONiC Ethernet or PortChannel name. |  | Pattern: `^(Ethernet(0\|[1-9][0-9]*)\|PortChannel(0\|[1-9][0-9]\{0,3\}))$` <br /> |
+| `tagged` _boolean_ | Tagged carries the Subnet's VLAN tagged. Otherwise it is the port's<br />untagged VLAN. |  |  |
+
+
+#### SubnetReleasedVLAN
+
+
+
+SubnetReleasedVLAN is a SwitchVLAN as the intent compiler released it.
+
+
+
+_Appears in:_
+- [SubnetStatus](#subnetstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name of the SwitchVLAN. |  |  |
+| `uid` _[UID](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#uid-types-pkg)_ | UID of the SwitchVLAN object. |  |  |
+| `switch` _string_ | Switch the SwitchVLAN is on. |  |  |
+| `vlanID` _integer_ | VLANID of the SwitchVLAN. |  |  |
+| `members` _[SwitchVLANMember](#switchvlanmember) array_ | Members of the SwitchVLAN when it was released. |  | MaxItems: 512 <br /> |
+
+
+#### SubnetSpec
+
+
+
+SubnetSpec is one Layer-2 segment inside a VPC.
+
+
+
+_Appears in:_
+- [Subnet](#subnet)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `vpc` _string_ | VPC is the name of the VPC the Subnet belongs to. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
+| `prefix` _[NetworkPrefix](#networkprefix)_ | Prefix is the Subnet's network prefix. |  | MaxLength: 49 <br /> |
+| `gateway` _[NetworkIP](#networkip)_ | Gateway is the anycast gateway address for the VLAN interface of every<br />switch of the VPC. Defaults to the first address of the prefix. It is<br />validated but not configured yet: the switch agent refuses a VLAN<br />interface on a VLAN with an L2VNI (IRB is not supported), so the<br />Subnet's Gateway condition is False with reason IRBNotSupported. |  | MaxLength: 45 <br /> |
+| `attachments` _[SubnetAttachment](#subnetattachment) array_ | Attachments are the switch ports in the Subnet. |  | MaxItems: 512 <br /> |
+
+
+#### SubnetStatus
+
+
+
+SubnetStatus records the identifiers allocated to the Subnet.
+
+
+
+_Appears in:_
+- [Subnet](#subnet)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `observedGeneration` _integer_ | ObservedGeneration is the generation the intent compiler last processed. |  |  |
+| `switches` _string array_ | Switches lists the switches the intent object is compiled for, in name<br />order. |  |  |
+| `deviceObjects` _[IntentDeviceObject](#intentdeviceobject) array_ | DeviceObjects lists the device objects produced for this intent object,<br />in kind and name order. |  |  |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#condition-v1-meta) array_ | Conditions are Compiled and Applied. Each aggregates the condition of<br />the same type of every produced device object; the message names the<br />objects that are not yet True. |  |  |
+| `vlanID` _integer_ | VLANID is the VLAN allocated to the Subnet on every switch of its VPC.<br />It is allocated once and kept for the life of the Subnet, also across<br />manager restarts. |  |  |
+| `vni` _integer_ | VNI is the L2VNI allocated to the Subnet. Allocated like VLANID. |  |  |
+| `routeTarget` _[RouteIdentifier](#routeidentifier)_ | RouteTarget is the import and export route target of the Subnet's<br />L2VNI. Allocated like VLANID. |  | MaxLength: 21 <br />Pattern: `^((0\|[1-9][0-9]\{0,9\})\|([0-9]\{1,3\}\.)\{3\}[0-9]\{1,3\}):(0\|[1-9][0-9]\{0,9\})$` <br /> |
+| `releasedVLANs` _[SubnetReleasedVLAN](#subnetreleasedvlan) array_ | ReleasedVLANs records the SwitchVLANs with members that the intent<br />compiler released while the Subnet exists, for example because their<br />switch left the VPC. Only the intent compiler writes the Subnet's<br />status, so a record here proves that the SwitchVLAN object (by UID) is<br />one the Subnet itself released. The Subnet takes such a SwitchVLAN back<br />when its switch is in the VPC again and the object is unchanged since<br />the release. |  | MaxItems: 512 <br /> |
 
 
 #### Switch
@@ -2282,6 +2682,7 @@ _Appears in:_
 | `localAddress` _[NetworkIP](#networkip)_ |  |  | MaxLength: 45 <br /> |
 | `adminState` _[AdminState](#adminstate)_ | AdminState controls the EVPN address family, not shared neighbor fields. | Down | Enum: [Up Down] <br /> |
 | `mappingRefs` _[NetworkSwitchReference](#networkswitchreference) array_ | MappingRefs selects the local VLAN/VNI policies permitted on this peer.<br />Existing Down-only peers may omit this field; activation requires it. |  | MaxItems: 64 <br /> |
+| `mappingSelector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#labelselector-v1-meta)_ | MappingSelector additionally selects, by label, the Manage<br />SwitchVLANVNIs of this switch whose route targets are permitted on this<br />peer, for example those produced by the intent compiler<br />(sonic.k8c.io/intent: Subnet). A selected mapping that is not compiled<br />is left out without affecting the others. Only the SwitchConfig<br />compiler honours it: the per-kind write path refuses an object that<br />sets it. Leaf role only. |  |  |
 
 
 #### SwitchEVPNSpec
@@ -2301,6 +2702,7 @@ _Appears in:_
 | `managementPolicy` _[NetworkManagementPolicy](#networkmanagementpolicy)_ |  | Observe | Enum: [Observe Manage] <br /> |
 | `tunnel` _[RedundancyName](#redundancyname)_ |  |  | MaxLength: 32 <br />MinLength: 1 <br />Pattern: `^[A-Za-z][A-Za-z0-9_-]*$` <br /> |
 | `mappingRefs` _[NetworkSwitchReference](#networkswitchreference) array_ |  |  | MaxItems: 64 <br /> |
+| `mappingSelector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#labelselector-v1-meta)_ | MappingSelector additionally selects, by label, the Manage<br />SwitchVLANVNIs of this switch whose VNIs are advertised, for example<br />those produced by the intent compiler (sonic.k8c.io/intent: Subnet). A<br />selected mapping that is not compiled is left out without affecting the<br />others. Only the SwitchConfig compiler honours it: the per-kind write<br />path refuses an object that sets it. |  |  |
 | `adminState` _[AdminState](#adminstate)_ |  | Down | Enum: [Up Down] <br /> |
 
 
@@ -2990,6 +3392,9 @@ _Appears in:_
 | `sku` _string_ | SKU is the stock keeping unit of this switch. |  |  |
 | `switchConfigGeneration` _integer_ | SwitchConfigGeneration is the generation of the switch's SwitchConfig.<br />It is written only while SwitchConfig delivery is enabled. |  |  |
 | `appliedSwitchConfigGeneration` _integer_ | AppliedSwitchConfigGeneration is the last SwitchConfig generation the<br />switch applied completely. It is written only while SwitchConfig<br />delivery is enabled. |  |  |
+| `switchConfigRevision` _string_ | SwitchConfigRevision is the revision of the spec of the switch's<br />SwitchConfig: a hash the staged rollout uses to track releases. It is<br />written only while the switch belongs to a Fabric with spec.rollout and<br />the manager runs with --switchconfig-staged-rollout. |  | MaxLength: 64 <br /> |
+| `switchConfigInputs` _string_ | SwitchConfigInputs is a digest of the inputs the compiler last<br />compiled for this switch (its device objects and the schema version),<br />whether it wrote the result or holds it as pendingSwitchConfig. The<br />staged rollout compares it with the digest of the current inputs to<br />tell a switch the compiler has not reached yet from one without a<br />change. It is written only while switchConfigRevision is. |  | MaxLength: 64 <br /> |
+| `pendingSwitchConfig` _[PendingSwitchConfig](#pendingswitchconfig)_ | PendingSwitchConfig is set while the compiler holds back a newer<br />revision of the switch's SwitchConfig until the switch's batch of the<br />Fabric's staged rollout is released. The switch keeps its current<br />SwitchConfig meanwhile. |  |  |
 | `enrollment` _[SwitchEnrollmentStatus](#switchenrollmentstatus)_ | Enrollment reports the provisioning window and enrollment of the<br />current provisioning generation. It is written only while enrollment<br />is enabled. |  |  |
 | `enrolledProvisioningGeneration` _integer_ | EnrolledProvisioningGeneration is the provisioning generation whose<br />enrollment certificate request was approved, by the manager's approver<br />or by an operator. While it equals spec.provisioningGeneration, the<br />manager grants the identity switch:<name>:<generation> access to the<br />switch's own objects in sonic-switches. Bumping<br />spec.provisioningGeneration or deleting the Switch removes that access.<br />It is written only while the CSR approver is enabled. |  |  |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#condition-v1-meta) array_ | The status of each condition is one of True, False, or Unknown. |  |  |
@@ -3062,6 +3467,7 @@ SwitchVLANMember declares a Layer-2 membership.
 
 
 _Appears in:_
+- [SubnetReleasedVLAN](#subnetreleasedvlan)
 - [SwitchVLANSpec](#switchvlanspec)
 
 | Field | Description | Default | Validation |
@@ -3416,6 +3822,101 @@ _Appears in:_
 | --- | --- |
 | `Additive` |  |
 | `Authoritative` |  |
+
+
+#### VPC
+
+
+
+VPC is a tenant network: a VRF on the selected switches. The intent
+compiler (manager flag --enable-intent-compiler) produces one SwitchVRF per
+selected switch, in Manage policy and owned by the VPC.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `sonic.k8c.io/v1alpha1` | | |
+| `kind` _string_ | `VPC` | | |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[VPCSpec](#vpcspec)_ |  |  |  |
+| `status` _[VPCStatus](#vpcstatus)_ |  |  |  |
+
+
+#### VPCPeering
+
+
+
+VPCPeering leaks routes between two VPCs. Schema version 1 of SwitchConfig
+cannot express route leaking between VRFs, so the intent compiler validates
+a VPCPeering and reports Compiled=False with reason NotRepresentable; it
+produces no device objects.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `sonic.k8c.io/v1alpha1` | | |
+| `kind` _string_ | `VPCPeering` | | |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[VPCPeeringSpec](#vpcpeeringspec)_ |  |  |  |
+| `status` _[IntentStatus](#intentstatus)_ |  |  |  |
+
+
+#### VPCPeeringSpec
+
+
+
+VPCPeeringSpec connects the routing domains of two VPCs.
+
+
+
+_Appears in:_
+- [VPCPeering](#vpcpeering)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `vpcs` _string array_ | VPCs names the two peered VPCs. |  | MaxItems: 2 <br />MinItems: 2 <br />items:MaxLength: 253 <br />items:MinLength: 1 <br /> |
+
+
+#### VPCSpec
+
+
+
+VPCSpec is a tenant's routing domain: one VRF on every selected switch.
+
+
+
+_Appears in:_
+- [VPC](#vpc)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `switchSelector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#labelselector-v1-meta)_ | SwitchSelector selects the switches (normally leaves) the VPC is<br />deployed to. Every Subnet of the VPC is configured on every selected<br />switch. |  |  |
+
+
+#### VPCStatus
+
+
+
+VPCStatus records the VRF allocated to the VPC.
+
+
+
+_Appears in:_
+- [VPC](#vpc)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `observedGeneration` _integer_ | ObservedGeneration is the generation the intent compiler last processed. |  |  |
+| `switches` _string array_ | Switches lists the switches the intent object is compiled for, in name<br />order. |  |  |
+| `deviceObjects` _[IntentDeviceObject](#intentdeviceobject) array_ | DeviceObjects lists the device objects produced for this intent object,<br />in kind and name order. |  |  |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#condition-v1-meta) array_ | Conditions are Compiled and Applied. Each aggregates the condition of<br />the same type of every produced device object; the message names the<br />objects that are not yet True. |  |  |
+| `vrf` _string_ | VRF is the VRF name allocated to the VPC on every switch. It is<br />allocated once and kept for the life of the VPC, also across manager<br />restarts. |  | MaxLength: 15 <br /> |
 
 
 #### Volume

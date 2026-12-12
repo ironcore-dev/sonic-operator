@@ -397,6 +397,22 @@ type SwitchEnrollmentStatus struct {
 	CertificateSigningRequest string `json:"certificateSigningRequest,omitempty"`
 }
 
+// PendingSwitchConfig describes a SwitchConfig revision that waits for its
+// rollout batch.
+type PendingSwitchConfig struct {
+	// Revision is the held revision.
+	// +required
+	// +kubebuilder:validation:MaxLength=64
+	Revision string `json:"revision"`
+	// Fabric is the Fabric whose rollout holds it.
+	// +required
+	// +kubebuilder:validation:MaxLength=253
+	Fabric string `json:"fabric"`
+	// Since is when the compiler first held this revision.
+	// +required
+	Since metav1.Time `json:"since"`
+}
+
 // SwitchStatus defines the observed state of Switch.
 type SwitchStatus struct {
 	// State represents the high-level state of the Switch.
@@ -426,6 +442,31 @@ type SwitchStatus struct {
 	// delivery is enabled.
 	// +optional
 	AppliedSwitchConfigGeneration int64 `json:"appliedSwitchConfigGeneration,omitempty"`
+
+	// SwitchConfigRevision is the revision of the spec of the switch's
+	// SwitchConfig: a hash the staged rollout uses to track releases. It is
+	// written only while the switch belongs to a Fabric with spec.rollout and
+	// the manager runs with --switchconfig-staged-rollout.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	SwitchConfigRevision string `json:"switchConfigRevision,omitempty"`
+
+	// SwitchConfigInputs is a digest of the inputs the compiler last
+	// compiled for this switch (its device objects and the schema version),
+	// whether it wrote the result or holds it as pendingSwitchConfig. The
+	// staged rollout compares it with the digest of the current inputs to
+	// tell a switch the compiler has not reached yet from one without a
+	// change. It is written only while switchConfigRevision is.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	SwitchConfigInputs string `json:"switchConfigInputs,omitempty"`
+
+	// PendingSwitchConfig is set while the compiler holds back a newer
+	// revision of the switch's SwitchConfig until the switch's batch of the
+	// Fabric's staged rollout is released. The switch keeps its current
+	// SwitchConfig meanwhile.
+	// +optional
+	PendingSwitchConfig *PendingSwitchConfig `json:"pendingSwitchConfig,omitempty"`
 
 	// Enrollment reports the provisioning window and enrollment of the
 	// current provisioning generation. It is written only while enrollment
@@ -463,6 +504,8 @@ type SwitchStatus struct {
 // +kubebuilder:printcolumn:name="NextBoot",type=string,JSONPath=`.spec.nextBootMode`,priority=1
 // +kubebuilder:printcolumn:name="Config",type=integer,JSONPath=`.status.switchConfigGeneration`
 // +kubebuilder:printcolumn:name="Applied",type=integer,JSONPath=`.status.appliedSwitchConfigGeneration`
+// +kubebuilder:printcolumn:name="Pending",type=string,JSONPath=`.status.pendingSwitchConfig.revision`
+// +kubebuilder:printcolumn:name="Fabric",type=string,JSONPath=`.metadata.labels.sonic\.k8c\.io/fabric`,priority=1
 // +kubebuilder:printcolumn:name="ProvGen",type=integer,JSONPath=`.spec.provisioningGeneration`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:ac:generate=false
