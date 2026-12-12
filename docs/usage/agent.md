@@ -78,6 +78,7 @@ write gates and observe-only mode can be stricter; they never widen it.
 | `breakout` | Port breakout | `--allow-breakout` |
 | `host` | Management and system configuration | `--allow-host-config` |
 | `artifacts` | Declared site artifacts | `--allow-artifacts` |
+| `reboot` | The `Reboot` command of a `SwitchCommand` ([Operator commands](switchcommand.md)). It is not a configuration write: a ceiling of only `reboot` stays observe-only for every table | none |
 
 `observe-only` serves read RPCs only, exactly as `--read-only=true` did.
 

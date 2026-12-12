@@ -394,6 +394,37 @@ var _ = Describe("Switch API access", Ordered, func() {
 		Expect(connected.Reason).To(Equal(switchletReasonRenewing), connected.Message)
 		Expect(managerClient.Update(ctx, lease)).To(Satisfy(forbidden))
 
+		// Its SwitchCommand: read it, list and watch it by name, and write
+		// the result to status. Issuing a request (the spec) and creating a
+		// SwitchCommand are not the switch's, and another switch's
+		// SwitchCommand is out of reach.
+		for _, n := range []string{a.name, b.name} {
+			Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: n}}))).To(Succeed())
+		}
+		cmd := &api.SwitchCommand{}
+		Expect(ca.Get(ctx, own, cmd)).To(Succeed())
+		Expect(ca.List(ctx, &api.SwitchCommandList{}, ns, client.MatchingFields{"metadata.name": a.name})).To(Succeed())
+		w, err = ca.Watch(ctx, &api.SwitchCommandList{}, ns, client.MatchingFields{"metadata.name": a.name})
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(w.ResultChan()).Should(Receive())
+		w.Stop()
+		cmdStatus := cmd.DeepCopy()
+		cmdStatus.Status = api.SwitchCommandStatus{RequestID: "r1", Command: api.SwitchCommandShowVersion, Phase: api.SwitchCommandSucceeded}
+		Expect(ca.Status().Update(ctx, cmdStatus)).To(Succeed())
+		Expect(ca.Get(ctx, own, cmd)).To(Succeed())
+		issued := cmd.DeepCopy()
+		issued.Spec.Request = &api.SwitchCommandRequest{ID: "self", Command: api.SwitchCommandReboot}
+		Expect(ca.Update(ctx, issued)).To(Satisfy(forbidden))
+		Expect(ca.Patch(ctx, issued, client.MergeFrom(cmd))).To(Satisfy(forbidden))
+		Expect(ca.Create(ctx, &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "extra"}})).To(Satisfy(forbidden))
+		Expect(ca.Delete(ctx, cmd)).To(Satisfy(forbidden))
+		Expect(ca.Get(ctx, other, &api.SwitchCommand{})).To(Satisfy(forbidden))
+		Expect(ca.List(ctx, &api.SwitchCommandList{}, ns)).To(Satisfy(forbidden))
+		otherCmd := &api.SwitchCommand{}
+		Expect(k8sClient.Get(ctx, other, otherCmd)).To(Succeed())
+		otherCmd.Status.Phase = api.SwitchCommandSucceeded
+		Expect(ca.Status().Update(ctx, otherCmd)).To(Satisfy(forbidden))
+
 		// Everything else is denied.
 		Expect(ca.Get(ctx, other, &api.SwitchConfig{})).To(Satisfy(forbidden))
 		Expect(ca.Get(ctx, other, &corev1.Secret{})).To(Satisfy(forbidden))

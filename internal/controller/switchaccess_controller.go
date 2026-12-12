@@ -112,10 +112,10 @@ func (r *SwitchAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request
 }
 
 // switchRules are the per-switch Role's rules
-// (docs/design/target-architecture-revised.md, "The switchlet"). The
-// SwitchCommand rules are written already although the kind does not exist
-// yet: a rule for a resource that is not served grants nothing, and the
-// switch's access is complete once the kind is added.
+// (docs/design/target-architecture-revised.md, "The switchlet"). The switch
+// reads its own SwitchCommand and writes only its status: issuing a request
+// (the spec) is for users with write access to SwitchCommand, which is what
+// decides who may run commands on the switch.
 func switchRules(name string) []rbacv1.PolicyRule {
 	names := []string{name}
 	return []rbacv1.PolicyRule{

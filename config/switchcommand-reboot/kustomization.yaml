@@ -1,0 +1,12 @@
+# Optional: a Reboot through SwitchCommand needs its own permission,
+# switchcommand-reboot-role (config/rbac), on top of
+# switchcommand-editor-role. Needs Kubernetes 1.30 or later. Apply it next to
+# config/default:
+#
+#   kubectl apply -k config/switchcommand-reboot
+#
+# Without it, whoever may write a switch's SwitchCommand may also reboot the
+# switch when its write ceiling includes the group reboot.
+resources:
+- policy.yaml
+- binding.yaml

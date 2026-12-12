@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Package kubectlsonic is the kubectl sonic plugin: fleet and per-switch
+// status, the diff of desired against running configuration, and one-off
+// commands. It reads Switches, SwitchConfigs and SwitchCommands, and the
+// only object it ever writes is a switch's SwitchCommand: every command goes
+// through kube-apiserver, so RBAC decides who may run it and the audit log
+// records who did. It never connects to a switch.
+package kubectlsonic
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	"github.com/kubermatic-labs/sonic-operator/internal/switchcommand"
+)
+
+// LabelSwitch on a SwitchCommand names its switch, like on the switch's other
+// objects in sonic-switches.
+const LabelSwitch = "sonic.k8c.io/switch"
+
+// NewRequestID returns a new request id: the time and a random suffix.
+func NewRequestID(now time.Time) string {
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("%s-%s", now.UTC().Format("20060102t150405"), hex.EncodeToString(b))
+}
+
+// ErrPending is returned when the switch has not finished the previous
+// request.
+var ErrPending = errors.New("the previous request has not finished")
+
+// WithValidity sets the request's issuedAt to now and notAfter to validity
+// later, both in whole seconds as kube-apiserver keeps them: the switch
+// starts the request only until notAfter.
+func WithValidity(req api.SwitchCommandRequest, now time.Time, validity time.Duration) api.SwitchCommandRequest {
+	issued := now.Truncate(time.Second)
+	req.IssuedAt = ptr(metav1.NewTime(issued))
+	req.NotAfter = ptr(metav1.NewTime(issued.Add(validity.Truncate(time.Second))))
+	return req
+}
+
+// Issue writes req as the pending request of the switch's SwitchCommand,
+// creating the SwitchCommand with a controller owner reference to the
+// Switch if it does not exist. A request without a validity gets
+// switchcommand.DefaultValidity from now. It refuses a request the
+// allowlist does not accept and a request while the previous one has not
+// finished. It writes nothing else.
+func Issue(ctx context.Context, c client.Client, namespace, switchName string, req api.SwitchCommandRequest) (*api.SwitchCommand, error) {
+	if req.IssuedAt == nil && req.NotAfter == nil {
+		req = WithValidity(req, time.Now(), switchcommand.DefaultValidity)
+	}
+	if _, err := switchcommand.Validate(&req); err != nil {
+		return nil, err
+	}
+	sw := &api.Switch{}
+	if err := c.Get(ctx, client.ObjectKey{Name: switchName}, sw); err != nil {
+		return nil, fmt.Errorf("read Switch %s: %w", switchName, err)
+	}
+	var cmd *api.SwitchCommand
+	// A conflict is the switch writing status in between: read again and
+	// check again.
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var err error
+		cmd, err = issue(ctx, c, namespace, sw, req)
+		return err
+	})
+	return cmd, err
+}
+
+func issue(ctx context.Context, c client.Client, namespace string, sw *api.Switch, req api.SwitchCommandRequest) (*api.SwitchCommand, error) {
+	switchName := sw.Name
+	owner := metav1.OwnerReference{APIVersion: api.GroupVersion.String(), Kind: "Switch", Name: sw.Name, UID: sw.UID, Controller: ptr(true)}
+	cmd := &api.SwitchCommand{}
+	err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: switchName}, cmd)
+	if apierrors.IsNotFound(err) {
+		cmd = &api.SwitchCommand{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: namespace, Name: switchName,
+				Labels:          map[string]string{LabelSwitch: switchName},
+				OwnerReferences: []metav1.OwnerReference{owner},
+			},
+			Spec: api.SwitchCommandSpec{Request: &req},
+		}
+		if err := c.Create(ctx, cmd); err != nil {
+			if apierrors.IsAlreadyExists(err) {
+				// Created by someone else in between: check it like an
+				// existing one.
+				return nil, apierrors.NewConflict(api.GroupVersion.WithResource("switchcommands").GroupResource(), switchName, err)
+			}
+			return nil, fmt.Errorf("create SwitchCommand %s/%s: %w", namespace, switchName, err)
+		}
+		return cmd, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read SwitchCommand %s/%s: %w", namespace, switchName, err)
+	}
+	if ref := metav1.GetControllerOf(cmd); ref == nil || ref.UID != sw.UID {
+		return nil, fmt.Errorf("SwitchCommand %s/%s is not controlled by the current Switch %s (UID %s); the switch does not serve it. Delete it, and it is created again on the next command", namespace, switchName, switchName, sw.UID)
+	}
+	if p := cmd.Spec.Request; p != nil && !finished(cmd, p.ID) {
+		return nil, fmt.Errorf("%w: request %s (%s) on %s is %s; wait for it, or remove it with kubectl sonic cancel", ErrPending, p.ID, p.Command, switchName, phaseOf(cmd, p.ID))
+	}
+	cmd.Spec.Request = &req
+	// The update carries the resourceVersion that was read, so a request
+	// another user wrote in between is never overwritten.
+	if err := c.Update(ctx, cmd); err != nil {
+		if apierrors.IsConflict(err) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("write SwitchCommand %s/%s: %w", namespace, switchName, err)
+	}
+	return cmd, nil
+}
+
+// Cancel removes the pending request, whichever it is. A request the switch
+// already started keeps running to its end.
+func Cancel(ctx context.Context, c client.Client, namespace, switchName string) (string, error) {
+	cmd := &api.SwitchCommand{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: switchName}, cmd); err != nil {
+		return "", err
+	}
+	if cmd.Spec.Request == nil {
+		return "", nil
+	}
+	id := cmd.Spec.Request.ID
+	cmd.Spec.Request = nil
+	return id, c.Update(ctx, cmd)
+}
+
+// Withdrawal is what Withdraw did with a request.
+type Withdrawal int
+
+const (
+	// Withdrawn: the request was removed before the switch started it; it
+	// never runs.
+	Withdrawn Withdrawal = iota
+	// AlreadyStarted: the switch had started or finished the request; it
+	// runs to its end.
+	AlreadyStarted
+	// Gone: the SwitchCommand holds another request, or none.
+	Gone
+)
+
+// Withdraw removes request id if the switch has not started it yet, and
+// leaves the SwitchCommand alone otherwise. The update carries the
+// resourceVersion that was read, so it never removes a request the switch
+// started in between, nor another request.
+func Withdraw(ctx context.Context, c client.Client, namespace, switchName, id string) (Withdrawal, error) {
+	var w Withdrawal
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		cmd := &api.SwitchCommand{}
+		if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: switchName}, cmd); err != nil {
+			if apierrors.IsNotFound(err) {
+				w = Gone
+				return nil
+			}
+			return err
+		}
+		switch {
+		case cmd.Spec.Request == nil || cmd.Spec.Request.ID != id:
+			w = Gone
+			return nil
+		case cmd.Status.RequestID == id:
+			w = AlreadyStarted
+			return nil
+		}
+		cmd.Spec.Request = nil
+		w = Withdrawn
+		return c.Update(ctx, cmd)
+	})
+	return w, err
+}
+
+func finished(cmd *api.SwitchCommand, id string) bool {
+	return cmd.Status.RequestID == id && api.SwitchCommandTerminal(cmd.Status.Phase)
+}
+
+func phaseOf(cmd *api.SwitchCommand, id string) string {
+	if cmd.Status.RequestID != id || cmd.Status.Phase == "" {
+		return "not started by the switch yet"
+	}
+	return string(cmd.Status.Phase)
+}
+
+// ErrWaitTimeout is returned when the switch did not finish a request in time.
+var ErrWaitTimeout = errors.New("the switch did not report the request in time")
+
+// Wait polls the SwitchCommand until its status reports request id as
+// finished, and returns that status.
+func Wait(ctx context.Context, c client.Client, namespace, switchName, id string, timeout, interval time.Duration) (*api.SwitchCommandStatus, error) {
+	var last *api.SwitchCommand
+	err := wait.PollUntilContextTimeout(ctx, interval, timeout, true, func(ctx context.Context) (bool, error) {
+		cmd := &api.SwitchCommand{}
+		if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: switchName}, cmd); err != nil {
+			return false, err
+		}
+		last = cmd
+		return finished(cmd, id), nil
+	})
+	if err != nil {
+		if wait.Interrupted(err) {
+			state := "not started by the switch"
+			if last != nil {
+				state = phaseOf(last, id)
+			}
+			return nil, fmt.Errorf("%w: request %s on %s is %s after %s; is the switchlet running with --switchlet-commands?", ErrWaitTimeout, id, switchName, state, timeout)
+		}
+		return nil, err
+	}
+	return &last.Status, nil
+}
+
+func ptr[T any](v T) *T { return &v }

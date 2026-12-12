@@ -1166,6 +1166,98 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: switchRef
       type:
         namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.NetworkSwitchReference
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchCommand
+  map:
+    fields:
+    - name: apiVersion
+      type:
+        scalar: string
+    - name: kind
+      type:
+        scalar: string
+    - name: metadata
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta
+    - name: spec
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchCommandSpec
+    - name: status
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchCommandStatus
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchCommandName
+  scalar: string
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchCommandPhase
+  scalar: string
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchCommandRequest
+  map:
+    fields:
+    - name: command
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchCommandName
+    - name: id
+      type:
+        scalar: string
+    - name: interface
+      type:
+        scalar: string
+    - name: issuedAt
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.Time
+    - name: notAfter
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.Time
+    - name: timeoutSeconds
+      type:
+        scalar: numeric
+      default: 30
+    - name: vrf
+      type:
+        scalar: string
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchCommandSpec
+  map:
+    fields:
+    - name: request
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchCommandRequest
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchCommandStatus
+  map:
+    fields:
+    - name: bootID
+      type:
+        scalar: string
+    - name: command
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchCommandName
+    - name: completionTime
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.Time
+    - name: executedBy
+      type:
+        scalar: string
+    - name: message
+      type:
+        scalar: string
+    - name: output
+      type:
+        scalar: string
+    - name: outputBytes
+      type:
+        scalar: numeric
+    - name: outputTruncated
+      type:
+        scalar: boolean
+    - name: phase
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchCommandPhase
+    - name: reason
+      type:
+        scalar: string
+    - name: requestID
+      type:
+        scalar: string
+    - name: startTime
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.Time
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchConfig
   map:
     fields:

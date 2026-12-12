@@ -23,6 +23,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
@@ -67,17 +68,32 @@ type switchletEnv struct {
 	ep      switchlet.Endpoint
 	user    string
 	cancel  context.CancelFunc
+	// restConfig is the admin's connection, for clients of other users.
+	restConfig *rest.Config
+	env        *envtest.Environment
 }
 
 const switchletTestNamespace = api.SwitchConfigNamespace
 
-func newSwitchletEnv(t *testing.T, name string) *switchletEnv {
+// switchletEnvOptions adjust newSwitchletEnv: env before kube-apiserver
+// starts, config before the switchlet is built.
+type switchletEnvOptions struct {
+	env    func(*envtest.Environment)
+	config func(*switchletEnv, *switchlet.Config)
+}
+
+func newSwitchletEnv(t *testing.T, name string, opts ...switchletEnvOptions) *switchletEnv {
 	t.Helper()
 	assets := envtestAssets()
 	if assets == "" {
 		t.Skip("envtest binaries not found; run make setup-envtest or make test")
 	}
 	env := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("..", "..", "..", "config", "crd", "bases")}, ErrorIfCRDPathMissing: true, BinaryAssetsDirectory: assets}
+	for _, o := range opts {
+		if o.env != nil {
+			o.env(env)
+		}
+	}
 	cfg, err := env.Start()
 	if err != nil {
 		t.Fatal(err)
@@ -125,7 +141,7 @@ func newSwitchletEnv(t *testing.T, name string) *switchletEnv {
 	}
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(uc.CAData)
-	e := &switchletEnv{t: t, admin: admin, sw: sw, creds: creds, ep: switchlet.Endpoint{Server: uc.Host, CA: pool}, user: username}
+	e := &switchletEnv{t: t, admin: admin, sw: sw, creds: creds, ep: switchlet.Endpoint{Server: uc.Host, CA: pool}, user: username, restConfig: cfg, env: env}
 
 	// The agent: a backend in memory, the transaction engine on a journal
 	// on disk, confirmed by the switchlet.
@@ -149,11 +165,17 @@ func newSwitchletEnv(t *testing.T, name string) *switchletEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.sl, err = switchlet.New(switchlet.Config{
+	slcfg := switchlet.Config{
 		Endpoint: e.ep, Credentials: creds, Name: sw.Name, Username: username, Applier: newSwitchletApplier(e.server, writes),
 		DriverVersion: "test", RenewInterval: 200 * time.Millisecond, MinBackoff: 100 * time.Millisecond, MaxBackoff: 500 * time.Millisecond,
 		RequestTimeout: 5 * time.Second, Logf: t.Logf,
-	})
+	}
+	for _, o := range opts {
+		if o.config != nil {
+			o.config(e, &slcfg)
+		}
+	}
+	e.sl, err = switchlet.New(slcfg)
 	if err != nil {
 		t.Fatal(err)
 	}

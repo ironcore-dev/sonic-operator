@@ -134,6 +134,8 @@ agent --switchlet --switchconfig-transactions \
 | `--switchlet-mac-address` | | MAC address the join token is bound to. If empty, it is read from `--switchlet-mac-address-file`. |
 | `--switchlet-mac-address-file` | `/sys/class/net/eth0/address` | File holding the MAC address. |
 | `--switchlet-renew-certificate` | `true` | Rotate the certificate through the CSR API. |
+| `--switchlet-commands` | `false` | Run the pending request of the switch's `SwitchCommand` and write the result to its status. See [Operator commands and kubectl sonic](switchcommand.md). |
+| `--switchlet-command-output-bytes` | `65536` | Output kept of one command, at most 262144 bytes. |
 
 The write ceiling, the per-kind gates and observe-only mode apply to
 switchlet generations exactly as they apply to gRPC requests.

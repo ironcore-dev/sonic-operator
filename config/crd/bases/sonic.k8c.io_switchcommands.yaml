@@ -1,0 +1,246 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.21.0
+  name: switchcommands.sonic.k8c.io
+spec:
+  group: sonic.k8c.io
+  names:
+    kind: SwitchCommand
+    listKind: SwitchCommandList
+    plural: switchcommands
+    shortNames:
+    - swcmd
+    singular: switchcommand
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.request.id
+      name: Request
+      type: string
+    - jsonPath: .spec.request.command
+      name: Command
+      type: string
+    - jsonPath: .status.requestID
+      name: Status Request
+      priority: 1
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.reason
+      name: Reason
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          SwitchCommand holds the one pending operator command of a switch. There is
+          one per switch, named after the switch, in the sonic-switches namespace,
+          with a controller owner reference to the Switch: the switch runs requests
+          only from a SwitchCommand controlled by its own Switch object, so that a
+          request left behind by a deleted Switch never reaches a new switch of the
+          same name.
+          Users write spec; the switch runs the request and writes status. RBAC on
+          this object decides who may run commands on the switch, and the API audit
+          log records who did.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec holds the pending request.
+            properties:
+              request:
+                description: |-
+                  Request is the pending request. Removing it does not stop a request the
+                  switch already started.
+                properties:
+                  command:
+                    description: Command is one command of the allowlist.
+                    enum:
+                    - ShowVersion
+                    - ShowInterfaces
+                    - ShowInterface
+                    - ShowPorts
+                    - ShowBGPSummary
+                    - ShowIPRoute
+                    - Diff
+                    - Reboot
+                    type: string
+                  id:
+                    description: |-
+                      ID identifies the request. The switch runs each id at most once and
+                      reports it in status.requestID.
+                    maxLength: 63
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                  interface:
+                    description: |-
+                      Interface is the interface of ShowInterface, for example Ethernet0,
+                      PortChannel1, Vlan100, Loopback0 or Ethernet0.10.
+                    maxLength: 24
+                    pattern: ^(Ethernet|PortChannel|Vlan|Loopback|Eth|Po)[0-9]{1,5}(\.[0-9]{1,4})?$
+                    type: string
+                  issuedAt:
+                    description: |-
+                      IssuedAt is when the request was issued, on the issuer's clock. The
+                      switch refuses a request issued more than its clock skew tolerance
+                      (2m) in the future (reason NotYetValid). Set together with notAfter.
+                    format: date-time
+                    type: string
+                  notAfter:
+                    description: |-
+                      NotAfter is the last time the switch may start the request: a request
+                      the switch first sees later is refused (reason Expired) and never
+                      runs. At most 1h after issuedAt. Required for Reboot; a request of
+                      another command without it is valid until it is removed.
+                    format: date-time
+                    type: string
+                  timeoutSeconds:
+                    default: 30
+                    description: TimeoutSeconds bounds the run of the command on the
+                      switch.
+                    format: int32
+                    maximum: 300
+                    minimum: 1
+                    type: integer
+                  vrf:
+                    description: |-
+                      VRF selects the routing table of ShowIPRoute: default, mgmt or a VRF
+                      whose name starts with Vrf.
+                    maxLength: 15
+                    pattern: ^(default|mgmt|Vrf[A-Za-z0-9_-]{1,12})$
+                    type: string
+                required:
+                - command
+                - id
+                type: object
+                x-kubernetes-validations:
+                - message: interface is required for ShowInterface and not allowed
+                    for any other command
+                  rule: 'self.command == ''ShowInterface'' ? has(self.interface) :
+                    !has(self.interface)'
+                - message: vrf is allowed only for ShowIPRoute
+                  rule: '!has(self.vrf) || self.command == ''ShowIPRoute'''
+                - message: issuedAt and notAfter are set together
+                  rule: has(self.issuedAt) == has(self.notAfter)
+                - message: notAfter must lie after issuedAt, by at most 1h
+                  rule: '!has(self.notAfter) || (self.notAfter > self.issuedAt &&
+                    self.notAfter - self.issuedAt <= duration(''1h''))'
+                - message: a Reboot needs issuedAt and notAfter, so that it cannot
+                    run at an unplanned time
+                  rule: self.command != 'Reboot' || has(self.notAfter)
+            type: object
+          status:
+            description: status is reported by the switch.
+            properties:
+              bootID:
+                description: |-
+                  BootID is the switch's kernel boot ID when it started the request. A
+                  Reboot found Running after the switchlet restarted is reported as
+                  Rebooted only if the switch now runs in another boot.
+                maxLength: 64
+                type: string
+              command:
+                description: Command is the command of that request.
+                enum:
+                - ShowVersion
+                - ShowInterfaces
+                - ShowInterface
+                - ShowPorts
+                - ShowBGPSummary
+                - ShowIPRoute
+                - Diff
+                - Reboot
+                type: string
+              completionTime:
+                description: CompletionTime is when the request finished, failed or
+                  was refused.
+                format: date-time
+                type: string
+              executedBy:
+                description: ExecutedBy is the identity of the switch that ran the
+                  request.
+                type: string
+              message:
+                description: Message explains the phase.
+                maxLength: 4096
+                type: string
+              output:
+                description: Output is the command's output, cut at the switch's output
+                  limit.
+                maxLength: 262144
+                type: string
+              outputBytes:
+                description: |-
+                  OutputBytes is the size of the whole output, also of the part that was
+                  cut.
+                format: int64
+                type: integer
+              outputTruncated:
+                description: OutputTruncated is true when the output was cut at the
+                  limit.
+                type: boolean
+              phase:
+                description: Phase is the request's state.
+                enum:
+                - Running
+                - Succeeded
+                - Failed
+                - Refused
+                type: string
+              reason:
+                description: Reason is a CamelCase reason for the phase.
+                type: string
+              requestID:
+                description: RequestID is the id of the request this status describes.
+                type: string
+              startTime:
+                description: StartTime is when the switch started the request.
+                format: date-time
+                type: string
+            type: object
+        type: object
+        x-kubernetes-validations:
+        - message: a request is immutable; issue a new command with a new id
+          rule: '!has(self.spec) || !has(self.spec.request) || !has(oldSelf.spec)
+            || !has(oldSelf.spec.request) || self.spec.request.id != oldSelf.spec.request.id
+            || self.spec.request == oldSelf.spec.request'
+        - message: the switch already reported a request with this id; issue a new
+            command with a new id
+          rule: '!has(self.spec) || !has(self.spec.request) || !has(self.status) ||
+            !has(self.status.requestID) || self.spec.request.id != self.status.requestID
+            || (has(oldSelf.spec) && has(oldSelf.spec.request) && oldSelf.spec.request.id
+            == self.spec.request.id)'
+        - message: the previous request has not finished; wait for it, or remove spec.request
+            first
+          rule: '!has(self.spec) || !has(self.spec.request) || !has(oldSelf.spec)
+            || !has(oldSelf.spec.request) || self.spec.request.id == oldSelf.spec.request.id
+            || (has(self.status) && has(self.status.requestID) && has(self.status.phase)
+            && self.status.requestID == oldSelf.spec.request.id && self.status.phase
+            in [''Succeeded'', ''Failed'', ''Refused''])'
+    served: true
+    storage: true
+    subresources:
+      status: {}

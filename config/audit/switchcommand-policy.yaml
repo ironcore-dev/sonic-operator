@@ -1,0 +1,31 @@
+# Audit policy rules for SwitchCommand: every write of a switch's
+# SwitchCommand, which is how a command is run on the switch, is recorded with
+# the user who made it and the request it carried. Merge these rules into the
+# cluster's audit policy (kube-apiserver --audit-policy-file) ahead of rules
+# that would drop them. The status the switch writes back is recorded as
+# metadata only: command output can be large. Reads are not recorded here.
+# internal/agent/agent_server's TestSwitchCommandThroughKubeAPIServer runs a
+# kube-apiserver with this policy.
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages:
+- RequestReceived
+rules:
+- level: Metadata
+  resources:
+  - group: sonic.k8c.io
+    resources:
+    - switchcommands/status
+  verbs:
+  - update
+  - patch
+- level: Request
+  resources:
+  - group: sonic.k8c.io
+    resources:
+    - switchcommands
+  verbs:
+  - create
+  - update
+  - patch
+  - delete

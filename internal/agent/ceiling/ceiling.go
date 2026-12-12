@@ -41,13 +41,16 @@ const (
 	Host Group = "host"
 	// Artifacts covers declared site artifacts (--allow-artifacts).
 	Artifacts Group = "artifacts"
+	// Reboot covers the Reboot command of a SwitchCommand. No deprecated
+	// flag maps onto it, so only --write-ceiling can permit it.
+	Reboot Group = "reboot"
 )
 
 // ObserveOnly is the ceiling that permits no writes.
 const ObserveOnly = "observe-only"
 
 // All lists every group in canonical order.
-var All = []Group{Base, Network, TrafficPolicy, Redundancy, FRRMigration, AuthoritativeVLANs, Breakout, Host, Artifacts}
+var All = []Group{Base, Network, TrafficPolicy, Redundancy, FRRMigration, AuthoritativeVLANs, Breakout, Host, Artifacts, Reboot}
 
 // requires lists the groups a group depends on: the old flags required
 // --allow-network-config for these.
@@ -153,10 +156,12 @@ func (c Ceiling) Allows(g Group) bool {
 	return true
 }
 
-// ObserveOnly reports whether the ceiling permits no writes at all.
+// ObserveOnly reports whether the ceiling permits no configuration writes.
+// Reboot is not a configuration write: a ceiling of only "reboot" stays
+// observe-only for every table and gRPC write path.
 func (c Ceiling) ObserveOnly() bool {
 	for _, g := range All {
-		if c.Allows(g) {
+		if g != Reboot && c.Allows(g) {
 			return false
 		}
 	}

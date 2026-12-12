@@ -128,3 +128,23 @@ func TestNetworkKindGroups(t *testing.T) {
 		t.Error("observe-only permits a network kind")
 	}
 }
+
+// Reboot is permitted only by naming it in --write-ceiling: no deprecated flag
+// and no other group implies it, and it opens no configuration write path.
+func TestRebootGroup(t *testing.T) {
+	c, err := Parse("reboot")
+	if err != nil || !c.Allows(Reboot) || !c.ObserveOnly() || c.String() != "reboot" {
+		t.Fatalf("Parse(reboot) = %q, %v; observe-only %v", c, err, c.ObserveOnly())
+	}
+	all := FromLegacy(Legacy{AuthoritativeVLANs: true, Breakout: true, Network: true, FRRMigration: true, TrafficPolicy: true, Redundancy: true, Host: true, Artifacts: true})
+	if all.Allows(Reboot) {
+		t.Fatal("the deprecated flags permit reboot")
+	}
+	c, err = Parse("base,network,host")
+	if err != nil || c.Allows(Reboot) {
+		t.Fatalf("Parse(base,network,host) permits reboot: %v", err)
+	}
+	if (Ceiling{}).Allows(Reboot) {
+		t.Fatal("observe-only permits reboot")
+	}
+}

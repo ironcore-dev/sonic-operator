@@ -76,6 +76,7 @@ export default withMermaid({
           { text: 'Getting started', link: '/usage/getting-started' },
           { text: 'Provisioning', link: '/usage/provisioning' },
           { text: 'Switchlet', link: '/usage/switchlet' },
+          { text: 'Commands and kubectl sonic', link: '/usage/switchcommand' },
           { text: 'Agent', link: '/usage/agent' },
           { text: 'Staged rollout', link: '/usage/staged-rollout' },
           { text: 'Tenant intent', link: '/usage/intent' },

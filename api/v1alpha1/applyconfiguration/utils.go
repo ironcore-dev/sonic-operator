@@ -127,6 +127,14 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &apiv1alpha1.SwitchBufferQueueApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("SwitchBufferQueueSpec"):
 		return &apiv1alpha1.SwitchBufferQueueSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SwitchCommand"):
+		return &apiv1alpha1.SwitchCommandApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SwitchCommandRequest"):
+		return &apiv1alpha1.SwitchCommandRequestApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SwitchCommandSpec"):
+		return &apiv1alpha1.SwitchCommandSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SwitchCommandStatus"):
+		return &apiv1alpha1.SwitchCommandStatusApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("SwitchConfig"):
 		return &apiv1alpha1.SwitchConfigApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("SwitchConfigACLTable"):

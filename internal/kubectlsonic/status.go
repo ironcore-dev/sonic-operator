@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package kubectlsonic
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+)
+
+// switchView is what status shows of one switch.
+type switchView struct {
+	name    string
+	sw      *api.Switch
+	config  *api.SwitchConfig
+	command *api.SwitchCommand
+}
+
+// FleetStatus prints one line per switch: every Switch, and every
+// SwitchConfig or SwitchCommand in namespace without one.
+func FleetStatus(ctx context.Context, c client.Reader, namespace string, out io.Writer) error {
+	views := map[string]*switchView{}
+	view := func(name string) *switchView {
+		if views[name] == nil {
+			views[name] = &switchView{name: name}
+		}
+		return views[name]
+	}
+	switches := &api.SwitchList{}
+	if err := c.List(ctx, switches); err != nil {
+		return fmt.Errorf("list Switches: %w", err)
+	}
+	for i := range switches.Items {
+		view(switches.Items[i].Name).sw = &switches.Items[i]
+	}
+	configs := &api.SwitchConfigList{}
+	if err := c.List(ctx, configs, client.InNamespace(namespace)); err != nil {
+		return fmt.Errorf("list SwitchConfigs: %w", err)
+	}
+	for i := range configs.Items {
+		view(configs.Items[i].Name).config = &configs.Items[i]
+	}
+	commands := &api.SwitchCommandList{}
+	if err := c.List(ctx, commands, client.InNamespace(namespace)); err != nil {
+		// Reading commands is optional for the fleet view.
+		if !apierrors.IsForbidden(err) && !meta.IsNoMatchError(err) && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("list SwitchCommands: %w", err)
+		}
+	}
+	for i := range commands.Items {
+		view(commands.Items[i].Name).command = &commands.Items[i]
+	}
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(w, "SWITCH\tSTATE\tDELIVERY\tCONNECTED\tCONFIG\tAPPLIED\tFAILED\tCONFIGURED\tCOMMAND")
+	for _, name := range slices.Sorted(maps.Keys(views)) {
+		v := views[name]
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", name, v.state(), v.delivery(), v.connected(), v.configGeneration(),
+			v.applied(), v.failed(), v.configured(), v.lastCommand())
+	}
+	return w.Flush()
+}
+
+// SwitchStatus prints the status of one switch.
+func SwitchStatus(ctx context.Context, c client.Reader, namespace, name string, out io.Writer) error {
+	v := &switchView{name: name}
+	sw := &api.Switch{}
+	switch err := c.Get(ctx, client.ObjectKey{Name: name}, sw); {
+	case err == nil:
+		v.sw = sw
+	case !apierrors.IsNotFound(err):
+		return fmt.Errorf("read Switch %s: %w", name, err)
+	}
+	sc := &api.SwitchConfig{}
+	switch err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, sc); {
+	case err == nil:
+		v.config = sc
+	case !apierrors.IsNotFound(err):
+		return fmt.Errorf("read SwitchConfig %s/%s: %w", namespace, name, err)
+	}
+	cmd := &api.SwitchCommand{}
+	switch err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, cmd); {
+	case err == nil:
+		v.command = cmd
+	case !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) && !meta.IsNoMatchError(err):
+		return fmt.Errorf("read SwitchCommand %s/%s: %w", namespace, name, err)
+	}
+	if v.sw == nil && v.config == nil && v.command == nil {
+		return fmt.Errorf("switch %s not found: no Switch, SwitchConfig or SwitchCommand of that name", name)
+	}
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	row := func(k, val string) { _, _ = fmt.Fprintf(w, "%s:\t%s\n", k, val) }
+	row("Switch", name)
+	if v.sw != nil {
+		row("State", v.state())
+		row("Delivery", v.delivery())
+		row("Provisioning generation", fmt.Sprintf("%d (enrolled %d)", v.sw.Spec.ProvisioningGeneration, v.sw.Status.EnrolledProvisioningGeneration))
+		if v.sw.Status.SKU != "" || v.sw.Status.FirmwareVersion != "" {
+			row("SKU / firmware", strings.TrimSpace(v.sw.Status.SKU+" "+v.sw.Status.FirmwareVersion))
+		}
+	} else {
+		row("Switch object", "missing")
+	}
+	if v.config != nil {
+		row("SwitchConfig generation", v.configGeneration())
+		row("Applied / attempted / failed", fmt.Sprintf("%d / %d / %d", v.config.Status.AppliedGeneration, v.config.Status.AttemptedGeneration, v.config.Status.FailedGeneration))
+		if d := v.config.Status.Driver; d != nil {
+			row("Driver", strings.TrimSpace(fmt.Sprintf("%s %s", d.Name, d.Version)))
+		}
+	} else {
+		row("SwitchConfig", "none")
+	}
+	if v.command != nil {
+		if r := v.command.Spec.Request; r != nil {
+			valid := ""
+			if r.NotAfter != nil {
+				valid = ", the switch starts it only until " + r.NotAfter.UTC().Format(time.RFC3339)
+			}
+			row("Pending request", fmt.Sprintf("%s %s (%s%s)", r.ID, r.Command, phaseOf(v.command, r.ID), valid))
+		}
+		if st := v.command.Status; st.RequestID != "" {
+			row("Last command", fmt.Sprintf("%s %s: %s %s", st.RequestID, st.Command, st.Phase, EscapeControl(st.Reason)))
+		}
+	}
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	if v.sw != nil {
+		printConditions(out, "Switch conditions", v.sw.Status.Conditions)
+	}
+	if v.config != nil {
+		printConditions(out, "SwitchConfig conditions", v.config.Status.Conditions)
+	}
+	return nil
+}
+
+func printConditions(out io.Writer, title string, conditions []metav1.Condition) {
+	if len(conditions) == 0 {
+		return
+	}
+	_, _ = fmt.Fprintf(out, "%s:\n", title)
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(w, "  TYPE\tSTATUS\tREASON\tGENERATION\tMESSAGE")
+	for _, c := range conditions {
+		_, _ = fmt.Fprintf(w, "  %s\t%s\t%s\t%d\t%s\n", c.Type, c.Status, c.Reason, c.ObservedGeneration, oneLine(c.Message, 120))
+	}
+	_ = w.Flush()
+}
+
+func oneLine(s string, n int) string {
+	s = EscapeControl(strings.Join(strings.Fields(s), " "))
+	if len(s) > n {
+		return s[:n-3] + "..."
+	}
+	return s
+}
+
+func dash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func (v *switchView) state() string {
+	if v.sw == nil {
+		return "<no Switch>"
+	}
+	return dash(string(v.sw.Status.State))
+}
+
+func (v *switchView) delivery() string {
+	if v.sw == nil {
+		return "-"
+	}
+	if v.sw.Spec.ConfigDelivery == "" {
+		return string(api.ConfigDeliveryPush)
+	}
+	return string(v.sw.Spec.ConfigDelivery)
+}
+
+func (v *switchView) connected() string {
+	if v.sw == nil {
+		return "-"
+	}
+	c := meta.FindStatusCondition(v.sw.Status.Conditions, api.SwitchConditionSwitchletConnected)
+	if c == nil {
+		return "-"
+	}
+	if c.Status == metav1.ConditionTrue {
+		return "True"
+	}
+	return fmt.Sprintf("%s (%s)", c.Status, c.Reason)
+}
+
+func (v *switchView) configGeneration() string {
+	if v.config == nil {
+		return "-"
+	}
+	return fmt.Sprint(v.config.Generation)
+}
+
+func (v *switchView) applied() string {
+	if v.config == nil {
+		return "-"
+	}
+	return fmt.Sprint(v.config.Status.AppliedGeneration)
+}
+
+func (v *switchView) failed() string {
+	if v.config == nil || v.config.Status.FailedGeneration == 0 {
+		return "-"
+	}
+	return fmt.Sprint(v.config.Status.FailedGeneration)
+}
+
+func (v *switchView) configured() string {
+	if v.config == nil {
+		return "-"
+	}
+	c := meta.FindStatusCondition(v.config.Status.Conditions, api.SwitchConfigConditionConfigured)
+	if c == nil {
+		return "Unknown"
+	}
+	if c.Reason == "" {
+		return string(c.Status)
+	}
+	return fmt.Sprintf("%s (%s)", c.Status, c.Reason)
+}
+
+func (v *switchView) lastCommand() string {
+	if v.command == nil {
+		return "-"
+	}
+	if r := v.command.Spec.Request; r != nil && !finished(v.command, r.ID) {
+		return fmt.Sprintf("%s %s", r.Command, phaseOf(v.command, r.ID))
+	}
+	if st := v.command.Status; st.RequestID != "" {
+		return fmt.Sprintf("%s %s", st.Command, st.Phase)
+	}
+	return "-"
+}

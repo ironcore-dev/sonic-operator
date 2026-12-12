@@ -5,7 +5,8 @@
 // switch's SwitchConfig with a metadata.name field selector, hands each new
 // generation to the agent's transaction engine, confirms it by writing
 // status.attemptedGeneration over a new connection, reports status only
-// when it changes, and renews its Lease as heartbeat.
+// when it changes, renews its Lease as heartbeat, and runs the one pending
+// request of the switch's SwitchCommand (see Commander).
 //
 // It never reverts a confirmed configuration because kube-apiserver is
 // unreachable: the transaction engine keeps the last applied generation,
@@ -123,8 +124,18 @@ type Config struct {
 	RequestTimeout time.Duration
 	// Renewal renews the client certificate; nil disables rotation.
 	Renewal *RenewalConfig
-	Logf    func(format string, args ...any)
-	Now     func() time.Time
+	// Commander runs the requests of the switch's SwitchCommand; nil does
+	// not watch SwitchCommand at all.
+	Commander Commander
+	// MaxCommandOutput bounds the output kept of one command. Default 64 KiB,
+	// at most 256 KiB.
+	MaxCommandOutput int
+	// RebootApplyHold is how long the switchlet applies no generation after
+	// the switch accepted a Reboot, while it shuts down. Default 10m; the
+	// process normally ends before.
+	RebootApplyHold time.Duration
+	Logf            func(format string, args ...any)
+	Now             func() time.Time
 }
 
 // RenewalConfig configures certificate rotation.
@@ -151,6 +162,12 @@ type Switchlet struct {
 
 	informer cache.SharedIndexInformer
 	wake     chan struct{}
+	// commands serves SwitchCommand; nil without a Commander.
+	commands *commandRunner
+	// applying is held while a generation is applied, through its
+	// commit-confirm window, and while a Reboot runs and the switch shuts
+	// down after it (Config.RebootApplyHold): the two never overlap.
+	applying sync.Mutex
 	// identityWake asks rotation to read the bootstrap's identity now.
 	identityWake chan struct{}
 	// identityProblem is the last bootstrap identity problem logged, so
@@ -160,6 +177,9 @@ type Switchlet struct {
 	mu sync.Mutex
 	// uid is the UID of the SwitchConfig a generation is applied for.
 	uid types.UID
+	// rebootHeldUntil is set while applying is held after the switch
+	// accepted a Reboot.
+	rebootHeldUntil time.Time
 	// renewalProblem is the last rotation problem, for logs and tests.
 	renewalProblem error
 	// refusedReconnect is when a refused request last dropped the
@@ -196,6 +216,9 @@ func New(cfg Config) (*Switchlet, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.RebootApplyHold <= 0 {
+		cfg.RebootApplyHold = DefaultRebootApplyHold
+	}
 	clients, err := newKubeClients(cfg.Endpoint, cfg.Credentials, 0)
 	if err != nil {
 		return nil, err
@@ -223,6 +246,11 @@ func New(cfg Config) (*Switchlet, error) {
 	}); err != nil {
 		return nil, err
 	}
+	if cfg.Commander != nil {
+		if err := s.newCommandRunner(); err != nil {
+			return nil, err
+		}
+	}
 	return s, nil
 }
 
@@ -243,6 +271,10 @@ func (s *Switchlet) Run(ctx context.Context) {
 	if s.cfg.Renewal != nil {
 		wg.Add(1)
 		go func() { defer wg.Done(); s.rotate(ctx) }()
+	}
+	if s.commands != nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); s.runCommands(ctx) }()
 	}
 	backoff := s.cfg.MinBackoff
 	timer := time.NewTimer(time.Hour)
@@ -385,7 +417,12 @@ func (s *Switchlet) Sync(ctx context.Context) time.Duration {
 	s.uid = sc.UID
 	s.mu.Unlock()
 	s.cfg.Logf("applying SwitchConfig %s/%s generation %d (%d entries)", sc.Namespace, sc.Name, gen, len(d.Entries))
+	if !s.applying.TryLock() {
+		s.cfg.Logf("not applying generation %d while a reboot runs", gen)
+		return retryBackoff
+	}
 	res, err := s.cfg.Applier.ApplySwitchConfig(ctx, d)
+	s.applying.Unlock()
 	if err != nil {
 		notApplied(ReasonNotApplied, err.Error())
 		_ = s.write(ctx, sc, st, 0)
