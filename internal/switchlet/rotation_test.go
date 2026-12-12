@@ -149,6 +149,8 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		csr := &certificatesv1.CertificateSigningRequest{}
 		f.decode(r, csr)
+		// kube-apiserver records the requester and assigns a UID.
+		csr.Spec.Username, csr.UID = testUser, "uid-renewal"
 		now := time.Now()
 		csr.Status.Certificate = f.ca.signRequest(f.t, csr.Spec.Request, now.Add(-time.Minute), now.Add(3*time.Hour))
 		f.mu.Lock()
@@ -159,7 +161,17 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		csr := f.csr
 		f.mu.Unlock()
+		if csr == nil {
+			f.writeJSON(w, http.StatusNotFound, &metav1.Status{TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"},
+				Status: metav1.StatusFailure, Reason: metav1.StatusReasonNotFound, Code: http.StatusNotFound})
+			return
+		}
 		f.writeJSON(w, http.StatusOK, csr)
+	case strings.HasPrefix(p, csrs+"/") && r.Method == http.MethodDelete:
+		f.mu.Lock()
+		f.csr = nil
+		f.mu.Unlock()
+		f.writeJSON(w, http.StatusOK, &metav1.Status{TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"}, Status: metav1.StatusSuccess})
 	default:
 		http.NotFound(w, r)
 	}

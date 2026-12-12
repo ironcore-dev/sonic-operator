@@ -725,6 +725,7 @@ func (s *Switchlet) rotate(ctx context.Context) {
 	if interval <= 0 {
 		interval = time.Minute
 	}
+	renewals := &renewer{cs: s.clients.core, creds: s.cfg.Credentials, switchName: s.cfg.Name}
 	// wait waits d, but no longer than the identity interval, and returns
 	// early when a refused request asks for an identity check. It returns
 	// false once ctx ended.
@@ -796,9 +797,12 @@ func (s *Switchlet) rotate(ctx context.Context) {
 			continue
 		}
 		username := s.Username()
-		pem, err := renew(ctx, s.clients.core, s.cfg.Credentials, username, leaf.NotAfter.Sub(leaf.NotBefore))
+		pem, err := renewals.renew(ctx, username, leaf.NotAfter.Sub(leaf.NotBefore))
 		if err == nil {
 			err = s.cfg.Credentials.InstallRenewal(pem, username)
+		}
+		if err == nil {
+			renewals.collected(ctx)
 		}
 		s.mu.Lock()
 		s.renewalProblem = err

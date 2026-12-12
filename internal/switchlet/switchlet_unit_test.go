@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -25,9 +26,11 @@ import (
 	"time"
 
 	certificatesv1 "k8s.io/api/certificates/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -264,8 +267,25 @@ func TestReadDevice(t *testing.T) {
 	}
 }
 
-// renewal over a fake CSR API: issued, unreadable (today's per-switch RBAC
-// grants create only) and created for another key.
+// renewalAPI is a fake CSR API that records the requester in spec.username
+// and assigns UIDs, as kube-apiserver does.
+func renewalAPI(requester string) (*fake.Clientset, *int) {
+	cs := fake.NewClientset()
+	creates := 0
+	cs.PrependReactor("create", "certificatesigningrequests", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		csr := a.(k8stesting.CreateAction).GetObject().(*certificatesv1.CertificateSigningRequest)
+		csr.Spec.Username = requester
+		creates++
+		csr.UID = types.UID(fmt.Sprintf("uid-%d", creates))
+		return false, nil, nil
+	})
+	return cs, &creates
+}
+
+// renewal over a fake CSR API: created under the switch's fixed name,
+// issued, collected and deleted; stale and denied requests under the name
+// are deleted; a request that disappears is reported; and nothing is
+// created while the switch may not read its request back.
 func TestRenewal(t *testing.T) {
 	ca := newTestCA(t)
 	creds, err := OpenCredentials(credentialDir(t))
@@ -277,32 +297,50 @@ func TestRenewal(t *testing.T) {
 	if err := creds.Install(ca.signRequest(t, mustCSR(t, key, testUser), now.Add(-20*time.Hour), now.Add(10*time.Hour)), testUser); err != nil {
 		t.Fatal(err)
 	}
+	csrs := func(cs *fake.Clientset) []certificatesv1.CertificateSigningRequest {
+		l, err := cs.CertificatesV1().CertificateSigningRequests().List(t.Context(), metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l.Items
+	}
+	name := RenewalCSRName("leaf1")
+	if name != "sonic-switch-renewal-leaf1" {
+		t.Fatalf("renewal name %q is not the one the approver and the per-switch ClusterRole use", name)
+	}
 
-	cs := fake.NewClientset()
-	var created *certificatesv1.CertificateSigningRequest
-	cs.PrependReactor("create", "certificatesigningrequests", func(a k8stesting.Action) (bool, runtime.Object, error) {
-		created = a.(k8stesting.CreateAction).GetObject().(*certificatesv1.CertificateSigningRequest).DeepCopy()
-		return false, nil, nil
-	})
-	if _, err := renew(t.Context(), cs, creds, testUser, 30*time.Hour); !errors.Is(err, errRenewalPending) {
+	cs, creates := renewalAPI(testUser)
+	r := &renewer{cs: cs, creds: creds, switchName: "leaf1"}
+	if _, err := r.renew(t.Context(), testUser, 30*time.Hour); !errors.Is(err, errRenewalPending) {
 		t.Fatalf("first attempt: %v", err)
 	}
-	if created.Name != RenewalCSRName(testUser) || created.Spec.SignerName != certificatesv1.KubeAPIServerClientSignerName ||
+	created, err := cs.CertificatesV1().CertificateSigningRequests().Get(t.Context(), name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Spec.SignerName != certificatesv1.KubeAPIServerClientSignerName ||
 		*created.Spec.ExpirationSeconds != int32((30*time.Hour)/time.Second) || !slices.Contains(created.Spec.Usages, certificatesv1.UsageClientAuth) {
 		t.Fatalf("renewal request: %+v", created.Spec)
 	}
+	// Pending: polling creates nothing more.
+	if _, err := r.renew(t.Context(), testUser, 30*time.Hour); !errors.Is(err, errRenewalPending) || *creates != 1 {
+		t.Fatalf("polling a pending request: %v, %d creates", err, *creates)
+	}
 	// The approver approves and the signer issues it.
-	csr, _ := cs.CertificatesV1().CertificateSigningRequests().Get(t.Context(), created.Name, metav1.GetOptions{})
-	csr.Status.Certificate = ca.signRequest(t, csr.Spec.Request, now, now.Add(30*time.Hour))
-	if _, err := cs.CertificatesV1().CertificateSigningRequests().UpdateStatus(t.Context(), csr, metav1.UpdateOptions{}); err != nil {
+	created.Status.Certificate = ca.signRequest(t, created.Spec.Request, now, now.Add(30*time.Hour))
+	if _, err := cs.CertificatesV1().CertificateSigningRequests().UpdateStatus(t.Context(), created, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	certPEM, err := renew(t.Context(), cs, creds, testUser, 30*time.Hour)
+	certPEM, err := r.renew(t.Context(), testUser, 30*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := creds.InstallRenewal(certPEM, testUser); err != nil {
 		t.Fatal(err)
+	}
+	r.collected(t.Context())
+	if n := len(csrs(cs)); n != 0 {
+		t.Fatalf("%d requests left after the certificate was collected, want 0", n)
 	}
 	_, leaf := creds.Current()
 	if !leaf.NotAfter.After(now.Add(20 * time.Hour)) {
@@ -316,18 +354,65 @@ func TestRenewal(t *testing.T) {
 		t.Fatal("the pending renewal key must be dropped")
 	}
 
-	// The request is left over from a key the switch no longer holds.
-	if _, err := renew(t.Context(), cs, creds, testUser, 30*time.Hour); err == nil || !strings.Contains(err.Error(), "another key") {
+	// A request left under the name by an earlier identity of the switch
+	// (or for a key the switch no longer holds) is deleted, and the
+	// renewal is requested in the same attempt.
+	oldKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	stale := &certificatesv1.CertificateSigningRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: name, UID: "uid-earlier"},
+		Spec: certificatesv1.CertificateSigningRequestSpec{
+			Request: mustCSR(t, oldKey, "switch:leaf1:0123456789ab:0"), Username: "switch:leaf1:0123456789ab:0",
+			SignerName: certificatesv1.KubeAPIServerClientSignerName,
+		},
+	}
+	cs, creates = renewalAPI(testUser)
+	if err := cs.Tracker().Add(stale); err != nil {
+		t.Fatal(err)
+	}
+	r = &renewer{cs: cs, creds: creds, switchName: "leaf1"}
+	if _, err := r.renew(t.Context(), testUser, 30*time.Hour); !errors.Is(err, errRenewalPending) {
 		t.Fatalf("stale request: %v", err)
 	}
+	if l := csrs(cs); len(l) != 1 || l[0].Spec.Username != testUser || l[0].UID == stale.UID {
+		t.Fatalf("stale request not replaced: %+v", l)
+	}
 
-	// Today the switch may create but not read its renewal request.
-	blocked := fake.NewClientset()
+	// The own request was denied (by an operator; the approver deletes
+	// those it denies itself): it is deleted and reported, and the next
+	// attempt requests the renewal again.
+	denied := csrs(cs)[0]
+	denied.Status.Conditions = []certificatesv1.CertificateSigningRequestCondition{{Type: certificatesv1.CertificateDenied, Status: corev1.ConditionTrue, Reason: "Operator", Message: "no"}}
+	if _, err := cs.CertificatesV1().CertificateSigningRequests().UpdateStatus(t.Context(), &denied, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.renew(t.Context(), testUser, 30*time.Hour); err == nil || !strings.Contains(err.Error(), "Denied") {
+		t.Fatalf("denied request: %v", err)
+	}
+	if n := len(csrs(cs)); n != 0 {
+		t.Fatalf("the denied request was not deleted: %d requests", n)
+	}
+	if _, err := r.renew(t.Context(), testUser, 30*time.Hour); !errors.Is(err, errRenewalPending) {
+		t.Fatalf("after a denial: %v", err)
+	}
+
+	// The approver denied and deleted it: reported once, not created again
+	// at the polling interval.
+	before := *creates
+	if err := cs.CertificatesV1().CertificateSigningRequests().Delete(t.Context(), name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.renew(t.Context(), testUser, 30*time.Hour); err == nil || !strings.Contains(err.Error(), "disappeared") || *creates != before {
+		t.Fatalf("disappeared request: %v, %d creates", err, *creates-before)
+	}
+
+	// Without the per-switch grant the switch may not read its request
+	// back; it creates nothing it could not collect.
+	blocked, blockedCreates := renewalAPI(testUser)
 	blocked.PrependReactor("get", "certificatesigningrequests", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewForbidden(certificatesv1.Resource("certificatesigningrequests"), "x", errors.New("no get"))
 	})
-	if _, err := renew(t.Context(), blocked, creds, testUser, 30*time.Hour); !errors.Is(err, ErrRenewalUnreadable) {
-		t.Fatalf("unreadable: %v", err)
+	if _, err := (&renewer{cs: blocked, creds: creds, switchName: "leaf1"}).renew(t.Context(), testUser, 30*time.Hour); !errors.Is(err, ErrRenewalUnreadable) || *blockedCreates != 0 {
+		t.Fatalf("unreadable: %v, %d creates", err, *blockedCreates)
 	}
 }
 
