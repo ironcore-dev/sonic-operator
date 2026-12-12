@@ -46,6 +46,13 @@ With the flag, for a `Switchlet` switch the manager:
   whatever controller asks for it;
 - skips SwitchConfig delivery. It still compiles the SwitchConfig and copies
   `status.appliedGeneration` into the Switch status;
+- sets `status.state` from the `SwitchletConnected` condition below, whatever
+  the state was under push: `Ready` while the switchlet renews its Lease,
+  `Pending` while the Lease is missing or was never renewed (the switch has
+  not enrolled yet), and `Failed` once the Lease lapsed or the certificate
+  expired. Whether a generation was applied is reported by the SwitchConfig
+  and `status.appliedSwitchConfigGeneration`, not by the state, as under
+  push;
 - sets the `SwitchletConnected` condition from the switch's Lease:
 
   | Reason | Meaning |
@@ -61,9 +68,14 @@ The manager reads Leases in `sonic-switches` with the Role
 (`get` only), so apply `config/switchconfig` for a Switchlet switch. Without
 it every Switchlet switch reports `LeaseMissing` with a `forbidden` message.
 
-Per-kind objects (`SwitchVRF` and so on) are still written by dialing the
-switch. Do not combine them with a `Switchlet` switch. The push path is
-unchanged for every other switch.
+Per-kind objects (`SwitchVRF`, `SwitchVLAN`, `SwitchInterface` and so on)
+of a `Switchlet` switch are not written: the manager does not dial the
+switch for them either, so each of their reconciles fails with
+`ErrSwitchlet` ("the switch receives its configuration as a switchlet …")
+and is retried with error backoff. The switchlet applies only its
+SwitchConfig, and only the sections listed in
+[What it applies](#what-it-applies). Do not combine per-kind objects with a
+`Switchlet` switch. The push path is unchanged for every other switch.
 
 ### Finalizers left by push delivery
 
@@ -113,7 +125,7 @@ agent --switchlet --switchconfig-transactions \
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--switchlet` | `false` | Run as switchlet. The gRPC `ApplySwitchConfig` is then refused with `FailedPrecondition`. Without `--tls-cert-file` no gRPC server is started. |
+| `--switchlet` | `false` | Run as switchlet. Every state-changing gRPC request is then refused with `FailedPrecondition`; see [gRPC in switchlet mode](#grpc-in-switchlet-mode). Without `--tls-cert-file` no gRPC server is started. |
 | `--switchlet-bootstrap-file` | `/etc/sonic-operator/enrollment/bootstrap.json` | Bootstrap written by the ZTP script. Must be mode `0600`. |
 | `--switchlet-credentials-dir` | `/var/lib/sonic-operator/switchlet` | Directory (mode `0700`, created by the operator) for the switch's private key and certificate. |
 | `--switchlet-serial-number` | | Serial number the join token is bound to. |
@@ -125,6 +137,32 @@ agent --switchlet --switchconfig-transactions \
 
 The write ceiling, the per-kind gates and observe-only mode apply to
 switchlet generations exactly as they apply to gRPC requests.
+
+### gRPC in switchlet mode
+
+With `--switchlet` and `--tls-cert-file` the agent still serves gRPC, but
+only the read-only requests: `GetDeviceInfo`, `ListInterfaces`,
+`GetInterface`, `GetInterfaceNeighbor`, `ListPorts`, `GetVLAN`,
+`GetVLANAuthority`, `GetPortBreakout`, `GetNetworkResource`, the host
+service's `Get` and the artifact service's `GetCapabilities` and `Observe`.
+Every other request (`EnsureNetworkResource`, `RecoverNetworkResource`,
+`ApplySwitchConfig`, VLAN, VLAN authority, breakout, interface and
+`SaveConfig` writes, host `Ensure` and `Confirm`, and the artifact writes) is
+refused with `FailedPrecondition` and a message that starts with
+`the agent runs as switchlet`, before any write gate or handler runs. A
+request the agent does not classify as read-only, for example one added in
+a later release, is refused too.
+
+So a manager that still delivers the switch by push (it runs without
+`--enable-switchlet-delivery`, or the Switch is `Push`) writes nothing next
+to the switchlet and leaves no push-delivery record that would make the
+switchlet refuse every generation with `PushDeliveryState`. The manager
+reports the refusal on the per-kind network objects (`SwitchVRF` and so on)
+with reason `SwitchletRefusesPush` on `Ready` and the other conditions, and
+tries again every five minutes. Every other controller that writes to the
+switch gets the same error and retries with its error backoff.
+Set `spec.configDelivery: Switchlet` and run the manager with
+`--enable-switchlet-delivery`, or run the agent without `--switchlet`.
 
 ### What it does
 
@@ -180,6 +218,14 @@ switchlet generations exactly as they apply to gRPC requests.
    for a new key. See [Known gaps](#known-gaps). After expiry it re-enrolls
    with its existing key; see
    [Re-enrollment after expiry](#re-enrollment-after-expiry).
+9. **Clock skew.** The signer backdates a certificate's notBefore a
+   little. If the switch's clock is further behind, a certificate just
+   issued is not valid yet by the switch's clock. The switchlet keeps it,
+   does not enroll again and logs `the switch's clock is behind the
+   certificate signer's` with both times until the clock reaches notBefore.
+   kube-apiserver checks the client certificate by its own clock; the
+   switch still checks kube-apiserver's certificate by the skewed clock.
+   Synchronize the switch's clock (NTP).
 
 ### What it applies
 
@@ -205,7 +251,10 @@ is refused with reason `PushDeliveryState`. Moving a pushed switch to
 switchlet mode is not supported yet: reprovision it.
 
 Referenced Secret keys are read from the switch's own Secret
-`sonic-switches/<switch>`. A missing key is reported as `SecretMissing`.
+`sonic-switches/<switch>`. A Secret or key that does not exist is reported
+as `SecretMissing`. Any other error reading the Secret (kube-apiserver
+unavailable, a timeout, `403`) is retried with backoff and does not change
+the status.
 
 ### Lost ownership record
 
@@ -241,10 +290,25 @@ re-enroll:
    with its existing key and its stored request. With manual approval, an
    operator approves the request as for the first enrollment.
 
-The switchlet does not fetch a join token itself. If the switch is
-re-enrolled under a new identity (a bumped `spec.provisioningGeneration`),
-the switchlet renews its Lease and requests renewals as the identity of the
-new certificate.
+The switchlet does not fetch a join token itself.
+
+### New identity
+
+Bumping `spec.provisioningGeneration` gives the switch a new identity and
+revokes the old one, also while the old certificate is still valid: every
+request of the switchlet is then refused with `403 Forbidden`. After ZTP
+ran again and wrote the new identity's bootstrap, the switchlet re-enrolls
+as the new identity with its existing key, without an agent restart. It
+reads the bootstrap (with the same `0600` checks as at start) every minute
+and at once when kube-apiserver refuses a request with `401` or `403`, and
+re-enrolls only if the bootstrap names another identity of the same
+switch; a bootstrap for another switch name is logged and needs an agent
+restart. A failed enrollment is retried every minute. Re-enrolling changes
+only the certificate: the transaction engine keeps its applied generation,
+so nothing is applied again or reverted. From then on the switchlet renews
+its Lease and requests renewals as the new identity. This needs
+`--switchlet-renew-certificate` (default `true`), like re-enrollment after
+expiry.
 
 ## Known gaps
 

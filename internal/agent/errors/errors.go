@@ -48,3 +48,8 @@ func NewErrorStatus(code uint32, message string) *agent.Status {
 		Message: message,
 	}
 }
+
+// SwitchletRefusalMessage starts the message of the FailedPrecondition with
+// which an agent that runs as switchlet (--switchlet) refuses a
+// state-changing gRPC request.
+const SwitchletRefusalMessage = "the agent runs as switchlet"

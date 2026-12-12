@@ -25,7 +25,7 @@ import (
 )
 
 var (
-	switchletMode           = flag.Bool("switchlet", false, "Run as switchlet: watch this switch's SwitchConfig in kube-apiserver with the client certificate from enrollment, apply each generation through the transaction engine and confirm it by writing status over a new connection. The gRPC ApplySwitchConfig is then refused. Requires --switchconfig-transactions. Without --tls-cert-file no gRPC server is started")
+	switchletMode           = flag.Bool("switchlet", false, "Run as switchlet: watch this switch's SwitchConfig in kube-apiserver with the client certificate from enrollment, apply each generation through the transaction engine and confirm it by writing status over a new connection. Every state-changing gRPC RPC (writes, recovery, ApplySwitchConfig, host and artifact writes) is then refused with FailedPrecondition; read RPCs stay served. Requires --switchconfig-transactions. Without --tls-cert-file no gRPC server is started")
 	switchletBootstrapFile  = flag.String("switchlet-bootstrap-file", enrollment.BootstrapPath, "Bootstrap written by the generated ZTP script: switch name, identity, join token, kube-apiserver URL and CA")
 	switchletCredentialsDir = flag.String("switchlet-credentials-dir", "/var/lib/sonic-operator/switchlet", "Private (0700) directory of the switch's private key and client certificate; the key is generated here and never leaves the switch")
 	switchletSerialNumber   = flag.String("switchlet-serial-number", "", "Serial number the join token is bound to (Switch spec.serialNumber)")
@@ -154,6 +154,15 @@ type switchletOptions struct {
 	Commands      bool
 	CommandOutput int
 	Logf          func(string, ...any)
+	// Now is the switch's clock. Default time.Now.
+	Now func() time.Time
+}
+
+func (o switchletOptions) now() time.Time {
+	if o.Now != nil {
+		return o.Now()
+	}
+	return time.Now()
 }
 
 func switchletOptionsFromFlags() switchletOptions {
@@ -227,14 +236,24 @@ func startSwitchlet(ctx context.Context, server *proxyServer, writes ceiling.Cei
 		return err
 	}
 	enroll := func(ctx context.Context) error { return enrollSwitch(ctx, creds, o) }
-	if _, leaf := creds.Current(); !switchlet.Valid(leaf, time.Now()) || leaf.Subject.CommonName != b.Username {
+	if _, leaf := creds.Current(); switchlet.Expired(leaf, o.now()) || leaf.Subject.CommonName != b.Username {
 		if err := retryUntil(ctx, enroll, o.Logf); err != nil {
 			return err
 		}
 	}
 	var renewal *switchlet.RenewalConfig
 	if o.Renewal {
-		renewal = &switchlet.RenewalConfig{Reenroll: func(ctx context.Context) error { return retryUntil(ctx, enroll, o.Logf) }}
+		renewal = &switchlet.RenewalConfig{
+			Reenroll: func(ctx context.Context) error { return retryUntil(ctx, enroll, o.Logf) },
+			// The bootstrap is read with the same 0600 checks as at start.
+			Identity: func() (string, string, error) {
+				b, err := switchlet.LoadBootstrap(o.BootstrapFile)
+				if err != nil {
+					return "", "", err
+				}
+				return b.Switch, b.Username, nil
+			},
+		}
 	}
 	var commander switchlet.Commander
 	if o.Commands {
@@ -281,7 +300,10 @@ func enrollSwitch(ctx context.Context, creds *switchlet.Credentials, o switchlet
 	if err != nil {
 		return err
 	}
-	if _, leaf := creds.Current(); switchlet.Valid(leaf, time.Now()) && leaf.Subject.CommonName == b.Username {
+	if _, leaf := creds.Current(); !switchlet.Expired(leaf, o.now()) && leaf.Subject.CommonName == b.Username {
+		if now := o.now(); switchlet.NotYetValid(leaf, now) {
+			o.Logf("switchlet: %v", switchlet.ClockBehind(leaf, now))
+		}
 		return nil
 	}
 	dev, err := o.Device()
@@ -304,10 +326,19 @@ func enrollSwitch(ctx context.Context, creds *switchlet.Credentials, o switchlet
 	if err := creds.Install(certPEM, b.Username); err != nil {
 		return fmt.Errorf("install the enrolled certificate: %w", err)
 	}
-	if _, leaf := creds.Current(); !switchlet.Valid(leaf, time.Now()) {
-		return fmt.Errorf("%w: the join token of this bootstrap was already redeemed for a certificate that is no longer valid; set spec.enrollment.reopenWindow on the Switch and run ZTP again", switchlet.ErrEnrollmentRefused)
+	// A certificate that is not valid yet by the switch's clock is kept:
+	// the clock is behind the signer's, and enrolling again would fetch the
+	// same certificate. Only an expired one means the token was spent on an
+	// earlier certificate.
+	now := o.now()
+	_, leaf := creds.Current()
+	if switchlet.Expired(leaf, now) {
+		return fmt.Errorf("%w: the join token of this bootstrap was already redeemed for a certificate that has expired; set spec.enrollment.reopenWindow on the Switch and run ZTP again", switchlet.ErrEnrollmentRefused)
 	}
 	o.Logf("switchlet: enrolled as %s", b.Username)
+	if switchlet.NotYetValid(leaf, now) {
+		o.Logf("switchlet: %v", switchlet.ClockBehind(leaf, now))
+	}
 	return nil
 }
 

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -256,5 +257,43 @@ func TestSwitchletEnrollmentSurvivesRestartsAndReenrollsInANewWindow(t *testing.
 	}
 	if f.conflict() {
 		t.Fatal("EnrollmentConflict after re-enrollment")
+	}
+}
+
+// A switch whose clock is behind the signer's backdated notBefore gets a
+// certificate that is not valid yet by its own clock. Enrollment keeps it
+// and reports the clock skew; it neither reports the token as spent nor
+// enrolls again.
+func TestSwitchletEnrollmentKeepsACertificateNotYetValid(t *testing.T) {
+	f := newEnrollFixture(t)
+	var logs strings.Builder
+	f.o.Logf = func(format string, args ...any) { fmt.Fprintf(&logs, format+"\n", args...) }
+	f.o.Now = func() time.Time { return time.Now().Add(-10 * time.Minute) }
+	f.ztp()
+	if _, err := f.enroll(500 * time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("pending: %v", err)
+	}
+	csrs := f.csrs()
+	if len(csrs) != 1 {
+		t.Fatalf("%d enrollment requests, want 1", len(csrs))
+	}
+	f.issue(csrs[0].Name, time.Now().Add(time.Hour))
+	creds, err := f.enroll(10 * time.Second)
+	if err != nil {
+		t.Fatalf("enrollment with the switch clock behind: %v", err)
+	}
+	_, leaf := creds.Current()
+	if leaf == nil || !switchlet.NotYetValid(leaf, f.o.Now()) {
+		t.Fatal("the issued certificate was not kept")
+	}
+	if !strings.Contains(logs.String(), "clock") {
+		t.Fatalf("no clock skew reported: %s", logs.String())
+	}
+	// A restarted agent keeps it too, without another enrollment.
+	if _, err := f.enroll(time.Second); err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	if n := len(f.csrs()); n != 1 {
+		t.Fatalf("%d enrollment requests after restart, want 1", n)
 	}
 }

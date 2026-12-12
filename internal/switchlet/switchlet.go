@@ -147,6 +147,11 @@ type RenewalConfig struct {
 	// Reenroll re-enrolls once the certificate expired. It blocks until a
 	// new certificate is installed or ctx ends.
 	Reenroll func(ctx context.Context) error
+	// Identity returns the switch name and identity that the enrollment
+	// bootstrap names now. nil disables the check.
+	Identity func() (switchName, username string, err error)
+	// IdentityInterval is how often Identity is checked. Default 1m.
+	IdentityInterval time.Duration
 }
 
 // Switchlet runs the watch, the apply loop, the heartbeat and rotation.
@@ -162,6 +167,11 @@ type Switchlet struct {
 	// commit-confirm window, and while a Reboot runs and the switch shuts
 	// down after it (Config.RebootApplyHold): the two never overlap.
 	applying sync.Mutex
+	// identityWake asks rotation to read the bootstrap's identity now.
+	identityWake chan struct{}
+	// identityProblem is the last bootstrap identity problem logged, so
+	// that it is logged once.
+	identityProblem string
 
 	mu sync.Mutex
 	// uid is the UID of the SwitchConfig a generation is applied for.
@@ -212,14 +222,14 @@ func New(cfg Config) (*Switchlet, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Switchlet{cfg: cfg, clients: clients, wake: make(chan struct{}, 1)}
+	s := &Switchlet{cfg: cfg, clients: clients, wake: make(chan struct{}, 1), identityWake: make(chan struct{}, 1)}
 	lw := cache.NewListWatchFromClient(clients.switchConfigs, "switchconfigs", cfg.Namespace, fields.OneTermEqualSelector("metadata.name", cfg.Name))
 	s.informer = cache.NewSharedIndexInformer(lw, &api.SwitchConfig{}, 10*time.Minute, cache.Indexers{})
 	// A watch or list refused with 401 while the store holds a valid
 	// certificate ran over a connection that still presents an old one.
 	if err := s.informer.SetWatchErrorHandlerWithContext(func(ctx context.Context, r *cache.Reflector, err error) {
 		cache.DefaultWatchErrorHandler(ctx, r, err)
-		s.reconnectIfRefused(err)
+		s.refused(err)
 	}); err != nil {
 		return nil, err
 	}
@@ -370,6 +380,13 @@ func (s *Switchlet) Sync(ctx context.Context) time.Duration {
 	var secrets map[string][]byte
 	if keys := ReferencedSecretKeys(&sc.Spec); len(keys) > 0 {
 		secrets, err = s.secretValues(ctx, keys)
+		if err != nil && !errors.Is(err, errSecretMissing) {
+			// Not an answer about the Secret: retry without reporting a
+			// reason that may be wrong.
+			s.cfg.Logf("not applying generation %d: %v; retrying", gen, err)
+			s.refused(err)
+			return retryBackoff
+		}
 		if err != nil {
 			notApplied(ReasonSecretMissing, err.Error())
 			if r := s.write(ctx, sc, st, 0); r != 0 {
@@ -656,11 +673,19 @@ func (s *Switchlet) Confirm(ctx context.Context, g txn.Generation) error {
 	return patchStatus(ctx, k, s.cfg.RequestTimeout, s.cfg.Namespace, s.cfg.Name, types.UID(g.UID), map[string]any{"attemptedGeneration": g.Number})
 }
 
-// secretValues reads the referenced keys of the switch's own Secret.
+// errSecretMissing marks a Secret or referenced key that does not exist.
+var errSecretMissing = errors.New("secret missing")
+
+// secretValues reads the referenced keys of the switch's own Secret. A
+// Secret or key that does not exist is errSecretMissing; any other error is
+// returned as it is.
 func (s *Switchlet) secretValues(ctx context.Context, keys []string) (map[string][]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.RequestTimeout)
 	defer cancel()
 	secret, err := s.clients.core.CoreV1().Secrets(s.cfg.Namespace).Get(ctx, s.cfg.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("%w: the Secret %s/%s does not exist", errSecretMissing, s.cfg.Namespace, s.cfg.Name)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("read Secret %s/%s: %w", s.cfg.Namespace, s.cfg.Name, err)
 	}
@@ -675,7 +700,7 @@ func (s *Switchlet) secretValues(ctx context.Context, keys []string) (map[string
 		out[k] = v
 	}
 	if len(missing) > 0 {
-		return nil, fmt.Errorf("the Secret %s/%s has no key %v", s.cfg.Namespace, s.cfg.Name, missing)
+		return nil, fmt.Errorf("%w: the Secret %s/%s has no key %v", errSecretMissing, s.cfg.Namespace, s.cfg.Name, missing)
 	}
 	return out, nil
 }
@@ -686,7 +711,7 @@ func (s *Switchlet) heartbeat(ctx context.Context) {
 	for {
 		if err := s.RenewLease(ctx); err != nil && ctx.Err() == nil {
 			s.cfg.Logf("renewing Lease %s/%s: %v", s.cfg.Namespace, s.cfg.Name, err)
-			s.reconnectIfRefused(err)
+			s.refused(err)
 		}
 		select {
 		case <-ctx.Done():
@@ -722,26 +747,72 @@ func (s *Switchlet) RenewLease(ctx context.Context) error {
 	return err
 }
 
-// rotate renews the client certificate at two thirds of its lifetime, and
-// re-enrolls once it expired.
+// rotate renews the client certificate at two thirds of its lifetime,
+// re-enrolls once it expired, and re-enrolls when the enrollment bootstrap
+// names a new identity for this switch.
 func (s *Switchlet) rotate(ctx context.Context) {
 	r := s.cfg.Renewal
-	retry, blocked := r.Retry, r.BlockedRetry
+	retry, blocked, interval := r.Retry, r.BlockedRetry, r.IdentityInterval
 	if retry <= 0 {
 		retry = time.Minute
 	}
 	if blocked <= 0 {
 		blocked = time.Hour
 	}
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	// wait waits d, but no longer than the identity interval, and returns
+	// early when a refused request asks for an identity check. It returns
+	// false once ctx ended.
+	wait := func(d time.Duration) bool {
+		if r.Identity != nil {
+			d = min(d, interval)
+		}
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.C:
+		case <-s.identityWake:
+		}
+		return true
+	}
 	for {
 		_, leaf := s.cfg.Credentials.Current()
 		now := s.cfg.Now()
-		if !Valid(leaf, now) {
+		if !Expired(leaf, now) && r.Reenroll != nil {
+			if handled, ok := s.reenrollAsNewIdentity(ctx, leaf.Subject.CommonName, retry); !ok {
+				return
+			} else if handled {
+				continue
+			}
+		}
+		if NotYetValid(leaf, now) {
+			// Clock skew, not expiry: re-enrolling would fetch the same
+			// certificate. Keep it and look again once the clock may have
+			// been corrected.
+			problem := ClockBehind(leaf, now)
+			s.mu.Lock()
+			s.renewalProblem = problem
+			s.mu.Unlock()
+			s.cfg.Logf("%v", problem)
+			if !wait(min(leaf.NotBefore.Sub(now), retry)) {
+				return
+			}
+			continue
+		}
+		if Expired(leaf, now) {
 			if r.Reenroll == nil {
 				s.cfg.Logf("the client certificate expired and re-enrollment is not configured")
 				return
 			}
-			s.cfg.Logf("the client certificate is not valid; re-enrolling with the existing key. This needs a new provisioning window (spec.enrollment.reopenWindow or spec.provisioningGeneration) and a ZTP run on the switch that writes its join token")
+			why := "there is no client certificate"
+			if leaf != nil {
+				why = "the client certificate expired at " + leaf.NotAfter.UTC().Format(time.RFC3339)
+			}
+			s.cfg.Logf("%s; re-enrolling with the existing key. This needs a new provisioning window (spec.enrollment.reopenWindow or spec.provisioningGeneration) and a ZTP run on the switch that writes its join token", why)
 			if err := r.Reenroll(ctx); err != nil {
 				if ctx.Err() != nil {
 					return
@@ -755,8 +826,8 @@ func (s *Switchlet) rotate(ctx context.Context) {
 			s.reconnect("re-enrolled")
 			continue
 		}
-		if wait := RenewAt(leaf).Sub(now); wait > 0 {
-			if !sleep(ctx, min(wait, leaf.NotAfter.Sub(now))) {
+		if d := RenewAt(leaf).Sub(now); d > 0 {
+			if !wait(min(d, leaf.NotAfter.Sub(now))) {
 				return
 			}
 			continue
@@ -777,7 +848,7 @@ func (s *Switchlet) rotate(ctx context.Context) {
 			continue
 		case errors.Is(err, ErrRenewalUnreadable):
 			s.cfg.Logf("certificate renewal blocked: %v; keeping the current certificate until %s", err, leaf.NotAfter.UTC().Format(time.RFC3339))
-			if !sleep(ctx, min(blocked, max(leaf.NotAfter.Sub(s.cfg.Now()), time.Second))) {
+			if !wait(min(blocked, max(leaf.NotAfter.Sub(s.cfg.Now()), time.Second))) {
 				return
 			}
 		case errors.Is(err, errRenewalPending):
@@ -789,6 +860,74 @@ func (s *Switchlet) rotate(ctx context.Context) {
 			if !sleep(ctx, retry) {
 				return
 			}
+		}
+	}
+}
+
+// reenrollAsNewIdentity re-enrolls when the enrollment bootstrap names
+// another identity of this switch than current. handled reports that it
+// re-enrolled or tried to; ok is false once ctx ended.
+func (s *Switchlet) reenrollAsNewIdentity(ctx context.Context, current string, retry time.Duration) (handled, ok bool) {
+	username, changed := s.bootstrapIdentityChanged(current)
+	if !changed {
+		return false, true
+	}
+	s.cfg.Logf("the enrollment bootstrap names identity %s, the client certificate is for %s: the cluster replaced this switch's identity (spec.provisioningGeneration); re-enrolling as %s with the existing key", username, current, username)
+	if err := s.cfg.Renewal.Reenroll(ctx); err != nil {
+		if ctx.Err() != nil {
+			return true, false
+		}
+		s.cfg.Logf("re-enrollment as %s: %v", username, err)
+		return true, sleep(ctx, retry)
+	}
+	s.reconnect("re-enrolled as " + s.Username())
+	return true, true
+}
+
+// bootstrapIdentityChanged reads the enrollment bootstrap and reports the
+// identity it names when that is another identity of this switch than
+// current, the identity of the certificate. ZTP writes such a bootstrap
+// after the operator bumped spec.provisioningGeneration, which revokes
+// current: every request is then refused with 403, and only re-enrolling
+// as the new identity lets the switchlet reach kube-apiserver again. A
+// bootstrap that cannot be read or names another switch is logged once and
+// changes nothing.
+func (s *Switchlet) bootstrapIdentityChanged(current string) (string, bool) {
+	r := s.cfg.Renewal
+	if r.Identity == nil {
+		return "", false
+	}
+	name, username, err := r.Identity()
+	problem := ""
+	switch {
+	case err != nil:
+		problem = fmt.Sprintf("reading the enrollment bootstrap's identity: %v", err)
+	case name != s.cfg.Name:
+		problem = fmt.Sprintf("the enrollment bootstrap names switch %q, this switchlet runs for %q; restart the agent to run as the bootstrap's switch", name, s.cfg.Name)
+	}
+	s.mu.Lock()
+	logProblem := problem != "" && problem != s.identityProblem
+	s.identityProblem = problem
+	s.mu.Unlock()
+	if logProblem {
+		s.cfg.Logf("%s", problem)
+	}
+	if problem != "" || username == "" || username == current {
+		return "", false
+	}
+	return username, true
+}
+
+// refused handles an error of a request to kube-apiserver: a 401 may have
+// run over a connection with an earlier certificate, and a 401 or 403 may
+// mean that the cluster replaced this switch's identity, so rotation reads
+// the bootstrap's identity at once.
+func (s *Switchlet) refused(err error) {
+	s.reconnectIfRefused(err)
+	if apierrors.IsUnauthorized(err) || apierrors.IsForbidden(err) {
+		select {
+		case s.identityWake <- struct{}{}:
+		default:
 		}
 	}
 }
@@ -818,7 +957,8 @@ func (s *Switchlet) reconnect(why string) {
 const refusedReconnectInterval = 30 * time.Second
 
 // reconnectIfRefused reconnects when kube-apiserver refused a request with
-// 401 Unauthorized although the store holds a currently valid certificate:
+// 401 Unauthorized although the store holds a certificate that has not
+// expired:
 // the request may have run over a connection that still presents an
 // earlier one. It reconnects at most once per refusedReconnectInterval, so
 // that a certificate the cluster refuses for another reason does not drop
@@ -827,7 +967,7 @@ func (s *Switchlet) reconnectIfRefused(err error) {
 	if !apierrors.IsUnauthorized(err) {
 		return
 	}
-	if _, leaf := s.cfg.Credentials.Current(); !Valid(leaf, s.cfg.Now()) {
+	if _, leaf := s.cfg.Credentials.Current(); Expired(leaf, s.cfg.Now()) {
 		return
 	}
 	s.mu.Lock()

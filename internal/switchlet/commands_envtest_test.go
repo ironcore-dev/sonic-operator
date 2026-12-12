@@ -21,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -94,6 +95,8 @@ func (f *fakeCommander) runs() []string {
 // with the real per-switch Role in the agent's tests.
 type commandEnv struct {
 	t     *testing.T
+	env   *envtest.Environment
+	cfg   *rest.Config
 	admin client.Client
 	ep    Endpoint
 	creds *Credentials
@@ -143,7 +146,30 @@ func newCommandEnv(t *testing.T) *commandEnv {
 	}
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(uc.CAData)
-	return &commandEnv{t: t, admin: admin, ep: Endpoint{Server: uc.Host, CA: pool}, creds: creds, user: username}
+	return &commandEnv{t: t, env: env, cfg: cfg, admin: admin, ep: Endpoint{Server: uc.Host, CA: pool}, creds: creds, user: username}
+}
+
+// credentialsOf returns the credentials of a new user without any
+// permission.
+func (e *commandEnv) credentialsOf(name string) *Credentials {
+	e.t.Helper()
+	user, err := e.env.AddUser(envtest.User{Name: name}, e.cfg)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	uc := user.Config()
+	dir := filepath.Join(e.t.TempDir(), "credentials")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "client.pem"), append(append([]byte{}, uc.KeyData...), uc.CertData...), 0o600); err != nil {
+		e.t.Fatal(err)
+	}
+	creds, err := OpenCredentials(dir)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return creds
 }
 
 // start runs the command loop of a new switchlet until the test ends or
@@ -689,5 +715,22 @@ func TestRunningRequestOfAnotherSwitchIsLeftAlone(t *testing.T) {
 	}
 	if got := fc.runs(); len(got) != 0 {
 		t.Fatalf("ran: %v", got)
+	}
+}
+
+// A refused watch of SwitchCommand, like one of SwitchConfig, makes rotation
+// read the bootstrap's identity at once: the cluster may have replaced the
+// switch's identity.
+func TestRefusedCommandWatchChecksTheBootstrapIdentity(t *testing.T) {
+	e := newCommandEnv(t)
+	revoked := api.SwitchIdentityUsername("leaf", switchUID, 2)
+	s, stop := e.startConfig(&fakeCommander{}, nopApplier{}, func(c *Config) {
+		c.Credentials, c.Username = e.credentialsOf(revoked), revoked
+	})
+	defer stop()
+	select {
+	case <-s.identityWake:
+	case <-time.After(20 * time.Second):
+		t.Fatal("a refused SwitchCommand watch did not ask for an identity check")
 	}
 }

@@ -110,6 +110,14 @@ func (r *SwitchReconciler) reconcile(ctx context.Context, log logr.Logger, s *ne
 		}
 	}()
 
+	if switchUtil.DeliveredBySwitchlet(s) {
+		// The manager never dials a switchlet. Its heartbeat is its Lease,
+		// and the state follows it, whatever the state was under push.
+		switchUtil.ForgetSwitch(s.UID)
+		s.Status.State = switchletState(r.setSwitchletConnected(ctx, s))
+		return ctrl.Result{RequeueAfter: switchletHeartbeatCheck}, nil
+	}
+
 	// A Switch is declaratively ready as soon as it is accepted by the
 	// controller. The SONiC agent enriches status when reachable, but agent
 	// availability must not prevent ZTP/bootstrap workflows. Only a new Switch
@@ -124,11 +132,6 @@ func (r *SwitchReconciler) reconcile(ctx context.Context, log logr.Logger, s *ne
 	}
 
 	switch {
-	case switchUtil.DeliveredBySwitchlet(s):
-		// The manager never dials a switchlet. Its heartbeat is its Lease.
-		switchUtil.ForgetSwitch(s.UID)
-		r.setSwitchletConnected(ctx, s)
-		return ctrl.Result{RequeueAfter: switchletHeartbeatCheck}, nil
 	case s.UsesSwitchlet():
 		// The field alone changes nothing: without the manager flag the
 		// switch is delivered by push as before.
@@ -305,9 +308,27 @@ const (
 	switchletReasonDeliveryDisabled   = "SwitchletDeliveryDisabled"
 )
 
-// setSwitchletConnected sets SwitchletConnected from the switch's Lease. The
-// switchlet renews it as its heartbeat; the approver creates it.
-func (r *SwitchReconciler) setSwitchletConnected(ctx context.Context, s *networkingv1alpha1.Switch) {
+// switchletState is the state of a switch delivered by its switchlet, from
+// its SwitchletConnected condition: Ready while the switchlet renews its
+// Lease, Pending until it renewed it for the first time (the switch has not
+// enrolled yet), and Failed once the Lease lapsed or the client certificate
+// expired. Whether a SwitchConfig generation was applied is reported by the
+// SwitchConfig and the Switch's appliedSwitchConfigGeneration, as under push.
+func switchletState(c metav1.Condition) networkingv1alpha1.SwitchState {
+	switch {
+	case c.Status == metav1.ConditionTrue:
+		return networkingv1alpha1.SwitchStateReady
+	case c.Reason == switchletReasonNoLease || c.Reason == switchletReasonNeverRenewed:
+		return networkingv1alpha1.SwitchStatePending
+	default:
+		return networkingv1alpha1.SwitchStateFailed
+	}
+}
+
+// setSwitchletConnected sets SwitchletConnected from the switch's Lease and
+// returns it. The switchlet renews the Lease as its heartbeat; the approver
+// creates it.
+func (r *SwitchReconciler) setSwitchletConnected(ctx context.Context, s *networkingv1alpha1.Switch) metav1.Condition {
 	now := time.Now()
 	if r.Now != nil {
 		now = r.Now()
@@ -323,6 +344,7 @@ func (r *SwitchReconciler) setSwitchletConnected(ctx context.Context, s *network
 	c := switchletCondition(ctx, reader, ns, s.Name, now)
 	c.ObservedGeneration = s.Generation
 	meta.SetStatusCondition(&s.Status.Conditions, c)
+	return c
 }
 
 func switchletCondition(ctx context.Context, reader client.Reader, namespace, name string, now time.Time) metav1.Condition {

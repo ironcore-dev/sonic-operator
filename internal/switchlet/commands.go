@@ -96,6 +96,15 @@ func (s *Switchlet) newCommandRunner() error {
 	lw := cache.NewListWatchFromClient(s.clients.switchConfigs, "switchcommands", s.cfg.Namespace, fields.OneTermEqualSelector("metadata.name", s.cfg.Name))
 	r := &commandRunner{wake: make(chan struct{}, 1)}
 	r.informer = cache.NewSharedIndexInformer(lw, &api.SwitchCommand{}, 10*time.Minute, cache.Indexers{})
+	// A refused watch or list of SwitchCommand is handled like one of
+	// SwitchConfig: reconnect on a 401 with a valid certificate, and read
+	// the bootstrap's identity on a 401 or 403.
+	if err := r.informer.SetWatchErrorHandlerWithContext(func(ctx context.Context, rf *cache.Reflector, err error) {
+		cache.DefaultWatchErrorHandler(ctx, rf, err)
+		s.refused(err)
+	}); err != nil {
+		return err
+	}
 	notify := func(any) {
 		select {
 		case r.wake <- struct{}{}:
@@ -558,6 +567,7 @@ func (s *Switchlet) patchCommandStatus(ctx context.Context, uid types.UID, check
 			return fmt.Errorf("%w: SwitchCommand %s/%s with UID %s no longer exists", ErrReplaced, s.cfg.Namespace, s.cfg.Name, uid)
 		}
 		if err != nil {
+			s.refused(err)
 			return err
 		}
 		if cur.UID != uid {
@@ -578,6 +588,9 @@ func (s *Switchlet) patchCommandStatus(ctx context.Context, uid types.UID, check
 		// An update of the status subresource carries the resourceVersion
 		// read above; kube-apiserver refuses it if the object changed.
 		err = k.switchConfigs.Put().Namespace(s.cfg.Namespace).Resource("switchcommands").Name(s.cfg.Name).SubResource("status").Body(body).Do(ctx).Error()
+		if err != nil {
+			s.refused(err)
+		}
 		if !apierrors.IsConflict(err) || attempt >= statusWriteAttempts {
 			return err
 		}

@@ -288,6 +288,29 @@ func Valid(leaf *x509.Certificate, now time.Time) bool {
 	return leaf != nil && !now.Before(leaf.NotBefore) && now.Before(leaf.NotAfter)
 }
 
+// NotYetValid reports whether leaf becomes valid only after now. For a
+// certificate just issued that means the switch's clock is behind the
+// signer's, which backdates notBefore: it is clock skew, not expiry, and
+// re-enrolling would only fetch the same certificate again.
+func NotYetValid(leaf *x509.Certificate, now time.Time) bool {
+	return leaf != nil && now.Before(leaf.NotBefore) && now.Before(leaf.NotAfter)
+}
+
+// ErrClockBehind reports a certificate that is not valid yet by the
+// switch's clock.
+var ErrClockBehind = errors.New("the switch's clock is behind the certificate signer's")
+
+// ClockBehind describes a certificate that is not valid yet at now.
+func ClockBehind(leaf *x509.Certificate, now time.Time) error {
+	return fmt.Errorf("%w: the client certificate is valid from %s, the switch's clock reads %s (%s behind). The certificate is kept and not requested again; synchronize the switch's clock (NTP)",
+		ErrClockBehind, leaf.NotBefore.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339), leaf.NotBefore.Sub(now).Round(time.Second))
+}
+
+// Expired reports whether there is no certificate or it expired at now.
+func Expired(leaf *x509.Certificate, now time.Time) bool {
+	return leaf == nil || !now.Before(leaf.NotAfter)
+}
+
 func checkIdentity(leaf *x509.Certificate, username string) error {
 	if username != "" && leaf.Subject.CommonName != username {
 		return fmt.Errorf("certificate is for %q, want %q", leaf.Subject.CommonName, username)
