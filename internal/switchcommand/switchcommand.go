@@ -125,9 +125,58 @@ func Validate(r *api.SwitchCommandRequest) (Definition, error) {
 		return Definition{}, invalid("vrf %q is not a VRF name", r.VRF)
 	case r.TimeoutSeconds < 0 || time.Duration(r.TimeoutSeconds)*time.Second > MaxTimeout:
 		return Definition{}, invalid("timeoutSeconds %d is outside 1 to %d", r.TimeoutSeconds, int(MaxTimeout/time.Second))
+	case (r.IssuedAt == nil) != (r.NotAfter == nil):
+		return Definition{}, invalid("issuedAt and notAfter are set together")
+	case r.NotAfter != nil && !r.NotAfter.After(r.IssuedAt.Time):
+		return Definition{}, invalid("notAfter %s does not lie after issuedAt %s", stamp(r.NotAfter.Time), stamp(r.IssuedAt.Time))
+	case r.NotAfter != nil && r.NotAfter.Sub(r.IssuedAt.Time) > api.SwitchCommandMaxValidity:
+		return Definition{}, invalid("notAfter lies more than %s after issuedAt", api.SwitchCommandMaxValidity)
 	}
 	return d, nil
 }
+
+// Validity limits of a request (see CheckValidity).
+const (
+	// DefaultValidity is how long after it was issued kubectl sonic lets the
+	// switch start a request.
+	DefaultValidity = 5 * time.Minute
+	// ClockSkew is how far in the future the switch accepts a request's
+	// issuedAt: the issuer's and the switch's clocks may differ by that much.
+	ClockSkew = 2 * time.Minute
+)
+
+// ErrExpired marks a request the switch may no longer start.
+var ErrExpired = errors.New("the request expired")
+
+// ErrNotYetValid marks a request issued in the future on the switch's clock.
+var ErrNotYetValid = errors.New("the request was issued in the future")
+
+// CheckValidity reports whether the switch may start r at now, on its own
+// clock: not after notAfter, and not when issuedAt lies more than ClockSkew
+// in the future. A Reboot without a validity is taken as expired; another
+// command without one is valid. Together with the CRD's bound of notAfter
+// to at most api.SwitchCommandMaxValidity after issuedAt, a request starts
+// no later than SwitchCommandMaxValidity plus ClockSkew after the time the
+// switch's clock read when the request was issued.
+func CheckValidity(r *api.SwitchCommandRequest, now time.Time) error {
+	if r.NotAfter == nil || r.IssuedAt == nil {
+		if r.Command == api.SwitchCommandReboot {
+			return fmt.Errorf("%w: the Reboot carries no issuedAt and notAfter, so the switch cannot tell whether it is still wanted; it did not run. Issue it again with kubectl sonic reboot", ErrExpired)
+		}
+		return nil
+	}
+	if r.IssuedAt.Sub(now) > ClockSkew {
+		return fmt.Errorf("%w: issuedAt %s lies more than %s after the switch's clock (%s); the request did not run. Check the clocks of the switch and of the issuer",
+			ErrNotYetValid, stamp(r.IssuedAt.Time), ClockSkew, stamp(now))
+	}
+	if now.After(r.NotAfter.Time) {
+		return fmt.Errorf("%w: the switch's clock read %s when it came to the request, after its notAfter %s; it did not run. Issue it again if it is still wanted",
+			ErrExpired, stamp(now), stamp(r.NotAfter.Time))
+	}
+	return nil
+}
+
+func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 
 // Timeout returns the request's timeout.
 func Timeout(r *api.SwitchCommandRequest) time.Duration {

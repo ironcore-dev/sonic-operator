@@ -334,13 +334,15 @@ func TestSwitchCommandThroughKubeAPIServer(t *testing.T) {
 	if _, err := kubectlsonic.Cancel(ctx, alice, ns, name); err != nil {
 		t.Fatal(err)
 	}
+	// The CRD refuses the reused id before the policy sees the request.
 	readded := cur()
-	readded.Spec.Request = &api.SwitchCommandRequest{ID: x.ID, Command: api.SwitchCommandReboot, TimeoutSeconds: 10}
-	if err := alice.Update(ctx, readded); err == nil || !strings.Contains(err.Error(), "needs create on switchcommands/reboot") {
+	reboot := kubectlsonic.WithValidity(api.SwitchCommandRequest{ID: x.ID, Command: api.SwitchCommandReboot, TimeoutSeconds: 10}, time.Now(), time.Minute)
+	readded.Spec.Request = &reboot
+	if err := alice.Update(ctx, readded); err == nil || !strings.Contains(err.Error(), "already reported a request with this id") {
 		t.Fatalf("alice set a Reboot with a reused id: %v", err)
 	}
 	statusWrite := cur()
-	statusWrite.Spec.Request = &api.SwitchCommandRequest{ID: x.ID, Command: api.SwitchCommandReboot, TimeoutSeconds: 10}
+	statusWrite.Spec.Request = readded.Spec.Request
 	_ = alice.Status().Update(ctx, statusWrite)
 	if c := cur(); c.Spec.Request != nil {
 		t.Fatalf("the request changed: %+v", c.Spec.Request)
@@ -489,18 +491,19 @@ func TestIssueRebootRequest(t *testing.T) {
 	}
 }
 
-// The boot time is btime of /proc/stat.
-func TestParseBootTime(t *testing.T) {
-	got, err := parseBootTime([]byte("cpu  1 2 3\nintr 5\nbtime 1765500000\nprocesses 7\n"))
-	if err != nil || !got.Equal(time.Unix(1765500000, 0)) {
-		t.Fatalf("btime: %v %v", got, err)
+// The boot ID is the kernel's boot ID from the boot-relative clock, which
+// does not follow steps of the wall clock.
+func TestBootID(t *testing.T) {
+	c := &switchletCommander{clock: &txClock{}}
+	if id, err := c.BootID(); err != nil || id != "boot" {
+		t.Fatalf("boot ID: %q %v", id, err)
 	}
-	for _, stat := range []string{"cpu 1\n", "btime x\n", "btime 0\n"} {
-		if _, err := parseBootTime([]byte(stat)); err == nil {
-			t.Fatalf("%q: no error", stat)
-		}
+	real := newSwitchletCommander(nil, ceiling.Ceiling{})
+	id, err := real.BootID()
+	if err != nil {
+		t.Skipf("no boot ID here: %v", err)
 	}
-	if _, err := procBootTime(); err != nil {
-		t.Skipf("no /proc/stat here: %v", err)
+	if len(id) != 36 {
+		t.Fatalf("boot ID %q", id)
 	}
 }

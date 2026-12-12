@@ -3,11 +3,16 @@
 package switchcommand
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/ceiling"
@@ -161,6 +166,15 @@ func TestRedact(t *testing.T) {
 	if got := string(Redact(json.RawMessage("not json password=x"))); strings.Contains(got, "password=x") {
 		t.Fatalf("non-JSON shown: %s", got)
 	}
+	for k, secret := range map[string]bool{
+		"password": true, "enable_password": true, "authPassword": true, "auth_key": true, "authKey": true, "key": true, "tacacskey": true,
+		"snmp_rocommunity": true, "community": true, "joinToken": true, "send_password": true, "match_secret": true, "SNMP_USER_AUTH_PASSWORD": true,
+		"send_community": false, "match_ext_community": false, "lacp_key": false, "name": false, "admin_status": false, "keepalive": false, "monkey": false,
+	} {
+		if secretKey(k) != secret {
+			t.Errorf("secretKey(%q) = %v", k, !secret)
+		}
+	}
 }
 
 func TestFlatten(t *testing.T) {
@@ -187,17 +201,21 @@ func TestDiffReportFit(t *testing.T) {
 		}
 		rep.Entries = append(rep.Entries, DiffEntry{Source: "VRF/x", State: state, Desired: json.RawMessage(`{"name":"` + strings.Repeat("x", 100) + `"}`)})
 	}
-	whole := rep
-	b, err := whole.Fit(1 << 20)
+	whole, b, err := rep.Fit(1 << 20)
 	if err != nil || whole.Truncated || whole.InSyncEntries != 40 || len(whole.Entries) != 10 || b[len(b)-1] != '\n' || strings.Contains(string(b), "\n ") {
 		t.Fatalf("whole: %v %+v", err, whole)
 	}
 	for _, limit := range []int{len(b) - 1, 600, 250, 160} {
 		r := rep
 		r.Entries = slices.Clone(rep.Entries)
-		out, err := r.Fit(limit)
+		fitted, out, err := r.Fit(limit)
 		if err != nil {
 			t.Fatalf("limit %d: %v", limit, err)
+		}
+		// Fit does not change the report: a second call gives the same.
+		again, out2, err := r.Fit(limit)
+		if err != nil || !bytes.Equal(out, out2) || !reflect.DeepEqual(fitted, again) || len(r.Entries) != 50 || r.InSyncEntries != 0 {
+			t.Fatalf("limit %d: second Fit: %v\n%s\n%s", limit, err, out, out2)
 		}
 		var back DiffReport
 		if len(out) > limit || json.Unmarshal(out, &back) != nil {
@@ -208,7 +226,42 @@ func TestDiffReportFit(t *testing.T) {
 		}
 	}
 	r := rep
-	if _, err := r.Fit(20); !errors.Is(err, ErrDiffTooLarge) {
+	if _, _, err := r.Fit(20); !errors.Is(err, ErrDiffTooLarge) {
 		t.Fatalf("tiny limit: %v", err)
 	}
 }
+
+// The switch starts a request only within its validity; a Reboot without
+// one never.
+func TestCheckValidity(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) *metav1.Time { return ptr(metav1.NewTime(now.Add(d))) }
+	for _, tc := range []struct {
+		name string
+		r    api.SwitchCommandRequest
+		want error
+	}{
+		{"within", api.SwitchCommandRequest{Command: api.SwitchCommandReboot, IssuedAt: at(-time.Minute), NotAfter: at(4 * time.Minute)}, nil},
+		{"expired", api.SwitchCommandRequest{Command: api.SwitchCommandReboot, IssuedAt: at(-time.Hour), NotAfter: at(-time.Second)}, ErrExpired},
+		{"skew tolerated", api.SwitchCommandRequest{Command: api.SwitchCommandReboot, IssuedAt: at(ClockSkew), NotAfter: at(ClockSkew + time.Minute)}, nil},
+		{"future", api.SwitchCommandRequest{Command: api.SwitchCommandReboot, IssuedAt: at(ClockSkew + time.Second), NotAfter: at(time.Hour)}, ErrNotYetValid},
+		{"reboot without", api.SwitchCommandRequest{Command: api.SwitchCommandReboot}, ErrExpired},
+		{"read without", api.SwitchCommandRequest{Command: api.SwitchCommandShowVersion}, nil},
+		{"read expired", api.SwitchCommandRequest{Command: api.SwitchCommandShowVersion, IssuedAt: at(-time.Hour), NotAfter: at(-time.Minute)}, ErrExpired},
+	} {
+		if err := CheckValidity(&tc.r, now); !errors.Is(err, tc.want) || (tc.want == nil && err != nil) {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+	for _, r := range []api.SwitchCommandRequest{
+		{ID: "a", Command: api.SwitchCommandReboot, IssuedAt: at(0)},
+		{ID: "a", Command: api.SwitchCommandReboot, IssuedAt: at(0), NotAfter: at(0)},
+		{ID: "a", Command: api.SwitchCommandReboot, IssuedAt: at(0), NotAfter: at(api.SwitchCommandMaxValidity + time.Second)},
+	} {
+		if _, err := Validate(&r); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%+v: %v", r, err)
+		}
+	}
+}
+
+func ptr[T any](v T) *T { return &v }

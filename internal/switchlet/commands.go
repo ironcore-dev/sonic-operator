@@ -40,10 +40,11 @@ type Commander interface {
 	// Observe reads the running configuration of one SwitchConfig entry.
 	// It never writes.
 	Observe(ctx context.Context, e agent.SwitchConfigEntry) (*agent.NetworkResult, error)
-	// BootTime returns when the switch last booted, on the clock of
-	// Config.Now. It is the evidence that a Reboot found running after a
-	// restart of the switchlet completed.
-	BootTime() (time.Time, error)
+	// BootID returns the kernel's boot ID, which changes with every boot
+	// and not with steps of the wall clock. A Reboot found running after a
+	// restart of the switchlet completed only if it differs from the boot
+	// ID recorded when the request started.
+	BootID() (string, error)
 }
 
 // Output limits of a SwitchCommand.
@@ -51,7 +52,18 @@ const (
 	DefaultCommandOutput = 64 * 1024
 	MaxCommandOutput     = 256 * 1024
 	commandMessageLimit  = 4096
+	// maxStatusBody bounds the encoded SwitchCommand the switchlet writes
+	// with a result. etcd refuses a request above 1.5 MiB by default, and
+	// JSON escapes some bytes of the output up to six-fold (< is \u003c).
+	maxStatusBody = 1 << 20
+	// resultWriteAttempts bounds the attempts to write a result that
+	// kube-apiserver answers with an error, before the output is dropped
+	// from it, and then before the result is given up.
+	resultWriteAttempts = 6
 )
+
+// DefaultRebootApplyHold is the default of Config.RebootApplyHold.
+const DefaultRebootApplyHold = 10 * time.Minute
 
 // commandRunner serves the switch's SwitchCommand: one request at a time.
 type commandRunner struct {
@@ -74,6 +86,10 @@ type commandRunner struct {
 type pendingResult struct {
 	uid    types.UID
 	status api.SwitchCommandStatus
+	// attempts counts the writes kube-apiserver refused; reduced is set
+	// once the output was dropped from status.
+	attempts int
+	reduced  bool
 }
 
 func (s *Switchlet) newCommandRunner() error {
@@ -155,11 +171,18 @@ func (s *Switchlet) currentCommand() *api.SwitchCommand {
 // this request, before anything runs; if that write fails, nothing runs. A
 // request found Running after a restart of the switchlet is not run again:
 // it is reported as interrupted, except a Reboot after which the switch
-// booted (see rebootCompleted), which is reported as succeeded.
+// runs in another boot (see rebootCompleted), which is reported as
+// succeeded. At most once relies on the integrity of status: whoever may
+// write switchcommands/status can reset status.requestID and so have a
+// pending request run again.
 //
-// A Reboot is refused while a SwitchConfig transaction or its commit-confirm
-// window is in flight (see holdTransactions), and no generation is applied
-// while it runs.
+// A request is started only within its validity (see
+// switchcommand.CheckValidity); one the switch comes to later, for example
+// after an outage of the switchlet, is refused as Expired. A Reboot is
+// refused while a SwitchConfig transaction or its commit-confirm window is
+// in flight (see holdTransactions); no generation is applied while it runs,
+// and after the switch accepted it none is applied until the process ends
+// or Config.RebootApplyHold passed.
 //
 // One switchlet serves a switch. A second switchlet process for the same
 // switch would take the first one's Running request for an interrupted one.
@@ -183,6 +206,13 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 		if api.SwitchCommandTerminal(cmd.Status.Phase) {
 			return 0
 		}
+		// A Running request of a SwitchCommand of another Switch object of
+		// the same name was not started by this switch: it is left alone.
+		if err := s.checkCommandOwner(cmd); err != nil {
+			s.commands.handled.uid, s.commands.handled.id = cmd.UID, req.ID
+			s.cfg.Logf("SwitchCommand %s is %s but not this switch's; not reporting it: %v", req.ID, cmd.Status.Phase, err)
+			return 0
+		}
 		st := cmd.Status
 		if msg, ok := s.rebootCompleted(req, &st); ok {
 			finish(&st, now, api.SwitchCommandSucceeded, api.SwitchCommandReasonRebooted, msg, nil)
@@ -191,7 +221,7 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 		}
 		msg := "the switchlet restarted while the request was running; it is not run again"
 		if req.Command == api.SwitchCommandReboot {
-			msg += ". There is no evidence that the switch booted after the request started, so the reboot is not reported as completed"
+			msg += ". The switch runs in the boot in which the request started, or that cannot be told, so the reboot is not reported as completed"
 		}
 		finish(&st, now, api.SwitchCommandFailed, api.SwitchCommandReasonInterrupted, msg, nil)
 		return s.finishCommand(ctx, cmd, st)
@@ -204,6 +234,9 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 	}
 	def, err := switchcommand.Validate(req)
 	if err == nil {
+		err = switchcommand.CheckValidity(req, now.Time)
+	}
+	if err == nil {
 		err = s.cfg.Commander.Permits(def)
 	}
 	if err != nil {
@@ -211,14 +244,26 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 		s.cfg.Logf("SwitchCommand %s refused: %v", req.ID, err)
 		return s.finishCommand(ctx, cmd, st)
 	}
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	if def.Name == api.SwitchCommandReboot {
-		release, why := s.holdTransactions(ctx)
-		if why != "" {
+		var why string
+		if release, why = s.holdTransactions(ctx); why != "" {
 			finish(&st, now, api.SwitchCommandRefused, api.SwitchCommandReasonTransactionInFlight, why, nil)
 			s.cfg.Logf("SwitchCommand %s refused: %s", req.ID, why)
 			return s.finishCommand(ctx, cmd, st)
 		}
-		defer release()
+	}
+	// The boot ID tells a Reboot found Running after a restart of the
+	// switchlet that completed from one that did not.
+	if id, err := s.cfg.Commander.BootID(); err != nil {
+		s.cfg.Logf("reading the switch's boot ID for SwitchCommand %s: %v", req.ID, err)
+	} else {
+		st.BootID = id
 	}
 	st.Phase, st.Reason, st.Message = api.SwitchCommandRunning, "", ""
 	if err := s.patchCommandStatus(ctx, cmd.UID, func(cur *api.SwitchCommand) error {
@@ -244,6 +289,12 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 	}
 	timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded)
 	cancel()
+	if def.Name == api.SwitchCommandReboot && err == nil {
+		// The switch shuts down now: no generation is applied until the
+		// process ends, or the hold passes if the switch did not go down.
+		s.holdAfterReboot(release)
+		release = nil
+	}
 	end := metav1.NewTime(s.cfg.Now())
 	switch {
 	case err == nil:
@@ -260,25 +311,45 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 }
 
 // rebootCompleted reports whether a Reboot found Running after a restart of
-// the switchlet completed: the switch booted after the request started. The
-// start time was written before the reboot was asked for, on the same clock
-// as the boot time; a switchlet that restarted without a reboot runs in a
-// boot that began before the request. It cannot tell a boot the request
-// caused from another one after it, so the message says what was observed.
+// the switchlet completed: the switch runs in another boot than the one
+// whose boot ID was written with Running, before the reboot was asked for.
+// The kernel's boot ID does not follow steps of the wall clock, unlike a
+// boot time. It cannot tell a boot the request caused from another one
+// after it, so the message says what was observed.
 func (s *Switchlet) rebootCompleted(req *api.SwitchCommandRequest, st *api.SwitchCommandStatus) (string, bool) {
-	if req.Command != api.SwitchCommandReboot || st.Command != api.SwitchCommandReboot || st.StartTime == nil {
+	if req.Command != api.SwitchCommandReboot || st.Command != api.SwitchCommandReboot || st.BootID == "" {
 		return "", false
 	}
-	boot, err := s.cfg.Commander.BootTime()
+	boot, err := s.cfg.Commander.BootID()
 	if err != nil {
-		s.cfg.Logf("reading the switch's boot time for SwitchCommand %s: %v", req.ID, err)
+		s.cfg.Logf("reading the switch's boot ID for SwitchCommand %s: %v", req.ID, err)
 		return "", false
 	}
-	if !boot.After(st.StartTime.Time) {
+	if boot == "" || boot == st.BootID {
 		return "", false
 	}
-	return fmt.Sprintf("the switch booted at %s, after the reboot request started at %s; the switchlet restarted before it could report the result, and the request was not run again",
-		boot.UTC().Format(time.RFC3339), st.StartTime.UTC().Format(time.RFC3339)), true
+	return fmt.Sprintf("the switch runs in boot %s, not in boot %s in which the reboot request started; the switchlet restarted before it could report the result, and the request was not run again",
+		boot, st.BootID), true
+}
+
+// holdAfterReboot keeps release, the hold on applying generations, until
+// Config.RebootApplyHold passed: the switch shuts down after it accepted a
+// Reboot, and a generation applied meanwhile would be cut off by it.
+func (s *Switchlet) holdAfterReboot(release func()) {
+	if release == nil {
+		return
+	}
+	until := s.cfg.Now().Add(s.cfg.RebootApplyHold)
+	s.mu.Lock()
+	s.rebootHeldUntil = until
+	s.mu.Unlock()
+	time.AfterFunc(s.cfg.RebootApplyHold, func() {
+		s.mu.Lock()
+		s.rebootHeldUntil = time.Time{}
+		s.mu.Unlock()
+		s.cfg.Logf("the switch is still up %s after it accepted a reboot; applying generations again", s.cfg.RebootApplyHold)
+		release()
+	})
 }
 
 // transactionCheckTimeout bounds the wait for the transaction journal before
@@ -292,6 +363,12 @@ const transactionCheckTimeout = 3 * time.Second
 // gRPC API starts after the check still runs under the engine's power-loss
 // recovery.
 func (s *Switchlet) holdTransactions(ctx context.Context) (release func(), refusal string) {
+	s.mu.Lock()
+	held := s.rebootHeldUntil
+	s.mu.Unlock()
+	if !held.IsZero() {
+		return nil, fmt.Sprintf("the switch accepted a reboot and is shutting down (held until %s); the reboot did not run again", held.UTC().Format(time.RFC3339))
+	}
 	if !s.applying.TryLock() {
 		return nil, "a SwitchConfig generation is being applied or is in its commit-confirm window; the reboot did not run. Issue it again once the generation is confirmed or rolled back"
 	}
@@ -347,6 +424,10 @@ func refusalReason(err error) string {
 		return api.SwitchCommandReasonOutsideWriteCeiling
 	case errors.Is(err, switchcommand.ErrNotSupported):
 		return api.SwitchCommandReasonNotSupported
+	case errors.Is(err, switchcommand.ErrExpired):
+		return api.SwitchCommandReasonExpired
+	case errors.Is(err, switchcommand.ErrNotYetValid):
+		return api.SwitchCommandReasonNotYetValid
 	}
 	return api.SwitchCommandReasonInvalidRequest
 }
@@ -380,7 +461,16 @@ func (s *Switchlet) finishCommand(ctx context.Context, cmd *api.SwitchCommand, s
 }
 
 // flushPendingResult writes a kept result. done is false while it could not
-// be written.
+// be written; later requests wait for it.
+//
+// A result kube-apiserver refuses for good (too large for etcd, invalid,
+// forbidden), or answers with an error resultWriteAttempts times, would hold
+// up every later request: its output is dropped then, with a message that
+// says so, and if even that cannot be written, the result is given up. The
+// status then still shows the request as Running, and a restarted switchlet
+// reports it as interrupted. The request is never run again either way.
+// Errors that did not come from kube-apiserver, such as an unreachable
+// server, are retried without a bound: no request can be read then either.
 func (s *Switchlet) flushPendingResult(ctx context.Context) (time.Duration, bool) {
 	s.commands.mu.Lock()
 	p := s.commands.pending
@@ -388,15 +478,30 @@ func (s *Switchlet) flushPendingResult(ctx context.Context) (time.Duration, bool
 	if p == nil {
 		return 0, true
 	}
-	// Only this goroutine starts requests, so no later request can have
-	// started; the result is written onto the object it was run for.
-	err := s.patchCommandStatus(ctx, p.uid, func(*api.SwitchCommand) error { return nil }, p.status)
-	if err != nil && !errors.Is(err, ErrReplaced) {
+	for {
+		// Only this goroutine starts requests, so no later request can have
+		// started; the result is written onto the object it was run for.
+		err := s.patchCommandStatus(ctx, p.uid, func(*api.SwitchCommand) error { return nil }, p.status)
+		if err == nil || errors.Is(err, ErrReplaced) {
+			if err != nil {
+				s.cfg.Logf("dropping the result of SwitchCommand %s: %v", p.status.RequestID, err)
+			}
+			break
+		}
 		s.cfg.Logf("writing the result of SwitchCommand %s: %v", p.status.RequestID, err)
-		return retryBackoff, false
-	}
-	if err != nil {
-		s.cfg.Logf("dropping the result of SwitchCommand %s: %v", p.status.RequestID, err)
+		if !refusedByServer(err) {
+			return retryBackoff, false
+		}
+		p.attempts++
+		if !permanentWriteError(err) && p.attempts < resultWriteAttempts {
+			return retryBackoff, false
+		}
+		if p.reduced {
+			s.cfg.Logf("giving up the result of SwitchCommand %s; it is not run again", p.status.RequestID)
+			break
+		}
+		p.status = withoutOutput(p.status, err)
+		p.reduced, p.attempts = true, 0
 	}
 	s.commands.mu.Lock()
 	if s.commands.pending == p {
@@ -404,6 +509,36 @@ func (s *Switchlet) flushPendingResult(ctx context.Context) (time.Duration, bool
 	}
 	s.commands.mu.Unlock()
 	return 0, true
+}
+
+// errStatusTooLarge is returned by patchCommandStatus for a status that
+// would make the object larger than maxStatusBody.
+var errStatusTooLarge = errors.New("the encoded SwitchCommand with this result is larger than the switchlet writes")
+
+// refusedByServer reports whether kube-apiserver answered err, or the
+// switchlet refused the write itself.
+func refusedByServer(err error) bool {
+	var status apierrors.APIStatus
+	return errors.Is(err, errStatusTooLarge) || errors.As(err, &status)
+}
+
+// permanentWriteError reports whether writing the same status again cannot
+// succeed.
+func permanentWriteError(err error) bool {
+	return errors.Is(err, errStatusTooLarge) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) || apierrors.IsForbidden(err) ||
+		apierrors.IsRequestEntityTooLargeError(err) || apierrors.IsMethodNotSupported(err) || apierrors.IsNotAcceptable(err) ||
+		apierrors.IsUnsupportedMediaType(err) || strings.Contains(err.Error(), "request is too large")
+}
+
+// withoutOutput returns st without its output, and says why in its message.
+func withoutOutput(st api.SwitchCommandStatus, cause error) api.SwitchCommandStatus {
+	note := fmt.Sprintf("the output (%d bytes) was dropped: the switch could not write it to status (%s)", st.OutputBytes, truncate(cause.Error(), 512))
+	if st.Message != "" {
+		note = st.Message + "; " + note
+	}
+	st.Message = truncate(note, commandMessageLimit)
+	st.Output, st.OutputTruncated = "", st.OutputBytes > 0
+	return st
 }
 
 // patchCommandStatus replaces the status of the switch's SwitchCommand with
@@ -436,6 +571,9 @@ func (s *Switchlet) patchCommandStatus(ctx context.Context, uid types.UID, check
 		body, err := json.Marshal(cur)
 		if err != nil {
 			return err
+		}
+		if len(body) > maxStatusBody {
+			return fmt.Errorf("%w (%d bytes encoded, at most %d)", errStatusTooLarge, len(body), maxStatusBody)
 		}
 		// An update of the status subresource carries the resourceVersion
 		// read above; kube-apiserver refuses it if the object changed.
@@ -489,7 +627,7 @@ func (s *Switchlet) diff(ctx context.Context, out io.Writer, limit int) (note st
 			rep.ExtraClaims = slices.Sorted(maps.Keys(extra))
 		}
 	}
-	b, err := rep.Fit(limit)
+	rep, b, err := rep.Fit(limit)
 	if err != nil {
 		return "", err
 	}

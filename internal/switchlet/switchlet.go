@@ -129,8 +129,12 @@ type Config struct {
 	// MaxCommandOutput bounds the output kept of one command. Default 64 KiB,
 	// at most 256 KiB.
 	MaxCommandOutput int
-	Logf             func(format string, args ...any)
-	Now              func() time.Time
+	// RebootApplyHold is how long the switchlet applies no generation after
+	// the switch accepted a Reboot, while it shuts down. Default 10m; the
+	// process normally ends before.
+	RebootApplyHold time.Duration
+	Logf            func(format string, args ...any)
+	Now             func() time.Time
 }
 
 // RenewalConfig configures certificate rotation.
@@ -155,12 +159,16 @@ type Switchlet struct {
 	// commands serves SwitchCommand; nil without a Commander.
 	commands *commandRunner
 	// applying is held while a generation is applied, through its
-	// commit-confirm window, and while a Reboot runs: the two never overlap.
+	// commit-confirm window, and while a Reboot runs and the switch shuts
+	// down after it (Config.RebootApplyHold): the two never overlap.
 	applying sync.Mutex
 
 	mu sync.Mutex
 	// uid is the UID of the SwitchConfig a generation is applied for.
 	uid types.UID
+	// rebootHeldUntil is set while applying is held after the switch
+	// accepted a Reboot.
+	rebootHeldUntil time.Time
 	// renewalProblem is the last rotation problem, for logs and tests.
 	renewalProblem error
 	// refusedReconnect is when a refused request last dropped the
@@ -196,6 +204,9 @@ func New(cfg Config) (*Switchlet, error) {
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
+	}
+	if cfg.RebootApplyHold <= 0 {
+		cfg.RebootApplyHold = DefaultRebootApplyHold
 	}
 	clients, err := newKubeClients(cfg.Endpoint, cfg.Credentials, 0)
 	if err != nil {

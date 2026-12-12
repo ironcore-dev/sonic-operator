@@ -4,6 +4,8 @@
 package v1alpha1
 
 import (
+	"time"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
@@ -71,12 +73,26 @@ const (
 	// SwitchCommandReasonTransactionInFlight: a Reboot was refused because a
 	// SwitchConfig transaction or its confirmation window was in flight.
 	SwitchCommandReasonTransactionInFlight = "TransactionInFlight"
+	// SwitchCommandReasonExpired: the switch did not run the request because
+	// its clock was past spec.request.notAfter when it first saw the request,
+	// or because a Reboot carried no validity.
+	SwitchCommandReasonExpired = "Expired"
+	// SwitchCommandReasonNotYetValid: the switch did not run the request
+	// because spec.request.issuedAt lies further in the future on the
+	// switch's clock than the clock skew it tolerates.
+	SwitchCommandReasonNotYetValid = "NotYetValid"
 )
+
+// SwitchCommandMaxValidity bounds spec.request.notAfter - issuedAt.
+const SwitchCommandMaxValidity = time.Hour
 
 // SwitchCommandRequest is one operator command. A request is immutable: a new
 // command is a new request with a new id.
 // +kubebuilder:validation:XValidation:rule="self.command == 'ShowInterface' ? has(self.interface) : !has(self.interface)",message="interface is required for ShowInterface and not allowed for any other command"
 // +kubebuilder:validation:XValidation:rule="!has(self.vrf) || self.command == 'ShowIPRoute'",message="vrf is allowed only for ShowIPRoute"
+// +kubebuilder:validation:XValidation:rule="has(self.issuedAt) == has(self.notAfter)",message="issuedAt and notAfter are set together"
+// +kubebuilder:validation:XValidation:rule="!has(self.notAfter) || (self.notAfter > self.issuedAt && self.notAfter - self.issuedAt <= duration('1h'))",message="notAfter must lie after issuedAt, by at most 1h"
+// +kubebuilder:validation:XValidation:rule="self.command != 'Reboot' || has(self.notAfter)",message="a Reboot needs issuedAt and notAfter, so that it cannot run at an unplanned time"
 type SwitchCommandRequest struct {
 	// ID identifies the request. The switch runs each id at most once and
 	// reports it in status.requestID.
@@ -106,6 +122,17 @@ type SwitchCommandRequest struct {
 	// +kubebuilder:default=30
 	// +optional
 	TimeoutSeconds int32 `json:"timeoutSeconds,omitempty"`
+	// IssuedAt is when the request was issued, on the issuer's clock. The
+	// switch refuses a request issued more than its clock skew tolerance
+	// (2m) in the future (reason NotYetValid). Set together with notAfter.
+	// +optional
+	IssuedAt *metav1.Time `json:"issuedAt,omitempty"`
+	// NotAfter is the last time the switch may start the request: a request
+	// the switch first sees later is refused (reason Expired) and never
+	// runs. At most 1h after issuedAt. Required for Reboot; a request of
+	// another command without it is valid until it is removed.
+	// +optional
+	NotAfter *metav1.Time `json:"notAfter,omitempty"`
 }
 
 // SwitchCommandSpec holds at most one pending request.
@@ -154,6 +181,12 @@ type SwitchCommandStatus struct {
 	// ExecutedBy is the identity of the switch that ran the request.
 	// +optional
 	ExecutedBy string `json:"executedBy,omitempty"`
+	// BootID is the switch's kernel boot ID when it started the request. A
+	// Reboot found Running after the switchlet restarted is reported as
+	// Rebooted only if the switch now runs in another boot.
+	// +kubebuilder:validation:MaxLength=64
+	// +optional
+	BootID string `json:"bootID,omitempty"`
 }
 
 // SwitchCommandTerminal reports whether a phase is final.
@@ -171,6 +204,7 @@ func SwitchCommandTerminal(p SwitchCommandPhase) bool {
 // +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.reason`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.request) || !has(oldSelf.spec) || !has(oldSelf.spec.request) || self.spec.request.id != oldSelf.spec.request.id || self.spec.request == oldSelf.spec.request",message="a request is immutable; issue a new command with a new id"
+// +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.request) || !has(self.status) || !has(self.status.requestID) || self.spec.request.id != self.status.requestID || (has(oldSelf.spec) && has(oldSelf.spec.request) && oldSelf.spec.request.id == self.spec.request.id)",message="the switch already reported a request with this id; issue a new command with a new id"
 // +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.request) || !has(oldSelf.spec) || !has(oldSelf.spec.request) || self.spec.request.id == oldSelf.spec.request.id || (has(self.status) && has(self.status.requestID) && has(self.status.phase) && self.status.requestID == oldSelf.spec.request.id && self.status.phase in ['Succeeded', 'Failed', 'Refused'])",message="the previous request has not finished; wait for it, or remove spec.request first"
 
 // SwitchCommand holds the one pending operator command of a switch. There is

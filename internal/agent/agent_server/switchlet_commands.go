@@ -10,10 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -22,6 +19,7 @@ import (
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/ceiling"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"github.com/kubermatic-labs/sonic-operator/internal/switchcommand"
 	pb "github.com/kubermatic-labs/sonic-operator/pkg/agent/proto"
@@ -42,42 +40,23 @@ type switchletCommander struct {
 	exec func(ctx context.Context, argv []string, out io.Writer) error
 	// reboot asks the switch for a cold reboot.
 	reboot func(ctx context.Context, message string) error
-	// bootTime returns when the switch booted.
-	bootTime func() (time.Time, error)
+	// clock reads the kernel's boot ID.
+	clock txn.Clock
 }
 
 func newSwitchletCommander(server *proxyServer, writes ceiling.Ceiling) *switchletCommander {
-	return &switchletCommander{server: server, writes: writes, exec: runArgv, reboot: rebootViaHostService, bootTime: procBootTime}
+	return &switchletCommander{server: server, writes: writes, exec: runArgv, reboot: rebootViaHostService, clock: txn.SystemClock{}}
 }
 
-// BootTime returns when the switch booted.
-func (c *switchletCommander) BootTime() (time.Time, error) {
-	return c.bootTime()
-}
-
-// procBootTime reads the kernel's boot time, btime of /proc/stat: the wall
-// clock now minus the time since boot, so it follows steps of the clock.
-func procBootTime() (time.Time, error) {
-	raw, err := os.ReadFile("/proc/stat")
+// BootID returns the kernel's boot ID, /proc/sys/kernel/random/boot_id: it
+// changes with every boot and, unlike btime of /proc/stat, not with steps
+// of the wall clock.
+func (c *switchletCommander) BootID() (string, error) {
+	now, err := c.clock.Now()
 	if err != nil {
-		return time.Time{}, err
+		return "", err
 	}
-	return parseBootTime(raw)
-}
-
-func parseBootTime(stat []byte) (time.Time, error) {
-	for line := range strings.Lines(string(stat)) {
-		value, ok := strings.CutPrefix(strings.TrimSpace(line), "btime ")
-		if !ok {
-			continue
-		}
-		sec, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-		if err != nil || sec <= 0 {
-			return time.Time{}, fmt.Errorf("invalid btime %q in /proc/stat", value)
-		}
-		return time.Unix(sec, 0), nil
-	}
-	return time.Time{}, errors.New("no btime in /proc/stat")
+	return now.ID, nil
 }
 
 // Permits checks the local write ceiling. Reads are permitted under every

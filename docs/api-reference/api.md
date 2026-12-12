@@ -1510,6 +1510,8 @@ _Appears in:_
 | `interface` _string_ | Interface is the interface of ShowInterface, for example Ethernet0,<br />PortChannel1, Vlan100, Loopback0 or Ethernet0.10. |  | MaxLength: 24 <br />Pattern: `^(Ethernet\|PortChannel\|Vlan\|Loopback\|Eth\|Po)[0-9]\{1,5\}(\.[0-9]\{1,4\})?$` <br /> |
 | `vrf` _string_ | VRF selects the routing table of ShowIPRoute: default, mgmt or a VRF<br />whose name starts with Vrf. |  | MaxLength: 15 <br />Pattern: `^(default\|mgmt\|Vrf[A-Za-z0-9_-]\{1,12\})$` <br /> |
 | `timeoutSeconds` _integer_ | TimeoutSeconds bounds the run of the command on the switch. | 30 | Maximum: 300 <br />Minimum: 1 <br /> |
+| `issuedAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#time-v1-meta)_ | IssuedAt is when the request was issued, on the issuer's clock. The<br />switch refuses a request issued more than its clock skew tolerance<br />(2m) in the future (reason NotYetValid). Set together with notAfter. |  |  |
+| `notAfter` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#time-v1-meta)_ | NotAfter is the last time the switch may start the request: a request<br />the switch first sees later is refused (reason Expired) and never<br />runs. At most 1h after issuedAt. Required for Reboot; a request of<br />another command without it is valid until it is removed. |  |  |
 
 
 #### SwitchCommandSpec
@@ -1552,6 +1554,7 @@ _Appears in:_
 | `outputBytes` _integer_ | OutputBytes is the size of the whole output, also of the part that was<br />cut. |  |  |
 | `outputTruncated` _boolean_ | OutputTruncated is true when the output was cut at the limit. |  |  |
 | `executedBy` _string_ | ExecutedBy is the identity of the switch that ran the request. |  |  |
+| `bootID` _string_ | BootID is the switch's kernel boot ID when it started the request. A<br />Reboot found Running after the switchlet restarted is reported as<br />Rebooted only if the switch now runs in another boot. |  | MaxLength: 64 <br /> |
 
 
 #### SwitchConfig

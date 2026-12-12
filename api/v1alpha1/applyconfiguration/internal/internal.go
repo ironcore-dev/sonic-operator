@@ -861,6 +861,12 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: interface
       type:
         scalar: string
+    - name: issuedAt
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.Time
+    - name: notAfter
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.Time
     - name: timeoutSeconds
       type:
         scalar: numeric
@@ -877,6 +883,9 @@ var schemaYAML = typed.YAMLObject(`types:
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchCommandStatus
   map:
     fields:
+    - name: bootID
+      type:
+        scalar: string
     - name: command
       type:
         namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchCommandName

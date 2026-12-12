@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 // DiffState is the state of one entry of a Diff.
@@ -58,25 +59,31 @@ type DiffReport struct {
 var ErrDiffTooLarge = errors.New("the output limit is too small for a diff report")
 
 // Fit encodes the report as compact JSON of at most limit bytes, followed by
-// a newline. Entries in sync are counted instead of listed. When the rest
-// does not fit, the listed entries and then the extra claims are cut at an
-// element boundary and the report is marked Truncated with what it left
-// out; the result is always a whole JSON document.
-func (r *DiffReport) Fit(limit int) ([]byte, error) {
+// a newline, and returns the report it encoded. Entries in sync are counted
+// instead of listed. When the rest does not fit, the listed entries and then
+// the extra claims are cut at an element boundary and the report is marked
+// Truncated with what it left out; the result is always a whole JSON
+// document. Fit does not change r, so calling it again gives the same.
+func (r *DiffReport) Fit(limit int) (DiffReport, []byte, error) {
+	base := *r
 	differ := make([]DiffEntry, 0, len(r.Entries))
 	for _, e := range r.Entries {
 		if e.State == DiffInSync {
-			r.InSyncEntries++
+			base.InSyncEntries++
 			continue
 		}
 		differ = append(differ, e)
 	}
-	entries, claims := differ, r.ExtraClaims
-	encode := func(ne, nc int) ([]byte, error) {
-		c := *r
+	entries, claims := differ, slices.Clone(r.ExtraClaims)
+	build := func(ne, nc int) DiffReport {
+		c := base
 		c.Entries, c.ExtraClaims = entries[:ne], claims[:nc]
-		c.OmittedEntries, c.OmittedExtraClaims = len(entries)-ne, len(claims)-nc
-		c.Truncated = c.OmittedEntries > 0 || c.OmittedExtraClaims > 0
+		c.OmittedEntries, c.OmittedExtraClaims = r.OmittedEntries+len(entries)-ne, r.OmittedExtraClaims+len(claims)-nc
+		c.Truncated = r.Truncated || c.OmittedEntries > 0 || c.OmittedExtraClaims > 0
+		return c
+	}
+	encode := func(ne, nc int) ([]byte, error) {
+		c := build(ne, nc)
 		b, err := json.Marshal(&c)
 		if err != nil {
 			return nil, err
@@ -84,9 +91,11 @@ func (r *DiffReport) Fit(limit int) ([]byte, error) {
 		return append(b, '\n'), nil
 	}
 	b, err := encode(len(entries), len(claims))
-	if err != nil || len(b) <= limit {
-		r.Entries = entries
-		return b, err
+	if err != nil {
+		return DiffReport{}, nil, err
+	}
+	if len(b) <= limit {
+		return build(len(entries), len(claims)), b, nil
 	}
 	// The largest prefix that fits, entries first: the size grows with
 	// every element kept.
@@ -100,16 +109,13 @@ func (r *DiffReport) Fit(limit int) ([]byte, error) {
 		nc = sort.Search(len(claims)+1, func(n int) bool { return !fits(ne, n) }) - 1
 	}
 	if ne < 0 || nc < 0 {
-		return nil, fmt.Errorf("%w (%d bytes)", ErrDiffTooLarge, limit)
+		return DiffReport{}, nil, fmt.Errorf("%w (%d bytes)", ErrDiffTooLarge, limit)
 	}
 	b, err = encode(ne, nc)
 	if err != nil {
-		return nil, err
+		return DiffReport{}, nil, err
 	}
-	r.Entries, r.ExtraClaims = entries[:ne], claims[:nc]
-	r.OmittedEntries, r.OmittedExtraClaims = len(entries)-ne, len(claims)-nc
-	r.Truncated = true
-	return b, nil
+	return build(ne, nc), b, nil
 }
 
 // DiffEntry compares one entry.
@@ -142,14 +148,66 @@ const Redacted = "<redacted>"
 // secretKey reports whether a JSON key may hold a secret. Command output is
 // readable by everyone who may read the SwitchCommand, so secret values
 // never go into it, also not in a diff.
+//
+// The key is split into words (at _, -, . and camelCase). It may hold a
+// secret when a word names one (password, secret, token, a compound like
+// authkey), whatever else the key says. Otherwise a key whose first word is
+// the verb of a flag or a selector (send_community, match_ext_community)
+// does not hold one, nor does lacp_key, the LACP aggregation key; any other
+// key with the word community (an SNMP community string) or whose last word
+// is key does. When in doubt, it is redacted.
 func secretKey(k string) bool {
-	k = strings.ToLower(k)
-	for _, s := range []string{"password", "passwd", "secret", "community", "token", "authkey", "privkey", "sharedkey", "tacacskey", "radiuskey"} {
-		if strings.Contains(k, s) {
+	words := keyWords(k)
+	if len(words) == 0 {
+		return false
+	}
+	for _, w := range words {
+		switch w {
+		case "password", "passwd", "passphrase", "secret", "secrets", "token", "psk",
+			"authkey", "privkey", "sharedkey", "tacacskey", "radiuskey":
 			return true
 		}
 	}
-	return k == "key" || strings.HasSuffix(k, "_key")
+	switch words[0] {
+	case "send", "match":
+		if len(words) > 1 {
+			return false
+		}
+	}
+	if strings.Join(words, "_") == "lacp_key" {
+		return false
+	}
+	for _, w := range words {
+		if strings.HasSuffix(w, "community") {
+			return true
+		}
+	}
+	return words[len(words)-1] == "key"
+}
+
+// keyWords splits a JSON key into lower-case words.
+func keyWords(k string) []string {
+	var words []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	runes := []rune(k)
+	for i, c := range runes {
+		switch {
+		case c == '_' || c == '-' || c == '.' || c == ' ' || c == '@':
+			flush()
+			continue
+		case unicode.IsUpper(c) && i > 0 && (unicode.IsLower(runes[i-1]) || (i+1 < len(runes) && unicode.IsLower(runes[i+1]) && unicode.IsUpper(runes[i-1]))):
+			flush()
+		}
+		cur = append(cur, c)
+	}
+	flush()
+	return words
 }
 
 // Redact replaces the values of keys that may hold secrets. A document that

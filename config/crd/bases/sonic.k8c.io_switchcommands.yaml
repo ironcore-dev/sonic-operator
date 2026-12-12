@@ -102,6 +102,21 @@ spec:
                     maxLength: 24
                     pattern: ^(Ethernet|PortChannel|Vlan|Loopback|Eth|Po)[0-9]{1,5}(\.[0-9]{1,4})?$
                     type: string
+                  issuedAt:
+                    description: |-
+                      IssuedAt is when the request was issued, on the issuer's clock. The
+                      switch refuses a request issued more than its clock skew tolerance
+                      (2m) in the future (reason NotYetValid). Set together with notAfter.
+                    format: date-time
+                    type: string
+                  notAfter:
+                    description: |-
+                      NotAfter is the last time the switch may start the request: a request
+                      the switch first sees later is refused (reason Expired) and never
+                      runs. At most 1h after issuedAt. Required for Reboot; a request of
+                      another command without it is valid until it is removed.
+                    format: date-time
+                    type: string
                   timeoutSeconds:
                     default: 30
                     description: TimeoutSeconds bounds the run of the command on the
@@ -128,10 +143,25 @@ spec:
                     !has(self.interface)'
                 - message: vrf is allowed only for ShowIPRoute
                   rule: '!has(self.vrf) || self.command == ''ShowIPRoute'''
+                - message: issuedAt and notAfter are set together
+                  rule: has(self.issuedAt) == has(self.notAfter)
+                - message: notAfter must lie after issuedAt, by at most 1h
+                  rule: '!has(self.notAfter) || (self.notAfter > self.issuedAt &&
+                    self.notAfter - self.issuedAt <= duration(''1h''))'
+                - message: a Reboot needs issuedAt and notAfter, so that it cannot
+                    run at an unplanned time
+                  rule: self.command != 'Reboot' || has(self.notAfter)
             type: object
           status:
             description: status is reported by the switch.
             properties:
+              bootID:
+                description: |-
+                  BootID is the switch's kernel boot ID when it started the request. A
+                  Reboot found Running after the switchlet restarted is reported as
+                  Rebooted only if the switch now runs in another boot.
+                maxLength: 64
+                type: string
               command:
                 description: Command is the command of that request.
                 enum:
@@ -197,6 +227,12 @@ spec:
           rule: '!has(self.spec) || !has(self.spec.request) || !has(oldSelf.spec)
             || !has(oldSelf.spec.request) || self.spec.request.id != oldSelf.spec.request.id
             || self.spec.request == oldSelf.spec.request'
+        - message: the switch already reported a request with this id; issue a new
+            command with a new id
+          rule: '!has(self.spec) || !has(self.spec.request) || !has(self.status) ||
+            !has(self.status.requestID) || self.spec.request.id != self.status.requestID
+            || (has(oldSelf.spec) && has(oldSelf.spec.request) && oldSelf.spec.request.id
+            == self.spec.request.id)'
         - message: the previous request has not finished; wait for it, or remove spec.request
             first
           rule: '!has(self.spec) || !has(self.spec.request) || !has(oldSelf.spec)

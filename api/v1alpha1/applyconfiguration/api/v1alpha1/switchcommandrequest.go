@@ -7,6 +7,7 @@ package v1alpha1
 
 import (
 	apiv1alpha1 "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // SwitchCommandRequestApplyConfiguration represents a declarative configuration of the SwitchCommandRequest type for use
@@ -28,6 +29,15 @@ type SwitchCommandRequestApplyConfiguration struct {
 	VRF *string `json:"vrf,omitempty"`
 	// TimeoutSeconds bounds the run of the command on the switch.
 	TimeoutSeconds *int32 `json:"timeoutSeconds,omitempty"`
+	// IssuedAt is when the request was issued, on the issuer's clock. The
+	// switch refuses a request issued more than its clock skew tolerance
+	// (2m) in the future (reason NotYetValid). Set together with notAfter.
+	IssuedAt *v1.Time `json:"issuedAt,omitempty"`
+	// NotAfter is the last time the switch may start the request: a request
+	// the switch first sees later is refused (reason Expired) and never
+	// runs. At most 1h after issuedAt. Required for Reboot; a request of
+	// another command without it is valid until it is removed.
+	NotAfter *v1.Time `json:"notAfter,omitempty"`
 }
 
 // SwitchCommandRequestApplyConfiguration constructs a declarative configuration of the SwitchCommandRequest type for use with
@@ -73,5 +83,21 @@ func (b *SwitchCommandRequestApplyConfiguration) WithVRF(value string) *SwitchCo
 // If called multiple times, the TimeoutSeconds field is set to the value of the last call.
 func (b *SwitchCommandRequestApplyConfiguration) WithTimeoutSeconds(value int32) *SwitchCommandRequestApplyConfiguration {
 	b.TimeoutSeconds = &value
+	return b
+}
+
+// WithIssuedAt sets the IssuedAt field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the IssuedAt field is set to the value of the last call.
+func (b *SwitchCommandRequestApplyConfiguration) WithIssuedAt(value v1.Time) *SwitchCommandRequestApplyConfiguration {
+	b.IssuedAt = &value
+	return b
+}
+
+// WithNotAfter sets the NotAfter field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the NotAfter field is set to the value of the last call.
+func (b *SwitchCommandRequestApplyConfiguration) WithNotAfter(value v1.Time) *SwitchCommandRequestApplyConfiguration {
+	b.NotAfter = &value
 	return b
 }

@@ -38,6 +38,10 @@ type SwitchCommandStatusApplyConfiguration struct {
 	OutputTruncated *bool `json:"outputTruncated,omitempty"`
 	// ExecutedBy is the identity of the switch that ran the request.
 	ExecutedBy *string `json:"executedBy,omitempty"`
+	// BootID is the switch's kernel boot ID when it started the request. A
+	// Reboot found Running after the switchlet restarted is reported as
+	// Rebooted only if the switch now runs in another boot.
+	BootID *string `json:"bootID,omitempty"`
 }
 
 // SwitchCommandStatusApplyConfiguration constructs a declarative configuration of the SwitchCommandStatus type for use with
@@ -131,5 +135,13 @@ func (b *SwitchCommandStatusApplyConfiguration) WithOutputTruncated(value bool) 
 // If called multiple times, the ExecutedBy field is set to the value of the last call.
 func (b *SwitchCommandStatusApplyConfiguration) WithExecutedBy(value string) *SwitchCommandStatusApplyConfiguration {
 	b.ExecutedBy = &value
+	return b
+}
+
+// WithBootID sets the BootID field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the BootID field is set to the value of the last call.
+func (b *SwitchCommandStatusApplyConfiguration) WithBootID(value string) *SwitchCommandStatusApplyConfiguration {
+	b.BootID = &value
 	return b
 }
