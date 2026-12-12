@@ -175,3 +175,40 @@ func TestFlatten(t *testing.T) {
 		}
 	}
 }
+
+// Fit lists only the entries that differ, cuts at an element boundary with
+// counts of what it left out, and always returns a whole JSON document.
+func TestDiffReportFit(t *testing.T) {
+	rep := DiffReport{SwitchConfig: "leaf", ExtraClaims: []string{"VRF/a", "VRF/b", "VRF/c"}}
+	for i := range 50 {
+		state := DiffInSync
+		if i%5 == 0 {
+			state = DiffDrifted
+		}
+		rep.Entries = append(rep.Entries, DiffEntry{Source: "VRF/x", State: state, Desired: json.RawMessage(`{"name":"` + strings.Repeat("x", 100) + `"}`)})
+	}
+	whole := rep
+	b, err := whole.Fit(1 << 20)
+	if err != nil || whole.Truncated || whole.InSyncEntries != 40 || len(whole.Entries) != 10 || b[len(b)-1] != '\n' || strings.Contains(string(b), "\n ") {
+		t.Fatalf("whole: %v %+v", err, whole)
+	}
+	for _, limit := range []int{len(b) - 1, 600, 250, 160} {
+		r := rep
+		r.Entries = slices.Clone(rep.Entries)
+		out, err := r.Fit(limit)
+		if err != nil {
+			t.Fatalf("limit %d: %v", limit, err)
+		}
+		var back DiffReport
+		if len(out) > limit || json.Unmarshal(out, &back) != nil {
+			t.Fatalf("limit %d: %d bytes: %s", limit, len(out), out)
+		}
+		if !back.Truncated || len(back.Entries)+back.OmittedEntries != 10 || len(back.ExtraClaims)+back.OmittedExtraClaims != 3 || back.InSyncEntries != 40 || back.InSync() {
+			t.Fatalf("limit %d: %+v", limit, back)
+		}
+	}
+	r := rep
+	if _, err := r.Fit(20); !errors.Is(err, ErrDiffTooLarge) {
+		t.Fatalf("tiny limit: %v", err)
+	}
+}

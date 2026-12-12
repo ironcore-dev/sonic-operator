@@ -40,6 +40,10 @@ type Commander interface {
 	// Observe reads the running configuration of one SwitchConfig entry.
 	// It never writes.
 	Observe(ctx context.Context, e agent.SwitchConfigEntry) (*agent.NetworkResult, error)
+	// BootTime returns when the switch last booted, on the clock of
+	// Config.Now. It is the evidence that a Reboot found running after a
+	// restart of the switchlet completed.
+	BootTime() (time.Time, error)
 }
 
 // Output limits of a SwitchCommand.
@@ -149,8 +153,16 @@ func (s *Switchlet) currentCommand() *api.SwitchCommand {
 // A request runs at most once. Its status is set to Running, over a write
 // that kube-apiserver accepts only for the version of the object that holds
 // this request, before anything runs; if that write fails, nothing runs. A
-// request found Running after a restart of the switchlet is reported as
-// interrupted and not run again.
+// request found Running after a restart of the switchlet is not run again:
+// it is reported as interrupted, except a Reboot after which the switch
+// booted (see rebootCompleted), which is reported as succeeded.
+//
+// A Reboot is refused while a SwitchConfig transaction or its commit-confirm
+// window is in flight (see holdTransactions), and no generation is applied
+// while it runs.
+//
+// One switchlet serves a switch. A second switchlet process for the same
+// switch would take the first one's Running request for an interrupted one.
 func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 	if s.commands == nil {
 		return 0
@@ -172,8 +184,16 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 			return 0
 		}
 		st := cmd.Status
-		finish(&st, now, api.SwitchCommandFailed, api.SwitchCommandReasonInterrupted,
-			"the switchlet restarted while the request was running; it is not run again. For Reboot this is the expected outcome once the switch rebooted", nil)
+		if msg, ok := s.rebootCompleted(req, &st); ok {
+			finish(&st, now, api.SwitchCommandSucceeded, api.SwitchCommandReasonRebooted, msg, nil)
+			s.cfg.Logf("SwitchCommand %s: %s", req.ID, msg)
+			return s.finishCommand(ctx, cmd, st)
+		}
+		msg := "the switchlet restarted while the request was running; it is not run again"
+		if req.Command == api.SwitchCommandReboot {
+			msg += ". There is no evidence that the switch booted after the request started, so the reboot is not reported as completed"
+		}
+		finish(&st, now, api.SwitchCommandFailed, api.SwitchCommandReasonInterrupted, msg, nil)
 		return s.finishCommand(ctx, cmd, st)
 	}
 	st := api.SwitchCommandStatus{RequestID: req.ID, Command: req.Command, StartTime: &now, ExecutedBy: s.Username()}
@@ -191,6 +211,15 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 		s.cfg.Logf("SwitchCommand %s refused: %v", req.ID, err)
 		return s.finishCommand(ctx, cmd, st)
 	}
+	if def.Name == api.SwitchCommandReboot {
+		release, why := s.holdTransactions(ctx)
+		if why != "" {
+			finish(&st, now, api.SwitchCommandRefused, api.SwitchCommandReasonTransactionInFlight, why, nil)
+			s.cfg.Logf("SwitchCommand %s refused: %s", req.ID, why)
+			return s.finishCommand(ctx, cmd, st)
+		}
+		defer release()
+	}
 	st.Phase, st.Reason, st.Message = api.SwitchCommandRunning, "", ""
 	if err := s.patchCommandStatus(ctx, cmd.UID, func(cur *api.SwitchCommand) error {
 		if cur.Spec.Request == nil || !equality.Semantic.DeepEqual(cur.Spec.Request, req) {
@@ -207,8 +236,9 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 	s.cfg.Logf("running SwitchCommand %s: %s", req.ID, describe(req))
 	out := &switchcommand.LimitedBuffer{Limit: s.outputLimit()}
 	runCtx, cancel := context.WithTimeout(ctx, switchcommand.Timeout(req))
+	note := ""
 	if def.Name == api.SwitchCommandDiff {
-		err = s.diff(runCtx, out)
+		note, err = s.diff(runCtx, out, out.Limit)
 	} else {
 		err = s.cfg.Commander.Run(runCtx, *req, out)
 	}
@@ -217,7 +247,7 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 	end := metav1.NewTime(s.cfg.Now())
 	switch {
 	case err == nil:
-		finish(&st, end, api.SwitchCommandSucceeded, api.SwitchCommandReasonCompleted, "", out)
+		finish(&st, end, api.SwitchCommandSucceeded, api.SwitchCommandReasonCompleted, note, out)
 	case timedOut:
 		finish(&st, end, api.SwitchCommandFailed, api.SwitchCommandReasonTimeout, fmt.Sprintf("the command did not finish within %s", switchcommand.Timeout(req)), out)
 	case errors.Is(err, switchcommand.ErrInvalid), errors.Is(err, switchcommand.ErrOutsideWriteCeiling), errors.Is(err, switchcommand.ErrNotSupported):
@@ -227,6 +257,57 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 	}
 	s.cfg.Logf("SwitchCommand %s: %s %s", req.ID, st.Phase, st.Reason)
 	return s.finishCommand(ctx, cmd, st)
+}
+
+// rebootCompleted reports whether a Reboot found Running after a restart of
+// the switchlet completed: the switch booted after the request started. The
+// start time was written before the reboot was asked for, on the same clock
+// as the boot time; a switchlet that restarted without a reboot runs in a
+// boot that began before the request. It cannot tell a boot the request
+// caused from another one after it, so the message says what was observed.
+func (s *Switchlet) rebootCompleted(req *api.SwitchCommandRequest, st *api.SwitchCommandStatus) (string, bool) {
+	if req.Command != api.SwitchCommandReboot || st.Command != api.SwitchCommandReboot || st.StartTime == nil {
+		return "", false
+	}
+	boot, err := s.cfg.Commander.BootTime()
+	if err != nil {
+		s.cfg.Logf("reading the switch's boot time for SwitchCommand %s: %v", req.ID, err)
+		return "", false
+	}
+	if !boot.After(st.StartTime.Time) {
+		return "", false
+	}
+	return fmt.Sprintf("the switch booted at %s, after the reboot request started at %s; the switchlet restarted before it could report the result, and the request was not run again",
+		boot.UTC().Format(time.RFC3339), st.StartTime.UTC().Format(time.RFC3339)), true
+}
+
+// transactionCheckTimeout bounds the wait for the transaction journal before
+// a Reboot. The engine holds its lock through a transaction, so a journal
+// that cannot be read in time is taken for one in flight.
+const transactionCheckTimeout = 3 * time.Second
+
+// holdTransactions checks that no SwitchConfig transaction is in flight and
+// keeps the switchlet from applying a generation until release is called.
+// refusal says why a Reboot cannot run now. A transaction that the agent's
+// gRPC API starts after the check still runs under the engine's power-loss
+// recovery.
+func (s *Switchlet) holdTransactions(ctx context.Context) (release func(), refusal string) {
+	if !s.applying.TryLock() {
+		return nil, "a SwitchConfig generation is being applied or is in its commit-confirm window; the reboot did not run. Issue it again once the generation is confirmed or rolled back"
+	}
+	ctx, cancel := context.WithTimeout(ctx, transactionCheckTimeout)
+	defer cancel()
+	st, err := s.cfg.Applier.EngineStatus(ctx)
+	switch {
+	case err != nil:
+		s.applying.Unlock()
+		return nil, fmt.Sprintf("the transaction journal could not be read (%v), so a SwitchConfig transaction may be in flight; the reboot did not run. Issue it again later", err)
+	case st.Entry != nil:
+		s.applying.Unlock()
+		return nil, fmt.Sprintf("SwitchConfig transaction %s of generation %s is in flight (phase %s); the reboot did not run. Issue it again once the generation is confirmed or rolled back",
+			st.Entry.ID, st.Entry.Generation, st.Entry.Phase)
+	}
+	return s.applying.Unlock, ""
 }
 
 // checkCommandOwner checks that the SwitchCommand is controlled by the
@@ -365,34 +446,35 @@ func (s *Switchlet) patchCommandStatus(ctx context.Context, uid types.UID, check
 	}
 }
 
-// diff compares the switch's SwitchConfig with the running configuration.
-func (s *Switchlet) diff(ctx context.Context, out io.Writer) error {
+// diff compares the switch's SwitchConfig with the running configuration and
+// writes a report of at most limit bytes (see switchcommand.DiffReport.Fit).
+// note is set when the report had to be cut.
+func (s *Switchlet) diff(ctx context.Context, out io.Writer, limit int) (note string, err error) {
 	sc := s.current()
 	if sc == nil {
-		return fmt.Errorf("the switch has no SwitchConfig %s/%s", s.cfg.Namespace, s.cfg.Name)
+		return "", fmt.Errorf("the switch has no SwitchConfig %s/%s", s.cfg.Namespace, s.cfg.Name)
 	}
 	rep := switchcommand.DiffReport{SwitchConfig: sc.Name, Generation: sc.Generation, AppliedGeneration: sc.Status.AppliedGeneration}
 	var secrets map[string][]byte
-	var err error
 	if keys := ReferencedSecretKeys(&sc.Spec); len(keys) > 0 {
 		if secrets, err = s.secretValues(ctx, keys); err != nil {
-			return err
+			return "", err
 		}
 	}
 	d, err := Translate(sc, confirmedOwnership(sc), secrets)
 	if err != nil {
-		rep.NotTranslated = err.Error()
+		rep.NotTranslated = truncate(err.Error(), 2048)
 	} else {
 		for _, e := range d.Entries {
 			if err := ctx.Err(); err != nil {
-				return err
+				return "", err
 			}
 			rep.Entries = append(rep.Entries, s.diffEntry(ctx, e))
 		}
 		if d.Ownership != nil {
 			held, err := s.cfg.Applier.Claims(ctx)
 			if err != nil {
-				return fmt.Errorf("reading the switch's claims: %w", err)
+				return "", fmt.Errorf("reading the switch's claims: %w", err)
 			}
 			want := map[string]bool{}
 			for _, c := range d.Ownership.Claims {
@@ -407,9 +489,18 @@ func (s *Switchlet) diff(ctx context.Context, out io.Writer) error {
 			rep.ExtraClaims = slices.Sorted(maps.Keys(extra))
 		}
 	}
-	enc := json.NewEncoder(out)
-	enc.SetIndent("", "  ")
-	return enc.Encode(rep)
+	b, err := rep.Fit(limit)
+	if err != nil {
+		return "", err
+	}
+	if _, err := out.Write(b); err != nil {
+		return "", err
+	}
+	if rep.Truncated {
+		return fmt.Sprintf("the diff report was cut at the output limit of %d bytes: %d differing entries and %d extra claims are listed, %d and %d are not; raise --switchlet-command-output-bytes to see them all",
+			limit, len(rep.Entries), len(rep.ExtraClaims), rep.OmittedEntries, rep.OmittedExtraClaims), nil
+	}
+	return "", nil
 }
 
 func (s *Switchlet) diffEntry(ctx context.Context, e agent.SwitchConfigEntry) switchcommand.DiffEntry {

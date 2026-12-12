@@ -21,8 +21,10 @@ func ParseDiff(output string) (*switchcommand.DiffReport, error) {
 	return rep, nil
 }
 
-// PrintDiff renders a diff report: a line per entry, and for each entry
-// that differs the paths whose values differ, "-" running and "+" desired.
+// PrintDiff renders a diff report: a line per listed entry, and for each
+// entry that differs the paths whose values differ, "-" running and "+"
+// desired. Entries in sync are counted; a report cut at the switch's output
+// limit is shown as a partial diff and says so.
 func PrintDiff(out io.Writer, rep *switchcommand.DiffReport) {
 	p := func(format string, args ...any) { _, _ = fmt.Fprintf(out, format, args...) }
 	p("SwitchConfig %s generation %d (applied %d)\n", rep.SwitchConfig, rep.Generation, rep.AppliedGeneration)
@@ -63,8 +65,16 @@ func PrintDiff(out io.Writer, rep *switchcommand.DiffReport) {
 	for _, c := range rep.ExtraClaims {
 		p("%-8s %s  (owned on the switch, not in the desired generation)\n", "Extra", c)
 	}
-	p("%d in sync, %d drifted, %d missing, %d errors, %d extra\n", counts[switchcommand.DiffInSync], counts[switchcommand.DiffDrifted],
-		counts[switchcommand.DiffMissing], counts[switchcommand.DiffError], len(rep.ExtraClaims))
+	if rep.Truncated {
+		p("! partial diff: the report was cut at the switch's output limit; %d more differing entries and %d more extra claims are not shown (raise the switch's --switchlet-command-output-bytes to see them)\n",
+			rep.OmittedEntries, rep.OmittedExtraClaims)
+	}
+	p("%d in sync, %d drifted, %d missing, %d errors, %d extra", counts[switchcommand.DiffInSync]+rep.InSyncEntries, counts[switchcommand.DiffDrifted],
+		counts[switchcommand.DiffMissing], counts[switchcommand.DiffError], len(rep.ExtraClaims)+rep.OmittedExtraClaims)
+	if rep.Truncated {
+		p(", %d differing not shown", rep.OmittedEntries)
+	}
+	p("\n")
 }
 
 func union(a, b map[string]string) map[string]string {

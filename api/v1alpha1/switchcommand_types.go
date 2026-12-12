@@ -65,6 +65,12 @@ const (
 	// SwitchCommandReasonNotForThisSwitch: the SwitchCommand is not
 	// controlled by the Switch object the switch's identity belongs to.
 	SwitchCommandReasonNotForThisSwitch = "NotForThisSwitch"
+	// SwitchCommandReasonRebooted: a Reboot found running after the
+	// switchlet restarted, and the switch booted after the request started.
+	SwitchCommandReasonRebooted = "Rebooted"
+	// SwitchCommandReasonTransactionInFlight: a Reboot was refused because a
+	// SwitchConfig transaction or its confirmation window was in flight.
+	SwitchCommandReasonTransactionInFlight = "TransactionInFlight"
 )
 
 // SwitchCommandRequest is one operator command. A request is immutable: a new

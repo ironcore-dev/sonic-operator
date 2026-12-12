@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/godbus/dbus/v5"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -226,7 +227,7 @@ func TestSwitchCommandThroughKubeAPIServer(t *testing.T) {
 	if err := plugin("diff", name); err != nil {
 		t.Fatalf("diff: %v\n%s", err, out.String())
 	}
-	if !strings.Contains(out.String(), "InSync   VRF/Vrf-red") || !strings.Contains(out.String(), "1 in sync, 0 drifted, 0 missing") {
+	if strings.Contains(out.String(), "VRF/Vrf-red") || !strings.Contains(out.String(), "1 in sync, 0 drifted, 0 missing") {
 		t.Fatalf("diff output:\n%s", out.String())
 	}
 	e.backend.mu.Lock()
@@ -266,6 +267,41 @@ func TestSwitchCommandThroughKubeAPIServer(t *testing.T) {
 		t.Fatal("rebooted outside the write ceiling")
 	}
 
+	// 6b. With the optional admission policy, alice's editor role runs
+	// reads but no longer issues a Reboot; carol, who also holds the reboot
+	// role, does (and the switch's ceiling still refuses it).
+	installRebootPolicy(t, e)
+	carol := userClient(t, e, "carol", "switchcommand_reboot_role.yaml")
+	if err := e.admin.Create(ctx, &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "carol-editor"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "switchcommand-editor-role"},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "carol"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the reboot policy refuses alice", func() bool {
+		r := request(api.SwitchCommandReboot)
+		_, err := kubectlsonic.Issue(ctx, alice, ns, name, r)
+		if err == nil {
+			// Admitted before the policy took effect; let the switch finish it.
+			_, _ = kubectlsonic.Wait(ctx, alice, ns, name, r.ID, 20*time.Second, 50*time.Millisecond)
+			return false
+		}
+		return strings.Contains(err.Error(), "needs create on switchcommands/reboot")
+	})
+	if err := plugin("reboot", name, "--yes"); err == nil || !strings.Contains(err.Error(), "switchcommand-reboot-role") {
+		t.Fatalf("alice's reboot under the policy: %v", err)
+	}
+	if st := run(alice, api.SwitchCommandShowVersion); st.Phase != api.SwitchCommandSucceeded {
+		t.Fatalf("alice's read under the policy: %+v", st)
+	}
+	if st := run(carol, api.SwitchCommandReboot); st.Phase != api.SwitchCommandRefused || st.Reason != api.SwitchCommandReasonOutsideWriteCeiling {
+		t.Fatalf("carol's reboot: %+v", st)
+	}
+	if rebooted {
+		t.Fatal("rebooted outside the write ceiling")
+	}
+
 	// 7. The audit log names who issued every command, with the request,
 	// and records bob's refused attempts.
 	events := readAudit(t, auditLog)
@@ -295,6 +331,30 @@ func TestSwitchCommandThroughKubeAPIServer(t *testing.T) {
 	}
 	if issued["Diff"] != 2 || bobDenied < 2 {
 		t.Fatalf("audit: issued %v, bob denied %d", issued, bobDenied)
+	}
+}
+
+// installRebootPolicy creates the shipped admission policy that separates
+// Reboot from the other commands.
+func installRebootPolicy(t *testing.T, e *switchletEnv) {
+	t.Helper()
+	for _, f := range []struct {
+		file string
+		obj  client.Object
+	}{
+		{"policy.yaml", &admissionregistrationv1.ValidatingAdmissionPolicy{}},
+		{"binding.yaml", &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}},
+	} {
+		data, err := os.ReadFile(filepath.Join("..", "..", "..", "config", "switchcommand-reboot", f.file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := yaml.UnmarshalStrict(data, f.obj); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.admin.Create(t.Context(), f.obj); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -364,5 +424,21 @@ func TestIssueRebootRequest(t *testing.T) {
 	}
 	if err := issueReboot(t.Context(), refuse, "x"); err == nil || !strings.Contains(err.Error(), "reboot in progress") {
 		t.Fatalf("refused reboot: %v", err)
+	}
+}
+
+// The boot time is btime of /proc/stat.
+func TestParseBootTime(t *testing.T) {
+	got, err := parseBootTime([]byte("cpu  1 2 3\nintr 5\nbtime 1765500000\nprocesses 7\n"))
+	if err != nil || !got.Equal(time.Unix(1765500000, 0)) {
+		t.Fatalf("btime: %v %v", got, err)
+	}
+	for _, stat := range []string{"cpu 1\n", "btime x\n", "btime 0\n"} {
+		if _, err := parseBootTime([]byte(stat)); err == nil {
+			t.Fatalf("%q: no error", stat)
+		}
+	}
+	if _, err := procBootTime(); err != nil {
+		t.Skipf("no /proc/stat here: %v", err)
 	}
 }

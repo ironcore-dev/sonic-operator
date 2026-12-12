@@ -1,0 +1,41 @@
+# Separates rebooting a switch from running read commands on it. RBAC cannot
+# see a SwitchCommand's spec, so switchcommand-editor-role grants every
+# command, Reboot included, wherever the switch's write ceiling allows it.
+# This policy admits a SwitchCommand with a new Reboot request only from a
+# user who may create the virtual subresource switchcommands/reboot of that
+# SwitchCommand (switchcommand-reboot-role), checked with kube-apiserver's
+# own authorizer. Reads, Diff and removing a request are not affected, and
+# the switch's write ceiling (group reboot) still applies.
+#
+# Needs Kubernetes 1.30 or later (ValidatingAdmissionPolicy v1).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: sonic-switchcommand-reboot
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - sonic.k8c.io
+      apiVersions:
+      - '*'
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - switchcommands
+  matchConditions:
+  # A new Reboot request: on create, or a request id the object did not hold.
+  - name: new-reboot-request
+    expression: >-
+      has(object.spec.request) && object.spec.request.command == 'Reboot' &&
+      (oldObject == null || !has(oldObject.spec.request) || oldObject.spec.request.id != object.spec.request.id)
+  validations:
+  - expression: >-
+      authorizer.group('sonic.k8c.io').resource('switchcommands').subresource('reboot')
+      .namespace(object.metadata.namespace).name(object.metadata.name).check('create').allowed()
+    messageExpression: >-
+      'issuing a Reboot on SwitchCommand ' + object.metadata.namespace + '/' + object.metadata.name +
+      ' needs create on switchcommands/reboot (switchcommand-reboot-role)'
+    reason: Forbidden

@@ -8,6 +8,13 @@
 # status and diff show. Reboot additionally needs the write ceiling group
 # reboot on the switch itself. Every write is recorded in the API audit log
 # with the user who made it.
+#
+# WARNING: RBAC cannot see the spec of a SwitchCommand. On its own this role
+# grants every command, Reboot included, on every switch whose write ceiling
+# includes the group reboot; kubectl sonic's refusal of "run SWITCH Reboot"
+# is client-side only. To require a separate permission for Reboot, apply
+# the optional admission policy config/switchcommand-reboot (Kubernetes 1.30
+# or later) and bind switchcommand-reboot-role to those who may reboot.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

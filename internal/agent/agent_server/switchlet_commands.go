@@ -10,7 +10,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -39,10 +42,42 @@ type switchletCommander struct {
 	exec func(ctx context.Context, argv []string, out io.Writer) error
 	// reboot asks the switch for a cold reboot.
 	reboot func(ctx context.Context, message string) error
+	// bootTime returns when the switch booted.
+	bootTime func() (time.Time, error)
 }
 
 func newSwitchletCommander(server *proxyServer, writes ceiling.Ceiling) *switchletCommander {
-	return &switchletCommander{server: server, writes: writes, exec: runArgv, reboot: rebootViaHostService}
+	return &switchletCommander{server: server, writes: writes, exec: runArgv, reboot: rebootViaHostService, bootTime: procBootTime}
+}
+
+// BootTime returns when the switch booted.
+func (c *switchletCommander) BootTime() (time.Time, error) {
+	return c.bootTime()
+}
+
+// procBootTime reads the kernel's boot time, btime of /proc/stat: the wall
+// clock now minus the time since boot, so it follows steps of the clock.
+func procBootTime() (time.Time, error) {
+	raw, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return time.Time{}, err
+	}
+	return parseBootTime(raw)
+}
+
+func parseBootTime(stat []byte) (time.Time, error) {
+	for line := range strings.Lines(string(stat)) {
+		value, ok := strings.CutPrefix(strings.TrimSpace(line), "btime ")
+		if !ok {
+			continue
+		}
+		sec, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		if err != nil || sec <= 0 {
+			return time.Time{}, fmt.Errorf("invalid btime %q in /proc/stat", value)
+		}
+		return time.Unix(sec, 0), nil
+	}
+	return time.Time{}, errors.New("no btime in /proc/stat")
 }
 
 // Permits checks the local write ceiling. Reads are permitted under every

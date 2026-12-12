@@ -52,9 +52,18 @@ status:
   a request the switch already started runs to its end.
 - The switchlet runs one request at a time. It sets `status.phase: Running`
   before it runs anything, and runs nothing if that write fails. A request
-  it finds `Running` after a restart is reported `Failed`, reason
-  `Interrupted`, and is not run again. For a reboot this is the expected
-  outcome.
+  it finds `Running` after a restart is not run again. It is reported
+  `Failed`, reason `Interrupted`, except a `Reboot` after which the switch
+  booted: if the switch's boot time (`btime` of `/proc/stat`) is later than
+  `status.startTime`, the reboot is reported `Succeeded`, reason `Rebooted`,
+  with both times in `status.message`. Without that evidence (the switch
+  has been up since before the request, or its boot time cannot be read) a
+  `Reboot` stays `Failed`/`Interrupted`. The switchlet cannot tell a boot
+  the request caused from another restart after it.
+- One switchlet serves a switch. A second switchlet process for the same
+  switch (for example a second agent started by hand) would find the first
+  one's `Running` request and report it `Interrupted` while it still runs;
+  run one agent in switchlet mode per switch.
 - The switch runs requests only from a `SwitchCommand` whose controller
   owner reference is its own `Switch` object: the tag in the switch's
   identity is derived from that object's UID. A `SwitchCommand` left behind
@@ -99,10 +108,29 @@ flag and no other group implies it, and a ceiling of only `reboot` stays
 observe-only for every configuration write. Outside the ceiling the request
 is `Refused`, reason `OutsideWriteCeiling`.
 
+A `Reboot` is also `Refused`, reason `TransactionInFlight`, while a
+SwitchConfig transaction is in flight: while the switchlet applies a
+generation, during its commit-confirm window, while the transaction journal
+holds an unfinished transaction (rolling back included), or when the
+journal cannot be read within a few seconds. Nothing runs then; issue the
+reboot again once the generation is confirmed or rolled back. While a reboot
+runs, the switchlet applies no generation. A transaction started through the
+agent's gRPC API right after the check still relies on the transaction
+engine's power-loss recovery.
+
 `Diff` never writes either: it calls the agent's read of each entry
 (`GetNetworkResource`). Values of keys that may hold secrets (passwords,
 keys, communities, tokens) are replaced by `<redacted>`, because the output
 is readable by everyone who may read the `SwitchCommand`.
+
+The `Diff` output is a compact JSON report that always fits the output
+limit. Entries in sync are only counted (`inSyncEntries`); entries that
+differ or could not be read are listed with their desired and observed
+values. If those do not fit either, the report is cut at an entry boundary:
+`truncated: true`, with `omittedEntries` and `omittedExtraClaims` counting
+what is not listed, and `status.message` says that the report was cut.
+`kubectl sonic diff` then shows a partial diff, says so, and exits with 1.
+Raise `--switchlet-command-output-bytes` to see everything.
 
 ## Who may run commands
 
@@ -115,6 +143,29 @@ to operators who may do that:
   with a RoleBinding in `sonic-switches`.
 - `config/rbac/switchcommand_viewer_role.yaml` (`switchcommand-viewer-role`):
   `kubectl sonic status` and `result`, no commands.
+
+> **Warning:** RBAC cannot see a `SwitchCommand`'s spec. On its own,
+> `switchcommand-editor-role` grants **every** command, `Reboot` included,
+> on every switch whose write ceiling includes the group `reboot`. The
+> plugin's refusal of `kubectl sonic run SWITCH Reboot` is client-side only.
+
+To separate reboots from the other commands on the server, apply the
+optional admission policy (Kubernetes 1.30 or later, ValidatingAdmissionPolicy
+v1):
+
+```sh
+kubectl apply -k config/switchcommand-reboot
+```
+
+It admits a `SwitchCommand` with a new `Reboot` request only from a user who
+may `create` the virtual subresource `switchcommands/reboot` of that
+`SwitchCommand`, checked with kube-apiserver's authorizer. Only
+`config/rbac/switchcommand_reboot_role.yaml` (`switchcommand-reboot-role`)
+grants that; bind it next to the editor role to the operators who may
+reboot. Reads, `Diff` and `kubectl sonic cancel` are not affected, and the
+switch's write ceiling still applies on top. The policy and the role are
+tested against kube-apiserver: the editor role alone is refused a reboot and
+still runs reads; editor plus reboot role is admitted.
 
 The switch itself holds `get`, `list` and `watch` on its own
 `SwitchCommand` and `get`, `update` and `patch` on its status, restricted by
@@ -144,10 +195,10 @@ cp bin/kubectl-sonic /usr/local/bin/
 | --- | --- |
 | `kubectl sonic status` | One line per switch: state, delivery, `SwitchletConnected`, SwitchConfig generation, applied and failed generation, `Configured`, last command. |
 | `kubectl sonic status SWITCH` | The same for one switch, with the conditions of `Switch` and `SwitchConfig`. |
-| `kubectl sonic diff SWITCH` | Runs `Diff` and prints each entry as `InSync`, `Drifted`, `Missing` or `Error`, the differing values (`-` running, `+` desired), and configuration the switch owns that the generation does not contain (`Extra`). Exits with 1 when anything differs. `--raw` prints the switch's JSON. |
+| `kubectl sonic diff SWITCH` | Runs `Diff` and prints each entry that is `Drifted`, `Missing` or `Error`, the differing values (`-` running, `+` desired), configuration the switch owns that the generation does not contain (`Extra`), and the count of entries in sync. A report cut at the output limit is shown as a partial diff. Exits with 1 when anything differs or the report is partial. `--raw` prints the switch's JSON. |
 | `kubectl sonic show SWITCH version\|interfaces\|interface NAME\|ports\|bgp-summary\|ip-route [--vrf VRF]` | Runs a show command and prints its output. |
 | `kubectl sonic run SWITCH COMMAND [--interface] [--vrf]` | Runs any read command of the allowlist by its name. |
-| `kubectl sonic reboot SWITCH --yes` | Cold-reboots the switch. |
+| `kubectl sonic reboot SWITCH --yes` | Cold-reboots the switch (see the warning under [Who may run commands](#who-may-run-commands)). |
 | `kubectl sonic result SWITCH` | Prints the last result again. |
 | `kubectl sonic cancel SWITCH` | Removes the pending request. |
 

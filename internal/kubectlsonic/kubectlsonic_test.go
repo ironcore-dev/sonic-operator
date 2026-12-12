@@ -123,6 +123,28 @@ func TestPrintDiff(t *testing.T) {
 	}
 }
 
+// A report the switch cut at its output limit parses and is shown as a
+// partial diff that is not in sync.
+func TestPrintPartialDiff(t *testing.T) {
+	rep, err := ParseDiff(`{"switchConfig":"leaf","generation":3,"appliedGeneration":3,"inSyncEntries":250,` +
+		`"entries":[{"source":"VRF/Vrf-b","kind":"VRF","ownerID":"x","state":"Drifted","desired":{"vni":10},"observed":{"vni":20}}],` +
+		`"truncated":true,"omittedEntries":40,"omittedExtraClaims":2}` + "\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	PrintDiff(&out, rep)
+	for _, want := range []string{"Drifted  VRF/Vrf-b", "! partial diff", "40 more differing entries and 2 more extra claims are not shown",
+		"250 in sync, 1 drifted, 0 missing, 0 errors, 2 extra, 40 differing not shown"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("missing %q in:\n%s", want, out.String())
+		}
+	}
+	if rep.InSync() {
+		t.Fatal("a partial report is not in sync")
+	}
+}
+
 func TestStatus(t *testing.T) {
 	sw := leaf()
 	sw.Spec.ConfigDelivery = api.ConfigDeliverySwitchlet

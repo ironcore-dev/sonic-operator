@@ -154,6 +154,9 @@ type Switchlet struct {
 	wake     chan struct{}
 	// commands serves SwitchCommand; nil without a Commander.
 	commands *commandRunner
+	// applying is held while a generation is applied, through its
+	// commit-confirm window, and while a Reboot runs: the two never overlap.
+	applying sync.Mutex
 
 	mu sync.Mutex
 	// uid is the UID of the SwitchConfig a generation is applied for.
@@ -385,7 +388,12 @@ func (s *Switchlet) Sync(ctx context.Context) time.Duration {
 	s.uid = sc.UID
 	s.mu.Unlock()
 	s.cfg.Logf("applying SwitchConfig %s/%s generation %d (%d entries)", sc.Namespace, sc.Name, gen, len(d.Entries))
+	if !s.applying.TryLock() {
+		s.cfg.Logf("not applying generation %d while a reboot runs", gen)
+		return retryBackoff
+	}
 	res, err := s.cfg.Applier.ApplySwitchConfig(ctx, d)
+	s.applying.Unlock()
 	if err != nil {
 		notApplied(ReasonNotApplied, err.Error())
 		_ = s.write(ctx, sc, st, 0)

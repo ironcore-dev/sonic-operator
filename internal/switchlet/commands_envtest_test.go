@@ -5,6 +5,7 @@ package switchlet
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"github.com/kubermatic-labs/sonic-operator/internal/switchcommand"
 )
@@ -38,6 +40,15 @@ type fakeCommander struct {
 	output    map[api.SwitchCommandName]string
 	block     map[api.SwitchCommandName]time.Duration
 	denied    map[api.SwitchCommandName]bool
+	// boot is the switch's boot time; zero reads as an error.
+	boot time.Time
+}
+
+func (f *fakeCommander) BootTime() (time.Time, error) {
+	if f.boot.IsZero() {
+		return time.Time{}, errors.New("no boot time")
+	}
+	return f.boot, nil
 }
 
 func (f *fakeCommander) Permits(d switchcommand.Definition) error {
@@ -139,7 +150,14 @@ func newCommandEnv(t *testing.T) *commandEnv {
 // the returned stop is called.
 func (e *commandEnv) start(c Commander) (stop func()) {
 	e.t.Helper()
-	s, err := New(Config{Endpoint: e.ep, Credentials: e.creds, Name: "leaf", Username: e.user, Applier: nopApplier{}, Commander: c,
+	_, stop = e.startWith(c, nopApplier{})
+	return stop
+}
+
+// startWith is start with an Applier; it also returns the switchlet.
+func (e *commandEnv) startWith(c Commander, a Applier) (sl *Switchlet, stop func()) {
+	e.t.Helper()
+	s, err := New(Config{Endpoint: e.ep, Credentials: e.creds, Name: "leaf", Username: e.user, Applier: a, Commander: c,
 		MinBackoff: 50 * time.Millisecond, MaxBackoff: 200 * time.Millisecond, RequestTimeout: 5 * time.Second, MaxCommandOutput: 16, Logf: e.t.Logf})
 	if err != nil {
 		e.t.Fatal(err)
@@ -156,7 +174,7 @@ func (e *commandEnv) start(c Commander) (stop func()) {
 		}
 	}
 	e.t.Cleanup(stop)
-	return stop
+	return s, stop
 }
 
 func owner(uid types.UID) []metav1.OwnerReference {
@@ -318,5 +336,151 @@ func TestSwitchCommandRequests(t *testing.T) {
 	stop()
 	if got := fc2.runs(); len(got) != 0 {
 		t.Fatalf("ran after restart: %v", got)
+	}
+}
+
+// setRunning makes request r look as if a switchlet started it at start and
+// then stopped.
+func (e *commandEnv) setRunning(r api.SwitchCommandRequest, start time.Time) {
+	e.t.Helper()
+	if err := e.issue(r); err != nil {
+		e.t.Fatal(err)
+	}
+	c := e.get()
+	st := metav1.NewTime(start)
+	c.Status = api.SwitchCommandStatus{RequestID: r.ID, Command: r.Command, Phase: api.SwitchCommandRunning, StartTime: &st}
+	if err := e.admin.Status().Update(e.t.Context(), c); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// A Reboot found running after a restart of the switchlet is reported as
+// succeeded when the switch booted after the request started, and as
+// interrupted without that evidence. It is never run again.
+func TestRebootFoundRunningAfterRestart(t *testing.T) {
+	e := newCommandEnv(t)
+	if err := e.admin.Create(t.Context(), &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "leaf", OwnerReferences: owner(switchUID)}}); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().Add(-time.Minute).Truncate(time.Second)
+	for _, tc := range []struct {
+		id    string
+		cmd   api.SwitchCommandName
+		boot  time.Time
+		phase api.SwitchCommandPhase
+		want  string
+	}{
+		// The switch booted after the request started: the reboot happened.
+		{"b1", api.SwitchCommandReboot, start.Add(20 * time.Second), api.SwitchCommandSucceeded, api.SwitchCommandReasonRebooted},
+		// The switch has been up since before the request: only the
+		// switchlet restarted.
+		{"b2", api.SwitchCommandReboot, start.Add(-time.Hour), api.SwitchCommandFailed, api.SwitchCommandReasonInterrupted},
+		// Booted in the same second as the start: no evidence.
+		{"b3", api.SwitchCommandReboot, start, api.SwitchCommandFailed, api.SwitchCommandReasonInterrupted},
+		// The boot time cannot be read: no evidence.
+		{"b4", api.SwitchCommandReboot, time.Time{}, api.SwitchCommandFailed, api.SwitchCommandReasonInterrupted},
+		// Another command is interrupted whenever the switch booted.
+		{"b5", api.SwitchCommandShowVersion, start.Add(20 * time.Second), api.SwitchCommandFailed, api.SwitchCommandReasonInterrupted},
+	} {
+		e.setRunning(api.SwitchCommandRequest{ID: tc.id, Command: tc.cmd}, start)
+		fc := &fakeCommander{boot: tc.boot}
+		stop := e.start(fc)
+		st := e.waitFor(tc.id)
+		stop()
+		if st.Phase != tc.phase || st.Reason != tc.want || st.StartTime == nil || !st.StartTime.Time.Equal(start) {
+			t.Fatalf("%s: %+v", tc.id, st)
+		}
+		if tc.want == api.SwitchCommandReasonRebooted && !strings.Contains(st.Message, "booted at") {
+			t.Fatalf("%s: message %q", tc.id, st.Message)
+		}
+		if got := fc.runs(); len(got) != 0 {
+			t.Fatalf("%s ran again: %v", tc.id, got)
+		}
+	}
+}
+
+// inFlightApplier reports a transaction in flight, or a journal it cannot
+// read.
+type inFlightApplier struct {
+	nopApplier
+	entry *txn.Entry
+	err   error
+}
+
+func (a inFlightApplier) EngineStatus(context.Context) (txn.Status, error) {
+	return txn.Status{Entry: a.entry}, a.err
+}
+
+// A Reboot is refused while a SwitchConfig transaction or its commit-confirm
+// window is in flight, or while the switchlet applies a generation, and runs
+// once nothing is in flight; reads are not held back.
+func TestRebootRefusedDuringATransaction(t *testing.T) {
+	e := newCommandEnv(t)
+	if err := e.admin.Create(t.Context(), &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "leaf", OwnerReferences: owner(switchUID)}}); err != nil {
+		t.Fatal(err)
+	}
+	inFlight := &txn.Entry{ID: "t1", Generation: txn.Generation{UID: "uid-1", Number: 4}, Phase: txn.PhaseVerified}
+	for _, tc := range []struct {
+		id      string
+		applier Applier
+		applies bool
+		want    string
+	}{
+		{"t1", inFlightApplier{entry: inFlight}, false, "is in flight"},
+		{"t2", inFlightApplier{err: context.DeadlineExceeded}, false, "could not be read"},
+		{"t3", nopApplier{}, true, "being applied"},
+	} {
+		fc := &fakeCommander{}
+		s, stop := e.startWith(fc, tc.applier)
+		if tc.applies {
+			s.applying.Lock()
+		}
+		if err := e.issue(api.SwitchCommandRequest{ID: tc.id, Command: api.SwitchCommandReboot}); err != nil {
+			t.Fatal(err)
+		}
+		st := e.waitFor(tc.id)
+		// A read runs while the transaction is in flight.
+		if err := e.issue(api.SwitchCommandRequest{ID: tc.id + "-read", Command: api.SwitchCommandShowVersion}); err != nil {
+			t.Fatal(err)
+		}
+		read := e.waitFor(tc.id + "-read")
+		if tc.applies {
+			s.applying.Unlock()
+		}
+		stop()
+		if st.Phase != api.SwitchCommandRefused || st.Reason != api.SwitchCommandReasonTransactionInFlight || !strings.Contains(st.Message, tc.want) {
+			t.Fatalf("%s: %+v", tc.id, st)
+		}
+		if read.Phase != api.SwitchCommandSucceeded {
+			t.Fatalf("%s read: %+v", tc.id, read)
+		}
+		if got := fc.runs(); strings.Join(got, ",") != tc.id+"-read" {
+			t.Fatalf("%s: ran %v", tc.id, got)
+		}
+	}
+
+	// Nothing in flight: the reboot runs, and the switchlet applies no
+	// generation while it runs.
+	fc := &fakeCommander{block: map[api.SwitchCommandName]time.Duration{api.SwitchCommandReboot: 2 * time.Second}}
+	s, stop := e.startWith(fc, nopApplier{})
+	if err := e.issue(api.SwitchCommandRequest{ID: "t4", Command: api.SwitchCommandReboot}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for len(fc.runs()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the reboot did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if s.applying.TryLock() {
+		t.Fatal("a generation could be applied while the reboot runs")
+	}
+	if st := e.waitFor("t4"); st.Phase != api.SwitchCommandSucceeded {
+		t.Fatalf("t4: %+v", st)
+	}
+	stop()
+	if !s.applying.TryLock() {
+		t.Fatal("the reboot kept the switchlet from applying generations")
 	}
 }
