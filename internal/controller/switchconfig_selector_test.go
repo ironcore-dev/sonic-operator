@@ -321,3 +321,56 @@ func TestSwitchConfigCompileSelectorIgnoresUnverifiedMappings(t *testing.T) {
 		t.Errorf("a real Subnet mapping was pushed out by the unverified one: %+v", o)
 	}
 }
+
+func TestSwitchConfigCompileDroppedMappingIsDroppedFromExplicitRefs(t *testing.T) {
+	// As above, the second peer has no room for the newest selected mapping,
+	// so it is left out of the generation. A third peer names that mapping in
+	// its explicit mappingRefs, and a fourth names only that mapping: neither
+	// may permit the route target of a VNI that is not configured.
+	f := selectorFixture(15)
+	manage := f.common(api.NetworkManagementPolicyManage)
+	selector := &metav1.LabelSelector{MatchLabels: map[string]string{api.IntentKindLabel: "Subnet"}}
+	f.add("VLANVNI", &api.SwitchVLANVNI{ObjectMeta: om("admin-vni2"), Spec: api.SwitchVLANVNISpec{NetworkResourceSpec: manage, Tunnel: "vtep", VLANID: 11, VNI: 10011,
+		RouteDistinguisher: "10.255.0.1:11", ImportRouteTargets: []api.RouteIdentifier{"65000:10011"}, ExportRouteTargets: []api.RouteIdentifier{"65000:10011"}}})
+	for i, refs := range [][]api.NetworkSwitchReference{
+		{{Name: "admin-vni"}, {Name: "admin-vni2"}},
+		{{Name: "admin-vni"}, {Name: "subnet-14"}},
+		{{Name: "subnet-14"}},
+	} {
+		n := i + 2
+		address, local := api.NetworkIP(fmt.Sprintf("10.%d.0.0", n)), api.NetworkIP(fmt.Sprintf("10.%d.0.1", n))
+		f.add("BGPPeer", &api.SwitchBGPPeer{ObjectMeta: om(fmt.Sprintf("spine%d", n)), Spec: api.SwitchBGPPeerSpec{NetworkResourceSpec: manage, Address: address, RemoteASN: 65000, LocalAddress: local,
+			AddressFamilies: []string{"ipv4Unicast"}, AdminState: api.AdminStateDown}})
+		peer := api.SwitchEVPNPeerSpec{NetworkResourceSpec: manage, Role: "Leaf", Address: address, RemoteASN: 65000, LocalAddress: local, AdminState: api.AdminStateUp, MappingRefs: refs}
+		if i == 0 {
+			peer.MappingSelector = selector
+		}
+		f.add("EVPNPeer", &api.SwitchEVPNPeer{ObjectMeta: om(fmt.Sprintf("spine%d-evpn", n)), Spec: peer})
+	}
+	r := compileSwitchConfig(1, f.sources, fixtureResolver)
+	dropped := r.Outcomes["VLANVNI/subnet-14"]
+	if dropped.Compiled || dropped.Reason != compiledReasonNotRepresentable {
+		t.Fatalf("the newest mapping must be left out: %+v", dropped)
+	}
+	for _, v := range r.Spec.VLANs {
+		if v.ID == 1014 && v.L2VNI != nil {
+			t.Fatalf("the left-out mapping's L2VNI is in the spec")
+		}
+	}
+	for _, p := range r.Spec.EVPNPeers {
+		for _, rt := range append(slices.Clone(p.ImportRouteTargets), p.ExportRouteTargets...) {
+			if rt == "65000:100014" {
+				t.Errorf("peer %s permits the route target of the left-out mapping: %v / %v", p.Address, p.ImportRouteTargets, p.ExportRouteTargets)
+			}
+		}
+		if len(p.ImportRouteTargets) == 0 {
+			t.Errorf("peer %s is in the spec with no route target", p.Address)
+		}
+	}
+	if o := r.Outcomes["EVPNPeer/spine3-evpn"]; !o.Compiled {
+		t.Errorf("a peer that also names other mappings stays compiled without the left-out one: %+v", o)
+	}
+	if o := r.Outcomes["EVPNPeer/spine4-evpn"]; o.Compiled || o.Reason != compiledReasonDependencyMissing || !strings.Contains(o.Message, "subnet-14") {
+		t.Errorf("a peer whose only mapping is left out must not be activated: %+v", o)
+	}
+}

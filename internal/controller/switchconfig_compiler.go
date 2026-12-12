@@ -163,8 +163,10 @@ func compileSwitchConfig(schemaVersion int32, sources []compileSource, resolve s
 	c.run(schemaVersion)
 	// A selected mapping that one EVPN peer has no room for is left out of
 	// the generation, but EVPN peers compiled before that peer may already
-	// permit its route targets. Compile again without the mappings left out,
-	// so that no peer permits a route target of a VNI that is not
+	// permit its route targets. Compile again with the mappings left out from
+	// the start: they are not compiled at all, so no selector selects them
+	// and an explicit mappingRefs entry that names one is skipped (see
+	// addEVPNPeer). No peer then permits a route target of a VNI that is not
 	// configured. Leaving mappings out only frees route targets, so no new
 	// mapping is left out and this ends after one more pass; the loop is a
 	// guard.
@@ -1050,6 +1052,11 @@ func (c *compiler) checkSharedNeighbor(s *api.SwitchBGPPeerSpec) error {
 }
 
 func (c *compiler) addVLANVNI(name string, s *api.SwitchVLANVNISpec) error {
+	if reason := c.dropped[name]; reason != "" {
+		// Left out of this generation by an earlier pass (see
+		// compileSwitchConfig); run reports it.
+		return excluded(compiledReasonNotRepresentable, "left out: %s", reason)
+	}
 	if c.vxlan == nil || string(c.vxlan.TunnelName) != string(s.Tunnel) {
 		return excluded(compiledReasonDependencyMissing, "VXLAN tunnel %s is not a managed SwitchVXLANTunnel on this switch", s.Tunnel)
 	}
@@ -1080,6 +1087,9 @@ func (c *compiler) addEVPN(s *api.SwitchEVPNSpec) error {
 	}
 	var mapped []*api.SwitchVLANVNISpec
 	for _, ref := range s.MappingRefs {
+		if c.dropped[ref.Name] != "" {
+			continue // left out of the whole generation; its L2VNI is not configured
+		}
 		m := c.vniObjects[ref.Name]
 		if m == nil {
 			return excluded(compiledReasonDependencyMissing, "mapping %s is not a compiled SwitchVLANVNI on this switch", ref.Name)
@@ -1113,9 +1123,17 @@ func (c *compiler) addEVPNPeer(s *api.SwitchEVPNPeerSpec) error {
 		return excluded(compiledReasonConflict, "SwitchBGPPeer disagrees on the shared neighbor's ASN or localAddress")
 	}
 	imports, exports := s.ImportRouteTargets, s.ExportRouteTargets
+	var skipped []string
 	if s.Role != "Transit" {
 		imports, exports = nil, nil
 		for _, ref := range s.MappingRefs {
+			if c.dropped[ref.Name] != "" {
+				// Left out of the whole generation (see compileSwitchConfig):
+				// its VNI is not configured, so no peer may permit its route
+				// targets, explicit reference or not.
+				skipped = append(skipped, ref.Name)
+				continue
+			}
 			m := c.vniObjects[ref.Name]
 			if m == nil {
 				return excluded(compiledReasonDependencyMissing, "mapping %s is not a compiled SwitchVLANVNI on this switch", ref.Name)
@@ -1147,10 +1165,16 @@ func (c *compiler) addEVPNPeer(s *api.SwitchEVPNPeerSpec) error {
 			imports, exports = i, e
 		}
 	}
-	if s.Role != "Transit" && len(s.MappingRefs) == 0 && len(imports) == 0 && len(exports) == 0 {
+	if s.Role != "Transit" && len(imports) == 0 && len(exports) == 0 {
 		// A selector that leaves no compiled mapping is no route target
-		// policy: never activate a peer with an empty one.
-		return excluded(compiledReasonDependencyMissing, "the EVPN peer has no mappingRefs and its mappingSelector selects no compiled Subnet mapping on this switch")
+		// policy, and neither are mappingRefs whose mappings are all left out
+		// of the generation: never activate a peer with an empty one.
+		if len(skipped) > 0 {
+			return excluded(compiledReasonDependencyMissing, "every mapping of the EVPN peer is left out of this generation (%s), so it has no route target", strings.Join(skipped, ", "))
+		}
+		if len(s.MappingRefs) == 0 {
+			return excluded(compiledReasonDependencyMissing, "the EVPN peer has no mappingRefs and its mappingSelector selects no compiled Subnet mapping on this switch")
+		}
 	}
 	c.evpnPeers[string(s.Address)] = &api.SwitchConfigEVPNPeer{
 		Address: s.Address, LocalAddress: s.LocalAddress, Role: s.Role, AdminState: s.AdminState,
