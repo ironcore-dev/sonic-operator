@@ -232,6 +232,67 @@ spec:
                   last processed.
                 format: int64
                 type: integer
+              releasedVLANs:
+                description: |-
+                  ReleasedVLANs records the SwitchVLANs with members that the intent
+                  compiler released while the Subnet exists, for example because their
+                  switch left the VPC. Only the intent compiler writes the Subnet's
+                  status, so a record here proves that the SwitchVLAN object (by UID) is
+                  one the Subnet itself released. The Subnet takes such a SwitchVLAN back
+                  when its switch is in the VPC again and the object is unchanged since
+                  the release.
+                items:
+                  description: SubnetReleasedVLAN is a SwitchVLAN as the intent compiler
+                    released it.
+                  properties:
+                    members:
+                      description: Members of the SwitchVLAN when it was released.
+                      items:
+                        description: SwitchVLANMember declares a Layer-2 membership.
+                        properties:
+                          interfaceName:
+                            description: InterfaceName is the canonical SONiC Ethernet
+                              or PortChannel name, not an alias.
+                            pattern: ^(Ethernet(0|[1-9][0-9]*)|PortChannel(0|[1-9][0-9]{0,3}))$
+                            type: string
+                          taggingMode:
+                            description: TaggingMode can replace an existing mode
+                              only under Authoritative policy.
+                            enum:
+                            - tagged
+                            - untagged
+                            type: string
+                        required:
+                        - interfaceName
+                        - taggingMode
+                        type: object
+                      maxItems: 512
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    name:
+                      description: Name of the SwitchVLAN.
+                      type: string
+                    switch:
+                      description: Switch the SwitchVLAN is on.
+                      type: string
+                    uid:
+                      description: UID of the SwitchVLAN object.
+                      type: string
+                    vlanID:
+                      description: VLANID of the SwitchVLAN.
+                      format: int32
+                      type: integer
+                  required:
+                  - name
+                  - switch
+                  - uid
+                  - vlanID
+                  type: object
+                maxItems: 512
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               routeTarget:
                 description: |-
                   RouteTarget is the import and export route target of the Subnet's

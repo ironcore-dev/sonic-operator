@@ -816,6 +816,123 @@ var _ = Describe("Intent compiler", func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: subnet.Name}, &api.Subnet{})).NotTo(Succeed())
 	})
 
+	It("takes back a SwitchVLAN that the Subnet itself released, and nothing else", func() {
+		const sw = "reclaim-leaf"
+		labels := map[string]string{"intent-test": "reclaim"}
+		Expect(k8sClient.Create(ctx, &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: sw, Labels: labels}})).To(Succeed())
+		for _, obj := range []client.Object{
+			&api.SwitchVXLANTunnel{ObjectMeta: metav1.ObjectMeta{Name: sw + "-vtep"}, Spec: api.SwitchVXLANTunnelSpec{NetworkResourceSpec: manage(sw), Name: "vtep", SourceAddress: "10.255.4.1", EVPNNVO: "nvo"}},
+			&api.VPC{ObjectMeta: metav1.ObjectMeta{Name: "reclaim-a"}, Spec: api.VPCSpec{SwitchSelector: metav1.LabelSelector{MatchLabels: labels}}},
+			&api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "reclaim-1"}, Spec: api.SubnetSpec{VPC: "reclaim-a", Prefix: "10.85.1.0/24", Attachments: []api.SubnetAttachment{
+				{Switch: sw, InterfaceName: "Ethernet0"}, {Switch: sw, InterfaceName: "Ethernet4", Tagged: true},
+			}}},
+		} {
+			Expect(k8sClient.Create(ctx, obj)).To(Succeed())
+		}
+		c := &IntentCompiler{Client: k8sClient, APIReader: k8sClient, VLANMin: 3660, VLANMax: 3669, VNIMin: 7400000, VNIMax: 7400009, RouteTargetASN: 65000}
+		Expect(c.Validate()).To(Succeed())
+		reconcileSubnet := func() {
+			GinkgoHelper()
+			_, err := (&SubnetReconciler{c}).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: "reclaim-1"}})
+			Expect(err).NotTo(HaveOccurred())
+		}
+		setLabels := func(l map[string]string) {
+			GinkgoHelper()
+			s := get(&api.Switch{}, sw).(*api.Switch)
+			s.Labels = l
+			Expect(k8sClient.Update(ctx, s)).To(Succeed())
+		}
+		reconcileAll(c)
+		name := intentObjectName("subnet", "reclaim-1", sw)
+		subnet := get(&api.Subnet{}, "reclaim-1").(*api.Subnet)
+		members := []api.SwitchVLANMember{{InterfaceName: "Ethernet0", TaggingMode: "untagged"}, {InterfaceName: "Ethernet4", TaggingMode: "tagged"}}
+		Expect(get(&api.SwitchVLAN{}, name).(*api.SwitchVLAN).Spec.Members).To(Equal(members))
+		release := func() *api.SwitchVLAN {
+			GinkgoHelper()
+			setLabels(nil)
+			reconcileSubnet()
+			v := get(&api.SwitchVLAN{}, name).(*api.SwitchVLAN)
+			Expect(metav1.GetControllerOf(v)).To(BeNil())
+			Expect(v.Annotations).To(HaveKeyWithValue(IntentReleasedByAnnotation, "Subnet/reclaim-1/"+string(subnet.UID)))
+			Expect(get(&api.Subnet{}, "reclaim-1").(*api.Subnet).Status.ReleasedVLANs).To(Equal([]api.SubnetReleasedVLAN{{
+				Name: name, UID: v.UID, Switch: sw, VLANID: subnet.Status.VLANID, Members: members}}))
+			return v
+		}
+		expectRefused := func(why string) {
+			GinkgoHelper()
+			before := get(&api.SwitchVLAN{}, name).GetResourceVersion()
+			setLabels(labels)
+			reconcileSubnet()
+			v := get(&api.SwitchVLAN{}, name).(*api.SwitchVLAN)
+			Expect(v.ResourceVersion).To(Equal(before), why)
+			Expect(metav1.GetControllerOf(v)).To(BeNil(), why)
+			compiled := condition(get(&api.Subnet{}, "reclaim-1").(*api.Subnet).Status.Conditions, api.IntentConditionCompiled)
+			Expect(compiled.Reason).To(Equal(intentReasonConflict), why)
+			Expect(compiled.Message).To(ContainSubstring("never adopted"), why)
+		}
+
+		By("releasing the SwitchVLAN when the switch leaves the VPC, and taking it back when it returns")
+		v := release()
+		setLabels(labels)
+		reconcileSubnet()
+		back := get(&api.SwitchVLAN{}, name).(*api.SwitchVLAN)
+		Expect(back.UID).To(Equal(v.UID), "the same object, not a new one")
+		Expect(metav1.GetControllerOf(back).UID).To(Equal(subnet.UID))
+		Expect(back.Labels).To(HaveKeyWithValue(api.IntentKindLabel, "Subnet"))
+		Expect(back.Annotations).NotTo(HaveKey(IntentReleasedAnnotation))
+		Expect(back.Annotations).NotTo(HaveKey(IntentReleasedByAnnotation))
+		Expect(back.Spec.ManagementPolicy).To(Equal(api.VLANManagementPolicyManage))
+		Expect(back.Spec.Members).To(Equal(members))
+		got := get(&api.Subnet{}, "reclaim-1").(*api.Subnet)
+		Expect(got.Status.ReleasedVLANs).To(BeEmpty())
+		Expect(condition(got.Status.Conditions, api.IntentConditionCompiled).Message).NotTo(ContainSubstring("never adopted"))
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name}, &api.SwitchVLANVNI{})).To(Succeed())
+
+		By("refusing a released SwitchVLAN whose annotation names another UID")
+		v = release()
+		v.Annotations[IntentReleasedByAnnotation] = "Subnet/reclaim-1/00000000-0000-0000-0000-000000000000"
+		Expect(k8sClient.Update(ctx, v)).To(Succeed())
+		expectRefused("annotation with another UID")
+		Expect(condition(get(&api.Subnet{}, "reclaim-1").(*api.Subnet).Status.Conditions, api.IntentConditionCompiled).Message).To(ContainSubstring("does not name this Subnet"))
+		v = get(&api.SwitchVLAN{}, name).(*api.SwitchVLAN)
+		v.Annotations[IntentReleasedByAnnotation] = "Subnet/reclaim-1/" + string(subnet.UID)
+		Expect(k8sClient.Update(ctx, v)).To(Succeed())
+		setLabels(labels)
+		reconcileSubnet()
+		Expect(metav1.GetControllerOf(get(&api.SwitchVLAN{}, name))).NotTo(BeNil(), "taken back once the annotation is the Subnet's again")
+
+		By("refusing a released SwitchVLAN whose members were changed")
+		v = release()
+		v.Spec.Members = append(v.Spec.Members, api.SwitchVLANMember{InterfaceName: "Ethernet8", TaggingMode: "tagged"})
+		Expect(k8sClient.Update(ctx, v)).To(Succeed())
+		expectRefused("members changed")
+		Expect(condition(get(&api.Subnet{}, "reclaim-1").(*api.Subnet).Status.Conditions, api.IntentConditionCompiled).Message).To(ContainSubstring("members were changed"))
+
+		By("refusing a foreign SwitchVLAN with the same name and a forged annotation")
+		Expect(k8sClient.Delete(ctx, get(&api.SwitchVLAN{}, name))).To(Succeed())
+		setLabels(nil)
+		reconcileSubnet()
+		Expect(get(&api.Subnet{}, "reclaim-1").(*api.Subnet).Status.ReleasedVLANs).To(BeEmpty(), "the record of a deleted SwitchVLAN is dropped")
+		forged := &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: map[string]string{IntentReleasedByAnnotation: "Subnet/reclaim-1/" + string(subnet.UID)}},
+			Spec: api.SwitchVLANSpec{SwitchRef: api.SwitchVLANReference{Name: sw}, VLANID: subnet.Status.VLANID, ManagementPolicy: api.VLANManagementPolicyObserve, Members: members}}
+		Expect(k8sClient.Create(ctx, forged)).To(Succeed())
+		// Even with a forged record of an earlier object of that name.
+		s := get(&api.Subnet{}, "reclaim-1").(*api.Subnet)
+		s.Status.ReleasedVLANs = []api.SubnetReleasedVLAN{{Name: name, UID: v.UID, Switch: sw, VLANID: subnet.Status.VLANID, Members: members}}
+		Expect(k8sClient.Status().Update(ctx, s)).To(Succeed())
+		expectRefused("forged annotation on a foreign SwitchVLAN")
+		Expect(condition(get(&api.Subnet{}, "reclaim-1").(*api.Subnet).Status.Conditions, api.IntentConditionCompiled).Message).To(ContainSubstring("records no release"))
+		Expect(k8sClient.Delete(ctx, forged)).To(Succeed())
+
+		By("refusing to take back a SwitchVLAN whose port another object claimed in the meantime")
+		reconcileSubnet()
+		Expect(metav1.GetControllerOf(get(&api.SwitchVLAN{}, name))).NotTo(BeNil(), "a new SwitchVLAN once the foreign one is gone")
+		release()
+		Expect(k8sClient.Create(ctx, &api.SwitchPortChannel{ObjectMeta: metav1.ObjectMeta{Name: sw + "-pc"}, Spec: api.SwitchPortChannelSpec{NetworkResourceSpec: manage(sw), Name: "PortChannel5", Members: []string{"Ethernet4"}}})).To(Succeed())
+		expectRefused("port claimed by a port channel")
+		Expect(condition(get(&api.Subnet{}, "reclaim-1").(*api.Subnet).Status.Conditions, api.IntentConditionCompiled).Message).To(ContainSubstring("Ethernet4 is a member of PortChannel5"))
+	})
+
 	It("accepts the sample intent objects", func() {
 		data, err := os.ReadFile(filepath.Join("..", "..", "config", "samples", "sonic_v1alpha1_intent.yaml"))
 		Expect(err).NotTo(HaveOccurred())

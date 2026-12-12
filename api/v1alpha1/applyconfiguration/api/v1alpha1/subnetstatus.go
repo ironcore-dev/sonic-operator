@@ -25,6 +25,14 @@ type SubnetStatusApplyConfiguration struct {
 	// RouteTarget is the import and export route target of the Subnet's
 	// L2VNI. Allocated like VLANID.
 	RouteTarget *apiv1alpha1.RouteIdentifier `json:"routeTarget,omitempty"`
+	// ReleasedVLANs records the SwitchVLANs with members that the intent
+	// compiler released while the Subnet exists, for example because their
+	// switch left the VPC. Only the intent compiler writes the Subnet's
+	// status, so a record here proves that the SwitchVLAN object (by UID) is
+	// one the Subnet itself released. The Subnet takes such a SwitchVLAN back
+	// when its switch is in the VPC again and the object is unchanged since
+	// the release.
+	ReleasedVLANs []SubnetReleasedVLANApplyConfiguration `json:"releasedVLANs,omitempty"`
 }
 
 // SubnetStatusApplyConfiguration constructs a declarative configuration of the SubnetStatus type for use with
@@ -98,5 +106,18 @@ func (b *SubnetStatusApplyConfiguration) WithVNI(value uint32) *SubnetStatusAppl
 // If called multiple times, the RouteTarget field is set to the value of the last call.
 func (b *SubnetStatusApplyConfiguration) WithRouteTarget(value apiv1alpha1.RouteIdentifier) *SubnetStatusApplyConfiguration {
 	b.RouteTarget = &value
+	return b
+}
+
+// WithReleasedVLANs adds the given value to the ReleasedVLANs field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the ReleasedVLANs field.
+func (b *SubnetStatusApplyConfiguration) WithReleasedVLANs(values ...*SubnetReleasedVLANApplyConfiguration) *SubnetStatusApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithReleasedVLANs")
+		}
+		b.ReleasedVLANs = append(b.ReleasedVLANs, *values[i])
+	}
 	return b
 }

@@ -6,6 +6,7 @@ package v1alpha1
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // Labels the intent compiler sets on every device object it creates. An
@@ -185,6 +186,39 @@ type SubnetStatus struct {
 	// L2VNI. Allocated like VLANID.
 	// +optional
 	RouteTarget RouteIdentifier `json:"routeTarget,omitempty"`
+	// ReleasedVLANs records the SwitchVLANs with members that the intent
+	// compiler released while the Subnet exists, for example because their
+	// switch left the VPC. Only the intent compiler writes the Subnet's
+	// status, so a record here proves that the SwitchVLAN object (by UID) is
+	// one the Subnet itself released. The Subnet takes such a SwitchVLAN back
+	// when its switch is in the VPC again and the object is unchanged since
+	// the release.
+	// +optional
+	// +kubebuilder:validation:MaxItems=512
+	// +listType=map
+	// +listMapKey=name
+	ReleasedVLANs []SubnetReleasedVLAN `json:"releasedVLANs,omitempty"`
+}
+
+// SubnetReleasedVLAN is a SwitchVLAN as the intent compiler released it.
+type SubnetReleasedVLAN struct {
+	// Name of the SwitchVLAN.
+	// +required
+	Name string `json:"name"`
+	// UID of the SwitchVLAN object.
+	// +required
+	UID types.UID `json:"uid"`
+	// Switch the SwitchVLAN is on.
+	// +required
+	Switch string `json:"switch"`
+	// VLANID of the SwitchVLAN.
+	// +required
+	VLANID uint32 `json:"vlanID"`
+	// Members of the SwitchVLAN when it was released.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=512
+	Members []SwitchVLANMember `json:"members,omitempty"`
 }
 
 // +kubebuilder:object:root=true

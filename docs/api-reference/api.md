@@ -1322,6 +1322,26 @@ _Appears in:_
 | `tagged` _boolean_ | Tagged carries the Subnet's VLAN tagged. Otherwise it is the port's<br />untagged VLAN. |  |  |
 
 
+#### SubnetReleasedVLAN
+
+
+
+SubnetReleasedVLAN is a SwitchVLAN as the intent compiler released it.
+
+
+
+_Appears in:_
+- [SubnetStatus](#subnetstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name of the SwitchVLAN. |  |  |
+| `uid` _[UID](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#uid-types-pkg)_ | UID of the SwitchVLAN object. |  |  |
+| `switch` _string_ | Switch the SwitchVLAN is on. |  |  |
+| `vlanID` _integer_ | VLANID of the SwitchVLAN. |  |  |
+| `members` _[SwitchVLANMember](#switchvlanmember) array_ | Members of the SwitchVLAN when it was released. |  | MaxItems: 512 <br /> |
+
+
 #### SubnetSpec
 
 
@@ -1361,6 +1381,7 @@ _Appears in:_
 | `vlanID` _integer_ | VLANID is the VLAN allocated to the Subnet on every switch of its VPC.<br />It is allocated once and kept for the life of the Subnet, also across<br />manager restarts. |  |  |
 | `vni` _integer_ | VNI is the L2VNI allocated to the Subnet. Allocated like VLANID. |  |  |
 | `routeTarget` _[RouteIdentifier](#routeidentifier)_ | RouteTarget is the import and export route target of the Subnet's<br />L2VNI. Allocated like VLANID. |  | MaxLength: 21 <br />Pattern: `^((0\|[1-9][0-9]\{0,9\})\|([0-9]\{1,3\}\.)\{3\}[0-9]\{1,3\}):(0\|[1-9][0-9]\{0,9\})$` <br /> |
+| `releasedVLANs` _[SubnetReleasedVLAN](#subnetreleasedvlan) array_ | ReleasedVLANs records the SwitchVLANs with members that the intent<br />compiler released while the Subnet exists, for example because their<br />switch left the VPC. Only the intent compiler writes the Subnet's<br />status, so a record here proves that the SwitchVLAN object (by UID) is<br />one the Subnet itself released. The Subnet takes such a SwitchVLAN back<br />when its switch is in the VPC again and the object is unchanged since<br />the release. |  | MaxItems: 512 <br /> |
 
 
 #### Switch
@@ -3425,6 +3446,7 @@ SwitchVLANMember declares a Layer-2 membership.
 
 
 _Appears in:_
+- [SubnetReleasedVLAN](#subnetreleasedvlan)
 - [SwitchVLANSpec](#switchvlanspec)
 
 | Field | Description | Default | Validation |

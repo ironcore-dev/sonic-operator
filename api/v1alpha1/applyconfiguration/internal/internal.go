@@ -626,6 +626,27 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: tagged
       type:
         scalar: boolean
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SubnetReleasedVLAN
+  map:
+    fields:
+    - name: members
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchVLANMember
+          elementRelationship: atomic
+    - name: name
+      type:
+        scalar: string
+    - name: switch
+      type:
+        scalar: string
+    - name: uid
+      type:
+        namedType: io.k8s.apimachinery.pkg.types.UID
+    - name: vlanID
+      type:
+        scalar: numeric
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SubnetSpec
   map:
     fields:
@@ -664,6 +685,14 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: observedGeneration
       type:
         scalar: numeric
+    - name: releasedVLANs
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SubnetReleasedVLAN
+          elementRelationship: associative
+          keys:
+          - name
     - name: routeTarget
       type:
         namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.RouteIdentifier

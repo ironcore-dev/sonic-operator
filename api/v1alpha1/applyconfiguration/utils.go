@@ -83,6 +83,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &apiv1alpha1.SubnetApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("SubnetAttachment"):
 		return &apiv1alpha1.SubnetAttachmentApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SubnetReleasedVLAN"):
+		return &apiv1alpha1.SubnetReleasedVLANApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("SubnetSpec"):
 		return &apiv1alpha1.SubnetSpecApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("SubnetStatus"):
