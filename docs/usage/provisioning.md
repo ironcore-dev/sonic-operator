@@ -520,6 +520,11 @@ restricted by `resourceNames` to the switch's name:
 
 `list` and `watch` work only with the field selector `metadata.name=<name>`.
 The approver creates the Lease, because `create` cannot be restricted by name.
+A Lease left by an earlier Switch of the same name is handed over to the new
+Switch: the approver replaces its owner and clears its holder record and its
+annotations, among them the `sonic.k8c.io/client-certificate-not-after` the
+earlier switchlet wrote. The switch's own Lease updates are not subject to
+the admission policy below, which matches only the approver.
 
 CSRs are cluster-scoped, so the switch's renewal request is read through a
 ClusterRole and ClusterRoleBinding per switch, both named

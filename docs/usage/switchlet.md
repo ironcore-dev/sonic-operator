@@ -14,8 +14,10 @@ flag `--enable-switchlet-delivery` and the Switch field
   writes `/etc/sonic-operator/enrollment/bootstrap.json` and the switch
   redeems its join token for a client certificate.
 - The CSR approver (`config/switch-access`) running as its own Deployment
-  and ServiceAccount. It approves the certificate and creates the per-switch
-  Role, RoleBinding and Lease.
+  and ServiceAccount. It approves the certificate and the switch's
+  renewals, and creates the per-switch Role, RoleBinding and Lease, and the
+  ClusterRole and ClusterRoleBinding that let the switch read back its
+  renewal request.
 - The agent with `--switchconfig-transactions` and the rollback watchdog.
   Every generation goes through the transaction engine.
 
@@ -167,11 +169,20 @@ Set `spec.configDelivery: Switchlet` and run the manager with
 1. **Enrollment.** If the credential directory holds no valid certificate
    for the bootstrap's identity, the switchlet generates an ECDSA P-256 key
    in `client.pem` (mode `0600`). It sends a request for that key with the
-   join token to `POST /enroll` and polls for the certificate. The key never
-   leaves the switch. The request is stored in `enrollment.csr` and every
-   attempt sends the same bytes, also after the agent restarts: the
-   provisioning server accepts a redeemed token again only with the
-   identical request and reports any other as `EnrollmentConflict`.
+   join token to `POST /enroll` and polls for the certificate every 5
+   seconds. The key never leaves the switch. The request is stored in
+   `enrollment.csr` and every attempt sends the same bytes, also after the
+   agent restarts: the provisioning server accepts a redeemed token again
+   only with the identical request and reports any other as
+   `EnrollmentConflict`. A failed attempt is retried after 10 seconds, or
+   after a minute once the provisioning server refused the token. The
+   provisioning server rate-limits `/ztp` and the enrollment endpoints per
+   source address (`--enrollment-rate-per-source`, default 1 request per
+   second with a burst of 10); the switchlet's request and polling stay
+   well inside that. If the server answers `429 Too Many Requests`, the
+   switchlet waits at least as long as its `Retry-After` header asks (at
+   most 15 minutes) before it sends the request or polls again. Switches
+   behind one source NAT share the limit; raise it for them.
 2. **Watch.** An informer watches
    `switchconfigs.sonic.k8c.io` in `sonic-switches` with the field selector
    `metadata.name=<switch>`. This is all the per-switch Role allows. A
@@ -211,10 +222,40 @@ Set `spec.configDelivery: Switchlet` and run the manager with
    minutes). It never reverts a confirmed configuration because the API is
    unreachable.
 8. **Rotation.** At two thirds of the certificate's lifetime (from its
-   notBefore and notAfter), the switchlet creates a
-   `CertificateSigningRequest` under a fixed name derived from its identity,
-   for a new key. See [Known gaps](#known-gaps). After expiry it re-enrolls
-   with its existing key; see
+   notBefore and notAfter), the switchlet renews the certificate with a new
+   key through the CSR API, authenticated with its current certificate:
+   - It reads the `CertificateSigningRequest`
+     `sonic-switch-renewal-<switch>` (the bootstrap carries the name as
+     `renewalCertificateSigningRequest`). Together with the switch's Role
+     and RoleBinding, the approver writes a ClusterRole and
+     ClusterRoleBinding `sonic-switch-renewal-<switch>` that let the
+     switch's identity get, watch and delete this one request. The switch
+     group may create requests (`config/switch-access/switch_role.yaml`).
+   - If there is none, it creates it: signer
+     `kubernetes.io/kube-apiserver-client`, usages `digital signature` and
+     `client auth`, subject `CN=<identity>, O=sonic-operator:switches`, and
+     the lifetime of the current certificate, between 10 minutes and 30
+     days.
+   - A request under the name that is not this identity's pending request
+     for the renewal key (left by an earlier identity, for another key, or
+     denied or failed) is deleted, with its UID as precondition, and the
+     renewal is requested again. The approver denies and deletes a renewal
+     it refuses (the identity is no longer enrolled at that generation, its
+     RoleBinding is gone, or the request does not ask for exactly its own
+     identity); the switchlet then logs that its request disappeared and
+     requests it again a minute later.
+   - The approver approves a renewal of the requester's own identity while
+     the Switch is enrolled at that generation and its RoleBinding binds
+     the identity. Once the signer issued the certificate, the switchlet
+     installs it with the new key, deletes the request so that the name is
+     free for the next renewal, and reconnects, so that the watch, the
+     Lease and every later request use the new certificate.
+   - If the switch may not read its request (`ErrRenewalUnreadable`: its
+     access was revoked, or the approver predates the per-switch
+     ClusterRole), it creates nothing, keeps its current certificate and
+     tries again hourly.
+
+   After expiry it re-enrolls with its existing key; see
    [Re-enrollment after expiry](#re-enrollment-after-expiry).
 9. **Clock skew.** The signer backdates a certificate's notBefore a
    little. If the switch's clock is further behind, a certificate just
@@ -310,14 +351,6 @@ expiry.
 
 ## Known gaps
 
-- **Renewal cannot be collected.** The per-switch grant lets the switch
-  group create CertificateSigningRequests but not read them, so the switch
-  cannot fetch its renewed certificate. The switchlet logs
-  `ErrRenewalUnreadable`, keeps its current certificate and retries hourly.
-  When the certificate expires, the Switch reports `CertificateExpired`, and
-  an operator re-enrolls the switch (see
-  [Re-enrollment after expiry](#re-enrollment-after-expiry)). The switch needs `get` on its own renewal
-  request, by name, before rotation works end to end.
 - **Re-enrollment needs a ZTP run.** After expiry the switchlet uses the
   join token of its bootstrap and does not fetch a new one. An operator has
   to reopen the window and run ZTP on the switch again.
