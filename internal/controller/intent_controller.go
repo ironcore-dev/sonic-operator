@@ -211,8 +211,10 @@ type intentOwner struct {
 	// verified; only a Subnet sets it. The object is taken back only in that
 	// version, and the update is refused if it changed since.
 	reclaim map[string]string
-	// released, when set, collects the SwitchVLANs released while writing.
-	released *[]api.SubnetReleasedVLAN
+	// recordRelease, when set, records a release in the owner's status
+	// before the SwitchVLAN is released (write-ahead), so that a release is
+	// never done without its record; only a Subnet sets it.
+	recordRelease func(context.Context, api.SubnetReleasedVLAN) error
 }
 
 // releasedBy is the value of IntentReleasedByAnnotation for an owner.
@@ -483,6 +485,15 @@ func (c *IntentCompiler) removeProduct(ctx context.Context, owner intentOwner, o
 // releaseVLAN turns a produced SwitchVLAN into a device object outside the
 // intent layer: no owner reference, no intent labels, Observe policy, and an
 // annotation that says why it is kept.
+//
+// The release is recorded in the owner's status first. If the SwitchVLAN
+// update then fails, the record names an object that the owner still
+// controls: it never allows a take-back (reclaimRefusal requires an object
+// without controller, released by this owner, with the recorded UID), the
+// next reconcile releases the object again under the same record, and a
+// record whose object is still controlled at the end of a reconcile is
+// dropped (releasedRecords). If the status write after the release fails
+// instead, the record is already there.
 func (c *IntentCompiler) releaseVLAN(ctx context.Context, owner intentOwner, v *api.SwitchVLAN) error {
 	released := v.DeepCopy()
 	var refs []metav1.OwnerReference
@@ -507,15 +518,38 @@ func (c *IntentCompiler) releaseVLAN(ctx context.Context, owner intentOwner, v *
 		owner.kind, owner.obj.GetName(), owner.obj.GetUID(), v.Spec.VLANID, strings.Join(members, ","), v.Spec.SwitchRef.Name, owner.kind)
 	released.Annotations[IntentReleasedByAnnotation] = releasedBy(owner.kind, owner.obj)
 	released.Spec.ManagementPolicy = api.VLANManagementPolicyObserve
-	if err := c.Update(ctx, released); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	if owner.released != nil {
-		*owner.released = append(*owner.released, api.SubnetReleasedVLAN{
+	if owner.recordRelease != nil {
+		if err := owner.recordRelease(ctx, api.SubnetReleasedVLAN{
 			Name: released.Name, UID: released.UID, Switch: released.Spec.SwitchRef.Name, VLANID: released.Spec.VLANID, Members: slices.Clone(released.Spec.Members),
-		})
+		}); err != nil {
+			return err
+		}
 	}
-	return nil
+	// Update, not patch: the resourceVersion makes the update fail if the
+	// object changed since it was read, so the members are the recorded ones.
+	return client.IgnoreNotFound(c.Update(ctx, released))
+}
+
+// recordRelease returns the write-ahead recorder of a Subnet's releases: it
+// adds or replaces the record of the SwitchVLAN in the Subnet's status and
+// writes the status, unless it records exactly that already.
+func (r *SubnetReconciler) recordRelease(subnet *api.Subnet) func(context.Context, api.SubnetReleasedVLAN) error {
+	return func(ctx context.Context, rec api.SubnetReleasedVLAN) error {
+		records := []api.SubnetReleasedVLAN{rec}
+		for _, old := range subnet.Status.ReleasedVLANs {
+			if old.Name != rec.Name {
+				records = append(records, old)
+			} else if equality.Semantic.DeepEqual(old, rec) {
+				return nil
+			}
+		}
+		sort.Slice(records, func(i, j int) bool { return records[i].Name < records[j].Name })
+		subnet.Status.ReleasedVLANs = records
+		if err := r.Status().Update(ctx, subnet); err != nil {
+			return fmt.Errorf("record the release of SwitchVLAN %s: %w", rec.Name, err)
+		}
+		return nil
+	}
 }
 
 // reclaimRefusal says why the Subnet may not take back the SwitchVLAN v,
@@ -1015,7 +1049,7 @@ func (r *SubnetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err := r.Get(ctx, req.NamespacedName, subnet); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	owner := intentOwner{kind: intentKindSubnet, obj: subnet}
+	owner := intentOwner{kind: intentKindSubnet, obj: subnet, recordRelease: r.recordRelease(subnet)}
 	if !subnet.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, r.finalizeSubnet(ctx, owner, subnet)
 	}
@@ -1161,8 +1195,6 @@ func (r *SubnetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		}
 	}
 	var results []writeResult
-	var releasedNow []api.SubnetReleasedVLAN
-	owner.released = &releasedNow
 	if keep {
 		// A transient or invalid input leaves the running Subnet as it is.
 		var err error
@@ -1183,7 +1215,7 @@ func (r *SubnetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	status := subnet.Status.DeepCopy()
 	status.IntentStatus = intentStatus(subnet.Status.IntentStatus, subnet.Generation, switches, problems, results)
 	meta.SetStatusCondition(&status.Conditions, subnetGatewayCondition(subnet.Generation, gatewayAddress))
-	released, err := r.releasedRecords(ctx, subnet, releasedNow)
+	released, err := r.releasedRecords(ctx, subnet)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -1570,19 +1602,17 @@ func (r *SubnetReconciler) reclaimCandidates(ctx context.Context, subnet *api.Su
 	return out, problems, nil
 }
 
-// releasedRecords returns the Subnet's records of released SwitchVLANs: the
-// ones it has, with those released now, keeping only records whose object
-// still exists (same UID) and is still released (no controller). A
-// SwitchVLAN that was taken back or deleted loses its record.
-func (r *SubnetReconciler) releasedRecords(ctx context.Context, subnet *api.Subnet, now []api.SubnetReleasedVLAN) ([]api.SubnetReleasedVLAN, error) {
-	if len(subnet.Status.ReleasedVLANs) == 0 && len(now) == 0 {
+// releasedRecords returns the Subnet's records of released SwitchVLANs
+// (including those recorded during this reconcile, see releaseVLAN), keeping
+// only records whose object still exists (same UID) and is released (no
+// controller). A SwitchVLAN that was taken back or deleted, or whose release
+// was recorded but did not happen, loses its record.
+func (r *SubnetReconciler) releasedRecords(ctx context.Context, subnet *api.Subnet) ([]api.SubnetReleasedVLAN, error) {
+	if len(subnet.Status.ReleasedVLANs) == 0 {
 		return nil, nil
 	}
 	records := map[string]api.SubnetReleasedVLAN{}
 	for _, rec := range subnet.Status.ReleasedVLANs {
-		records[rec.Name] = rec
-	}
-	for _, rec := range now {
 		records[rec.Name] = rec
 	}
 	list := &api.SwitchVLANList{}
