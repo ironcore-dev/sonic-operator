@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	"github.com/kubermatic-labs/sonic-operator/internal/enrollment"
@@ -61,12 +62,26 @@ func newEnrollFixture(t *testing.T) *enrollFixture {
 	sw := &api.Switch{
 		ObjectMeta: metav1.ObjectMeta{Name: "leaf-1", UID: "uid-leaf-1"},
 		Spec:       api.SwitchSpec{MacAddress: "AA:BB:CC:DD:EE:01", SerialNumber: "SN1", ProvisioningGeneration: 1},
-		Status: api.SwitchStatus{Enrollment: &api.SwitchEnrollmentStatus{
-			ProvisioningGeneration: 1, WindowOpenedAt: &metav1.Time{Time: now}, WindowExpiresAt: &metav1.Time{Time: now.Add(enrollment.DefaultWindow)},
-		}},
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sw).WithStatusSubresource(&api.Switch{}).Build()
-	f := &enrollFixture{t: t, c: c, server: enrollment.NewServer(c, c, enrollment.Options{}), sw: sw}
+	// The window as the enrollment controller opens it: recorded in the
+	// window annotation, which is the authority, and reported in status.
+	window := enrollment.NewWindowRecord(sw, now, enrollment.DefaultWindow)
+	window.Annotate(sw)
+	sw.Status.Enrollment = window.Status()
+	// kube-apiserver sets spec.username to the creator; the fake client does
+	// not, so the fixture plays the provisioning server's identity. The
+	// server answers only for requests it created itself.
+	const requester = "system:serviceaccount:sonic-operator-system:sonic-operator-controller-manager"
+	raw := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sw).WithStatusSubresource(&api.Switch{}).Build()
+	c := interceptor.NewClient(raw, interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if csr, ok := obj.(*certificatesv1.CertificateSigningRequest); ok {
+				csr.Spec.Username = requester
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+	f := &enrollFixture{t: t, c: c, server: enrollment.NewServer(c, c, enrollment.Options{Requester: requester}), sw: sw}
 	mux := http.NewServeMux()
 	f.server.Register(mux)
 	srv := httptest.NewServer(mux)
@@ -216,13 +231,15 @@ func TestSwitchletEnrollmentSurvivesRestartsAndReenrollsInANewWindow(t *testing.
 	if err := f.c.Get(t.Context(), client.ObjectKey{Name: f.sw.Name}, sw); err != nil {
 		t.Fatal(err)
 	}
+	// As the enrollment controller does: the new window is recorded in the
+	// annotation together with the spec change and then reported in status.
 	sw.Spec.Enrollment = &api.SwitchEnrollment{ReopenWindow: "after-expiry"}
+	reopened := enrollment.NewWindowRecord(sw, time.Now(), enrollment.DefaultWindow)
+	reopened.Annotate(sw)
 	if err := f.c.Update(t.Context(), sw); err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now()
-	sw.Status.Enrollment = &api.SwitchEnrollmentStatus{ProvisioningGeneration: 1, ReopenWindow: "after-expiry",
-		WindowOpenedAt: &metav1.Time{Time: now}, WindowExpiresAt: &metav1.Time{Time: now.Add(enrollment.DefaultWindow)}}
+	sw.Status.Enrollment = reopened.Status()
 	if err := f.c.Status().Update(t.Context(), sw); err != nil {
 		t.Fatal(err)
 	}
