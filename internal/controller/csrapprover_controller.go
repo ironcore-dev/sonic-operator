@@ -6,6 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	certificatesv1 "k8s.io/api/certificates/v1"
@@ -18,9 +21,11 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	"github.com/kubermatic-labs/sonic-operator/internal/enrollment"
@@ -61,6 +66,8 @@ func init() {
 //     cannot hold a request name, and a revoked switch, which keeps the
 //     group-wide create on CSRs, gets nothing
 //     (docs/design/spikes/k8s-mechanics.md, Q3).
+//   - Any other request that asks for a switch identity (CN switch:...) or a
+//     switch group (O sonic-operator:...) is denied and deleted.
 type CSRApproverReconciler struct {
 	client.Client
 	// APIReader reads Switches, join token Secrets and RoleBindings
@@ -77,6 +84,37 @@ type CSRApproverReconciler struct {
 	Access *SwitchAccessReconciler
 	// Recorder emits events on Switches. Optional.
 	Recorder events.EventRecorder
+}
+
+// grantFailureEvents rate-limits the warning about a failing RBAC write, per
+// Switch UID: the request is retried with backoff, and each retry would
+// otherwise add an event. A persistent failure is reported every
+// grantFailureEventInterval.
+var grantFailureEvents = &eventLimiter{interval: grantFailureEventInterval, last: map[string]time.Time{}}
+
+const grantFailureEventInterval = 5 * time.Minute
+
+// eventLimiter lets an event through once per interval and key.
+type eventLimiter struct {
+	mu       sync.Mutex
+	interval time.Duration
+	last     map[string]time.Time
+}
+
+func (l *eventLimiter) allow(key string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if t, ok := l.last[key]; ok && now.Sub(t) < l.interval {
+		return false
+	}
+	for k, t := range l.last {
+		// Forget keys that would be let through anyway.
+		if now.Sub(t) >= l.interval {
+			delete(l.last, k)
+		}
+	}
+	l.last[key] = now
+	return true
 }
 
 // The approver's own permissions (list, watch and delete of CSRs, update of
@@ -110,10 +148,24 @@ func (r *CSRApproverReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if kind == enrollment.CSRNotOurs || !csr.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
 	}
+	// A finished request is left alone, except under a reserved renewal
+	// name that is not the requester's own: there it still holds the name
+	// another switch must renew under.
 	if enrollment.IsDenied(csr) || enrollment.IsFailed(csr) {
-		return ctrl.Result{}, nil
+		switch {
+		case !enrollment.IsRenewalCSRName(csr.Name):
+			return ctrl.Result{}, nil
+		case kind == enrollment.CSRRenewal:
+			if id, ok := enrollment.ParseSwitchUsername(csr.Spec.Username); ok && csr.Name == enrollment.RenewalCSRName(id.Name) {
+				return ctrl.Result{}, nil
+			}
+			uid := csr.UID
+			return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, csr, client.Preconditions{UID: &uid}))
+		}
 	}
 	switch kind {
+	case enrollment.CSRForeignSwitchIdentity:
+		return ctrl.Result{}, r.reconcileForeign(ctx, csr)
 	case enrollment.CSREnrollment:
 		return ctrl.Result{}, r.reconcileEnrollment(ctx, csr)
 	case enrollment.CSRRenewal:
@@ -123,6 +175,61 @@ func (r *CSRApproverReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, r.reconcileRenewal(ctx, csr)
 	}
 	return ctrl.Result{}, nil
+}
+
+// reconcileForeign denies and deletes a request for a switch identity or a
+// switch group that neither the provisioning server (enrollment) nor a
+// switch (renewal) created. Only those two may ask for one; left pending,
+// such a request would grant a switch's access with one mistaken manual
+// approval. Deleting it also frees its name, which may be the name of a
+// switch's enrollment request.
+func (r *CSRApproverReconciler) reconcileForeign(ctx context.Context, csr *certificatesv1.CertificateSigningRequest) error {
+	log := logf.FromContext(ctx)
+	// Under a renewal name the switch whose name is held is the one
+	// affected, whatever identity the request asks for.
+	name, renewalName := strings.CutPrefix(csr.Name, enrollment.RenewalCSRPrefix)
+	if !renewalName {
+		name = enrollment.RequestedSwitchName(csr.Spec.Request)
+	}
+	sw, err := r.getSwitch(ctx, name)
+	if err != nil {
+		return err
+	}
+	if csr.Spec.SignerName != certificatesv1.KubeAPIServerClientSignerName || enrollment.IsDenied(csr) || enrollment.IsFailed(csr) {
+		// Squats a switch's renewal name with another signer, which the
+		// approver cannot deny, or holds it after someone denied it;
+		// deleting frees the name.
+		log.Info("Deleting a request under a switch's renewal name that is not a switch renewal", "csr", csr.Name, "requester", csr.Spec.Username, "signer", csr.Spec.SignerName)
+		r.event(sw, corev1.EventTypeWarning, "ForeignSwitchIdentityDenied",
+			"Deleted CertificateSigningRequest %s from %s for signer %s: renewal request names are reserved for switch renewals for %s",
+			csr.Name, csr.Spec.Username, csr.Spec.SignerName, certificatesv1.KubeAPIServerClientSignerName)
+		uid := csr.UID
+		return client.IgnoreNotFound(r.Delete(ctx, csr, client.Preconditions{UID: &uid}))
+	}
+	if enrollment.IsApproved(csr) {
+		// Approved by someone else; the approval cannot be undone, and the
+		// identity gets no access from it unless it is enrolled anyway.
+		log.Error(nil, "A request for a switch identity from neither the provisioning server nor a switch was approved by someone else",
+			"csr", csr.Name, "requester", csr.Spec.Username)
+		r.event(sw, corev1.EventTypeWarning, "ForeignSwitchIdentityApproved",
+			"CertificateSigningRequest %s from %s asks for a switch identity and was approved by someone else", csr.Name, csr.Spec.Username)
+		if !renewalName {
+			return nil
+		}
+		// The approval cannot be undone, but the name is freed.
+		uid := csr.UID
+		return client.IgnoreNotFound(r.Delete(ctx, csr, client.Preconditions{UID: &uid}))
+	}
+	csrApproverDecisions.WithLabelValues(enrollment.CSRForeignSwitchIdentity.String(), "denied").Inc()
+	r.event(sw, corev1.EventTypeWarning, "ForeignSwitchIdentityDenied",
+		"Denied and deleted CertificateSigningRequest %s from %s: only the provisioning server and the switch itself may ask for a switch identity", csr.Name, csr.Spec.Username)
+	log.Info("Denying and deleting a request for a switch identity from neither the provisioning server nor a switch", "csr", csr.Name, "requester", csr.Spec.Username)
+	if err := r.setCondition(ctx, csr, certificatesv1.CertificateDenied,
+		"Only the provisioning server (enrollment) and the switch itself (renewal) may ask for a switch identity or the switch group"); err != nil {
+		return err
+	}
+	uid := csr.UID
+	return client.IgnoreNotFound(r.Delete(ctx, csr, client.Preconditions{UID: &uid}))
 }
 
 func (r *CSRApproverReconciler) getSwitch(ctx context.Context, name string) (*api.Switch, error) {
@@ -207,8 +314,12 @@ func (r *CSRApproverReconciler) reconcileEnrollment(ctx context.Context, csr *ce
 }
 
 // grant records the enrolled generation on the Switch and writes its RBAC.
+// If writing the RBAC fails, the recorded generation is taken back, so the
+// Switch never reports an enrollment whose access was not granted.
 func (r *CSRApproverReconciler) grant(ctx context.Context, sw *api.Switch) error {
 	gen := sw.Spec.ProvisioningGeneration
+	var recorded bool
+	var previous int64
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		current := &api.Switch{}
 		if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(sw), current); err != nil {
@@ -222,10 +333,12 @@ func (r *CSRApproverReconciler) grant(ctx context.Context, sw *api.Switch) error
 			return nil
 		}
 		original := current.DeepCopy()
+		previous = current.Status.EnrolledProvisioningGeneration
 		current.Status.EnrolledProvisioningGeneration = gen
 		if err := r.Status().Patch(ctx, current, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
+		recorded = true
 		sw = current
 		return nil
 	})
@@ -234,9 +347,43 @@ func (r *CSRApproverReconciler) grant(ctx context.Context, sw *api.Switch) error
 	}
 	granted := sw
 	if err := r.Access.Grant(ctx, granted); err != nil {
+		if grantFailureEvents.allow(string(granted.UID), time.Now()) {
+			r.event(granted, corev1.EventTypeWarning, "EnrollmentAccessFailed",
+				"Could not write the API access (Lease, Role, RoleBinding) of %s, so its enrollment request is not approved yet and is retried: %v",
+				api.SwitchIdentityUsername(granted.Name, granted.UID, granted.Spec.ProvisioningGeneration), err)
+		}
+		if recorded {
+			return errors.Join(err, r.ungrant(ctx, granted, previous))
+		}
 		return err
 	}
 	return r.confirmGrant(ctx, granted)
+}
+
+// ungrant takes back a recorded enrolled generation after writing the
+// switch's RBAC failed, and removes what was written of it. The request
+// stays unapproved and is checked again.
+func (r *CSRApproverReconciler) ungrant(ctx context.Context, granted *api.Switch, previous int64) error {
+	gen := granted.Spec.ProvisioningGeneration
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &api.Switch{}
+		if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(granted), current); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if current.UID != granted.UID || current.Status.EnrolledProvisioningGeneration != gen {
+			return nil
+		}
+		original := current.DeepCopy()
+		current.Status.EnrolledProvisioningGeneration = previous
+		return r.Status().Patch(ctx, current, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))
+	})
+	if err != nil {
+		return fmt.Errorf("taking back the enrolled generation of switch %q after granting its access failed: %w", granted.Name, err)
+	}
+	if err := r.Access.Revoke(ctx, granted.Name, string(granted.UID)); err != nil {
+		return fmt.Errorf("removing the partly written access of switch %q: %w", granted.Name, err)
+	}
+	return nil
 }
 
 // confirmGrant re-reads the Switch after its RBAC was written for granted.
@@ -364,10 +511,35 @@ func (r *CSRApproverReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	signer := predicate.NewPredicateFuncs(func(o client.Object) bool {
 		csr, ok := o.(*certificatesv1.CertificateSigningRequest)
-		return ok && csr.Spec.SignerName == certificatesv1.KubeAPIServerClientSignerName
+		return ok && (csr.Spec.SignerName == certificatesv1.KubeAPIServerClientSignerName || enrollment.IsRenewalCSRName(csr.Name))
 	})
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&certificatesv1.CertificateSigningRequest{}, builder.WithPredicates(signer)).
+		// A pending request must be checked again when its Switch changes:
+		// a bumped generation, a reopened window or a deletion denies it at
+		// once, before an operator could approve it (spec.enrollment.approval:
+		// Manual) for an identity that is no longer current.
+		Watches(&api.Switch{}, handler.EnqueueRequestsFromMapFunc(r.pendingEnrollmentsOf),
+			builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}))).
 		Named("csrapprover").
 		Complete(r)
+}
+
+// pendingEnrollmentsOf returns the pending enrollment requests of a Switch.
+func (r *CSRApproverReconciler) pendingEnrollmentsOf(ctx context.Context, obj client.Object) []reconcile.Request {
+	csrs := &certificatesv1.CertificateSigningRequestList{}
+	if err := r.List(ctx, csrs, client.MatchingLabels{enrollment.CSRLabelEnrollment: "true"}); err != nil {
+		logf.FromContext(ctx).Error(err, "listing enrollment requests of a changed Switch", "switch", obj.GetName())
+		return nil
+	}
+	var out []reconcile.Request
+	for i := range csrs.Items {
+		csr := &csrs.Items[i]
+		if csr.Annotations[enrollment.CSRAnnotationSwitch] != obj.GetName() ||
+			enrollment.IsApproved(csr) || enrollment.IsDenied(csr) || enrollment.IsFailed(csr) {
+			continue
+		}
+		out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(csr)})
+	}
+	return out
 }

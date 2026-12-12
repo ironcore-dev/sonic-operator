@@ -4,6 +4,8 @@
 package ztp
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	networkingv1alpha1 "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	"github.com/kubermatic-labs/sonic-operator/internal/enrollment"
 )
 
 const matchingSwitchRemoteAddr = "192.0.2.10:1234"
@@ -278,6 +281,99 @@ func TestShellQuoteRoundTripsThroughBash(t *testing.T) {
 			}
 			if got := string(output); got != value {
 				t.Errorf("round-trip = %q, want %q", got, value)
+			}
+		})
+	}
+}
+
+type refusingIssuer struct{ err error }
+
+func (i refusingIssuer) IssueToken(context.Context, *networkingv1alpha1.Switch) (string, error) {
+	return "", i.err
+}
+
+// When the switch's window can issue no token any more (closed, redeemed,
+// or out of reissues), the script is served without the enrollment
+// bootstrap instead of being withheld. A window that is not open yet, an
+// internal error, and a script that would carry the control kubeconfig are
+// still refused.
+func TestGeneratedHandlerServesScriptWithoutTokenOnceTheWindowIsSpent(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := networkingv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	kubeconfigPath := filepath.Join(t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(kubeconfigPath, []byte("apiVersion: v1\nkind: Config\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	uid := int64(1000)
+	newSwitch := func(inject bool) *networkingv1alpha1.Switch {
+		sw := &networkingv1alpha1.Switch{
+			ObjectMeta: metav1.ObjectMeta{Name: "switch-1"},
+			Spec: networkingv1alpha1.SwitchSpec{
+				Hostname: "switch-1.lab.example", ZTP: &networkingv1alpha1.ZTP{SourceAddress: "192.0.2.10"}, ProvisioningGeneration: 1,
+			},
+		}
+		if inject {
+			sw.Spec.Containers = []networkingv1alpha1.Container{{Name: "wirelet", Image: "example.invalid/wirelet:1", InjectControlKubeconfig: true,
+				SecurityContext: &networkingv1alpha1.ContainerSecurityContext{RunAsUser: &uid}}}
+		}
+		return sw
+	}
+	refusal := func(status int, reason string) error {
+		return &enrollment.Error{Status: status, Reason: reason, Msg: "refused: " + reason}
+	}
+	for _, tc := range []struct {
+		name     string
+		err      error
+		inject   bool
+		wantCode int
+	}{
+		{"window closed", refusal(http.StatusForbidden, enrollment.ReasonWindowClosed), false, http.StatusOK},
+		{"token already redeemed", refusal(http.StatusConflict, enrollment.ReasonAlreadyRedeemed), false, http.StatusOK},
+		{"too many tokens", refusal(http.StatusForbidden, enrollment.ReasonTooManyTokens), false, http.StatusOK},
+		{"window not open yet", refusal(http.StatusServiceUnavailable, enrollment.ReasonWindowNotOpen), false, http.StatusServiceUnavailable},
+		{"missing identity", refusal(http.StatusForbidden, enrollment.ReasonMissingIdentity), false, http.StatusForbidden},
+		{"internal error", errors.New("boom"), false, http.StatusInternalServerError},
+		{"window closed, control kubeconfig", refusal(http.StatusForbidden, enrollment.ReasonWindowClosed), true, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(newSwitch(tc.inject)).Build()
+			mux := http.NewServeMux()
+			RegisterGenerated(mux, c, GeneratedOptions{ControlKubeconfigFile: kubeconfigPath, Enrollment: &EnrollmentOptions{
+				Issuer: refusingIssuer{tc.err}, APIServer: "https://api.example:6443",
+			}})
+			req := httptest.NewRequest(http.MethodGet, "http://provisioning.example/ztp", nil)
+			req.RemoteAddr = matchingSwitchRemoteAddr
+			response := httptest.NewRecorder()
+			mux.ServeHTTP(response, req)
+			if response.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d: %s", response.Code, tc.wantCode, response.Body.String())
+			}
+			body := response.Body.String()
+			if tc.wantCode != http.StatusOK {
+				if strings.Contains(body, "config hostname") {
+					t.Fatalf("refused response carries the script:\n%s", body)
+				}
+				return
+			}
+			if !strings.Contains(body, "config hostname 'switch-1.lab.example'") || strings.Contains(body, enrollment.BootstrapPath) {
+				t.Fatalf("want the script without the enrollment bootstrap:\n%s", body)
+			}
+			if !strings.Contains(body, "no enrollment bootstrap") {
+				t.Errorf("the script does not say why it carries no bootstrap:\n%s", body)
+			}
+			var e *enrollment.Error
+			_ = errors.As(tc.err, &e)
+			if got := response.Header().Get(EnrollmentHeader); got != e.Reason {
+				t.Errorf("%s = %q, want %q", EnrollmentHeader, got, e.Reason)
+			}
+			scriptPath := filepath.Join(t.TempDir(), "ztp.sh")
+			if err := os.WriteFile(scriptPath, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if output, err := exec.Command("bash", "-n", scriptPath).CombinedOutput(); err != nil {
+				t.Fatalf("script is not valid Bash: %v: %s", err, output)
 			}
 		})
 	}

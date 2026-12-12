@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/releaseinfo"
 
@@ -460,9 +461,23 @@ func main() {
 			os.Exit(1)
 		}
 		if !disableProvisionsingServer {
+			// The server answers only requests it created itself, which
+			// kube-apiserver marks with its user name.
+			self, err := selfUsername(context.Background(), mgr.GetConfig())
+			if err != nil {
+				setupLog.Error(err, "determining the provisioning server's user name")
+				os.Exit(1)
+			}
+			rateLimit, err := enrollmentOpts.rateLimit()
+			if err != nil {
+				setupLog.Error(err, "invalid enrollment configuration")
+				os.Exit(1)
+			}
 			enrollmentServer = enrollment.NewServer(mgr.GetClient(), mgr.GetAPIReader(), enrollment.Options{
 				Namespace: enrollmentOpts.namespace,
 				Recorder:  mgr.GetEventRecorder("sonic-provisioning-server"),
+				Requester: self,
+				RateLimit: rateLimit,
 			})
 		}
 	}
@@ -551,7 +566,12 @@ func setupProvisioningServer(addr string, onieImagesDir string, onieConfigPath s
 	case "configmap":
 		ztp.RegisterConfigMap(mux, reader)
 	case "generated":
-		ztp.RegisterGenerated(mux, reader, ztp.GeneratedOptions{ControlKubeconfigFile: bootstrapControlKubeconfigFile, Enrollment: ztpEnrollment})
+		opts := ztp.GeneratedOptions{ControlKubeconfigFile: bootstrapControlKubeconfigFile, Enrollment: ztpEnrollment}
+		if enrollmentServer != nil {
+			// /ztp issues join tokens: it is limited like /enroll.
+			opts.RateLimit = enrollmentServer.Limit
+		}
+		ztp.RegisterGenerated(mux, reader, opts)
 	default:
 		return nil, fmt.Errorf("unsupported ztp mode %q (supported: templates, configmap, generated)", ztpMode)
 	}
@@ -560,10 +580,18 @@ func setupProvisioningServer(addr string, onieImagesDir string, onieConfigPath s
 		enrollmentServer.Register(mux)
 	}
 
-	return &http.Server{
-		Addr:    addr,
-		Handler: mux,
-	}, nil
+	srv := &http.Server{Addr: addr, Handler: mux}
+	if enrollmentServer != nil {
+		// With enrollment the server issues credentials to unauthenticated
+		// clients, so a client that sends its headers or body slowly must
+		// not hold a connection forever. There is no WriteTimeout: the
+		// server also serves ONIE installer images, whose download may take
+		// long. Without enrollment the server keeps its earlier settings.
+		srv.ReadHeaderTimeout = 10 * time.Second
+		srv.ReadTimeout = 30 * time.Second
+		srv.IdleTimeout = 2 * time.Minute
+	}
+	return srv, nil
 }
 
 // parseUintRange parses min-max.

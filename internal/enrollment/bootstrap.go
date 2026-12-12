@@ -33,6 +33,11 @@ type Bootstrap struct {
 	// CertificateURL is the prefix under which the signed certificate is
 	// served, followed by the CertificateSigningRequest name.
 	CertificateURL string `json:"certificateURL"`
+	// RenewalCertificateSigningRequest is the fixed name under which the
+	// switchlet creates its renewal request with its current certificate.
+	// It can read that request back to collect the certificate, and delete
+	// it to renew again; no other name is approved.
+	RenewalCertificateSigningRequest string `json:"renewalCertificateSigningRequest"`
 	// APIServer is the kube-apiserver URL the switchlet connects to.
 	APIServer string `json:"apiServer"`
 	// APIServerCABundle is the PEM CA bundle that verifies APIServer.
