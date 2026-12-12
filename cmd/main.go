@@ -70,6 +70,7 @@ func main() {
 	var deliverSwitchConfig bool
 	var switchConfigOwnership bool
 	var switchConfigRecoveryOnSwitch bool
+	var switchConfigStagedRollout bool
 	var allowHostConfig bool
 	var allowFRRMigration bool
 	var allowTrafficPolicy bool
@@ -114,6 +115,8 @@ func main() {
 		"Leave recovery of the kinds delivered through SwitchConfig to the switch's transaction engine: the manager no longer adds the network recovery finalizer or the recorded request to those objects and calls no recovery RPC for them. Objects that still carry the finalizer are recovered once, then the finalizer is removed. Every delivery then requires the agent's transaction engine; an agent without --switchconfig-transactions refuses it and writes nothing. Kinds on their per-kind write path keep controller-driven recovery. Requires deliver-switchconfig=true.")
 	flag.BoolVar(&switchConfigOwnership, "switchconfig-ownership", false,
 		"Send each SwitchConfig generation with its ownership: the claims of every existing object of a delivered kind, spec.ownership and an operator's confirmation (annotation sonic.k8c.io/confirm-ownership=<generation>). An agent with --switchconfig-ownership-file then deletes the configuration of objects a generation drops, and refuses observed keys. Kinds whose write gates are closed are never deleted. Requires deliver-switchconfig=true.")
+	flag.BoolVar(&switchConfigStagedRollout, "switchconfig-staged-rollout", false,
+		"Release new SwitchConfig revisions of the switches of a Fabric with spec.rollout in batches (switches join a Fabric with the label sonic.k8c.io/fabric). The compiler holds a changed revision, and sends nothing to the switch, until the switch's batch is released; Switch status.pendingSwitchConfig shows the held revision. A batch completes when its switches report appliedGeneration == generation with Configured, Running and Persisted True, so it needs deliver-switchconfig or a switch that reports SwitchConfig status. Kinds still written by their per-kind reconcilers are not staged. Requires enable-switchconfig-compiler=true.")
 	flag.BoolVar(&allowHostConfig, "allow-host-config", false, "Allow typed management and system configuration with switch-local management rollback; requires observe-only=false and per-resource Manage policy.")
 	flag.IntVar(&artifactConcurrency, "artifact-concurrency", 4, "Number of SwitchArtifacts (switches) reconciled in parallel.")
 	flag.BoolVar(&allowArtifacts, "allow-artifacts", false, "Allow immutable declared artifact lifecycle with an independently installed switch-local recovery supervisor.")
@@ -156,6 +159,10 @@ func main() {
 		setupLog.Error(nil, "--switchconfig-recovery-on-switch requires --deliver-switchconfig")
 		os.Exit(1)
 	}
+	if switchConfigStagedRollout && !enableSwitchConfigCompiler {
+		setupLog.Error(nil, "--switchconfig-staged-rollout requires --enable-switchconfig-compiler")
+		os.Exit(1)
+	}
 	if observeOnly {
 		disableProvisionsingServer = true
 		setupLog.Info("observe-only mode disables the ZTP and ONIE provisioning server")
@@ -173,6 +180,7 @@ func main() {
 		"--allow-breakout": allowBreakout, "--allow-network-config": allowNetworkConfig, "--allow-host-config": allowHostConfig,
 		"--allow-artifacts": allowArtifacts, "--allow-frr-migration": allowFRRMigration,
 		"--allow-traffic-policy": allowTrafficPolicy, "--allow-redundancy": allowRedundancy,
+		"--switchconfig-staged-rollout": switchConfigStagedRollout,
 	} {
 		if on {
 			otherFeatures = append(otherFeatures, name)
@@ -360,9 +368,15 @@ func main() {
 				RecoveryOnSwitch:   switchConfigRecoveryOnSwitch,
 			}, Ownership: switchConfigOwnership}
 		}
-		if err := (&controller.SwitchConfigReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Delivery: delivery}).SetupWithManager(mgr); err != nil {
+		if err := (&controller.SwitchConfigReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Delivery: delivery, StagedRollout: switchConfigStagedRollout}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "SwitchConfig")
 			os.Exit(1)
+		}
+		if switchConfigStagedRollout {
+			if err := (&controller.FabricRolloutReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), DeliversSwitchConfig: delivery != nil}).SetupWithManager(mgr); err != nil {
+				setupLog.Error(err, "unable to create controller", "controller", "FabricRollout")
+				os.Exit(1)
+			}
 		}
 	}
 	var enrollmentServer *enrollment.Server

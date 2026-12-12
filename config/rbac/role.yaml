@@ -35,6 +35,54 @@ rules:
 - apiGroups:
   - sonic.k8c.io
   resources:
+  - fabrics
+  - switchartifacts
+  - switchconfigs
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - sonic.k8c.io
+  resources:
+  - fabrics/status
+  - switchaclbindings/status
+  - switchaclpolicies/status
+  - switchartifacts/status
+  - switchbgppeers/status
+  - switchbgps/status
+  - switchbufferpgs/status
+  - switchbufferpools/status
+  - switchbufferprofiles/status
+  - switchbufferqueues/status
+  - switchcredentials/status
+  - switchdhcprelays/status
+  - switches/status
+  - switchevpnpeers/status
+  - switchevpns/status
+  - switchfrrmigrations/status
+  - switchinterfaces/status
+  - switchl3interfaces/status
+  - switchmanagements/status
+  - switchmlags/status
+  - switchportbreakouts/status
+  - switchportchannels/status
+  - switchqosbindings/status
+  - switchqosmaps/status
+  - switchschedulers/status
+  - switchstaticroutes/status
+  - switchsystems/status
+  - switchvlans/status
+  - switchvlanvnis/status
+  - switchvrfs/status
+  - switchvxlantunnels/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - sonic.k8c.io
+  resources:
   - interfaces
   - switchcredentials
   - switches
@@ -107,52 +155,6 @@ rules:
   verbs:
   - patch
   - update
-- apiGroups:
-  - sonic.k8c.io
-  resources:
-  - switchaclbindings/status
-  - switchaclpolicies/status
-  - switchartifacts/status
-  - switchbgppeers/status
-  - switchbgps/status
-  - switchbufferpgs/status
-  - switchbufferpools/status
-  - switchbufferprofiles/status
-  - switchbufferqueues/status
-  - switchcredentials/status
-  - switchdhcprelays/status
-  - switches/status
-  - switchevpnpeers/status
-  - switchevpns/status
-  - switchfrrmigrations/status
-  - switchinterfaces/status
-  - switchl3interfaces/status
-  - switchmanagements/status
-  - switchmlags/status
-  - switchportbreakouts/status
-  - switchportchannels/status
-  - switchqosbindings/status
-  - switchqosmaps/status
-  - switchschedulers/status
-  - switchstaticroutes/status
-  - switchsystems/status
-  - switchvlans/status
-  - switchvlanvnis/status
-  - switchvrfs/status
-  - switchvxlantunnels/status
-  verbs:
-  - get
-  - patch
-  - update
-- apiGroups:
-  - sonic.k8c.io
-  resources:
-  - switchartifacts
-  - switchconfigs
-  verbs:
-  - get
-  - list
-  - watch
 - apiGroups:
   - sonic.k8c.io
   resources:

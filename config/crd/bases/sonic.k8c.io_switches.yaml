@@ -48,6 +48,13 @@ spec:
     - jsonPath: .status.appliedSwitchConfigGeneration
       name: Applied
       type: integer
+    - jsonPath: .status.pendingSwitchConfig.revision
+      name: Pending
+      type: string
+    - jsonPath: .metadata.labels.sonic\.k8c\.io/fabric
+      name: Fabric
+      priority: 1
+      type: string
     - jsonPath: .spec.provisioningGeneration
       name: ProvGen
       priority: 1
@@ -501,6 +508,30 @@ spec:
               macAddress:
                 description: MACAddress is the MAC address assigned to this switch.
                 type: string
+              pendingSwitchConfig:
+                description: |-
+                  PendingSwitchConfig is set while the compiler holds back a newer
+                  revision of the switch's SwitchConfig until the switch's batch of the
+                  Fabric's staged rollout is released. The switch keeps its current
+                  SwitchConfig meanwhile.
+                properties:
+                  fabric:
+                    description: Fabric is the Fabric whose rollout holds it.
+                    maxLength: 253
+                    type: string
+                  revision:
+                    description: Revision is the held revision.
+                    maxLength: 64
+                    type: string
+                  since:
+                    description: Since is when the compiler first held this revision.
+                    format: date-time
+                    type: string
+                required:
+                - fabric
+                - revision
+                - since
+                type: object
               ports:
                 description: Ports represents the status of each port on the Switch.
                 items:
@@ -546,6 +577,24 @@ spec:
                   It is written only while SwitchConfig delivery is enabled.
                 format: int64
                 type: integer
+              switchConfigInputs:
+                description: |-
+                  SwitchConfigInputs is a digest of the inputs the compiler last
+                  compiled for this switch (its device objects and the schema version),
+                  whether it wrote the result or holds it as pendingSwitchConfig. The
+                  staged rollout compares it with the digest of the current inputs to
+                  tell a switch the compiler has not reached yet from one without a
+                  change. It is written only while switchConfigRevision is.
+                maxLength: 64
+                type: string
+              switchConfigRevision:
+                description: |-
+                  SwitchConfigRevision is the revision of the spec of the switch's
+                  SwitchConfig: a hash the staged rollout uses to track releases. It is
+                  written only while the switch belongs to a Fabric with spec.rollout and
+                  the manager runs with --switchconfig-staged-rollout.
+                maxLength: 64
+                type: string
             type: object
         required:
         - spec

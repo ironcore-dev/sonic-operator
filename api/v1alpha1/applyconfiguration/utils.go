@@ -33,6 +33,20 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &apiv1alpha1.ArtifactHostRecoverySpecApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("ArtifactMACHookSpec"):
 		return &apiv1alpha1.ArtifactMACHookSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("Fabric"):
+		return &apiv1alpha1.FabricApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("FabricRollout"):
+		return &apiv1alpha1.FabricRolloutApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("FabricRolloutRelease"):
+		return &apiv1alpha1.FabricRolloutReleaseApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("FabricRolloutStage"):
+		return &apiv1alpha1.FabricRolloutStageApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("FabricRolloutStatus"):
+		return &apiv1alpha1.FabricRolloutStatusApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("FabricSpec"):
+		return &apiv1alpha1.FabricSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("FabricStatus"):
+		return &apiv1alpha1.FabricStatusApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("HostResourceStatus"):
 		return &apiv1alpha1.HostResourceStatusApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("HostSecretKeyReference"):

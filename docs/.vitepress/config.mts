@@ -76,6 +76,7 @@ export default withMermaid({
           { text: 'Getting started', link: '/usage/getting-started' },
           { text: 'Provisioning', link: '/usage/provisioning' },
           { text: 'Agent', link: '/usage/agent' },
+          { text: 'Staged rollout', link: '/usage/staged-rollout' },
           { text: 'Host resources', link: '/usage/host-resources' },
           { text: 'Site artifacts', link: '/site-artifacts' },
           { text: 'Layer-2 VLANs', link: '/usage/vlans' },

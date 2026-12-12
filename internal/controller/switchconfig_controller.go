@@ -183,6 +183,11 @@ type SwitchConfigReconciler struct {
 	// result. Set it together with DeliverThroughSwitchConfig on the per-kind
 	// NetworkReconcilers, so that delivered kinds have one writer.
 	Delivery *SwitchConfigDelivery
+	// StagedRollout holds back a new SwitchConfig revision of a switch whose
+	// Fabric has spec.rollout until the FabricRolloutReconciler releases the
+	// switch's batch. Without it, or for switches outside such a Fabric, the
+	// compiler writes every revision at once.
+	StagedRollout bool
 }
 
 // The compiler writes SwitchConfigs and Secrets only in sonic-switches. Those
@@ -234,6 +239,9 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if !sw.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
 	}
+	if err := r.clearRollout(ctx, sw); err != nil {
+		return ctrl.Result{}, err
+	}
 	sources, err := r.listSources(ctx, sw.Name)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -259,16 +267,19 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	switchConfigSizeBytes.WithLabelValues(sw.Name).Set(float64(size))
 
-	if !supported {
-		return r.reject(ctx, sw, sources, result, compiledReasonUnsupportedSchema,
-			fmt.Sprintf("the switch supports schema versions %v; the compiler emits at most %d", current.Status.SupportedSchemaVersions, api.SwitchConfigSchemaVersion))
+	if reason, message := r.unwritable(current, desired, supported, size); reason != "" {
+		return r.reject(ctx, sw, sources, result, reason, message)
 	}
-	if err := checkSwitchConfigLimits(&desired.Spec); err != nil {
-		return r.reject(ctx, sw, sources, result, compiledReasonNotRepresentable, err.Error()+"; the previous SwitchConfig is kept")
+
+	fabric, held, err := r.rolloutDecision(ctx, sw, current, exists, desired)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
-	if size > r.budget() {
-		return r.reject(ctx, sw, sources, result, compiledReasonTooLarge,
-			fmt.Sprintf("compiled SwitchConfig is %d bytes, above the budget of %d bytes; the previous SwitchConfig is kept", size, r.budget()))
+	// The rollout compares this with the digest of the current inputs: a
+	// switch whose Switch records another one is not compiled yet.
+	inputs := compileInputs(version, sources)
+	if held != "" {
+		return r.holdBack(ctx, sw, sources, result, fabric, held, inputs, current)
 	}
 
 	// Values are added before the SwitchConfig that refers to them and
@@ -292,6 +303,11 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 	if err := r.writeSecret(ctx, sw, result.Secret, false); err != nil {
+		return ctrl.Result{}, err
+	}
+	// Recorded after the SwitchConfig is written: the rollout reads a
+	// revision on the Switch as written.
+	if err := r.recordRollout(ctx, sw, fabric, inputs, written); err != nil {
 		return ctrl.Result{}, err
 	}
 	requeue := resyncAfter(result)
@@ -331,6 +347,23 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		errs = append(errs, r.setSourceConditions(ctx, s.Obj, compiledCondition(outcome), applied))
 	}
 	return ctrl.Result{RequeueAfter: requeue}, errors.Join(errs...)
+}
+
+// unwritable returns the reason and message why a compiled SwitchConfig
+// must not be written, or "" when it may be.
+func (r *SwitchConfigReconciler) unwritable(current, desired *api.SwitchConfig, supported bool, size int) (string, string) {
+	if !supported {
+		return compiledReasonUnsupportedSchema,
+			fmt.Sprintf("the switch supports schema versions %v; the compiler emits at most %d", current.Status.SupportedSchemaVersions, api.SwitchConfigSchemaVersion)
+	}
+	if err := checkSwitchConfigLimits(&desired.Spec); err != nil {
+		return compiledReasonNotRepresentable, err.Error() + "; the previous SwitchConfig is kept"
+	}
+	if size > r.budget() {
+		return compiledReasonTooLarge,
+			fmt.Sprintf("compiled SwitchConfig is %d bytes, above the budget of %d bytes; the previous SwitchConfig is kept", size, r.budget())
+	}
+	return "", ""
 }
 
 // reject keeps the previous SwitchConfig and reports why on the Switch and on
@@ -627,14 +660,22 @@ func (r *SwitchConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// that affect compilation retrigger it.
 		switchConfigPredicates = append(switchConfigPredicates, switchConfigCompileInputChanged)
 	}
+	switchPredicate := predicate.Predicate(predicate.GenerationChangedPredicate{})
+	if r.StagedRollout {
+		// A switch joins or leaves a Fabric through its label.
+		switchPredicate = predicate.Or(switchPredicate, predicate.LabelChangedPredicate{})
+	}
 	b := ctrl.NewControllerManagedBy(mgr).Named("switchconfig").
-		For(&api.Switch{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		For(&api.Switch{}, builder.WithPredicates(switchPredicate)).
 		Watches(&api.SwitchConfig{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
 			if obj.GetNamespace() != r.namespace() {
 				return nil
 			}
 			return []reconcile.Request{{NamespacedName: client.ObjectKey{Name: obj.GetName()}}}
 		}), builder.WithPredicates(switchConfigPredicates...))
+	if r.StagedRollout {
+		b = b.Watches(&api.Fabric{}, r.enqueueFabricSwitches())
+	}
 	for _, kind := range compileSourceKinds {
 		obj, _ := compileObjects(kind)
 		if kind == "FRRMigration" {
