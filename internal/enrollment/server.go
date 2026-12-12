@@ -352,11 +352,17 @@ func (s *Server) IssueToken(ctx context.Context, sw *api.Switch) (string, error)
 		return "", refuse(http.StatusForbidden, ReasonMissingIdentity, "%s", err)
 	}
 
+	window := WindowKey(sw)
+	// The caller's read of the Switch may predate a newer window. A token
+	// is stored only for the window the Switch reports now.
+	if err := s.checkWindowUnchanged(ctx, sw, window); err != nil {
+		return "", err
+	}
+
 	token, hash, err := newToken()
 	if err != nil {
 		return "", err
 	}
-	window := WindowKey(sw)
 	record := &tokenRecord{
 		TokenHash: hash, SerialNumber: serial, MACAddress: mac,
 		ProvisioningGeneration: sw.Spec.ProvisioningGeneration, Window: window,
@@ -364,6 +370,7 @@ func (s *Server) IssueToken(ctx context.Context, sw *api.Switch) (string, error)
 	}
 
 	reissue := false
+	var written *corev1.Secret
 	existing, err := s.getTokenSecret(ctx, sw)
 	if errors.Is(err, errEarlierSwitchToken) {
 		// Left over from an earlier Switch of the same name: never reused,
@@ -383,9 +390,15 @@ func (s *Server) IssueToken(ctx context.Context, sw *api.Switch) (string, error)
 		if err := s.secrets.Create(ctx, secret); err != nil {
 			return "", fmt.Errorf("storing join token of switch %q: %w", sw.Name, err)
 		}
+		written = secret
 	case err != nil:
 		return "", err
 	default:
+		if TokenSecretWindow(existing) != window && !tokenSecretOlderThan(existing, sw.Status.Enrollment.WindowOpenedAt.Time) {
+			// The Secret belongs to a window that opened no earlier than
+			// the one this read of the Switch reports: the read is stale.
+			return "", refuse(http.StatusServiceUnavailable, ReasonWindowNotOpen, "provisioning window of switch %q changed; retry", sw.Name)
+		}
 		if TokenSecretWindow(existing) == window {
 			old, err := decodeTokenSecret(existing)
 			if err != nil {
@@ -412,6 +425,17 @@ func (s *Server) IssueToken(ctx context.Context, sw *api.Switch) (string, error)
 		if err := s.secrets.Update(ctx, existing); err != nil {
 			return "", fmt.Errorf("storing join token of switch %q: %w", sw.Name, err)
 		}
+		written = existing
+	}
+	// The enrollment controller writes a new window's status before it
+	// deletes the earlier window's Secret. If a new window opened between
+	// the check above and the write, the Secret written here is the earlier
+	// window's: it is removed again and no token is handed out.
+	if err := s.checkWindowUnchanged(ctx, sw, window); err != nil {
+		if delErr := s.secrets.DeleteExact(ctx, written); delErr != nil {
+			slog.Error("removing a join token Secret written for a replaced window", "switch", sw.Name, "err", delErr)
+		}
+		return "", err
 	}
 
 	if reissue {
@@ -424,6 +448,28 @@ func (s *Server) IssueToken(ctx context.Context, sw *api.Switch) (string, error)
 		st.Enrollment.TokenIssuedAt = &metav1.Time{Time: now}
 	})
 	return token, nil
+}
+
+// checkWindowUnchanged reads the Switch again and refuses, for a retry, if
+// it no longer reports the given window as current.
+func (s *Server) checkWindowUnchanged(ctx context.Context, sw *api.Switch, window string) error {
+	fresh := &api.Switch{}
+	if err := s.reader.Get(ctx, client.ObjectKey{Name: sw.Name}, fresh); err != nil {
+		return err
+	}
+	if fresh.UID != sw.UID || fresh.Spec.ProvisioningGeneration != sw.Spec.ProvisioningGeneration ||
+		!WindowCurrent(fresh) || WindowKey(fresh) != window {
+		return refuse(http.StatusServiceUnavailable, ReasonWindowNotOpen, "provisioning window of switch %q changed; retry", sw.Name)
+	}
+	return nil
+}
+
+// tokenSecretOlderThan reports whether a join token Secret was issued for a
+// window that opened before opened. A Secret whose window cannot be read is
+// treated as older: it is the manager's own and is replaced.
+func tokenSecretOlderThan(secret *corev1.Secret, opened time.Time) bool {
+	w, ok := TokenSecretWindowRecord(secret)
+	return !ok || w.OpenedAt.Before(opened.Truncate(time.Second))
 }
 
 // EnrollRequest is the body of POST /enroll.

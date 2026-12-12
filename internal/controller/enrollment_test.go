@@ -4,6 +4,7 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -177,6 +178,7 @@ var _ = Describe("Switch enrollment", Ordered, func() {
 		clock         = func() time.Time { return now }
 		handler       http.Handler
 		reconciler    *EnrollmentReconciler
+		server        *enrollment.Server
 		caBundle      []byte
 	)
 
@@ -216,7 +218,7 @@ var _ = Describe("Switch enrollment", Ordered, func() {
 		now = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 		recorder = &recordedEvents{}
 		reconciler = &EnrollmentReconciler{Client: managerClient, APIReader: managerClient, Recorder: recorder, Now: clock}
-		server := enrollment.NewServer(managerClient, managerClient, enrollment.Options{Recorder: recorder, Requester: managerUser, Now: clock})
+		server = enrollment.NewServer(managerClient, managerClient, enrollment.Options{Recorder: recorder, Requester: managerUser, Now: clock})
 		mux := http.NewServeMux()
 		ztp.RegisterGenerated(mux, managerClient, ztp.GeneratedOptions{Enrollment: &ztp.EnrollmentOptions{
 			Issuer:            server,
@@ -594,6 +596,81 @@ var _ = Describe("Switch enrollment", Ordered, func() {
 		Expect(spent.do(http.MethodGet, "/ztp", nil).Body.String()).NotTo(ContainSubstring(enrollment.BootstrapPath))
 	})
 
+	It("opens a new window on a spec change even when a join token Secret of an earlier window was left behind", func() {
+		s := newEnrollingSwitch("enroll-leaf-stalesecret", "192.0.2.45", "")
+		tokenKey := client.ObjectKey{Namespace: enrollment.DefaultNamespace, Name: s.name}
+		reconcile(s.name)
+		_, _ = s.fetchBootstrap()
+		w1 := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, tokenKey, w1)).To(Succeed())
+
+		// The spec writer sets reopenWindow; deleting the first window's
+		// Secret fails once (the provisioning server wrote it at the same
+		// moment). The retry deletes it, although the window is open by then.
+		now = now.Add(time.Minute)
+		bump(s.name, func(sw *api.Switch) { sw.Spec.Enrollment = &api.SwitchEnrollment{ReopenWindow: "b"} })
+		failing := &EnrollmentReconciler{Client: &conflictingSecretDeletes{Client: managerClient, n: 1}, APIReader: managerClient, Recorder: recorder, Now: clock}
+		_, err := failing.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: s.name}})
+		Expect(apierrors.IsConflict(err)).To(BeTrue(), "%v", err)
+		Expect(enrollment.WindowOpen(getSwitch(s.name), now)).To(BeTrue())
+		Expect(k8sClient.Get(ctx, tokenKey, &corev1.Secret{})).To(Succeed())
+		reconcile(s.name)
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, tokenKey, &corev1.Secret{}))).To(BeTrue(), "the stale join token Secret was not deleted")
+
+		// Both windows close. Even if the first window's Secret reappears (a
+		// write from a stale read), removing reopenWindow is a spec change
+		// after the recorded window and opens a new one; the earlier, spent
+		// window is not adopted from the Secret.
+		now = now.Add(enrollment.DefaultWindow + time.Second)
+		reconcile(s.name)
+		Expect(enrollment.WindowOpen(getSwitch(s.name), now)).To(BeFalse())
+		stale := w1.DeepCopy()
+		stale.ResourceVersion, stale.UID, stale.CreationTimestamp = "", "", metav1.Time{}
+		Expect(k8sClient.Create(ctx, stale)).To(Succeed())
+		bump(s.name, func(sw *api.Switch) { sw.Spec.Enrollment = nil })
+		reconcile(s.name)
+		got := getSwitch(s.name)
+		Expect(enrollment.WindowOpen(got, now)).To(BeTrue(), "no window opened for the spec change; status %+v", got.Status.Enrollment)
+		Expect(got.Status.Enrollment.WindowOpenedAt.Unix()).To(Equal(now.Unix()))
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, tokenKey, &corev1.Secret{}))).To(BeTrue())
+		_, b := s.fetchBootstrap()
+		Expect(s.enroll(b, b.JoinToken, newSwitchKey()).Code).To(Equal(http.StatusCreated))
+
+		// The same spec never reopens its spent window, however often the
+		// controller runs.
+		now = now.Add(enrollment.DefaultWindow + time.Second)
+		reconcile(s.name)
+		reconcile(s.name)
+		Expect(enrollment.WindowOpen(getSwitch(s.name), now)).To(BeFalse())
+	})
+
+	It("never stores a join token for a window that a newer one replaced while the token was issued", func() {
+		s := newEnrollingSwitch("enroll-leaf-staleissue", "192.0.2.46", "")
+		tokenKey := client.ObjectKey{Namespace: enrollment.DefaultNamespace, Name: s.name}
+		reconcile(s.name)
+		stale := getSwitch(s.name)
+
+		// A new window opens while the provisioning server works on the read
+		// of the first one.
+		now = now.Add(time.Minute)
+		bump(s.name, func(sw *api.Switch) { sw.Spec.Enrollment = &api.SwitchEnrollment{ReopenWindow: "b"} })
+		reconcile(s.name)
+		_, err := server.IssueToken(ctx, stale)
+		Expect(err).To(HaveOccurred())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, tokenKey, &corev1.Secret{}))).To(BeTrue(), "a join token Secret of the replaced window was stored")
+
+		// Nor does it overwrite the current window's token.
+		_, b := s.fetchBootstrap()
+		before := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, tokenKey, before)).To(Succeed())
+		_, err = server.IssueToken(ctx, stale)
+		Expect(err).To(HaveOccurred())
+		after := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, tokenKey, after)).To(Succeed())
+		Expect(after.Data).To(Equal(before.Data))
+		Expect(s.enroll(b, b.JoinToken, newSwitchKey()).Code).To(Equal(http.StatusCreated))
+	})
+
 	It("rejects a Switch whose identity would not fit a certificate common name", func() {
 		// switch:<name>:<12-character tag>:<generation> has at most 64
 		// characters, so name and generation digits share 43.
@@ -724,4 +801,27 @@ func mustRequestBody(s *fakeSwitch, b *enrollment.Bootstrap, csrPEM []byte) []by
 		CertificateSigningRequest: string(csrPEM)})
 	Expect(err).NotTo(HaveOccurred())
 	return body
+}
+
+// conflictingSecretDeletes fails the next n Secret deletes with a Conflict,
+// as when the provisioning server writes the Secret at the same moment.
+type conflictingSecretDeletes struct {
+	client.Client
+	mu sync.Mutex
+	n  int
+}
+
+func (c *conflictingSecretDeletes) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if _, ok := obj.(*corev1.Secret); ok {
+		c.mu.Lock()
+		fail := c.n > 0
+		if fail {
+			c.n--
+		}
+		c.mu.Unlock()
+		if fail {
+			return apierrors.NewConflict(corev1.Resource("secrets"), obj.GetName(), fmt.Errorf("injected conflict"))
+		}
+	}
+	return c.Client.Delete(ctx, obj, opts...)
 }

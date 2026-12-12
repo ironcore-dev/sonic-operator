@@ -943,3 +943,41 @@ func slicesContains(list []string, v string) bool {
 	}
 	return false
 }
+
+// A new window can open between IssueToken's read of the Switch and its
+// write of the join token Secret. The Secret written for the earlier window
+// is removed again, and no token is handed out.
+func TestIssueTokenRemovesASecretWrittenForAReplacedWindow(t *testing.T) {
+	f := newFixture(t)
+	c := interceptor.NewClient(f.raw.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if err := c.Create(ctx, obj, opts...); err != nil {
+				return err
+			}
+			if _, ok := obj.(*corev1.Secret); ok {
+				// The enrollment controller opens a new window right now.
+				sw := &api.Switch{}
+				if err := c.Get(ctx, client.ObjectKey{Name: "leaf-1"}, sw); err != nil {
+					return err
+				}
+				sw.Spec.Enrollment = &api.SwitchEnrollment{ReopenWindow: "b"}
+				next := NewWindowRecord(sw, f.now.Add(time.Minute), DefaultWindow)
+				next.Annotate(sw)
+				if err := c.Update(ctx, sw); err != nil {
+					return err
+				}
+				sw.Status.Enrollment = next.Status()
+				return c.Status().Update(ctx, sw)
+			}
+			return nil
+		},
+	})
+	f.server = NewServer(c, c, Options{Requester: fixtureRequester, Now: func() time.Time { return f.now }})
+	if _, err := f.server.IssueToken(context.Background(), f.sw); status(err) != http.StatusServiceUnavailable {
+		t.Fatalf("issued a token for a replaced window: %v", err)
+	}
+	err := f.raw.Get(context.Background(), client.ObjectKey{Namespace: DefaultNamespace, Name: "leaf-1"}, &corev1.Secret{})
+	if err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("the join token Secret of the replaced window was left behind: %v", err)
+	}
+}
