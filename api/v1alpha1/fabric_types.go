@@ -34,9 +34,9 @@ const (
 	// --switchconfig-staged-rollout: every revision is written at once and
 	// the rest of the status is no longer kept.
 	FabricRolloutInactive FabricRolloutPhase = "Inactive"
-	// FabricRolloutAborted means an operator aborted the rollout: every
-	// revision that was pending then is held until it changes or the rollout
-	// is resumed.
+	// FabricRolloutAborted means an operator aborted the rollout: no
+	// revision is released, and no written revision that was never sent is
+	// sent, until the rollout is resumed.
 	FabricRolloutAborted FabricRolloutPhase = "Aborted"
 )
 
@@ -56,6 +56,20 @@ const (
 	FabricRolloutReasonSuperseded = "Superseded"
 	// FabricRolloutReasonUnconverged is the reason of phase Degraded.
 	FabricRolloutReasonUnconverged = "Unconverged"
+	// FabricRolloutReasonWaitingForCompile keeps the next batch while a
+	// switch of its stage or of an earlier stage has not been compiled
+	// against its current inputs (Switch status.switchConfigInputs), so
+	// that a change the compiler has not reached yet cannot be overtaken by
+	// a later stage. The message names those switches.
+	FabricRolloutReasonWaitingForCompile = "WaitingForCompile"
+	// FabricRolloutReasonSettling keeps the next batch until no switch of
+	// the fabric got a new pending revision for spec.rollout.settleSeconds.
+	FabricRolloutReasonSettling = "Settling"
+	// FabricRolloutReasonBlocked pauses a rollout whose next switches cannot
+	// be released because their MLAG peer, or another spine, has not
+	// applied its revision or rolled it back. It clears when that switch
+	// converges or leaves the fabric.
+	FabricRolloutReasonBlocked = "Blocked"
 	// FabricRolloutReasonDisabled is the reason of phase Inactive.
 	FabricRolloutReasonDisabled = "StagedRolloutDisabled"
 )
@@ -89,23 +103,29 @@ type FabricRollout struct {
 
 	// Stages orders the rollout. Every switch of a stage is updated before
 	// any switch of a later stage; switches that no stage selects come last.
-	// Within a stage, switches are released in name order. The two members
-	// of an MLAG pair (from SwitchMLAG objects) are never released in the
-	// same batch.
+	// Within a stage, switches are released in name order. A batch is
+	// released only when every switch of its stage and of earlier stages
+	// has been compiled against its current inputs. The two members of an
+	// MLAG pair (from SwitchMLAG objects) are never released in the same
+	// batch, and a switch is not released while its MLAG peer has not
+	// applied its revision or rolled it back.
 	// +optional
 	// +kubebuilder:validation:MaxItems=16
 	// +listType=atomic
 	Stages []FabricRolloutStage `json:"stages,omitempty"`
 
 	// SpineSelector selects the spines. At most one of them is released per
-	// batch.
+	// batch, and none while another spine has not applied its revision or
+	// rolled it back.
 	// +optional
 	SpineSelector *metav1.LabelSelector `json:"spineSelector,omitempty"`
 
-	// PauseOnFailure pauses the rollout when a switch of the batch rolls
-	// back its new revision (failedGeneration). Later batches then keep
-	// their previous SwitchConfig until an operator resumes the rollout.
-	// Without it a failed switch is recorded and the rollout continues.
+	// PauseOnFailure pauses the rollout when a switch of the fabric rolls
+	// back a revision it was released with (failedGeneration), whether it
+	// is in the current batch or listed as stalled. Later batches then keep
+	// their previous SwitchConfig until an operator resumes the rollout; a
+	// failure resumed past does not pause the rollout again. Without it a
+	// failed switch is recorded and the rollout continues.
 	// +optional
 	// +kubebuilder:default=true
 	PauseOnFailure *bool `json:"pauseOnFailure,omitempty"`
@@ -120,24 +140,36 @@ type FabricRollout struct {
 	// +kubebuilder:validation:Maximum=86400
 	ProgressDeadlineSeconds int32 `json:"progressDeadlineSeconds,omitempty"`
 
+	// SettleSeconds is how long the rollout waits, before it releases a
+	// batch, after the newest pending revision of the fabric appeared. The
+	// objects of one change reach the API server one by one; without this
+	// wait the first switch compiled could be released before the change
+	// reached an earlier stage. Objects of one change that are applied more
+	// than SettleSeconds apart are two changes to the rollout.
+	// +optional
+	// +kubebuilder:default=10
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=3600
+	SettleSeconds *int32 `json:"settleSeconds,omitempty"`
+
 	// Paused stops the release of further batches while it is true. A batch
 	// that is already released still converges.
 	// +optional
 	Paused bool `json:"paused,omitempty"`
 
-	// Resume continues a rollout paused by a failure or the progress
-	// deadline, and releases revisions held by an abort, when it is set to a
-	// new value, for example a timestamp. The failed and stalled switches of
-	// the current batch are left as they are.
+	// Resume continues a rollout paused by a failure, the progress deadline
+	// or a superseded revision, and ends an abort, when it is set to a new
+	// value, for example a timestamp. The failed and stalled switches of the
+	// current batch are left as they are.
 	// +optional
 	// +kubebuilder:validation:MaxLength=63
 	Resume string `json:"resume,omitempty"`
 
-	// Abort stops the rollout when it is set to a new value. No further
-	// batch is released, and every revision pending at that moment is held
-	// until the switch's compiled revision changes again or the rollout is
-	// resumed. Switches that were already updated keep their new revision;
-	// to undo it, revert the change.
+	// Abort stops the rollout when it is set to a new value. Until the
+	// rollout is resumed, no batch is released, including revisions compiled
+	// after the abort, and no written revision that was never sent to its
+	// switch is sent. Switches that were already sent their new revision
+	// keep it; to undo it, revert the change and resume.
 	// +optional
 	// +kubebuilder:validation:MaxLength=63
 	Abort string `json:"abort,omitempty"`
@@ -195,8 +227,7 @@ type FabricRolloutStatus struct {
 	// +optional
 	BatchStartedAt *metav1.Time `json:"batchStartedAt,omitempty"`
 
-	// PendingSwitches counts the switches that wait for a newer revision,
-	// including held ones.
+	// PendingSwitches counts the switches that wait for a newer revision.
 	// +optional
 	PendingSwitches int32 `json:"pendingSwitches,omitempty"`
 
@@ -206,22 +237,27 @@ type FabricRolloutStatus struct {
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=5000
 	Failed []FabricRolloutRelease `json:"failed,omitempty"`
-	// Stalled lists switches that were released and have not applied their
-	// revision, and that the rollout does not wait for: those of a batch
-	// that passed the progress deadline or was paused as Superseded, and
-	// those an abort found written but not converged. A resume keeps them
-	// here; a switch leaves the list when it applies its revision, rolls it
-	// back (it is then listed in failed), is released again or leaves the
-	// fabric.
+	// Stalled lists switches that were sent a revision and have not applied
+	// it, and that the rollout does not wait for: those of a batch that
+	// passed the progress deadline or was paused as Superseded, those an
+	// abort took out of the batch, and any other switch whose written
+	// revision (other than its first) has not converged. A resume keeps
+	// them here; a switch leaves the list when it applies its revision, rolls
+	// it back (it is then listed in failed), is released again or leaves the
+	// fabric. It lists at most 500 switches; stalledNotListed counts the
+	// others.
 	// +optional
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=500
 	Stalled []string `json:"stalled,omitempty"`
-	// Held lists the revisions an abort holds back.
+	// StalledNotListed counts the stalled switches that do not fit into
+	// stalled.
 	// +optional
-	// +listType=atomic
-	// +kubebuilder:validation:MaxItems=5000
-	Held []FabricRolloutRelease `json:"held,omitempty"`
+	StalledNotListed int32 `json:"stalledNotListed,omitempty"`
+	// Aborted is set by a new spec.rollout.abort value and cleared by a new
+	// spec.rollout.resume value. While it is set no revision is released.
+	// +optional
+	Aborted bool `json:"aborted,omitempty"`
 
 	// ObservedResume is the spec.rollout.resume value last acted on.
 	// +optional

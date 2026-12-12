@@ -577,6 +577,16 @@ spec:
                   It is written only while SwitchConfig delivery is enabled.
                 format: int64
                 type: integer
+              switchConfigInputs:
+                description: |-
+                  SwitchConfigInputs is a digest of the inputs the compiler last
+                  compiled for this switch (its device objects and the schema version),
+                  whether it wrote the result or holds it as pendingSwitchConfig. The
+                  staged rollout compares it with the digest of the current inputs to
+                  tell a switch the compiler has not reached yet from one without a
+                  change. It is written only while switchConfigRevision is.
+                maxLength: 64
+                type: string
               switchConfigRevision:
                 description: |-
                   SwitchConfigRevision is the revision of the spec of the switch's

@@ -275,8 +275,11 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// The rollout compares this with the digest of the current inputs: a
+	// switch whose Switch records another one is not compiled yet.
+	inputs := compileInputs(version, sources)
 	if held != "" {
-		return r.holdBack(ctx, sw, sources, result, fabric, held, current)
+		return r.holdBack(ctx, sw, sources, result, fabric, held, inputs, current)
 	}
 
 	// Values are added before the SwitchConfig that refers to them and
@@ -304,7 +307,7 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	// Recorded after the SwitchConfig is written: the rollout reads a
 	// revision on the Switch as written.
-	if err := r.recordRollout(ctx, sw, fabric, written); err != nil {
+	if err := r.recordRollout(ctx, sw, fabric, inputs, written); err != nil {
 		return ctrl.Result{}, err
 	}
 	requeue := resyncAfter(result)
