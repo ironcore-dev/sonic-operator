@@ -486,7 +486,9 @@ _Appears in:_
 | --- | --- |
 | `Complete` | FabricRolloutComplete means no switch of the fabric waits for a newer<br />SwitchConfig revision.<br /> |
 | `Progressing` | FabricRolloutProgressing means a batch is released or the next batch<br />is about to be.<br /> |
-| `Paused` | FabricRolloutPaused means no further batch is released until the<br />cause clears (Manual) or an operator resumes the rollout (Failed,<br />ProgressDeadlineExceeded).<br /> |
+| `Paused` | FabricRolloutPaused means no further batch is released until the<br />cause clears (Manual) or an operator resumes the rollout (Failed,<br />ProgressDeadlineExceeded, Superseded).<br /> |
+| `Degraded` | FabricRolloutDegraded means no switch waits for a batch, but a switch<br />listed in status.rollout.stalled or status.rollout.failed has not<br />applied the revision it was released with.<br /> |
+| `Inactive` | FabricRolloutInactive means the manager runs without<br />--switchconfig-staged-rollout: every revision is written at once and<br />the rest of the status is no longer kept.<br /> |
 | `Aborted` | FabricRolloutAborted means an operator aborted the rollout: every<br />revision that was pending then is held until it changes or the rollout<br />is resumed.<br /> |
 
 
@@ -538,15 +540,15 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `phase` _[FabricRolloutPhase](#fabricrolloutphase)_ | Phase is Complete, Progressing, Paused or Aborted. |  |  |
+| `phase` _[FabricRolloutPhase](#fabricrolloutphase)_ | Phase is Complete, Progressing, Paused, Aborted, Degraded or Inactive. |  |  |
 | `reason` _string_ | Reason explains the phase. |  |  |
 | `message` _string_ | Message describes the phase for humans. |  |  |
-| `batch` _[FabricRolloutRelease](#fabricrolloutrelease) array_ | Batch lists the switches and revisions of the current batch. The<br />compiler writes a held revision only while it is listed here. A<br />switch leaves the batch when it has applied the revision with<br />healthy conditions, when a newer revision supersedes it, or when it<br />leaves the fabric. |  | MaxItems: 500 <br /> |
+| `batch` _[FabricRolloutRelease](#fabricrolloutrelease) array_ | Batch lists the switches and revisions of the current batch. The<br />compiler writes a held revision only while it is listed here. A<br />switch leaves the batch when it has applied the revision with<br />healthy conditions, when a newer revision supersedes it before the<br />revision was sent to the switch, or when it leaves the fabric. |  | MaxItems: 500 <br /> |
 | `batchNumber` _integer_ | BatchNumber counts the batches released by this Fabric. |  |  |
 | `batchStartedAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#time-v1-meta)_ | BatchStartedAt is when the current batch was released, or resumed. |  |  |
 | `pendingSwitches` _integer_ | PendingSwitches counts the switches that wait for a newer revision,<br />including held ones. |  |  |
 | `failed` _[FabricRolloutRelease](#fabricrolloutrelease) array_ | Failed lists switches that rolled back the revision they were<br />released with, until the switch's revision changes. |  | MaxItems: 5000 <br /> |
-| `stalled` _string array_ | Stalled lists the switches of the batch that had not converged when<br />the progress deadline passed. |  | MaxItems: 500 <br /> |
+| `stalled` _string array_ | Stalled lists switches that were released and have not applied their<br />revision, and that the rollout does not wait for: those of a batch<br />that passed the progress deadline or was paused as Superseded, and<br />those an abort found written but not converged. A resume keeps them<br />here; a switch leaves the list when it applies its revision, rolls it<br />back (it is then listed in failed), is released again or leaves the<br />fabric. |  | MaxItems: 500 <br /> |
 | `held` _[FabricRolloutRelease](#fabricrolloutrelease) array_ | Held lists the revisions an abort holds back. |  | MaxItems: 5000 <br /> |
 | `observedResume` _string_ | ObservedResume is the spec.rollout.resume value last acted on. |  |  |
 | `observedAbort` _string_ | ObservedAbort is the spec.rollout.abort value last acted on. |  |  |

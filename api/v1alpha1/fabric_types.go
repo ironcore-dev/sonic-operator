@@ -24,8 +24,16 @@ const (
 	FabricRolloutProgressing FabricRolloutPhase = "Progressing"
 	// FabricRolloutPaused means no further batch is released until the
 	// cause clears (Manual) or an operator resumes the rollout (Failed,
-	// ProgressDeadlineExceeded).
+	// ProgressDeadlineExceeded, Superseded).
 	FabricRolloutPaused FabricRolloutPhase = "Paused"
+	// FabricRolloutDegraded means no switch waits for a batch, but a switch
+	// listed in status.rollout.stalled or status.rollout.failed has not
+	// applied the revision it was released with.
+	FabricRolloutDegraded FabricRolloutPhase = "Degraded"
+	// FabricRolloutInactive means the manager runs without
+	// --switchconfig-staged-rollout: every revision is written at once and
+	// the rest of the status is no longer kept.
+	FabricRolloutInactive FabricRolloutPhase = "Inactive"
 	// FabricRolloutAborted means an operator aborted the rollout: every
 	// revision that was pending then is held until it changes or the rollout
 	// is resumed.
@@ -40,6 +48,16 @@ const (
 	FabricRolloutReasonAborted          = "Aborted"
 	FabricRolloutReasonBatchReleased    = "BatchReleased"
 	FabricRolloutReasonComplete         = "Complete"
+	// FabricRolloutReasonSuperseded pauses a rollout whose batch has a
+	// switch that was sent its released revision without applying it, and
+	// whose newer revision is now held: the compiler does not send the
+	// current generation again while a newer one is held, so that switch
+	// cannot converge.
+	FabricRolloutReasonSuperseded = "Superseded"
+	// FabricRolloutReasonUnconverged is the reason of phase Degraded.
+	FabricRolloutReasonUnconverged = "Unconverged"
+	// FabricRolloutReasonDisabled is the reason of phase Inactive.
+	FabricRolloutReasonDisabled = "StagedRolloutDisabled"
 )
 
 // FabricRolloutStage selects the switches of one rollout stage.
@@ -151,7 +169,7 @@ type FabricRolloutRelease struct {
 // FabricRolloutStatus is the state of a Fabric's staged rollout. It is all
 // the state the rollout has: a restarted manager continues from it.
 type FabricRolloutStatus struct {
-	// Phase is Complete, Progressing, Paused or Aborted.
+	// Phase is Complete, Progressing, Paused, Aborted, Degraded or Inactive.
 	// +optional
 	Phase FabricRolloutPhase `json:"phase,omitempty"`
 	// Reason explains the phase.
@@ -164,8 +182,8 @@ type FabricRolloutStatus struct {
 	// Batch lists the switches and revisions of the current batch. The
 	// compiler writes a held revision only while it is listed here. A
 	// switch leaves the batch when it has applied the revision with
-	// healthy conditions, when a newer revision supersedes it, or when it
-	// leaves the fabric.
+	// healthy conditions, when a newer revision supersedes it before the
+	// revision was sent to the switch, or when it leaves the fabric.
 	// +optional
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=500
@@ -188,8 +206,13 @@ type FabricRolloutStatus struct {
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=5000
 	Failed []FabricRolloutRelease `json:"failed,omitempty"`
-	// Stalled lists the switches of the batch that had not converged when
-	// the progress deadline passed.
+	// Stalled lists switches that were released and have not applied their
+	// revision, and that the rollout does not wait for: those of a batch
+	// that passed the progress deadline or was paused as Superseded, and
+	// those an abort found written but not converged. A resume keeps them
+	// here; a switch leaves the list when it applies its revision, rolls it
+	// back (it is then listed in failed), is released again or leaves the
+	// fabric.
 	// +optional
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=500

@@ -278,7 +278,10 @@ var _ = Describe("Fabric staged rollout", func() {
 		compile(sws...)
 		apply(sws[2])
 		step(f)
-		Expect(fabricRollout(f).Phase).To(Equal(api.FabricRolloutComplete))
+		st = fabricRollout(f)
+		Expect(st.Phase).To(Equal(api.FabricRolloutDegraded), "a switch that rolled back its released revision has not applied it")
+		Expect(st.Reason).To(Equal(api.FabricRolloutReasonUnconverged))
+		Expect(st.Message).To(ContainSubstring("failed: " + sws[0]))
 
 		By("dropping the failure once the switch's revision changes")
 		change("Fix", sws[0])
@@ -347,12 +350,23 @@ var _ = Describe("Fabric staged rollout", func() {
 		updateRollout(f, func(r *api.FabricRollout) { r.Resume = "after-outage" })
 		step(f)
 		Expect(batch(f)).To(Equal([]string{sws[1]}))
-		Expect(fabricRollout(f).Stalled).To(BeEmpty())
+		Expect(fabricRollout(f).Stalled).To(Equal([]string{sws[0]}), "the rollout no longer waits for the stalled switch, but still lists it")
 		Expect(vrfs(sws[0])).To(ContainElement("VrfNew"), "the stalled switch keeps its released revision")
 		compile(sws...)
 		apply(sws[1])
 		step(f)
-		Expect(fabricRollout(f).Phase).To(Equal(api.FabricRolloutComplete))
+		st = fabricRollout(f)
+		Expect(st.Phase).To(Equal(api.FabricRolloutDegraded), "not Complete while a released revision is not applied")
+		Expect(st.Reason).To(Equal(api.FabricRolloutReasonUnconverged))
+		Expect(st.Stalled).To(Equal([]string{sws[0]}))
+		Expect(st.Message).To(ContainSubstring("stalled: " + sws[0]))
+
+		By("completing once the stalled switch applies its revision")
+		apply(sws[0])
+		step(f)
+		st = fabricRollout(f)
+		Expect(st.Phase).To(Equal(api.FabricRolloutComplete))
+		Expect(st.Stalled).To(BeEmpty())
 	})
 
 	It("rolls out the newest revision from the first batch again when a change supersedes the rollout", func() {
@@ -399,6 +413,135 @@ var _ = Describe("Fabric staged rollout", func() {
 		Expect(st.Batch[0].Revision).To(Equal(getSwitch(sws[1]).Status.PendingSwitchConfig.Revision))
 		compile(sws[1])
 		Expect(vrfs(sws[1])).To(ContainElements("VrfOne", "VrfTwo", "VrfThree"))
+	})
+
+	It("records the revision the switch has, not an older one the cache still serves, while it holds a newer one", func() {
+		const f = "ro-stale"
+		sws := []string{f + "-a", f + "-b"}
+		newFabric(f, api.FabricRollout{})
+		for _, sw := range sws {
+			newSwitch(sw, f, nil)
+		}
+		converge(f, sws...)
+		stale := switchConfig(sws[0])
+		change("One", sws...)
+		compile(sws...)
+		step(f)
+		Expect(batch(f)).To(Equal([]string{sws[0]}))
+		compile(sws[0])
+		written := switchConfigRevision(&switchConfig(sws[0]).Spec)
+		Expect(getSwitch(sws[0]).Status.SwitchConfigRevision).To(Equal(written))
+
+		By("holding a newer change while the SwitchConfig cache still serves the previous revision")
+		change("Two", sws[0])
+		lagging := &SwitchConfigReconciler{Client: staleSwitchConfigClient{Client: k8sClient, stale: stale}, APIReader: k8sClient, StagedRollout: true}
+		_, err := lagging.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: sws[0]}})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(getSwitch(sws[0]).Status.PendingSwitchConfig).NotTo(BeNil())
+		Expect(getSwitch(sws[0]).Status.SwitchConfigRevision).To(Equal(written), "the switch has the released revision")
+		Expect(vrfs(sws[0])).To(ContainElement("VrfOne"))
+
+		step(f)
+		Expect(batch(f)).To(Equal([]string{sws[0]}), "the batch waits for the released revision, and releases no other switch")
+
+		By("reverting both changes while the cache still serves the previous revision")
+		for _, vrf := range []string{"one", "two"} {
+			Expect(k8sClient.Delete(ctx, &api.SwitchVRF{ObjectMeta: metav1.ObjectMeta{Name: sws[0] + "-" + vrf}})).To(Succeed())
+		}
+		_, err = lagging.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: sws[0]}})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(getSwitch(sws[0]).Status.SwitchConfigRevision).To(Equal(written), "the switch still has the released revision")
+		step(f)
+		Expect(batch(f)).To(Equal([]string{sws[0]}))
+	})
+
+	It("reports a switch whose withdrawn release was written by a compile that read the Fabric before the abort", func() {
+		const f = "ro-abort-race"
+		sws := []string{f + "-a", f + "-b"}
+		newFabric(f, api.FabricRollout{})
+		for _, sw := range sws {
+			newSwitch(sw, f, nil)
+		}
+		converge(f, sws...)
+		change("New", sws...)
+		compile(sws...)
+		step(f)
+		Expect(batch(f)).To(Equal([]string{sws[0]}))
+
+		By("aborting between the compiler's read of the Fabric and its write")
+		racing := &SwitchConfigReconciler{Client: k8sClient, StagedRollout: true, APIReader: &afterFabricRead{Reader: k8sClient, fabric: f, then: func() {
+			updateRollout(f, func(r *api.FabricRollout) { r.Abort = "stop" })
+			step(f)
+			Expect(fabricRollout(f).Held).To(ContainElement(HaveField("Switch", sws[0])))
+		}}}
+		_, err := racing.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: sws[0]}})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(vrfs(sws[0])).To(ContainElement("VrfNew"), "the window between the read and the write cannot be closed")
+
+		step(f)
+		st := fabricRollout(f)
+		Expect(st.Phase).To(Equal(api.FabricRolloutAborted))
+		Expect(st.Batch).To(BeEmpty())
+		Expect(st.Stalled).To(Equal([]string{sws[0]}), "the rollout reports the switch until it applies the revision")
+		Expect(generation(sws[1])).To(Equal(int64(1)))
+		apply(sws[0])
+		step(f)
+		Expect(fabricRollout(f).Stalled).To(BeEmpty())
+	})
+
+	It("clears the rollout status when the manager runs without staged rollout", func() {
+		const f = "ro-off"
+		sws := []string{f + "-a", f + "-b"}
+		newFabric(f, api.FabricRollout{})
+		for _, sw := range sws {
+			newSwitch(sw, f, nil)
+		}
+		converge(f, sws...)
+		change("New", sws...)
+		compile(sws...)
+		updateRollout(f, func(r *api.FabricRollout) { r.Abort = "stop" })
+		step(f)
+		Expect(getSwitch(sws[0]).Status.PendingSwitchConfig).NotTo(BeNil())
+		before := fabricRollout(f)
+
+		By("compiling with the flag off")
+		off := &SwitchConfigReconciler{Client: k8sClient, APIReader: k8sClient}
+		for _, sw := range sws {
+			_, err := off.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: sw}})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(vrfs(sw)).To(ContainElement("VrfNew"), "every revision is written at once")
+			st := getSwitch(sw).Status
+			Expect(st.PendingSwitchConfig).To(BeNil(), sw)
+			Expect(st.SwitchConfigRevision).To(BeEmpty(), sw)
+		}
+		st := fabricRollout(f)
+		Expect(st.Phase).To(Equal(api.FabricRolloutInactive))
+		Expect(st.Reason).To(Equal(api.FabricRolloutReasonDisabled))
+		Expect(st.Held).To(BeEmpty())
+		Expect(st.ObservedAbort).To(Equal("stop"), "a manager with the flag again does not act on the same abort twice")
+		Expect(st.BatchNumber).To(Equal(before.BatchNumber))
+
+		By("leaving objects without rollout status alone")
+		const g = "ro-never"
+		newFabric(g, api.FabricRollout{})
+		newSwitch(g+"-a", g, nil)
+		change("New", g+"-a")
+		fb := &api.Fabric{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: g}, fb)).To(Succeed())
+		for range 2 {
+			_, err := off.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: g + "-a"}})
+			Expect(err).NotTo(HaveOccurred())
+		}
+		after := &api.Fabric{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: g}, after)).To(Succeed())
+		Expect(after.ResourceVersion).To(Equal(fb.ResourceVersion))
+		Expect(after.Status.Rollout).To(BeNil())
+
+		By("continuing from the inactive status when the flag is on again")
+		step(f)
+		st = fabricRollout(f)
+		Expect(st.Phase).To(Equal(api.FabricRolloutComplete))
+		Expect(st.Held).To(BeEmpty(), "the abort value already acted on is not acted on again")
 	})
 
 	It("continues after a manager restart from the API objects alone", func() {
@@ -656,4 +799,36 @@ func containsAny(lists [][]string, s string) bool {
 		}
 	}
 	return false
+}
+
+// staleSwitchConfigClient serves an older SwitchConfig, as a lagging cache
+// would, and passes everything else through.
+type staleSwitchConfigClient struct {
+	client.Client
+	stale *api.SwitchConfig
+}
+
+func (c staleSwitchConfigClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if sc, ok := obj.(*api.SwitchConfig); ok && key == client.ObjectKeyFromObject(c.stale) {
+		c.stale.DeepCopyInto(sc)
+		return nil
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+// afterFabricRead runs then once, right after the first read of the Fabric.
+type afterFabricRead struct {
+	client.Reader
+	fabric string
+	then   func()
+	done   bool
+}
+
+func (r *afterFabricRead) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	err := r.Reader.Get(ctx, key, obj, opts...)
+	if _, ok := obj.(*api.Fabric); ok && key.Name == r.fabric && !r.done {
+		r.done = true
+		r.then()
+	}
+	return err
 }

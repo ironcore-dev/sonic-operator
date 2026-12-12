@@ -239,6 +239,9 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if !sw.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
 	}
+	if err := r.clearRollout(ctx, sw); err != nil {
+		return ctrl.Result{}, err
+	}
 	sources, err := r.listSources(ctx, sw.Name)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -299,12 +302,10 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err := r.writeSecret(ctx, sw, result.Secret, false); err != nil {
 		return ctrl.Result{}, err
 	}
-	if r.StagedRollout {
-		// Recorded after the SwitchConfig is written: the rollout reads a
-		// revision on the Switch as written.
-		if err := r.setSwitchRollout(ctx, sw, fabric, switchConfigRevision(&written.Spec), nil); err != nil {
-			return ctrl.Result{}, err
-		}
+	// Recorded after the SwitchConfig is written: the rollout reads a
+	// revision on the Switch as written.
+	if err := r.recordRollout(ctx, sw, fabric, written); err != nil {
+		return ctrl.Result{}, err
 	}
 	requeue := resyncAfter(result)
 	var report *deliveryReport
