@@ -759,11 +759,13 @@ func TestManagerCannotApproveCertificates(t *testing.T) {
 	}
 }
 
-// TestApproverRBACWritesAreConfined guards the admission policy that confines
-// the approver's ClusterRole and ClusterRoleBinding writes to the per-switch
-// renewal grants. RBAC cannot restrict create by name; without the policy the
-// approver could bind its own ClusterRole, which approves CSRs, to an
-// identity that can create them. The behaviour is tested against
+// TestApproverRBACWritesAreConfined guards the admission policy that admits
+// the approver's ClusterRole, ClusterRoleBinding, Role, RoleBinding and Lease
+// writes only in the shape of the per-switch objects. RBAC cannot restrict
+// create by name; without the policy the approver could bind its own
+// ClusterRole, which approves CSRs, to an identity that can create them, or
+// its own Role, which reads every Secret in sonic-switches, to the switch
+// group. The behaviour is tested against
 // kube-apiserver in internal/controller (Switch API access).
 func TestApproverRBACWritesAreConfined(t *testing.T) {
 	dir := filepath.Join("..", "..", "config", "switch-access")
@@ -796,8 +798,16 @@ func TestApproverRBACWritesAreConfined(t *testing.T) {
 	if policy.Spec.FailurePolicy == nil || *policy.Spec.FailurePolicy != admissionregistrationv1.Fail {
 		t.Error("the policy must fail closed")
 	}
-	if len(policy.Spec.MatchConditions) != 1 || !strings.Contains(policy.Spec.MatchConditions[0].Expression, "':sonic-operator-csr-approver'") {
+	if len(policy.Spec.MatchConditions) == 0 || !strings.Contains(policy.Spec.MatchConditions[0].Expression, "':sonic-operator-csr-approver'") {
 		t.Errorf("the policy does not match the approver's ServiceAccount: %+v", policy.Spec.MatchConditions)
+	}
+	// Match conditions narrow what the policy checks. Besides the approver's
+	// identity, only Leases outside sonic-switches (its leader election
+	// Lease) are exempt.
+	for _, c := range policy.Spec.MatchConditions[1:] {
+		if c.Expression != "request.resource.resource != 'leases' || request.namespace == 'sonic-switches'" {
+			t.Errorf("unexpected match condition %s: %s", c.Name, c.Expression)
+		}
 	}
 	ops := map[admissionregistrationv1.OperationType]bool{}
 	resources := map[string]bool{}
@@ -810,8 +820,8 @@ func TestApproverRBACWritesAreConfined(t *testing.T) {
 		}
 	}
 	if !ops[admissionregistrationv1.Create] || !ops[admissionregistrationv1.Update] || !ops[admissionregistrationv1.Delete] ||
-		!resources["clusterroles"] || !resources["clusterrolebindings"] {
-		t.Errorf("the policy must cover create, update and delete of clusterroles and clusterrolebindings: %v %v", ops, resources)
+		!resources["clusterroles"] || !resources["clusterrolebindings"] || !resources["roles"] || !resources["rolebindings"] || !resources["leases"] {
+		t.Errorf("the policy must cover create, update and delete of clusterroles, clusterrolebindings, roles, rolebindings and leases: %v %v", ops, resources)
 	}
 }
 

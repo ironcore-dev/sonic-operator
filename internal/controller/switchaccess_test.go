@@ -154,18 +154,31 @@ var _ = Describe("Switch API access", Ordered, func() {
 		loadManifest(repoPath("config", "switch-access", "flowschema.yaml"), fs)
 		Expect(k8sClient.Create(ctx, fs)).To(Succeed())
 
-		// The admission policy that confines the approver's ClusterRole and
-		// ClusterRoleBinding writes, as shipped.
+		// The admission policy on the approver's RBAC and Lease writes, as
+		// shipped.
 		data, err := os.ReadFile(repoPath("config", "switch-access", "approver_rbac_policy.yaml"))
 		Expect(err).NotTo(HaveOccurred())
-		parts := strings.Split(string(data), "\n---")
-		Expect(parts).To(HaveLen(2))
-		policy := &admissionregistrationv1.ValidatingAdmissionPolicy{}
-		Expect(yaml.Unmarshal([]byte(parts[0]), policy)).To(Succeed())
-		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
-		policyBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}
-		Expect(yaml.Unmarshal([]byte(parts[1]), policyBinding)).To(Succeed())
-		Expect(k8sClient.Create(ctx, policyBinding)).To(Succeed())
+		policies, bindings := 0, 0
+		for _, part := range strings.Split(string(data), "\n---") {
+			kind := &metav1.TypeMeta{}
+			Expect(yaml.Unmarshal([]byte(part), kind)).To(Succeed())
+			switch kind.Kind {
+			case "ValidatingAdmissionPolicy":
+				policy := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+				Expect(yaml.UnmarshalStrict([]byte(part), policy)).To(Succeed())
+				Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+				policies++
+			case "ValidatingAdmissionPolicyBinding":
+				policyBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}
+				Expect(yaml.UnmarshalStrict([]byte(part), policyBinding)).To(Succeed())
+				Expect(k8sClient.Create(ctx, policyBinding)).To(Succeed())
+				bindings++
+			default:
+				Fail("unexpected object in approver_rbac_policy.yaml: " + kind.Kind)
+			}
+		}
+		Expect(policies).To(BeNumerically(">", 0))
+		Expect(bindings).To(Equal(policies))
 
 		user, err := testEnv.AddUser(envtest.User{Name: managerUser}, cfg)
 		Expect(err).NotTo(HaveOccurred())
@@ -414,7 +427,7 @@ var _ = Describe("Switch API access", Ordered, func() {
 		Expect(err).To(Satisfy(forbidden))
 	})
 
-	It("confines the approver's ClusterRole and ClusterRoleBinding writes to the per-switch renewal grants", func() {
+	It("admits the approver's ClusterRole and ClusterRoleBinding writes only as per-switch renewal grants", func() {
 		uidA := getSwitch("access-a").UID
 		a1 := api.SwitchIdentityUsername("access-a", uidA, 1)
 		refusedByPolicy := func(err error) bool {
@@ -480,6 +493,165 @@ var _ = Describe("Switch API access", Ordered, func() {
 		})).To(Satisfy(refusedByPolicy))
 		// What the controller writes passes: the switch's grant exists.
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: switchRenewalRBACName("access-a")}, &rbacv1.ClusterRoleBinding{})).To(Succeed())
+	})
+
+	It("admits the approver's Role, RoleBinding and Lease writes in sonic-switches only as per-switch objects", func() {
+		refusedByPolicy := func(err error) bool {
+			return err != nil && strings.Contains(err.Error(), "sonic-operator-csr-approver-rbac")
+		}
+		ns := api.SwitchConfigNamespace
+		// The approver's own Role in sonic-switches reads every Secret there.
+		approverRole := approverUser + "-sonic-operator-switch-access"
+		labels := func(name string) map[string]string {
+			return map[string]string{switchAccessLabelSwitch: name, switchAccessLabelComponent: switchAccessComponent, labelManagedBy: managedBySonicOperator}
+		}
+		owner := func(name string) []metav1.OwnerReference {
+			return []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Switch", Name: name,
+				UID: types.UID("00000000-0000-0000-0000-0000000000aa"), Controller: ptr.To(true)}}
+		}
+		objMeta := func(name string) metav1.ObjectMeta {
+			return metav1.ObjectMeta{Name: name, Namespace: ns, Labels: labels(name), OwnerReferences: owner(name)}
+		}
+		xUser := rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "switch:access-x:000000000000:1"}
+		binding := func(name string, ref rbacv1.RoleRef, subjects ...rbacv1.Subject) *rbacv1.RoleBinding {
+			return &rbacv1.RoleBinding{ObjectMeta: objMeta(name), RoleRef: ref, Subjects: subjects}
+		}
+		roleRef := func(name string) rbacv1.RoleRef {
+			return rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name}
+		}
+
+		// It cannot bind its own Role, which reads every Secret, to the switch
+		// group, to another subject, or under a per-switch name; nor a
+		// per-switch Role to anyone but that switch.
+		xRole := &rbacv1.Role{ObjectMeta: objMeta("access-x"), Rules: switchRules("access-x")}
+		Expect(k8sClient.Create(ctx, xRole)).To(Succeed())
+		for _, rb := range []*rbacv1.RoleBinding{
+			binding("access-x", roleRef(approverRole), rbacv1.Subject{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: api.SwitchIdentityGroup}),
+			binding("access-x", roleRef(approverRole), xUser),
+			binding("access-x", rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: approverUser + "-sonic-operator-csr-approver"}, xUser),
+			binding("access-x", roleRef("access-x"), rbacv1.Subject{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: api.SwitchIdentityGroup}),
+			binding("access-x", roleRef("access-x"), rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: "default", Namespace: ns}),
+			binding("access-x", roleRef("access-x"), rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "switch:access-a:000000000000:1"}),
+			binding("access-x", roleRef("access-x"), xUser, rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: managerUser}),
+		} {
+			Expect(approverClient.Create(ctx, rb)).To(Satisfy(refusedByPolicy), "%+v", rb)
+		}
+		Expect(k8sClient.Delete(ctx, xRole)).To(Succeed())
+		// It cannot write a Role with other rules than the per-switch ones,
+		// even ones it holds.
+		broader := switchRules("access-x")
+		broader[2].ResourceNames = nil
+		otherSwitch := switchRules("access-x")
+		otherSwitch[0].ResourceNames = []string{"access-a"}
+		for _, rules := range [][]rbacv1.PolicyRule{
+			broader, otherSwitch, switchRules("access-x")[:5],
+			{{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get", "list", "watch"}}},
+		} {
+			Expect(approverClient.Create(ctx, &rbacv1.Role{ObjectMeta: objMeta("access-x"), Rules: rules})).To(Satisfy(refusedByPolicy), "%+v", rules)
+		}
+		// It cannot delete or rewrite its own Role and RoleBinding, or any
+		// other object that is not a per-switch one.
+		own := &rbacv1.Role{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: approverRole}, own)).To(Succeed())
+		Expect(approverClient.Delete(ctx, own)).To(Satisfy(refusedByPolicy))
+		own.Rules = own.Rules[:1]
+		Expect(approverClient.Update(ctx, own)).To(Satisfy(refusedByPolicy))
+		ownBinding := &rbacv1.RoleBinding{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: approverRole}, ownBinding)).To(Succeed())
+		Expect(approverClient.Delete(ctx, ownBinding)).To(Satisfy(refusedByPolicy))
+		ownBinding.Subjects = append(ownBinding.Subjects, rbacv1.Subject{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: api.SwitchIdentityGroup})
+		Expect(approverClient.Update(ctx, ownBinding)).To(Satisfy(refusedByPolicy))
+		foreignLease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: "foreign-lease", Namespace: ns}}
+		Expect(k8sClient.Create(ctx, foreignLease)).To(Succeed())
+		foreignLease.Labels = labels("foreign-lease")
+		Expect(approverClient.Update(ctx, foreignLease)).To(Satisfy(refusedByPolicy))
+		Expect(k8sClient.Delete(ctx, foreignLease)).To(Succeed())
+
+		// Revoking another switch's access is the approver's job: it may
+		// delete a per-switch RoleBinding of any switch.
+		other := binding("access-y", roleRef("access-y"), rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "switch:access-y:000000000000:1"})
+		Expect(k8sClient.Create(ctx, other)).To(Succeed())
+		Expect(approverClient.Delete(ctx, other)).To(Succeed())
+	})
+
+	It("lets the approver set only the labels, owner and no annotations or finalizers on the objects it writes", func() {
+		refusedByPolicy := func(err error) bool {
+			return err != nil && strings.Contains(err.Error(), "sonic-operator-csr-approver-rbac")
+		}
+		const name = "access-x"
+		ns := api.SwitchConfigNamespace
+		renewal := enrollment.RenewalCSRName(name)
+		user := "switch:" + name + ":000000000000:1"
+		goodMeta := func(objName, namespace string) metav1.ObjectMeta {
+			return metav1.ObjectMeta{
+				Name: objName, Namespace: namespace,
+				Labels: map[string]string{switchAccessLabelSwitch: name, switchAccessLabelComponent: switchAccessComponent, labelManagedBy: managedBySonicOperator},
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Switch", Name: name,
+					UID: types.UID("00000000-0000-0000-0000-0000000000aa"), Controller: ptr.To(true)}},
+			}
+		}
+		objects := func(mutate func(*metav1.ObjectMeta)) []client.Object {
+			meta := func(objName, namespace string) metav1.ObjectMeta {
+				m := goodMeta(objName, namespace)
+				if mutate != nil {
+					mutate(&m)
+				}
+				return m
+			}
+			return []client.Object{
+				&rbacv1.ClusterRole{ObjectMeta: meta(renewal, ""), Rules: renewalRules(name)},
+				&rbacv1.ClusterRoleBinding{ObjectMeta: meta(renewal, ""),
+					RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: renewal},
+					Subjects: []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: user}}},
+				&rbacv1.Role{ObjectMeta: meta(name, ns), Rules: switchRules(name)},
+				&rbacv1.RoleBinding{ObjectMeta: meta(name, ns),
+					RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name},
+					Subjects: []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: user}}},
+				&coordinationv1.Lease{ObjectMeta: meta(name, ns)},
+			}
+		}
+		// The roles exist, so that only the policy refuses the bindings
+		// below (RBAC refuses to bind a role that does not exist).
+		existingRoles := objects(nil)
+		Expect(k8sClient.Create(ctx, existingRoles[0])).To(Succeed())
+		Expect(k8sClient.Create(ctx, existingRoles[2])).To(Succeed())
+		for desc, mutate := range map[string]func(*metav1.ObjectMeta){
+			"label value of another switch": func(m *metav1.ObjectMeta) { m.Labels[switchAccessLabelSwitch] = "access-a" },
+			"managed by helm":               func(m *metav1.ObjectMeta) { m.Labels[labelManagedBy] = "helm" },
+			"other component":               func(m *metav1.ObjectMeta) { m.Labels[switchAccessLabelComponent] = "x" },
+			"missing label":                 func(m *metav1.ObjectMeta) { delete(m.Labels, switchAccessLabelComponent) },
+			"no labels":                     func(m *metav1.ObjectMeta) { m.Labels = nil },
+			"annotation":                    func(m *metav1.ObjectMeta) { m.Annotations = map[string]string{"example.com/x": "y"} },
+			"finalizer":                     func(m *metav1.ObjectMeta) { m.Finalizers = []string{"example.com/hold"} },
+			"no owner":                      func(m *metav1.ObjectMeta) { m.OwnerReferences = nil },
+			"owner of another kind": func(m *metav1.ObjectMeta) {
+				m.OwnerReferences[0].Kind, m.OwnerReferences[0].APIVersion = "ConfigMap", "v1"
+			},
+			"owner of another switch": func(m *metav1.ObjectMeta) { m.OwnerReferences[0].Name = "access-a" },
+			"second owner": func(m *metav1.ObjectMeta) {
+				m.OwnerReferences = append(m.OwnerReferences, metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "x", UID: "u"})
+			},
+		} {
+			for _, o := range objects(mutate) {
+				Expect(approverClient.Create(ctx, o)).To(Satisfy(refusedByPolicy), "%s: %T", desc, o)
+			}
+		}
+		Expect(k8sClient.Delete(ctx, existingRoles[0])).To(Succeed())
+		Expect(k8sClient.Delete(ctx, existingRoles[2])).To(Succeed())
+		// Exactly what the controller writes passes, and the approver can
+		// delete it again.
+		good := objects(nil)
+		for _, o := range good {
+			Expect(approverClient.Create(ctx, o)).To(Succeed(), "%T", o)
+		}
+		for _, o := range good {
+			if _, isLease := o.(*coordinationv1.Lease); isLease {
+				// The approver holds no delete on Leases.
+				Expect(k8sClient.Delete(ctx, o)).To(Succeed())
+				continue
+			}
+			Expect(approverClient.Delete(ctx, o)).To(Succeed(), "%T", o)
+		}
 	})
 
 	It("approves a renewal of the switch's own identity and denies and deletes every other", func() {
