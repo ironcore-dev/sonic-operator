@@ -26,11 +26,15 @@ spec:
       resources:
       - switchcommands
   matchConditions:
-  # A new Reboot request: on create, or a request id the object did not hold.
+  # Every write that leaves a Reboot request the object did not hold before
+  # exactly: on create, and on any update unless spec.request is entirely
+  # unchanged (a metadata change of an admitted Reboot). The CRD makes a
+  # request with an unchanged id immutable as well; this condition does not
+  # rely on that.
   - name: new-reboot-request
     expression: >-
-      has(object.spec.request) && object.spec.request.command == 'Reboot' &&
-      (oldObject == null || !has(oldObject.spec.request) || oldObject.spec.request.id != object.spec.request.id)
+      has(object.spec) && has(object.spec.request) && object.spec.request.command == 'Reboot' &&
+      (oldObject == null || !has(oldObject.spec) || !has(oldObject.spec.request) || oldObject.spec.request != object.spec.request)
   validations:
   - expression: >-
       authorizer.group('sonic.k8c.io').resource('switchcommands').subresource('reboot')

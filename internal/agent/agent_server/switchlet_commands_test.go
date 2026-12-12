@@ -298,6 +298,68 @@ func TestSwitchCommandThroughKubeAPIServer(t *testing.T) {
 	if st := run(carol, api.SwitchCommandReboot); st.Phase != api.SwitchCommandRefused || st.Reason != api.SwitchCommandReasonOutsideWriteCeiling {
 		t.Fatalf("carol's reboot: %+v", st)
 	}
+
+	// alice cannot turn a request she may issue into a Reboot: not by
+	// changing the command under the same id (the CRD keeps a request with
+	// an unchanged id immutable, before or after the switch started it), and
+	// not by removing the request and setting a Reboot with the same id.
+	// Neither the spec write nor a status write changes the request.
+	// Removing the request (kubectl sonic cancel) stays allowed under the
+	// policy, also when it leaves the spec empty.
+	cur := func() *api.SwitchCommand {
+		t.Helper()
+		c := &api.SwitchCommand{}
+		if err := e.admin.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, c); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	x := request(api.SwitchCommandShowVersion)
+	if _, err := kubectlsonic.Issue(ctx, alice, ns, name, x); err != nil {
+		t.Fatal(err)
+	}
+	swapped := cur()
+	swapped.Spec.Request.Command = api.SwitchCommandReboot
+	if err := alice.Update(ctx, swapped); err == nil || !strings.Contains(err.Error(), "a request is immutable") {
+		t.Fatalf("alice changed her request to a Reboot under the same id: %v", err)
+	}
+	if _, err := kubectlsonic.Wait(ctx, alice, ns, name, x.ID, 20*time.Second, 50*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	swapped = cur()
+	swapped.Spec.Request.Command = api.SwitchCommandReboot
+	if err := alice.Update(ctx, swapped); err == nil || !strings.Contains(err.Error(), "a request is immutable") {
+		t.Fatalf("alice changed her finished request to a Reboot under the same id: %v", err)
+	}
+	if _, err := kubectlsonic.Cancel(ctx, alice, ns, name); err != nil {
+		t.Fatal(err)
+	}
+	readded := cur()
+	readded.Spec.Request = &api.SwitchCommandRequest{ID: x.ID, Command: api.SwitchCommandReboot, TimeoutSeconds: 10}
+	if err := alice.Update(ctx, readded); err == nil || !strings.Contains(err.Error(), "needs create on switchcommands/reboot") {
+		t.Fatalf("alice set a Reboot with a reused id: %v", err)
+	}
+	statusWrite := cur()
+	statusWrite.Spec.Request = &api.SwitchCommandRequest{ID: x.ID, Command: api.SwitchCommandReboot, TimeoutSeconds: 10}
+	_ = alice.Status().Update(ctx, statusWrite)
+	if c := cur(); c.Spec.Request != nil {
+		t.Fatalf("the request changed: %+v", c.Spec.Request)
+	}
+
+	// A metadata change of a Reboot request carol issued, with the request
+	// unchanged, is not a new reboot: alice may make it.
+	y := request(api.SwitchCommandReboot)
+	if _, err := kubectlsonic.Issue(ctx, carol, ns, name, y); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kubectlsonic.Wait(ctx, carol, ns, name, y.ID, 20*time.Second, 50*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	labelled := cur()
+	labelled.Labels["example.com/note"] = "checked"
+	if err := alice.Update(ctx, labelled); err != nil {
+		t.Fatalf("alice's metadata change of carol's reboot: %v", err)
+	}
 	if rebooted {
 		t.Fatal("rebooted outside the write ceiling")
 	}
