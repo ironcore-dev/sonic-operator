@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package agent_server
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"maps"
+	"slices"
+	"time"
+
+	"google.golang.org/grpc"
+
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/ceiling"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/releaseinfo"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
+	"github.com/kubermatic-labs/sonic-operator/internal/enrollment"
+	"github.com/kubermatic-labs/sonic-operator/internal/switchlet"
+	pb "github.com/kubermatic-labs/sonic-operator/pkg/agent/proto"
+)
+
+var (
+	switchletMode           = flag.Bool("switchlet", false, "Run as switchlet: watch this switch's SwitchConfig in kube-apiserver with the client certificate from enrollment, apply each generation through the transaction engine and confirm it by writing status over a new connection. Every state-changing gRPC RPC (writes, recovery, ApplySwitchConfig, host and artifact writes) is then refused with FailedPrecondition; read RPCs stay served. Requires --switchconfig-transactions. Without --tls-cert-file no gRPC server is started")
+	switchletBootstrapFile  = flag.String("switchlet-bootstrap-file", enrollment.BootstrapPath, "Bootstrap written by the generated ZTP script: switch name, identity, join token, kube-apiserver URL and CA")
+	switchletCredentialsDir = flag.String("switchlet-credentials-dir", "/var/lib/sonic-operator/switchlet", "Private (0700) directory of the switch's private key and client certificate; the key is generated here and never leaves the switch")
+	switchletSerialNumber   = flag.String("switchlet-serial-number", "", "Serial number the join token is bound to (Switch spec.serialNumber)")
+	switchletMACAddress     = flag.String("switchlet-mac-address", "", "MAC address the join token is bound to (Switch spec.macAddress); read from --switchlet-mac-address-file when empty")
+	switchletMACAddressFile = flag.String("switchlet-mac-address-file", "/sys/class/net/eth0/address", "File holding the MAC address the join token is bound to")
+	switchletRenewal        = flag.Bool("switchlet-renew-certificate", true, "Renew the client certificate through the CSR API at two thirds of its lifetime, and re-enroll through a new provisioning window once it expired")
+)
+
+// localApply marks a request that the switchlet hands to ApplySwitchConfig
+// in-process.
+type localApply struct{}
+
+func isLocalApply(ctx context.Context) bool { v, _ := ctx.Value(localApply{}).(bool); return v }
+
+// errSwitchletDelivery refuses a gRPC delivery while the agent runs as
+// switchlet: the generation comes from kube-apiserver only.
+var errSwitchletDelivery = errors.New("the agent runs as switchlet and receives SwitchConfig generations from kube-apiserver; deliver this switch by push only with --switchlet off")
+
+// switchletApplier hands generations from the switchlet to the same
+// handler, write gates and transaction engine as the gRPC ApplySwitchConfig.
+type switchletApplier struct {
+	server *proxyServer
+	gate   grpc.UnaryServerInterceptor
+}
+
+func newSwitchletApplier(server *proxyServer, c ceiling.Ceiling) *switchletApplier {
+	interceptors := []grpc.UnaryServerInterceptor{ceilingWriteGate(c), baseWriteGate(c)}
+	if c.ObserveOnly() {
+		interceptors = append(interceptors, readOnlyInterceptor)
+	}
+	return &switchletApplier{server: server, gate: chainUnary(interceptors...)}
+}
+
+// chainUnary chains interceptors the way grpc.ChainUnaryInterceptor does.
+func chainUnary(interceptors ...grpc.UnaryServerInterceptor) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		next := handler
+		for i := len(interceptors) - 1; i >= 0; i-- {
+			ic, h := interceptors[i], next
+			next = func(ctx context.Context, req any) (any, error) { return ic(ctx, req, info, h) }
+		}
+		return next(ctx, req)
+	}
+}
+
+func (a *switchletApplier) ApplySwitchConfig(ctx context.Context, d *agent.SwitchConfigDelivery) (switchlet.ApplyResult, error) {
+	if err := agent.ValidateSwitchConfigDelivery(d); err != nil {
+		return switchlet.ApplyResult{}, err
+	}
+	req := &pb.ApplySwitchConfigRequest{SwitchConfigUid: d.SwitchConfigUID, Generation: d.Generation, Ownership: client.SwitchConfigOwnershipToProto(d.Ownership), RequireTransaction: d.RequireTransaction}
+	for _, e := range d.Entries {
+		req.Entries = append(req.Entries, &pb.SwitchConfigEntry{Source: e.Source, Network: &pb.NetworkRequest{Kind: e.Network.Kind, OwnerId: e.Network.OwnerID, SpecJson: e.Network.Spec}})
+	}
+	ctx = context.WithValue(ctx, localApply{}, true)
+	out, err := a.gate(ctx, req, &grpc.UnaryServerInfo{Server: a.server, FullMethod: pb.SwitchAgentService_ApplySwitchConfig_FullMethodName}, func(ctx context.Context, req any) (any, error) {
+		return a.server.ApplySwitchConfig(ctx, req.(*pb.ApplySwitchConfigRequest))
+	})
+	if err != nil {
+		return switchlet.ApplyResult{}, err
+	}
+	resp := out.(*pb.ApplySwitchConfigResponse)
+	res := switchlet.ApplyResult{Code: resp.GetStatus().GetCode(), Message: resp.GetStatus().GetMessage(), Ownership: resp.GetOwnership(), Deleted: resp.GetDeleted(), DeleteBlocked: resp.GetDeleteBlocked()}
+	if res.Code == 0 && !resp.GetTransactional() {
+		return res, errors.New("the generation was not applied through the transaction engine")
+	}
+	for _, r := range resp.GetResults() {
+		er := agent.SwitchConfigEntryResult{Source: r.GetSource(), Attempted: r.GetAttempted(), Reason: r.GetReason()}
+		if st := r.GetStatus(); st != nil {
+			er.Status = &agent.Status{Code: st.GetCode(), Message: st.GetMessage()}
+		}
+		res.Results = append(res.Results, er)
+	}
+	return res, nil
+}
+
+func (a *switchletApplier) EngineStatus(ctx context.Context) (txn.Status, error) {
+	if a.server.transactions == nil {
+		return txn.Status{}, errors.New("the transaction engine is not configured")
+	}
+	return a.server.transactions.Status(ctx)
+}
+
+func (a *switchletApplier) Claims(ctx context.Context) ([]string, error) {
+	claims := map[string]bool{}
+	if b, ok := a.server.SwitchAgent.(networkOwnershipBackend); ok {
+		journal, err := b.NetworkClaims(ctx)
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(claims, journal)
+	}
+	if a.server.ownership != nil {
+		record, err := a.server.ownership.load()
+		if err != nil {
+			return nil, err
+		}
+		if record != nil {
+			for _, c := range record.Claims {
+				claims[c] = true
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(claims)), nil
+}
+
+func (a *switchletApplier) OwnershipUnknown(context.Context) (bool, error) {
+	if a.server.ownership == nil {
+		return false, nil
+	}
+	record, err := a.server.ownership.load()
+	if err != nil {
+		// An unusable record is not trusted: ownership is unknown, as in
+		// prepareOwnership.
+		return true, nil
+	}
+	return record == nil, nil
+}
+
+// switchletOptions are the switchlet's command line settings.
+type switchletOptions struct {
+	BootstrapFile  string
+	CredentialsDir string
+	Device         func() (switchlet.Device, error)
+	Renewal        bool
+	// EnrollPoll is the interval between enrollment certificate polls.
+	// Default switchlet.DefaultEnrollPoll.
+	EnrollPoll time.Duration
+	Logf       func(string, ...any)
+	// Now is the switch's clock. Default time.Now.
+	Now func() time.Time
+}
+
+func (o switchletOptions) now() time.Time {
+	if o.Now != nil {
+		return o.Now()
+	}
+	return time.Now()
+}
+
+func switchletOptionsFromFlags() switchletOptions {
+	return switchletOptions{
+		BootstrapFile:  *switchletBootstrapFile,
+		CredentialsDir: *switchletCredentialsDir,
+		Device: func() (switchlet.Device, error) {
+			return switchlet.ReadDevice(*switchletSerialNumber, *switchletMACAddress, *switchletMACAddressFile)
+		},
+		Renewal: *switchletRenewal,
+		Logf:    log.Printf,
+	}
+}
+
+// switchletConfirmer is the engine's confirmation in switchlet mode. It is
+// set before the engine opens and bound to the switchlet once that runs.
+type switchletConfirmer struct {
+	bound chan *switchlet.Switchlet
+}
+
+func newSwitchletConfirmer() *switchletConfirmer {
+	return &switchletConfirmer{bound: make(chan *switchlet.Switchlet, 1)}
+}
+
+func (c *switchletConfirmer) bind(s *switchlet.Switchlet) { c.bound <- s }
+
+func (c *switchletConfirmer) confirm(ctx context.Context, g txn.Generation) error {
+	select {
+	case s := <-c.bound:
+		c.bound <- s
+		return s.Confirm(ctx, g)
+	default:
+		return errors.New("the switchlet is not connected to kube-apiserver yet")
+	}
+}
+
+// newSwitchletConfirmerFor returns the engine's confirmation in switchlet
+// mode: the switchlet's status write over a new connection, not a repeated
+// delivery. Outside switchlet mode both are nil.
+func newSwitchletConfirmerFor(enabled bool) (*switchletConfirmer, func(context.Context, txn.Generation) error) {
+	if !enabled {
+		return nil, nil
+	}
+	c := newSwitchletConfirmer()
+	return c, c.confirm
+}
+
+// runSwitchlet starts the switchlet. Without a gRPC server it runs in the
+// foreground; the agent exits when it stops.
+func runSwitchlet(server *proxyServer, writes ceiling.Ceiling, confirmer *switchletConfirmer, serveGRPC bool) {
+	done := make(chan error, 1)
+	go func() {
+		done <- startSwitchlet(context.Background(), server, writes, confirmer, switchletOptionsFromFlags())
+	}()
+	if !serveGRPC {
+		log.Fatalf("switchlet stopped: %v", <-done)
+	}
+	go func() { log.Fatalf("switchlet stopped: %v", <-done) }()
+}
+
+// startSwitchlet enrolls if needed and runs the switchlet until ctx ends.
+func startSwitchlet(ctx context.Context, server *proxyServer, writes ceiling.Ceiling, confirmer *switchletConfirmer, o switchletOptions) error {
+	creds, err := switchlet.OpenCredentials(o.CredentialsDir)
+	if err != nil {
+		return err
+	}
+	b, err := waitForBootstrap(ctx, o)
+	if err != nil {
+		return err
+	}
+	enroll := func(ctx context.Context) error { return enrollSwitch(ctx, creds, o) }
+	if _, leaf := creds.Current(); switchlet.Expired(leaf, o.now()) || leaf.Subject.CommonName != b.Username {
+		if err := retryUntil(ctx, enroll, o.Logf); err != nil {
+			return err
+		}
+	}
+	var renewal *switchlet.RenewalConfig
+	if o.Renewal {
+		renewal = &switchlet.RenewalConfig{
+			Reenroll: func(ctx context.Context) error { return retryUntil(ctx, enroll, o.Logf) },
+			// The bootstrap is read with the same 0600 checks as at start.
+			Identity: func() (string, string, error) {
+				b, err := switchlet.LoadBootstrap(o.BootstrapFile)
+				if err != nil {
+					return "", "", err
+				}
+				return b.Switch, b.Username, nil
+			},
+		}
+	}
+	s, err := switchlet.New(switchlet.Config{
+		Endpoint: switchlet.EndpointOf(b), Credentials: creds, Name: b.Switch, Username: b.Username,
+		Applier: newSwitchletApplier(server, writes), DriverVersion: releaseinfo.Current().SourceCommit, Renewal: renewal, Logf: o.Logf,
+	})
+	if err != nil {
+		return err
+	}
+	confirmer.bind(s)
+	o.Logf("switchlet: watching SwitchConfig %s as %s at %s", b.Switch, b.Username, b.APIServer)
+	s.Run(ctx)
+	return ctx.Err()
+}
+
+// waitForBootstrap waits until the bootstrap of the ZTP script is readable.
+func waitForBootstrap(ctx context.Context, o switchletOptions) (*enrollment.Bootstrap, error) {
+	for {
+		b, err := switchlet.LoadBootstrap(o.BootstrapFile)
+		if err == nil {
+			return b, nil
+		}
+		o.Logf("switchlet: waiting for the enrollment bootstrap: %v", err)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(15 * time.Second):
+		}
+	}
+}
+
+// enrollSwitch redeems the join token of the current bootstrap for a client
+// certificate of the switch's key. A refused or already spent token needs an
+// operator: a new provisioning window and a new ZTP run.
+func enrollSwitch(ctx context.Context, creds *switchlet.Credentials, o switchletOptions) error {
+	b, err := switchlet.LoadBootstrap(o.BootstrapFile)
+	if err != nil {
+		return err
+	}
+	if _, leaf := creds.Current(); !switchlet.Expired(leaf, o.now()) && leaf.Subject.CommonName == b.Username {
+		if now := o.now(); switchlet.NotYetValid(leaf, now) {
+			o.Logf("switchlet: %v", switchlet.ClockBehind(leaf, now))
+		}
+		return nil
+	}
+	dev, err := o.Device()
+	if err != nil {
+		return err
+	}
+	// The same request on every attempt: a redeemed token is accepted
+	// again only with the identical request.
+	csr, err := creds.EnrollmentRequest(b.Username)
+	if err != nil {
+		return err
+	}
+	certPEM, err := (&switchlet.Enroller{Poll: o.EnrollPoll, Logf: o.Logf}).Enroll(ctx, b, dev, csr)
+	if errors.Is(err, switchlet.ErrEnrollmentRefused) {
+		return fmt.Errorf("%w; the join token in %s is spent or belongs to an earlier provisioning window: open a new window (spec.provisioningGeneration or spec.enrollment.reopenWindow) and run ZTP on the switch again, which writes a new token; the switchlet picks it up on its next attempt", err, o.BootstrapFile)
+	}
+	if err != nil {
+		return err
+	}
+	if err := creds.Install(certPEM, b.Username); err != nil {
+		return fmt.Errorf("install the enrolled certificate: %w", err)
+	}
+	// A certificate that is not valid yet by the switch's clock is kept:
+	// the clock is behind the signer's, and enrolling again would fetch the
+	// same certificate. Only an expired one means the token was spent on an
+	// earlier certificate.
+	now := o.now()
+	_, leaf := creds.Current()
+	if switchlet.Expired(leaf, now) {
+		return fmt.Errorf("%w: the join token of this bootstrap was already redeemed for a certificate that has expired; set spec.enrollment.reopenWindow on the Switch and run ZTP again", switchlet.ErrEnrollmentRefused)
+	}
+	o.Logf("switchlet: enrolled as %s", b.Username)
+	if switchlet.NotYetValid(leaf, now) {
+		o.Logf("switchlet: %v", switchlet.ClockBehind(leaf, now))
+	}
+	return nil
+}
+
+// enrollmentRetryWait is how long retryUntil waits after err: 10 seconds,
+// a minute once the provisioning server refused the token, and never less
+// than the Retry-After of a rate-limited answer.
+func enrollmentRetryWait(err error) time.Duration {
+	wait := 10 * time.Second
+	if errors.Is(err, switchlet.ErrEnrollmentRefused) {
+		wait = time.Minute
+	}
+	return max(wait, switchlet.RetryAfter(err))
+}
+
+// retryUntil retries f until it succeeds or ctx ends: every 10 seconds,
+// every minute once the provisioning server refused the token, and never
+// sooner than a rate-limited answer's Retry-After.
+func retryUntil(ctx context.Context, f func(context.Context) error, logf func(string, ...any)) error {
+	for {
+		err := f(ctx)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		wait := enrollmentRetryWait(err)
+		logf("switchlet: enrollment: %v; retrying in %s", err, wait)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+}

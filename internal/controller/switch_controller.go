@@ -20,8 +20,10 @@ import (
 
 	switchUtil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -44,6 +46,12 @@ type SwitchReconciler struct {
 	Scheme *runtime.Scheme
 	// NewAgentClient optionally overrides agent construction.
 	NewAgentClient func(context.Context, *networkingv1alpha1.Switch) (agentclient.SwitchAgentClient, error)
+	// APIReader reads the Leases of switchlets without caching them.
+	APIReader client.Reader
+	// SwitchNamespace holds the switchlets' Leases. Defaults to sonic-switches.
+	SwitchNamespace string
+	// Now overrides the clock in tests.
+	Now func() time.Time
 }
 
 // +kubebuilder:rbac:groups=sonic.k8c.io,resources=switches,verbs=get;list;watch;create;update;patch;delete
@@ -102,6 +110,14 @@ func (r *SwitchReconciler) reconcile(ctx context.Context, log logr.Logger, s *ne
 		}
 	}()
 
+	if switchUtil.DeliveredBySwitchlet(s) {
+		// The manager never dials a switchlet. Its heartbeat is its Lease,
+		// and the state follows it, whatever the state was under push.
+		switchUtil.ForgetSwitch(s.UID)
+		s.Status.State = switchletState(r.setSwitchletConnected(ctx, s))
+		return ctrl.Result{RequeueAfter: switchletHeartbeatCheck}, nil
+	}
+
 	// A Switch is declaratively ready as soon as it is accepted by the
 	// controller. The SONiC agent enriches status when reachable, but agent
 	// availability must not prevent ZTP/bootstrap workflows. Only a new Switch
@@ -113,6 +129,19 @@ func (r *SwitchReconciler) reconcile(ctx context.Context, log logr.Logger, s *ne
 		// Status patches are filtered from the watch, so requeue explicitly to
 		// run the first agent pass.
 		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+
+	switch {
+	case s.UsesSwitchlet():
+		// The field alone changes nothing: without the manager flag the
+		// switch is delivered by push as before.
+		meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
+			Type: networkingv1alpha1.SwitchConditionSwitchletConnected, Status: metav1.ConditionFalse,
+			Reason: switchletReasonDeliveryDisabled, ObservedGeneration: s.Generation,
+			Message: "spec.configDelivery is Switchlet, but the manager runs without --enable-switchlet-delivery: it delivers this switch by push as before",
+		})
+	default:
+		meta.RemoveStatusCondition(&s.Status.Conditions, networkingv1alpha1.SwitchConditionSwitchletConnected)
 	}
 
 	newAgentClient := r.NewAgentClient
@@ -248,6 +277,9 @@ func closeAgentClient(agentClient agentclient.SwitchAgentClient) error {
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *SwitchReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.APIReader == nil {
+		r.APIReader = mgr.GetAPIReader()
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		// Own status patches must not re-trigger reconciliation; the periodic
 		// requeue and error backoff drive agent polling.
@@ -261,4 +293,87 @@ func (r *SwitchReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&networkingv1alpha1.SwitchInterface{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Named("switch").
 		Complete(r)
+}
+
+// switchletHeartbeatCheck is how often the Lease of a switchlet is checked.
+const switchletHeartbeatCheck = 30 * time.Second
+
+// Reasons of the SwitchletConnected condition.
+const (
+	switchletReasonRenewing           = "LeaseRenewed"
+	switchletReasonNoLease            = "LeaseMissing"
+	switchletReasonNeverRenewed       = "LeaseNeverRenewed"
+	switchletReasonLeaseExpired       = "LeaseExpired"
+	switchletReasonCertificateExpired = "CertificateExpired"
+	switchletReasonDeliveryDisabled   = "SwitchletDeliveryDisabled"
+)
+
+// switchletState is the state of a switch delivered by its switchlet, from
+// its SwitchletConnected condition: Ready while the switchlet renews its
+// Lease, Pending until it renewed it for the first time (the switch has not
+// enrolled yet), and Failed once the Lease lapsed or the client certificate
+// expired. Whether a SwitchConfig generation was applied is reported by the
+// SwitchConfig and the Switch's appliedSwitchConfigGeneration, as under push.
+func switchletState(c metav1.Condition) networkingv1alpha1.SwitchState {
+	switch {
+	case c.Status == metav1.ConditionTrue:
+		return networkingv1alpha1.SwitchStateReady
+	case c.Reason == switchletReasonNoLease || c.Reason == switchletReasonNeverRenewed:
+		return networkingv1alpha1.SwitchStatePending
+	default:
+		return networkingv1alpha1.SwitchStateFailed
+	}
+}
+
+// setSwitchletConnected sets SwitchletConnected from the switch's Lease and
+// returns it. The switchlet renews the Lease as its heartbeat; the approver
+// creates it.
+func (r *SwitchReconciler) setSwitchletConnected(ctx context.Context, s *networkingv1alpha1.Switch) metav1.Condition {
+	now := time.Now()
+	if r.Now != nil {
+		now = r.Now()
+	}
+	ns := r.SwitchNamespace
+	if ns == "" {
+		ns = networkingv1alpha1.SwitchConfigNamespace
+	}
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	c := switchletCondition(ctx, reader, ns, s.Name, now)
+	c.ObservedGeneration = s.Generation
+	meta.SetStatusCondition(&s.Status.Conditions, c)
+	return c
+}
+
+func switchletCondition(ctx context.Context, reader client.Reader, namespace, name string, now time.Time) metav1.Condition {
+	c := metav1.Condition{Type: networkingv1alpha1.SwitchConditionSwitchletConnected, Status: metav1.ConditionFalse}
+	lease := &coordinationv1.Lease{}
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, lease); err != nil {
+		c.Status, c.Reason = metav1.ConditionUnknown, switchletReasonNoLease
+		c.Message = fmt.Sprintf("Lease %s/%s cannot be read: %v; the switch is not enrolled yet, or the approver has not created its Lease", namespace, name, err)
+		if apierrors.IsNotFound(err) {
+			c.Message = fmt.Sprintf("Lease %s/%s does not exist; the switch is not enrolled yet", namespace, name)
+		}
+		return c
+	}
+	if lease.Spec.RenewTime == nil || lease.Spec.LeaseDurationSeconds == nil {
+		c.Reason, c.Message = switchletReasonNeverRenewed, "The switchlet has not renewed its Lease yet"
+		return c
+	}
+	expires := lease.Spec.RenewTime.Add(time.Duration(*lease.Spec.LeaseDurationSeconds) * time.Second)
+	if now.Before(expires) {
+		c.Status, c.Reason = metav1.ConditionTrue, switchletReasonRenewing
+		c.Message = fmt.Sprintf("The switchlet renewed its Lease at %s", lease.Spec.RenewTime.UTC().Format(time.RFC3339))
+		return c
+	}
+	if notAfter, err := time.Parse(time.RFC3339, lease.Annotations[networkingv1alpha1.LeaseAnnotationClientCertificateNotAfter]); err == nil && !now.Before(notAfter) {
+		c.Reason = switchletReasonCertificateExpired
+		c.Message = fmt.Sprintf("The switch's client certificate expired at %s and the switchlet can no longer reach kube-apiserver. To re-enroll it with its existing key, set spec.enrollment.reopenWindow to a new value and run ZTP on the switch again while the window is open: the switchlet enrolls with the join token that ZTP writes to its bootstrap; it does not fetch one itself", notAfter.UTC().Format(time.RFC3339))
+		return c
+	}
+	c.Reason = switchletReasonLeaseExpired
+	c.Message = fmt.Sprintf("The switchlet last renewed its Lease at %s; it is down or cannot reach kube-apiserver. It keeps its last applied configuration meanwhile", lease.Spec.RenewTime.UTC().Format(time.RFC3339))
+	return c
 }

@@ -386,7 +386,13 @@ var _ = Describe("Switch API access", Ordered, func() {
 		Expect(ca.List(ctx, &corev1.SecretList{}, ns, client.MatchingFields{"metadata.name": a.name})).To(Succeed())
 		Expect(ca.Get(ctx, own, lease)).To(Succeed())
 		lease.Spec.HolderIdentity = ptr.To("switch:access-a:1")
+		lease.Spec.RenewTime, lease.Spec.LeaseDurationSeconds = ptr.To(metav1.NewMicroTime(time.Now())), ptr.To(int32(40))
 		Expect(ca.Update(ctx, lease)).To(Succeed())
+		// The manager reads the Lease with its shipped RBAC for the
+		// SwitchletConnected condition, and cannot write it.
+		connected := switchletCondition(ctx, managerClient, api.SwitchConfigNamespace, a.name, time.Now())
+		Expect(connected.Reason).To(Equal(switchletReasonRenewing), connected.Message)
+		Expect(managerClient.Update(ctx, lease)).To(Satisfy(forbidden))
 
 		// Everything else is denied.
 		Expect(ca.Get(ctx, other, &api.SwitchConfig{})).To(Satisfy(forbidden))

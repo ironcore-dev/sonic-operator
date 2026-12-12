@@ -13,6 +13,7 @@ import (
 	"time"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	switchutil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -229,6 +230,23 @@ func (r *SwitchConfigReconciler) reader() client.Reader {
 	return r.Client
 }
 
+// secretNotWritten reports why the values Secret could not be written before
+// the SwitchConfig that refers to it.
+func (r *SwitchConfigReconciler) secretNotWritten(ctx context.Context, sw *api.Switch, sources []compileSource, result compileResult, err error) (ctrl.Result, error) {
+	if apierrors.IsNotFound(err) {
+		// The namespace is a deployment prerequisite; wait for it quietly.
+		res, rerr := r.reject(ctx, sw, sources, result, compiledReasonNamespaceMissing,
+			fmt.Sprintf("namespace %s does not exist", r.namespace()))
+		res.RequeueAfter = time.Minute
+		return res, rerr
+	}
+	if errors.Is(err, errSwitchSecretForeign) {
+		return r.reject(ctx, sw, sources, result, compiledReasonSecretConflict,
+			fmt.Sprintf("Secret %s/%s exists and is not controlled by Switch %s; the compiler does not take it over", r.namespace(), sw.Name, sw.Name))
+	}
+	return ctrl.Result{}, err
+}
+
 func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	sw := &api.Switch{}
 	if err := r.Get(ctx, client.ObjectKey{Name: req.Name}, sw); err != nil {
@@ -290,18 +308,7 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// Values are added before the SwitchConfig that refers to them and
 	// pruned only after it no longer does.
 	if err := r.writeSecret(ctx, sw, result.Secret, true); err != nil {
-		if apierrors.IsNotFound(err) {
-			// The namespace is a deployment prerequisite; wait for it quietly.
-			res, rerr := r.reject(ctx, sw, sources, result, compiledReasonNamespaceMissing,
-				fmt.Sprintf("namespace %s does not exist", r.namespace()))
-			res.RequeueAfter = time.Minute
-			return res, rerr
-		}
-		if errors.Is(err, errSwitchSecretForeign) {
-			return r.reject(ctx, sw, sources, result, compiledReasonSecretConflict,
-				fmt.Sprintf("Secret %s/%s exists and is not controlled by Switch %s; the compiler does not take it over", r.namespace(), sw.Name, sw.Name))
-		}
-		return ctrl.Result{}, err
+		return r.secretNotWritten(ctx, sw, sources, result, err)
 	}
 	written, err := r.writeSwitchConfig(ctx, current, exists, desired)
 	if err != nil {
@@ -317,7 +324,10 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	requeue := resyncAfter(result)
 	var report *deliveryReport
-	if r.Delivery != nil {
+	switchlet := switchutil.DeliveredBySwitchlet(sw)
+	if r.Delivery != nil && !switchlet {
+		// A switchlet watches its SwitchConfig and writes its status
+		// itself; the manager never dials it.
 		report, err = r.Delivery.deliver(ctx, written, sources, result)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -327,7 +337,7 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 	}
 	var errs []error
-	if report != nil {
+	if report != nil || switchlet {
 		errs = append(errs, r.setSwitchGenerations(ctx, sw, written))
 	}
 	errs = append(errs, r.setSwitchCompiled(ctx, sw, metav1.ConditionTrue, compiledReasonCompiled,
@@ -747,8 +757,9 @@ func (r *SwitchConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			r.Delivery.Network.APIReader = mgr.GetAPIReader()
 		}
 		// The delivery writes the SwitchConfig status itself; only changes
-		// that affect compilation retrigger it.
-		switchConfigPredicates = append(switchConfigPredicates, switchConfigCompileInputChanged)
+		// that affect compilation retrigger it, and status that a switchlet
+		// wrote.
+		switchConfigPredicates = append(switchConfigPredicates, predicate.Or(switchConfigCompileInputChanged, switchletStatusChanged(mgr.GetClient())))
 	}
 	switchPredicate := predicate.Predicate(predicate.GenerationChangedPredicate{})
 	if r.StagedRollout {
@@ -785,4 +796,27 @@ func (r *SwitchConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		b = b.Watches(&api.Subnet{}, handler.EnqueueRequestsFromMapFunc(r.subnetMappingSwitches), builder.WithPredicates(subnetAllocationChanged))
 	}
 	return b.Complete(r)
+}
+
+// switchletStatusChanged passes SwitchConfig status changes of switches in
+// ConfigDelivery Switchlet: the switchlet writes them, and the compiler
+// reports them on the Switch and the source objects.
+func switchletStatusChanged(reader client.Reader) predicate.Funcs {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			before, ok1 := e.ObjectOld.(*api.SwitchConfig)
+			after, ok2 := e.ObjectNew.(*api.SwitchConfig)
+			if !ok1 || !ok2 || reflect.DeepEqual(before.Status, after.Status) {
+				return false
+			}
+			sw := &api.Switch{}
+			if err := reader.Get(context.Background(), client.ObjectKey{Name: after.Name}, sw); err != nil {
+				return false
+			}
+			return switchutil.DeliveredBySwitchlet(sw)
+		},
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
 }

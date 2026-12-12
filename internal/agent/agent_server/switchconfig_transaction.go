@@ -38,6 +38,10 @@ type transactionOptions struct {
 	// AllowWithoutWatchdog skips the check that the independent rollback
 	// watchdog runs (--allow-transactions-without-watchdog).
 	AllowWithoutWatchdog bool
+	// Confirm, when set, confirms each generation synchronously after
+	// verification (the switchlet's status write over a new connection)
+	// instead of waiting for the same generation to be delivered again.
+	Confirm func(context.Context, txn.Generation) error
 }
 
 // switchConfigDigest binds a generation to its exact entries.
@@ -325,7 +329,7 @@ func configureTransactions(ctx context.Context, backend any, server *proxyServer
 	if err != nil {
 		return err
 	}
-	opts := txn.Options{Deadline: o.Deadline, ConfirmSettle: o.ConfirmSettle}
+	opts := txn.Options{Deadline: o.Deadline, ConfirmSettle: o.ConfirmSettle, Confirm: o.Confirm}
 	if o.AllowWithoutWatchdog {
 		log.Printf("WARNING: --allow-transactions-without-watchdog: SwitchConfig generations are applied without the independent rollback watchdog")
 	} else {

@@ -59,6 +59,12 @@ func tlsFingerprint(address string) string {
 
 // SharedAgentClientForSwitch returns a reused client for s. Closing it is a no-op.
 func SharedAgentClientForSwitch(ctx context.Context, s *networkingv1alpha1.Switch) (agentCli.SwitchAgentClient, error) {
+	if DeliveredBySwitchlet(s) {
+		// A switch that became a switchlet must not keep a cached
+		// connection either.
+		ForgetSwitch(s.UID)
+		return nil, ErrSwitchlet
+	}
 	// A deleting Switch must not repopulate the cache after ForgetSwitch.
 	if s.UID == "" || !s.DeletionTimestamp.IsZero() {
 		return NewAgentClientForSwitch(ctx, s)

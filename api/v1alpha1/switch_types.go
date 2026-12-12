@@ -217,6 +217,35 @@ func SwitchIdentityUsername(switchName string, uid types.UID, provisioningGenera
 	return fmt.Sprintf("switch:%s:%s:%d", switchName, SwitchIdentityTag(uid), provisioningGeneration)
 }
 
+// ConfigDelivery selects how a switch receives its configuration.
+type ConfigDelivery string
+
+const (
+	// ConfigDeliveryPush: the manager dials the switch's agent.
+	ConfigDeliveryPush ConfigDelivery = "Push"
+	// ConfigDeliverySwitchlet: the switch's agent watches its own
+	// SwitchConfig in kube-apiserver; the manager never dials the switch.
+	ConfigDeliverySwitchlet ConfigDelivery = "Switchlet"
+)
+
+// UsesSwitchlet reports whether spec.configDelivery asks for switchlet
+// delivery. The manager honours it only with --enable-switchlet-delivery
+// (switchutil.DeliveredBySwitchlet); without the flag the switch is
+// delivered by push.
+func (s *Switch) UsesSwitchlet() bool {
+	return s != nil && s.Spec.ConfigDelivery == ConfigDeliverySwitchlet
+}
+
+// SwitchConditionSwitchletConnected is True while the switchlet of a Switch
+// in ConfigDelivery Switchlet renews its Lease. It is False with a reason
+// when the Lease lapsed or the switch's client certificate expired.
+const SwitchConditionSwitchletConnected = "SwitchletConnected"
+
+// LeaseAnnotationClientCertificateNotAfter on a switch's Lease carries the
+// expiry (RFC 3339) of the client certificate the switchlet renews it with,
+// so that a lapsed Lease can be told apart from an expired certificate.
+const LeaseAnnotationClientCertificateNotAfter = "sonic.k8c.io/client-certificate-not-after"
+
 // SwitchEnrollment configures how a switch enrolls.
 type SwitchEnrollment struct {
 	// Approval selects how the switch's enrollment certificate request is
@@ -298,6 +327,18 @@ type SwitchSpec struct {
 	// Enrollment configures how the switch enrolls.
 	// +optional
 	Enrollment *SwitchEnrollment `json:"enrollment,omitempty"`
+
+	// ConfigDelivery selects how the switch receives its configuration.
+	// Push (the default) lets the manager dial the switch's agent. Switchlet
+	// means the switch's agent watches its own SwitchConfig in kube-apiserver
+	// with its enrolled client certificate: the manager then opens no
+	// connection to the switch, neither to deliver SwitchConfig generations
+	// nor for any per-kind write or observation. The manager honours
+	// Switchlet only when it runs with --enable-switchlet-delivery (off by
+	// default); without it the switch is delivered by push.
+	// +optional
+	// +kubebuilder:validation:Enum=Push;Switchlet
+	ConfigDelivery ConfigDelivery `json:"configDelivery,omitempty"`
 
 	// Ports the physical ports available on the Switch.
 	Ports []PortSpec `json:"ports,omitempty"`

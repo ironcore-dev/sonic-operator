@@ -302,6 +302,23 @@ _Appears in:_
 
 
 
+#### ConfigDelivery
+
+_Underlying type:_ _string_
+
+ConfigDelivery selects how a switch receives its configuration.
+
+
+
+_Appears in:_
+- [SwitchSpec](#switchspec)
+
+| Field | Description |
+| --- | --- |
+| `Push` | ConfigDeliveryPush: the manager dials the switch's agent.<br /> |
+| `Switchlet` | ConfigDeliverySwitchlet: the switch's agent watches its own<br />SwitchConfig in kube-apiserver; the manager never dials the switch.<br /> |
+
+
 #### Container
 
 
@@ -3294,6 +3311,7 @@ _Appears in:_
 | `serialNumber` _string_ | SerialNumber is the hardware serial number of the switch. Enrollment<br />binds the join token to it and to MacAddress, so both are required<br />once provisioningGeneration is set. |  | MaxLength: 128 <br /> |
 | `provisioningGeneration` _integer_ | ProvisioningGeneration identifies the switch's current enrolled<br />identity. Setting it to a positive value, or increasing it, opens a<br />provisioning window in which the switch can redeem a single-use join<br />token for a client certificate named switch:<name>:<tag>:<generation>,<br />where tag is derived from the Switch's UID (see SwitchIdentityTag), so<br />an identity never outlives the Switch object it was issued for. Zero,<br />the default, leaves the switch out of enrollment. It must not decrease.<br />Enrollment is active only when the manager runs with --enable-enrollment. |  | Minimum: 0 <br /> |
 | `enrollment` _[SwitchEnrollment](#switchenrollment)_ | Enrollment configures how the switch enrolls. |  |  |
+| `configDelivery` _[ConfigDelivery](#configdelivery)_ | ConfigDelivery selects how the switch receives its configuration.<br />Push (the default) lets the manager dial the switch's agent. Switchlet<br />means the switch's agent watches its own SwitchConfig in kube-apiserver<br />with its enrolled client certificate: the manager then opens no<br />connection to the switch, neither to deliver SwitchConfig generations<br />nor for any per-kind write or observation. The manager honours<br />Switchlet only when it runs with --enable-switchlet-delivery (off by<br />default); without it the switch is delivered by push. |  | Enum: [Push Switchlet] <br /> |
 | `ports` _[PortSpec](#portspec) array_ | Ports the physical ports available on the Switch. |  |  |
 
 

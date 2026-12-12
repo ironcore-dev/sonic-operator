@@ -1,6 +1,7 @@
 # The SwitchConfig compiler writes SwitchConfigs and per-switch Secrets only in
 # sonic-switches. Its cluster-wide ClusterRole (config/rbac/role.yaml) keeps
-# get on Secrets and get, list and watch on SwitchConfigs.
+# get on Secrets and get, list and watch on SwitchConfigs. The Switch
+# controller also reads the switchlets' Leases here.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -36,3 +37,12 @@ rules:
   verbs:
   - patch
   - update
+# The Switch controller sets SwitchletConnected from each switchlet's Lease
+# (spec.configDelivery: Switchlet). Read only: the approver creates the
+# Lease and the switch renews it.
+- apiGroups:
+  - coordination.k8s.io
+  resources:
+  - leases
+  verbs:
+  - get

@@ -87,6 +87,20 @@ spec:
           spec:
             description: spec defines the desired state of Switch
             properties:
+              configDelivery:
+                description: |-
+                  ConfigDelivery selects how the switch receives its configuration.
+                  Push (the default) lets the manager dial the switch's agent. Switchlet
+                  means the switch's agent watches its own SwitchConfig in kube-apiserver
+                  with its enrolled client certificate: the manager then opens no
+                  connection to the switch, neither to deliver SwitchConfig generations
+                  nor for any per-kind write or observation. The manager honours
+                  Switchlet only when it runs with --enable-switchlet-delivery (off by
+                  default); without it the switch is delivered by push.
+                enum:
+                - Push
+                - Switchlet
+                type: string
               containers:
                 description: |-
                   Containers are started with host networking and Docker's unless-stopped

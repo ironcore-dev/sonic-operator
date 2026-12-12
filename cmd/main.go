@@ -36,6 +36,7 @@ import (
 	"github.com/kubermatic-labs/sonic-operator/internal/controller"
 	"github.com/kubermatic-labs/sonic-operator/internal/enrollment"
 	"github.com/kubermatic-labs/sonic-operator/internal/onie"
+	switchutil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
 	"github.com/kubermatic-labs/sonic-operator/internal/ztp"
 	// +kubebuilder:scaffold:imports
 )
@@ -72,6 +73,7 @@ func main() {
 	var deliverSwitchConfig bool
 	var switchConfigOwnership bool
 	var switchConfigRecoveryOnSwitch bool
+	var enableSwitchletDelivery bool
 	var switchConfigStagedRollout bool
 	var enableIntentCompiler bool
 	var intentVLANRange, intentVNIRange string
@@ -120,6 +122,8 @@ func main() {
 		"Leave recovery of the kinds delivered through SwitchConfig to the switch's transaction engine: the manager no longer adds the network recovery finalizer or the recorded request to those objects and calls no recovery RPC for them. Objects that still carry the finalizer are recovered once, then the finalizer is removed. Every delivery then requires the agent's transaction engine; an agent without --switchconfig-transactions refuses it and writes nothing. Kinds on their per-kind write path keep controller-driven recovery. Requires deliver-switchconfig=true.")
 	flag.BoolVar(&switchConfigOwnership, "switchconfig-ownership", false,
 		"Send each SwitchConfig generation with its ownership: the claims of every existing object of a delivered kind, spec.ownership and an operator's confirmation (annotation sonic.k8c.io/confirm-ownership=<generation>). An agent with --switchconfig-ownership-file then deletes the configuration of objects a generation drops, and refuses observed keys. Kinds whose write gates are closed are never deleted. Requires deliver-switchconfig=true.")
+	flag.BoolVar(&enableSwitchletDelivery, "enable-switchlet-delivery", false,
+		"Honour spec.configDelivery: Switchlet on Switches: the manager then never dials such a switch, skips its SwitchConfig delivery and its per-kind writes, mirrors the generations the switch's switchlet writes into the SwitchConfig status, and reports SwitchletConnected from the switch's Lease. Off, every Switch is delivered by push whatever the field says, and a Switch that asks for Switchlet reports SwitchletConnected False with reason SwitchletDeliveryDisabled.")
 	flag.BoolVar(&switchConfigStagedRollout, "switchconfig-staged-rollout", false,
 		"Release new SwitchConfig revisions of the switches of a Fabric with spec.rollout in batches (switches join a Fabric with the label sonic.k8c.io/fabric). The compiler holds a changed revision, and sends nothing to the switch, until the switch's batch is released; Switch status.pendingSwitchConfig shows the held revision. A batch completes when its switches report appliedGeneration == generation with Configured, Running and Persisted True, so it needs deliver-switchconfig or a switch that reports SwitchConfig status. Kinds still written by their per-kind reconcilers are not staged. Requires enable-switchconfig-compiler=true.")
 	flag.BoolVar(&enableIntentCompiler, "enable-intent-compiler", false,
@@ -169,6 +173,7 @@ func main() {
 		setupLog.Error(nil, "--switchconfig-recovery-on-switch requires --deliver-switchconfig")
 		os.Exit(1)
 	}
+	switchutil.EnableSwitchletDelivery(enableSwitchletDelivery)
 	if enableIntentCompiler && !enableSwitchConfigCompiler {
 		setupLog.Error(nil, "--enable-intent-compiler requires --enable-switchconfig-compiler")
 		os.Exit(1)
@@ -194,6 +199,7 @@ func main() {
 		"--allow-breakout": allowBreakout, "--allow-network-config": allowNetworkConfig, "--allow-host-config": allowHostConfig,
 		"--allow-artifacts": allowArtifacts, "--allow-frr-migration": allowFRRMigration,
 		"--allow-traffic-policy": allowTrafficPolicy, "--allow-redundancy": allowRedundancy,
+		"--enable-switchlet-delivery":   enableSwitchletDelivery,
 		"--switchconfig-staged-rollout": switchConfigStagedRollout,
 		"--enable-intent-compiler":      enableIntentCompiler,
 	} {

@@ -13,7 +13,6 @@ import (
 	"strconv"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/ceiling"
-	hp "github.com/kubermatic-labs/sonic-operator/internal/agent/hostproto"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/transport"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
@@ -116,6 +115,9 @@ type proxyServer struct {
 	writes ceiling.Ceiling
 	// inflight is the request of the transaction awaiting confirmation.
 	inflight inflightSwitchConfig
+	// switchlet: generations come from kube-apiserver through the
+	// switchlet; the gRPC ApplySwitchConfig is refused (--switchlet).
+	switchlet bool
 }
 
 func (s *proxyServer) GetDeviceInfo(ctx context.Context, request *pb.GetDeviceInfoRequest) (*pb.GetDeviceInfoResponse, error) {
@@ -390,23 +392,10 @@ func NewProxyServer(switchAgentImpl switchAgent.SwitchAgent) pb.SwitchAgentServi
 }
 
 func readOnlyInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-	switch info.FullMethod {
-	case hp.HostService_Get_FullMethodName,
-		pb.SwitchAgentService_GetDeviceInfo_FullMethodName,
-		pb.ArtifactService_Observe_FullMethodName,
-		pb.ArtifactService_GetCapabilities_FullMethodName,
-		pb.SwitchAgentService_ListInterfaces_FullMethodName,
-		pb.SwitchAgentService_ListPorts_FullMethodName,
-		pb.SwitchAgentService_GetInterface_FullMethodName,
-		pb.SwitchAgentService_GetVLAN_FullMethodName,
-		pb.SwitchAgentService_GetVLANAuthority_FullMethodName,
-		pb.SwitchAgentService_GetPortBreakout_FullMethodName,
-		pb.SwitchAgentService_GetNetworkResource_FullMethodName,
-		pb.SwitchAgentService_GetInterfaceNeighbor_FullMethodName:
-		return handler(ctx, req)
-	default:
+	if !rpcReadOnly[info.FullMethod] {
 		return nil, grpcstatus.Error(codes.PermissionDenied, "agent is read-only (local write ceiling observe-only): RPC is not allowed")
 	}
+	return handler(ctx, req)
 }
 
 // networkKindGate applies the per-kind --allow-* gates to one network write.
@@ -480,8 +469,7 @@ func writeGateInterceptor(readOnly, allowAuthoritative, allowBreakout, allowNetw
 
 // newGRPCServerWithCeiling builds the server whose write gates enforce the
 // local write ceiling c. An observe-only ceiling serves only read RPCs.
-func newGRPCServerWithCeiling(certFile, keyFile, clientCAFile string, c ceiling.Ceiling) (*grpc.Server, *transport.LoadedTLS, error) {
-	readOnly := c.ObserveOnly()
+func newGRPCServerWithCeiling(certFile, keyFile, clientCAFile string, c ceiling.Ceiling, switchletMode bool) (*grpc.Server, *transport.LoadedTLS, error) {
 	tlsConfig, proof, err := transport.LoadTLSConfigWithEvidence(certFile, keyFile, clientCAFile)
 	if err != nil {
 		return nil, nil, err
@@ -490,9 +478,21 @@ func newGRPCServerWithCeiling(certFile, keyFile, clientCAFile string, c ceiling.
 	tlsConfig.RootCAs = nil
 	tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
 	admission := newArtifactAdmission()
-	opts := []grpc.ServerOption{grpc.Creds(credentials.NewTLS(tlsConfig)), grpc.MaxRecvMsgSize(4 << 20), grpc.InTapHandle(admission.tap), grpc.StatsHandler(combinedStats{handlers: []stats.Handler{hostConnectionStats{}, admission}})}
+	opts := append([]grpc.ServerOption{grpc.Creds(credentials.NewTLS(tlsConfig)), grpc.MaxRecvMsgSize(4 << 20), grpc.InTapHandle(admission.tap), grpc.StatsHandler(combinedStats{handlers: []stats.Handler{hostConnectionStats{}, admission}})},
+		writeGateOptions(c, switchletMode)...)
+	return grpc.NewServer(opts...), proof, nil
+}
+
+// writeGateOptions are the server's interceptors: the switchlet guard when
+// the agent runs as switchlet, the write gates of the local write ceiling c,
+// and in observe-only mode the read-only interceptor.
+func writeGateOptions(c ceiling.Ceiling, switchletMode bool) []grpc.ServerOption {
+	var opts []grpc.ServerOption
+	if switchletMode {
+		opts = append(opts, grpc.ChainUnaryInterceptor(switchletGuard), grpc.ChainStreamInterceptor(switchletStreamGuard))
+	}
 	opts = append(opts, grpc.ChainUnaryInterceptor(ceilingWriteGate(c), baseWriteGate(c)))
-	if readOnly {
+	if c.ObserveOnly() {
 		opts = append(opts, grpc.ChainUnaryInterceptor(readOnlyInterceptor),
 			// Streaming RPCs, including reflection, and unknown methods are rejected.
 			grpc.StreamInterceptor(func(any, grpc.ServerStream, *grpc.StreamServerInfo, grpc.StreamHandler) error {
@@ -503,7 +503,29 @@ func newGRPCServerWithCeiling(certFile, keyFile, clientCAFile string, c ceiling.
 			}),
 		)
 	}
-	return grpc.NewServer(opts...), proof, nil
+	return opts
+}
+
+// newAgentGRPCServer validates the TLS configuration and builds the gRPC
+// server. A switchlet needs none; it serves one only when it is given a
+// server certificate, and otherwise gets a server that is never served, so
+// that the services' start-up (host recovery) stays the same.
+func newAgentGRPCServer(writes ceiling.Ceiling) (*grpc.Server, bool) {
+	if *switchletMode && !*switchConfigTransactions {
+		log.Fatal("--switchlet requires --switchconfig-transactions: every generation from kube-apiserver is applied through the transaction engine")
+	}
+	if *switchletMode && *tlsCertFile == "" {
+		return grpc.NewServer(), false
+	}
+	// Validate security configuration before opening a listener or contacting the backend.
+	s, proof, err := newGRPCServerWithCeiling(*tlsCertFile, *tlsKeyFile, *tlsClientCAFile, writes, *switchletMode)
+	if err != nil {
+		log.Fatalf("invalid agent TLS configuration: %v", err)
+	}
+	if err := transport.PublishLoadedTLS(transport.LoadedTLSPath, proof); err != nil {
+		log.Fatal("cannot publish process-bound TLS load evidence")
+	}
+	return s, true
 }
 
 func StartServer() {
@@ -517,15 +539,8 @@ func StartServer() {
 		log.Fatal("artifact writes require reservation-v1 and all cooperating journals")
 	}
 
-	// Validate security configuration before opening a listener or contacting the backend.
-	s, proof, err := newGRPCServerWithCeiling(*tlsCertFile, *tlsKeyFile, *tlsClientCAFile, writes)
-	if err != nil {
-		log.Fatalf("invalid agent TLS configuration: %v", err)
-	}
+	s, serveGRPC := newAgentGRPCServer(writes)
 	defer s.Stop()
-	if err := transport.PublishLoadedTLS(transport.LoadedTLSPath, proof); err != nil {
-		log.Fatal("cannot publish process-bound TLS load evidence")
-	}
 	if writes.Allows(ceiling.AuthoritativeVLANs) && *vlanAuthorityJournalDir == "" {
 		log.Fatal("--vlan-authority-journal-dir is required when authoritative VLANs are enabled")
 	}
@@ -550,8 +565,9 @@ func StartServer() {
 		log.Fatalf("invalid network journal configuration: %v", err)
 	}
 
-	server := &proxyServer{SwitchAgent: swAgent, writes: writes}
-	if err := configureTransactions(context.Background(), swAgent, server, transactionOptions{Enabled: *switchConfigTransactions, Dir: *transactionJournalDir, Deadline: *transactionDeadline, ConfirmSettle: *transactionConfirmSettle, AllowWithoutWatchdog: *allowTransactionsWithoutWatchdog}); err != nil {
+	server := &proxyServer{SwitchAgent: swAgent, writes: writes, switchlet: *switchletMode}
+	confirmer, confirm := newSwitchletConfirmerFor(*switchletMode)
+	if err := configureTransactions(context.Background(), swAgent, server, transactionOptions{Enabled: *switchConfigTransactions, Dir: *transactionJournalDir, Deadline: *transactionDeadline, ConfirmSettle: *transactionConfirmSettle, AllowWithoutWatchdog: *allowTransactionsWithoutWatchdog, Confirm: confirm}); err != nil {
 		log.Fatalf("invalid transaction engine configuration: %v", err)
 	}
 	if err := configureOwnership(context.Background(), server, *switchConfigOwnershipFile, *switchConfigTransactions); err != nil {
@@ -562,6 +578,10 @@ func StartServer() {
 		log.Fatal("host recovery initialization failed")
 	}
 	pb.RegisterArtifactServiceServer(s, &artifactServer{allow: writes.Allows(ceiling.Artifacts), execute: artifact.SupervisorRequest})
+
+	if *switchletMode {
+		runSwitchlet(server, writes, confirmer, serveGRPC)
+	}
 
 	lis, err := net.Listen("tcp", net.JoinHostPort(*bindAddress, strconv.Itoa(*port)))
 	if err != nil {

@@ -75,6 +75,7 @@ export default withMermaid({
         items: [
           { text: 'Getting started', link: '/usage/getting-started' },
           { text: 'Provisioning', link: '/usage/provisioning' },
+          { text: 'Switchlet', link: '/usage/switchlet' },
           { text: 'Agent', link: '/usage/agent' },
           { text: 'Staged rollout', link: '/usage/staged-rollout' },
           { text: 'Tenant intent', link: '/usage/intent' },

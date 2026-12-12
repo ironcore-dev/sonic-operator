@@ -15,6 +15,7 @@ import (
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	switchutil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
 	corev1 "k8s.io/api/core/v1"
@@ -99,7 +100,27 @@ const (
 	// networkReasonNotInSwitchConfig means the compiler left the object out
 	// of the switch's SwitchConfig, so nothing writes it.
 	networkReasonNotInSwitchConfig = "NotInSwitchConfig"
+	// networkReasonSwitchletRecoveryPending: the object carries the recovery
+	// finalizer of an operation recorded by push, and its switch is now
+	// delivered by its switchlet, which the manager never dials.
+	networkReasonSwitchletRecoveryPending = "SwitchletRecoveryPending"
+	// networkReasonSwitchletRefusesPush: the switch's agent runs as
+	// switchlet and refused the write or recovery; nothing was written.
+	networkReasonSwitchletRefusesPush = "SwitchletRefusesPush"
 )
+
+// switchletRefusalRetry is how often an object whose switch refused the
+// write as switchlet is tried again. The refusal persists until the agent
+// or the Switch is reconfigured, so it is retried slowly instead of with
+// error backoff.
+const switchletRefusalRetry = 5 * time.Minute
+
+// switchletRefusalMessage explains a write or recovery that the switch's
+// agent refused because it runs as switchlet.
+func switchletRefusalMessage(sw string, err error) string {
+	return fmt.Sprintf("The agent of Switch %s runs as switchlet (--switchlet) and refuses every write from the manager; nothing was written. "+
+		"Deliver the switch through its switchlet (spec.configDelivery: Switchlet with the manager flag --enable-switchlet-delivery), or run the agent without --switchlet. Agent: %v", sw, err)
+}
 
 // awaitSwitchConfig is the stage of the per-kind reconciler for kinds that
 // SwitchConfig delivers: it leaves binding and write to the delivery. The
@@ -166,6 +187,12 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 		if !controllerutil.ContainsFinalizer(obj, networkRecoveryFinalizer) {
 			return result, nil
 		}
+		if message, held, err := r.switchletHoldsRecovery(ctx, obj); err != nil || held {
+			if err != nil {
+				return result, err
+			}
+			return ctrl.Result{RequeueAfter: time.Minute}, r.networkRecoveryHeld(ctx, obj, message)
+		}
 		if err := r.recoverNetwork(ctx, obj); err != nil {
 			return ctrl.Result{}, r.networkRecoveryFailed(ctx, obj, err)
 		}
@@ -220,7 +247,18 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 	// Resolve the recorded operation before validating a newer desired spec.
 	// Recovery never applies that newer spec or replaces durable ownership.
 	if controllerutil.ContainsFinalizer(obj, networkRecoveryFinalizer) {
+		if heldMessage, held, err := r.switchletHoldsRecovery(ctx, obj); err != nil || held {
+			if err != nil {
+				return result, err
+			}
+			reason, message = networkReasonSwitchletRecoveryPending, heldMessage
+			return result, nil
+		}
 		if err := r.recoverNetwork(ctx, obj); err != nil {
+			if agenterrors.IsSwitchletRefusal(err) {
+				reason, message = networkReasonSwitchletRefusesPush, switchletRefusalMessage(common.SwitchRef.Name, err)
+				return ctrl.Result{RequeueAfter: switchletRefusalRetry}, nil
+			}
 			reason = "RecoveryBlocked"
 			return result, err
 		}
@@ -422,6 +460,11 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 	if err != nil {
 		if response != nil && observeNetwork(status, response) == nil {
 			observed = true
+		}
+		if agenterrors.IsSwitchletRefusal(err) {
+			// Refused before any handler ran: the outcome is known.
+			reason, message = networkReasonSwitchletRefusesPush, switchletRefusalMessage(sw.Name, err)
+			return ctrl.Result{RequeueAfter: switchletRefusalRetry}, nil
 		}
 		reason = "WriteOutcomeUnknown"
 		return result, fmt.Errorf("ensure network resource (outcome may be pending): %w", err)

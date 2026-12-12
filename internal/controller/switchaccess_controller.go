@@ -286,8 +286,13 @@ func (r *SwitchAccessReconciler) ensureLease(ctx context.Context, sw *api.Switch
 		// leave this switch without a Lease until the next resync. The
 		// Lease is handed to the current Switch instead, which garbage
 		// collection checks before it deletes, and the earlier holder's
-		// record is cleared. The update is conditional on the version read.
+		// record is cleared, also the annotations its switchlet wrote
+		// (sonic.k8c.io/client-certificate-not-after): they describe the
+		// earlier holder, and approver_rbac_policy.yaml admits an approver
+		// write only without annotations. The update is conditional on the
+		// version read.
 		lease.OwnerReferences = r.objectMeta(sw).OwnerReferences
+		lease.Annotations = nil
 		lease.Spec = coordinationv1.LeaseSpec{}
 		return r.Update(ctx, lease)
 	default:

@@ -1,5 +1,6 @@
-# The sonic-switches namespace and the namespaced write access of the
-# SwitchConfig compiler (--enable-switchconfig-compiler). Apply it next to
+# The sonic-switches namespace, the namespaced write access of the
+# SwitchConfig compiler (--enable-switchconfig-compiler) and the manager's
+# read access to the switchlets' Leases. Apply it next to
 # config/default:
 #
 #   kubectl apply -k config/switchconfig

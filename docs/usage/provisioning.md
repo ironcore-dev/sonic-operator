@@ -388,8 +388,11 @@ be issued; for a closed window it is refused with `403`, and the
 
 To re-enroll after the certificate expired, without an ONIE reinstall, set
 `spec.enrollment.reopenWindow` to a new value (for example a timestamp). This
-opens a new window for the same generation and identity; the switch fetches a
-new token and enrolls with its existing key.
+opens a new window for the same generation and identity. Then run ZTP on the
+switch again while the window is open: it fetches the new window's token and
+rewrites the bootstrap, and the switch enrolls with its existing key. The
+token in the old bootstrap belongs to the earlier window and is refused; the
+switchlet does not fetch a new one by itself (`docs/usage/switchlet.md`).
 
 Enrollment flags:
 
@@ -517,6 +520,11 @@ restricted by `resourceNames` to the switch's name:
 
 `list` and `watch` work only with the field selector `metadata.name=<name>`.
 The approver creates the Lease, because `create` cannot be restricted by name.
+A Lease left by an earlier Switch of the same name is handed over to the new
+Switch: the approver replaces its owner and clears its holder record and its
+annotations, among them the `sonic.k8c.io/client-certificate-not-after` the
+earlier switchlet wrote. The switch's own Lease updates are not subject to
+the admission policy below, which matches only the approver.
 
 CSRs are cluster-scoped, so the switch's renewal request is read through a
 ClusterRole and ClusterRoleBinding per switch, both named
