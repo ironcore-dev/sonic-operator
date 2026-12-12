@@ -204,6 +204,14 @@ Set `spec.configDelivery: Switchlet` and run the manager with
    for a new key. See [Known gaps](#known-gaps). After expiry it re-enrolls
    with its existing key; see
    [Re-enrollment after expiry](#re-enrollment-after-expiry).
+9. **Clock skew.** The signer backdates a certificate's notBefore a
+   little. If the switch's clock is further behind, a certificate just
+   issued is not valid yet by the switch's clock. The switchlet keeps it,
+   does not enroll again and logs `the switch's clock is behind the
+   certificate signer's` with both times until the clock reaches notBefore.
+   kube-apiserver checks the client certificate by its own clock; the
+   switch still checks kube-apiserver's certificate by the skewed clock.
+   Synchronize the switch's clock (NTP).
 
 ### What it applies
 

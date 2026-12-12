@@ -699,12 +699,30 @@ func (s *Switchlet) rotate(ctx context.Context) {
 	for {
 		_, leaf := s.cfg.Credentials.Current()
 		now := s.cfg.Now()
-		if !Valid(leaf, now) {
+		if NotYetValid(leaf, now) {
+			// Clock skew, not expiry: re-enrolling would fetch the same
+			// certificate. Keep it and look again once the clock may have
+			// been corrected.
+			problem := ClockBehind(leaf, now)
+			s.mu.Lock()
+			s.renewalProblem = problem
+			s.mu.Unlock()
+			s.cfg.Logf("%v", problem)
+			if !sleep(ctx, min(leaf.NotBefore.Sub(now), retry)) {
+				return
+			}
+			continue
+		}
+		if Expired(leaf, now) {
 			if r.Reenroll == nil {
 				s.cfg.Logf("the client certificate expired and re-enrollment is not configured")
 				return
 			}
-			s.cfg.Logf("the client certificate is not valid; re-enrolling with the existing key. This needs a new provisioning window (spec.enrollment.reopenWindow or spec.provisioningGeneration) and a ZTP run on the switch that writes its join token")
+			why := "there is no client certificate"
+			if leaf != nil {
+				why = "the client certificate expired at " + leaf.NotAfter.UTC().Format(time.RFC3339)
+			}
+			s.cfg.Logf("%s; re-enrolling with the existing key. This needs a new provisioning window (spec.enrollment.reopenWindow or spec.provisioningGeneration) and a ZTP run on the switch that writes its join token", why)
 			if err := r.Reenroll(ctx); err != nil {
 				if ctx.Err() != nil {
 					return
@@ -781,7 +799,8 @@ func (s *Switchlet) reconnect(why string) {
 const refusedReconnectInterval = 30 * time.Second
 
 // reconnectIfRefused reconnects when kube-apiserver refused a request with
-// 401 Unauthorized although the store holds a currently valid certificate:
+// 401 Unauthorized although the store holds a certificate that has not
+// expired:
 // the request may have run over a connection that still presents an
 // earlier one. It reconnects at most once per refusedReconnectInterval, so
 // that a certificate the cluster refuses for another reason does not drop
@@ -790,7 +809,7 @@ func (s *Switchlet) reconnectIfRefused(err error) {
 	if !apierrors.IsUnauthorized(err) {
 		return
 	}
-	if _, leaf := s.cfg.Credentials.Current(); !Valid(leaf, s.cfg.Now()) {
+	if _, leaf := s.cfg.Credentials.Current(); Expired(leaf, s.cfg.Now()) {
 		return
 	}
 	s.mu.Lock()
