@@ -230,6 +230,23 @@ func (r *SwitchConfigReconciler) reader() client.Reader {
 	return r.Client
 }
 
+// secretNotWritten reports why the values Secret could not be written before
+// the SwitchConfig that refers to it.
+func (r *SwitchConfigReconciler) secretNotWritten(ctx context.Context, sw *api.Switch, sources []compileSource, result compileResult, err error) (ctrl.Result, error) {
+	if apierrors.IsNotFound(err) {
+		// The namespace is a deployment prerequisite; wait for it quietly.
+		res, rerr := r.reject(ctx, sw, sources, result, compiledReasonNamespaceMissing,
+			fmt.Sprintf("namespace %s does not exist", r.namespace()))
+		res.RequeueAfter = time.Minute
+		return res, rerr
+	}
+	if errors.Is(err, errSwitchSecretForeign) {
+		return r.reject(ctx, sw, sources, result, compiledReasonSecretConflict,
+			fmt.Sprintf("Secret %s/%s exists and is not controlled by Switch %s; the compiler does not take it over", r.namespace(), sw.Name, sw.Name))
+	}
+	return ctrl.Result{}, err
+}
+
 func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	sw := &api.Switch{}
 	if err := r.Get(ctx, client.ObjectKey{Name: req.Name}, sw); err != nil {
@@ -291,18 +308,7 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// Values are added before the SwitchConfig that refers to them and
 	// pruned only after it no longer does.
 	if err := r.writeSecret(ctx, sw, result.Secret, true); err != nil {
-		if apierrors.IsNotFound(err) {
-			// The namespace is a deployment prerequisite; wait for it quietly.
-			res, rerr := r.reject(ctx, sw, sources, result, compiledReasonNamespaceMissing,
-				fmt.Sprintf("namespace %s does not exist", r.namespace()))
-			res.RequeueAfter = time.Minute
-			return res, rerr
-		}
-		if errors.Is(err, errSwitchSecretForeign) {
-			return r.reject(ctx, sw, sources, result, compiledReasonSecretConflict,
-				fmt.Sprintf("Secret %s/%s exists and is not controlled by Switch %s; the compiler does not take it over", r.namespace(), sw.Name, sw.Name))
-		}
-		return ctrl.Result{}, err
+		return r.secretNotWritten(ctx, sw, sources, result, err)
 	}
 	written, err := r.writeSwitchConfig(ctx, current, exists, desired)
 	if err != nil {
