@@ -414,6 +414,16 @@ func main() {
 			}
 		}
 	}
+	if !enableIntentCompiler {
+		// A Subnet that the intent compiler finalized must still be
+		// deletable after the intent compiler was disabled. This controller
+		// only reconciles Subnets that are being deleted and carry the
+		// intent finalizer, and never writes a device object.
+		if err := (&controller.IntentDisabledSubnetReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "unable to create controller", "controller", "IntentDisabledSubnet")
+			os.Exit(1)
+		}
+	}
 	var enrollmentServer *enrollment.Server
 	if enrollmentOpts.enabled {
 		if err := (&controller.EnrollmentReconciler{

@@ -774,6 +774,48 @@ var _ = Describe("Intent compiler", func() {
 		Expect(advertised()).To(ConsistOf(api.NetworkPrefix("10.90.0.0/16")), "the overlap is gone; the exhausted Subnet still has no allocation")
 	})
 
+	It("lets a Subnet go with the intent compiler disabled only once it controls no SwitchVLAN with members", func() {
+		By("a Subnet that the intent compiler finalized and produced a VLAN with members for")
+		subnet := &api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "disabled-1", Finalizers: []string{intentSubnetFinalizer}}, Spec: api.SubnetSpec{VPC: "disabled-a", Prefix: "10.95.1.0/24"}}
+		Expect(k8sClient.Create(ctx, subnet)).To(Succeed())
+		ref := metav1.OwnerReference{APIVersion: api.GroupVersion.String(), Kind: "Subnet", Name: subnet.Name, UID: subnet.UID, Controller: ptrTo(true)}
+		withMembers := &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: intentObjectName("subnet", subnet.Name, "disabled-leaf"), OwnerReferences: []metav1.OwnerReference{ref}},
+			Spec: api.SwitchVLANSpec{SwitchRef: api.SwitchVLANReference{Name: "disabled-leaf"}, VLANID: 3650, Members: []api.SwitchVLANMember{{InterfaceName: "Ethernet0", TaggingMode: "untagged"}}}}
+		empty := &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: intentObjectName("subnet", subnet.Name, "disabled-leaf2"), OwnerReferences: []metav1.OwnerReference{ref}},
+			Spec: api.SwitchVLANSpec{SwitchRef: api.SwitchVLANReference{Name: "disabled-leaf2"}, VLANID: 3650}}
+		Expect(k8sClient.Create(ctx, withMembers)).To(Succeed())
+		Expect(k8sClient.Create(ctx, empty)).To(Succeed())
+		withMembers = get(&api.SwitchVLAN{}, withMembers.Name).(*api.SwitchVLAN)
+		r := &IntentDisabledSubnetReconciler{Client: k8sClient, APIReader: k8sClient}
+		reconcile := func() ctrl.Result {
+			GinkgoHelper()
+			res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: subnet.Name}})
+			Expect(err).NotTo(HaveOccurred())
+			return res
+		}
+
+		By("doing nothing for a Subnet that is not being deleted")
+		reconcile()
+		Expect(get(&api.Subnet{}, subnet.Name).GetFinalizers()).To(ContainElement(intentSubnetFinalizer))
+
+		By("keeping the finalizer and reporting what is left while a SwitchVLAN with members remains")
+		Expect(k8sClient.Delete(ctx, get(&api.Subnet{}, subnet.Name))).To(Succeed())
+		Expect(reconcile().RequeueAfter).NotTo(BeZero())
+		held := get(&api.Subnet{}, subnet.Name).(*api.Subnet)
+		Expect(held.Finalizers).To(ContainElement(intentSubnetFinalizer))
+		compiled := condition(held.Status.Conditions, api.IntentConditionCompiled)
+		Expect(compiled).NotTo(BeNil())
+		Expect(compiled.Reason).To(Equal(intentReasonCompilerDisabled))
+		Expect(compiled.Message).To(ContainSubstring(withMembers.Name))
+		Expect(compiled.Message).NotTo(ContainSubstring(empty.Name))
+		Expect(get(&api.SwitchVLAN{}, withMembers.Name).GetResourceVersion()).To(Equal(withMembers.ResourceVersion), "the SwitchVLAN is not touched")
+
+		By("letting the Subnet go once the administrator has cleaned up the switch and deleted the SwitchVLAN")
+		Expect(k8sClient.Delete(ctx, withMembers)).To(Succeed())
+		reconcile()
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: subnet.Name}, &api.Subnet{})).NotTo(Succeed())
+	})
+
 	It("accepts the sample intent objects", func() {
 		data, err := os.ReadFile(filepath.Join("..", "..", "config", "samples", "sonic_v1alpha1_intent.yaml"))
 		Expect(err).NotTo(HaveOccurred())
