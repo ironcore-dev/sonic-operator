@@ -640,6 +640,90 @@ var _ = Describe("Intent compiler", func() {
 		expectCompiles()
 	})
 
+	It("re-learns a lost allocation from the Subnet's own products and never hands out another Subnet's", func() {
+		const sw = "restore-leaf"
+		labels := map[string]string{"intent-test": "restore"}
+		Expect(k8sClient.Create(ctx, &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: sw, Labels: labels}})).To(Succeed())
+		for _, obj := range []client.Object{
+			&api.SwitchVXLANTunnel{ObjectMeta: metav1.ObjectMeta{Name: sw + "-vtep"}, Spec: api.SwitchVXLANTunnelSpec{NetworkResourceSpec: manage(sw), Name: "vtep", SourceAddress: "10.255.6.1", EVPNNVO: "nvo"}},
+			&api.VPC{ObjectMeta: metav1.ObjectMeta{Name: "restore-a"}, Spec: api.VPCSpec{SwitchSelector: metav1.LabelSelector{MatchLabels: labels}}},
+			&api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "restore-1"}, Spec: api.SubnetSpec{VPC: "restore-a", Prefix: "10.80.1.0/24", Attachments: []api.SubnetAttachment{
+				{Switch: sw, InterfaceName: "Ethernet0"},
+			}}},
+			&api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "restore-2"}, Spec: api.SubnetSpec{VPC: "restore-a", Prefix: "10.80.2.0/24", Attachments: []api.SubnetAttachment{
+				{Switch: sw, InterfaceName: "Ethernet4"},
+			}}},
+		} {
+			Expect(k8sClient.Create(ctx, obj)).To(Succeed())
+		}
+		// A range of its own, so that other tests' Subnets do not matter.
+		c := &IntentCompiler{Client: k8sClient, APIReader: k8sClient, VLANMin: 3600, VLANMax: 3609, VNIMin: 7600000, VNIMax: 7600009, RouteTargetASN: 65000}
+		Expect(c.Validate()).To(Succeed())
+		reconcileSubnet := func(name string) {
+			GinkgoHelper()
+			_, err := (&SubnetReconciler{c}).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: name}})
+			Expect(err).NotTo(HaveOccurred())
+		}
+		reconcileAll(c)
+		first := get(&api.Subnet{}, "restore-1").(*api.Subnet).Status
+		second := get(&api.Subnet{}, "restore-2").(*api.Subnet).Status
+		Expect(first.VLANID).NotTo(BeZero())
+		Expect(second.VLANID).NotTo(BeZero())
+		loseStatus := func(name string) {
+			GinkgoHelper()
+			s := get(&api.Subnet{}, name).(*api.Subnet)
+			s.Status = api.SubnetStatus{}
+			Expect(k8sClient.Status().Update(ctx, s)).To(Succeed())
+		}
+
+		By("not handing a new Subnet the values of a Subnet whose status was lost")
+		loseStatus("restore-1")
+		Expect(k8sClient.Create(ctx, &api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "restore-3"}, Spec: api.SubnetSpec{VPC: "restore-a", Prefix: "10.80.3.0/24"}})).To(Succeed())
+		reconcileSubnet("restore-3")
+		third := get(&api.Subnet{}, "restore-3").(*api.Subnet).Status
+		Expect(third.VLANID).NotTo(BeZero())
+		Expect(third.VLANID).NotTo(Equal(first.VLANID), "restore-1's SwitchVLAN still uses it")
+		Expect(third.VNI).NotTo(Equal(first.VNI), "restore-1's SwitchVLANVNI still uses it")
+		Expect(third.RouteTarget).NotTo(Equal(first.RouteTarget))
+
+		By("re-learning each Subnet's own values from its products, whatever order they are reconciled in")
+		loseStatus("restore-2")
+		reconcileSubnet("restore-2")
+		reconcileSubnet("restore-1")
+		reconcileSubnet("restore-2")
+		for name, want := range map[string]api.SubnetStatus{"restore-1": first, "restore-2": second} {
+			got := get(&api.Subnet{}, name).(*api.Subnet)
+			Expect(got.Status.VLANID).To(Equal(want.VLANID), name)
+			Expect(got.Status.VNI).To(Equal(want.VNI), name)
+			Expect(got.Status.RouteTarget).To(Equal(want.RouteTarget), name)
+			compiled := condition(got.Status.Conditions, api.IntentConditionCompiled)
+			Expect(compiled).NotTo(BeNil(), name)
+			Expect(compiled.Reason).NotTo(Equal(intentReasonConflict), "%s: %s", name, compiled.Message)
+			Expect(get(&api.SwitchVLAN{}, intentObjectName("subnet", name, sw)).(*api.SwitchVLAN).Spec.VLANID).To(Equal(want.VLANID), name)
+		}
+
+		By("refusing to guess when the Subnet's own products disagree")
+		loseStatus("restore-2")
+		odd := &api.SwitchVLANVNI{ObjectMeta: metav1.ObjectMeta{Name: intentObjectName("subnet", "restore-2", "restore-other-leaf"),
+			Labels:          map[string]string{api.IntentKindLabel: "Subnet", api.IntentNameLabel: "restore-2"},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Subnet", Name: "restore-2", UID: get(&api.Subnet{}, "restore-2").GetUID(), Controller: ptrTo(true)}},
+		}, Spec: api.SwitchVLANVNISpec{NetworkResourceSpec: manage("restore-other-leaf"), Tunnel: "vtep", VLANID: second.VLANID, VNI: second.VNI + 1, RouteDistinguisher: "10.255.6.2:1",
+			ImportRouteTargets: []api.RouteIdentifier{second.RouteTarget}, ExportRouteTargets: []api.RouteIdentifier{second.RouteTarget}}}
+		Expect(k8sClient.Create(ctx, odd)).To(Succeed())
+		vlanBefore := get(&api.SwitchVLAN{}, intentObjectName("subnet", "restore-2", sw)).GetResourceVersion()
+		reconcileSubnet("restore-2")
+		got := get(&api.Subnet{}, "restore-2").(*api.Subnet)
+		Expect(got.Status.VLANID).To(BeZero())
+		Expect(got.Status.VNI).To(BeZero())
+		compiled := condition(got.Status.Conditions, api.IntentConditionCompiled)
+		Expect(compiled.Reason).To(Equal(intentReasonConflict))
+		Expect(compiled.Message).To(ContainSubstring("disagree"))
+		Expect(get(&api.SwitchVLAN{}, intentObjectName("subnet", "restore-2", sw)).GetResourceVersion()).To(Equal(vlanBefore), "the products are kept as they are")
+		Expect(k8sClient.Delete(ctx, odd)).To(Succeed())
+		reconcileSubnet("restore-2")
+		Expect(get(&api.Subnet{}, "restore-2").(*api.Subnet).Status.VNI).To(Equal(second.VNI))
+	})
+
 	It("accepts the sample intent objects", func() {
 		data, err := os.ReadFile(filepath.Join("..", "..", "config", "samples", "sonic_v1alpha1_intent.yaml"))
 		Expect(err).NotTo(HaveOccurred())

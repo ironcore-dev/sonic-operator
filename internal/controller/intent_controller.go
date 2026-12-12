@@ -808,12 +808,19 @@ func (r *SubnetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		}
 	}
 	var problems []intentProblem
+	keep := false // keep the current products unchanged
 	if subnet.Status.VLANID == 0 || subnet.Status.VNI == 0 || subnet.Status.RouteTarget == "" {
-		vlan, vni, rt, err := r.allocate(ctx, subnet)
+		vlan, vni, rt, disagree, err := r.allocate(ctx, subnet)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		if vlan == 0 || vni == 0 {
+		if disagree != "" {
+			// The status was lost and the Subnet's own device objects do
+			// not tell one allocation: never guess, never allocate anew
+			// (their VLAN ID is immutable), and leave them as they are.
+			problems = append(problems, intentProblem{intentReasonConflict, disagree})
+			keep = true
+		} else if vlan == 0 || vni == 0 {
 			problems = append(problems, intentProblem{intentReasonAllocationExhausted, fmt.Sprintf("no free VLAN ID in %d-%d or VNI in %d-%d", r.VLANMin, r.VLANMax, r.VNIMin, r.VNIMax)})
 		} else {
 			// Recorded before any device object refers to them.
@@ -849,9 +856,10 @@ func (r *SubnetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	var desired []intentProduct
 	var gatewayAddress string
 	vpc := &api.VPC{}
-	keep := false               // keep the current products unchanged
 	keepOn := map[string]bool{} // keep the current products of these switches unchanged
-	if err := r.Get(ctx, client.ObjectKey{Name: subnet.Spec.VPC}, vpc); err != nil {
+	if keep {
+		// Nothing is built; the products stay as they are.
+	} else if err := r.Get(ctx, client.ObjectKey{Name: subnet.Spec.VPC}, vpc); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, err
 		}
@@ -1271,12 +1279,21 @@ func (c *IntentCompiler) tunnels(ctx context.Context) (map[string]*api.SwitchVXL
 	return out, count, nil
 }
 
-// allocate returns the lowest free VLAN ID and the lowest free VNI whose
-// route target is free too.
-func (r *SubnetReconciler) allocate(ctx context.Context, subnet *api.Subnet) (uint32, uint32, api.RouteIdentifier, error) {
+// allocate returns the Subnet's VLAN ID, VNI and route target for the
+// values its status does not record yet.
+//
+// A Subnet whose status was lost (for example restored from a backup without
+// status) still has its device objects on the switches, and a SwitchVLAN's
+// VLAN ID cannot be changed. Such a Subnet re-learns its values from its own
+// products (see ownAllocation) instead of being allocated new ones; when its
+// products disagree, disagree says so and nothing is returned. Otherwise each
+// value is the lowest free one: not recorded by another Subnet, not used by a
+// product of another intent object (whose status may be lost too), and not
+// used by a device object outside the intent layer.
+func (r *SubnetReconciler) allocate(ctx context.Context, subnet *api.Subnet) (vlan, vni uint32, rt api.RouteIdentifier, disagree string, err error) {
 	list := &api.SubnetList{}
 	if err := r.reader().List(ctx, list); err != nil {
-		return 0, 0, "", err
+		return 0, 0, "", "", err
 	}
 	usedVLAN, usedVNI, usedRT := map[uint32]bool{}, map[uint32]bool{}, map[api.RouteIdentifier]bool{}
 	for i := range list.Items {
@@ -1286,11 +1303,40 @@ func (r *SubnetReconciler) allocate(ctx context.Context, subnet *api.Subnet) (ui
 		}
 		usedVLAN[s.Status.VLANID], usedVNI[s.Status.VNI], usedRT[s.Status.RouteTarget] = true, true, true
 	}
+	vlans := &api.SwitchVLANList{}
+	if err := r.reader().List(ctx, vlans); err != nil {
+		return 0, 0, "", "", err
+	}
+	mappings := &api.SwitchVLANVNIList{}
+	if err := r.reader().List(ctx, mappings); err != nil {
+		return 0, 0, "", "", err
+	}
+	for i := range vlans.Items {
+		if kind, uid := intentControllerOf(&vlans.Items[i]); kind != "" && uid != subnet.UID {
+			usedVLAN[vlans.Items[i].Spec.VLANID] = true
+		}
+	}
+	for i := range mappings.Items {
+		m := &mappings.Items[i]
+		if kind, uid := intentControllerOf(m); kind != "" && uid != subnet.UID {
+			usedVLAN[m.Spec.VLANID], usedVNI[m.Spec.VNI] = true, true
+			for _, t := range append(slices.Clone(m.Spec.ImportRouteTargets), m.Spec.ExportRouteTargets...) {
+				usedRT[t] = true
+			}
+		}
+	}
 	foreign, err := r.foreignValues(ctx)
 	if err != nil {
-		return 0, 0, "", err
+		return 0, 0, "", "", err
 	}
-	vlan := subnet.Status.VLANID
+	ownVLAN, ownVNI, ownRT, disagree := ownAllocation(subnet, vlans.Items, mappings.Items)
+	if disagree != "" {
+		return 0, 0, "", disagree, nil
+	}
+	vlan = subnet.Status.VLANID
+	if vlan == 0 {
+		vlan = ownVLAN
+	}
 	if vlan == 0 {
 		for v := r.VLANMin; v <= r.VLANMax; v++ {
 			if !usedVLAN[v] && !foreign.vlans[v] {
@@ -1299,7 +1345,13 @@ func (r *SubnetReconciler) allocate(ctx context.Context, subnet *api.Subnet) (ui
 			}
 		}
 	}
-	vni, rt := subnet.Status.VNI, subnet.Status.RouteTarget
+	vni, rt = subnet.Status.VNI, subnet.Status.RouteTarget
+	if vni == 0 && ownVNI != 0 {
+		vni = ownVNI
+		if rt == "" {
+			rt = ownRT
+		}
+	}
 	if vni == 0 {
 		for v := r.VNIMin; v <= r.VNIMax; v++ {
 			candidate := api.RouteIdentifier(fmt.Sprintf("%d:%d", r.RouteTargetASN, v))
@@ -1312,7 +1364,65 @@ func (r *SubnetReconciler) allocate(ctx context.Context, subnet *api.Subnet) (ui
 	if rt == "" && vni != 0 {
 		rt = api.RouteIdentifier(fmt.Sprintf("%d:%d", r.RouteTargetASN, vni))
 	}
-	return vlan, vni, rt, nil
+	return vlan, vni, rt, "", nil
+}
+
+// ownAllocation returns the VLAN ID, VNI and route target that the Subnet's
+// own products use. A product counts only when it is exactly what the intent
+// compiler writes for the Subnet: the Subnet (name and UID) is its controller,
+// it carries the Subnet's intent labels and its deterministic name for its
+// switch. A value is returned only when every such product agrees on it;
+// disagree explains products that do not. Zero values mean that no product
+// tells the value.
+func ownAllocation(subnet *api.Subnet, vlans []api.SwitchVLAN, mappings []api.SwitchVLANVNI) (vlan, vni uint32, rt api.RouteIdentifier, disagree string) {
+	own := func(obj client.Object, sw string) bool {
+		ref := metav1.GetControllerOf(obj)
+		if kind, uid := intentControllerOf(obj); kind != intentKindSubnet || uid != subnet.UID || ref.Name != subnet.Name {
+			return false
+		}
+		l := obj.GetLabels()
+		return l[api.IntentKindLabel] == intentKindSubnet && l[api.IntentNameLabel] == intentLabelValue(subnet.Name) && obj.GetName() == intentObjectName("subnet", subnet.Name, sw)
+	}
+	vlanIDs, vniIDs, rts := map[uint32]bool{}, map[uint32]bool{}, map[api.RouteIdentifier]bool{}
+	for i := range vlans {
+		if v := &vlans[i]; own(v, v.Spec.SwitchRef.Name) {
+			vlanIDs[v.Spec.VLANID] = true
+		}
+	}
+	for i := range mappings {
+		m := &mappings[i]
+		if !own(m, m.Spec.SwitchRef.Name) {
+			continue
+		}
+		vlanIDs[m.Spec.VLANID], vniIDs[m.Spec.VNI] = true, true
+		for _, t := range append(slices.Clone(m.Spec.ImportRouteTargets), m.Spec.ExportRouteTargets...) {
+			rts[t] = true
+		}
+		if len(m.Spec.ImportRouteTargets) != 1 || len(m.Spec.ExportRouteTargets) != 1 {
+			rts[""] = true // not written by the intent compiler: never learned
+		}
+	}
+	if len(vlanIDs) > 1 || len(vniIDs) > 1 || len(rts) > 1 || (len(vniIDs) == 1 && len(rts) != 1) {
+		return 0, 0, "", fmt.Sprintf("the Subnet records no allocation and its own SwitchVLANs and SwitchVLANVNIs disagree on it (VLAN IDs %v, VNIs %v, route targets %v); "+
+			"it is not allocated again until they agree", sortedSet(vlanIDs), sortedSet(vniIDs), sortedSet(rts))
+	}
+	for v := range vlanIDs {
+		vlan = v
+	}
+	for v := range vniIDs {
+		vni = v
+	}
+	for t := range rts {
+		rt = t
+	}
+	return vlan, vni, rt, ""
+}
+
+// sortedSet returns the members of a set in order.
+func sortedSet[K ~string | ~uint32](m map[K]bool) []K {
+	keys := slices.Collect(maps.Keys(m))
+	slices.Sort(keys)
+	return keys
 }
 
 // duplicate reports an older Subnet that records the same VLAN, VNI or
