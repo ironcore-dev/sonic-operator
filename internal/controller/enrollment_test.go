@@ -547,6 +547,9 @@ var _ = Describe("Switch enrollment", Ordered, func() {
 		Expect(got.Status.Enrollment.WindowExpiresAt.Time).NotTo(BeTemporally(">", now.Add(enrollment.DefaultWindow)))
 		Expect(meta.FindStatusCondition(got.Status.Conditions, api.SwitchConditionProvisioningWindowOpen).Reason).To(Equal("Expired"))
 		Expect(recorder.has(future.name, "ProvisioningWindowRefused")).To(BeTrue())
+		// The event names the observed skew, so that replicas with clocks
+		// apart can be told from a forged window.
+		Expect(recorder.notes(future.name, "ProvisioningWindowRefused")).To(ContainElement(ContainSubstring("720h0m0s ahead of this manager's clock")))
 		Expect(future.do(http.MethodGet, "/ztp", nil).Body.String()).NotTo(ContainSubstring(enrollment.BootstrapPath))
 		// Nor a later status write.
 		forge(future.name, now, now.Add(enrollment.DefaultWindow))

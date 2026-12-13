@@ -403,6 +403,19 @@ Grant `switches/status` only to the manager and the CSR approver.
   change; its admission policy refuses the write. The approver leaves it
   alone and the switch keeps update on it. Delete such a Lease; the
   approver creates a new one.
+- The manager replicas' clocks must agree within a minute (run NTP on the
+  nodes). A window recorded with an opening more than a minute ahead of the
+  reconciling replica's clock is refused as a forgery and recorded as
+  closed, so a leader whose clock is behind closes a window another
+  replica opened a moment ago. The `ProvisioningWindowRefused` event names
+  the observed skew; open a new window with `spec.enrollment.reopenWindow`
+  once the clocks agree.
+- `switch_policy.yaml` takes a switch's name from user names of exactly
+  four colon-separated parts, `switch:<name>:<tag>:<generation>`, and
+  refuses every other user name in the switch group. The planned container
+  identities (`docs/design/container-identities.md`) add a fifth part,
+  `switch:<name>:<tag>:<generation>:<container>`; the policy must be
+  extended with that work.
 - A join token whose binding was guessed wrong five times stops the
   window; someone who holds the token can use that to delay enrollment
   until a new window opens, as they already could by presenting a
@@ -573,8 +586,30 @@ can stop the hand-over. Every other write of the approver resets the
 metadata the same way, so an annotation (`kubectl annotate`, the
 last-applied-configuration of `kubectl apply`), a label or a finalizer on a
 per-switch object is removed with the next drift repair (every 10 minutes)
-instead of blocking it, and revocation removes finalizers before it
-deletes, so a finalizer cannot keep a binding alive.
+instead of blocking it. On the Lease of the current Switch the one
+annotation the switchlet writes, `sonic.k8c.io/client-certificate-not-after`,
+is kept as it is; every other annotation is drift.
+
+Revocation (a bump of `spec.provisioningGeneration`, or the Switch deleted)
+removes the RoleBinding, the ClusterRoleBinding, the Role and the
+ClusterRole, in that order, and tries every step whatever happened in the
+others: the access ends as soon as either half of a grant is gone. Each
+object is deleted first, which needs only its per-switch labels. If someone
+else's finalizer holds it (an audit or GitOps tool, for example), the
+approver then rewrites it into the one shape its admission policy admits,
+which also removes the finalizer and with it the object: the per-switch
+labels and owner, no annotations, the per-switch rules for a Role or
+ClusterRole, and for a binding the single subject `switch:<name>:revoked`,
+a user name no switch certificate carries. Whatever else was added (a
+second subject, other rules, a foreign or no owner reference after
+`kubectl delete switch --cascade=orphan`) does not stop it. A binding whose
+`roleRef` someone changed cannot be rewritten (`roleRef` is immutable and
+the policy admits only the per-switch one); if a finalizer holds it, it
+stays, the approver retries, and the Switch shows the condition
+`AccessRevocationIncomplete` with an event of the same reason on the Switch
+and on the object. Its Role is deleted all the same, so it grants the old
+identity nothing of the switch's own objects. Remove the finalizer to let
+it go; the condition is removed with the next reconcile.
 
 The switch's own writes are confined by two more ValidatingAdmissionPolicies
 in `config/switch-access/switch_policy.yaml`, for the group
@@ -622,7 +657,9 @@ in exactly the shape the controller writes:
   `app.kubernetes.io/component=switch-access` and
   `app.kubernetes.io/managed-by=sonic-operator`, no annotations, no
   finalizers, and a single owner reference, to the controlling Switch
-  `<name>`;
+  `<name>`. The one exception: an update of a Lease may keep the
+  switchlet's annotation `sonic.k8c.io/client-certificate-not-after` with
+  exactly the value it has; the approver can neither add nor change it;
 - ClusterRoles and ClusterRoleBindings are named
   `sonic-switch-renewal-<name>`, Roles, RoleBindings and Leases `<name>`;
 - a ClusterRole has exactly the renewal rule above, a Role exactly the six
