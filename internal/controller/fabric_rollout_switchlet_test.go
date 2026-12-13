@@ -369,3 +369,34 @@ func TestRolloutLetsAnUnsentSupersededReleaseLeaveAfterAnUnrelatedSpecEdit(t *te
 		t.Fatalf("push switch s (delivery never changed) keeps an unsent, superseded R1 in its batch after an unrelated spec edit; nothing sends R1, so the batch only ends at the deadline: %s/%s: %s", st2.Phase, st2.Reason, st2.Message)
 	}
 }
+
+// A failure that happens while the rollout is in another sticky pause
+// (here DeliveryChanged) is named in that pause's message: the resume that
+// ends the pause acknowledges it, so it must have been reported.
+func TestRolloutReportsAFailureDuringADeliveryChangedPause(t *testing.T) {
+	enableSwitchletDelivery(t, true)
+	f := newStepFixture(t, api.FabricRollout{})
+	f.converged("p", nil)
+	f.converged("s", nil)
+	f.converged("z", nil)
+	f.mlag("p", "s")
+	st := supersededUnsent(t, f, "s")
+	f.written("p", "R0", true)
+	st.Stalled = []string{"p"}
+	f.flipDelivery("s", api.ConfigDeliverySwitchlet)
+	st = f.step(st)
+	if st.Reason != api.FabricRolloutReasonDeliveryChanged {
+		t.Fatalf("setup: want DeliveryChanged, got %s/%s: %s", st.Phase, st.Reason, st.Message)
+	}
+	// z rolls back a written revision while paused.
+	f.written("z", "R9", true)
+	f.failed("z")
+	st = f.step(st)
+	reported := strings.Contains(st.Message, "z")
+	f.in.spec.Paused, f.in.spec.Resume = false, "1"
+	st = f.step(st)
+	reported = reported || (st.Reason == api.FabricRolloutReasonFailed && strings.Contains(st.Message, "z"))
+	if !reported {
+		t.Fatalf("z's rollback was never reported as a failure, yet the resume for DeliveryChanged acknowledged it: %s/%s: %s", st.Phase, st.Reason, st.Message)
+	}
+}

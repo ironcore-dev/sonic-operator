@@ -567,9 +567,13 @@ func (in *rolloutInput) recordFailures(st *api.FabricRolloutStatus, names []stri
 }
 
 // pauseForFailures pauses the rollout, with pauseOnFailure, for the
-// failures recordFailures returned as not reported before.
+// failures recordFailures returned as not reported before. While the
+// rollout is already in a sticky pause (see stickyPause) it adds them to
+// that pause's message instead: they count as reported from this step on,
+// and the resume that ends the pause acknowledges them, so the message
+// must have named them.
 func (in *rolloutInput) pauseForFailures(st *api.FabricRolloutStatus, failedNow []string, unlisted int, changed bool) {
-	if (len(failedNow) == 0 && unlisted == 0) || !in.pauseOnFailure() || stickyPause(st) || st.Aborted {
+	if (len(failedNow) == 0 && unlisted == 0) || !in.pauseOnFailure() || st.Aborted {
 		return
 	}
 	failed := summarizeIDs(failedNow)
@@ -579,10 +583,36 @@ func (in *rolloutInput) pauseForFailures(st *api.FabricRolloutStatus, failedNow 
 	case unlisted > 0:
 		failed = fmt.Sprintf("%d switches not listed in status.rollout.failed", unlisted)
 	}
-	st.Phase, st.Reason = api.FabricRolloutPaused, api.FabricRolloutReasonFailed
-	st.Message = fmt.Sprintf("Batch %d: %s rolled back the revision released to them; resume the rollout to continue", st.BatchNumber, failed)
+	why := ""
 	if changed {
-		st.Message += fmt.Sprintf(". The failures not listed in status.rollout.failed are no longer those reported before (a new failure did not fit into the list, or a switch with a counted failure left the fabric), so the rollout cannot tell the new ones among them and reports all %d", len(failedNow)+unlisted)
+		why = fmt.Sprintf(". The failures not listed in status.rollout.failed are no longer those reported before (a new failure did not fit into the list, or a switch with a counted failure left the fabric), so the rollout cannot tell the new ones among them and reports all %d", len(failedNow)+unlisted)
+	}
+	if stickyPause(st) {
+		noteWhilePaused(st, fmt.Sprintf("While paused, %s rolled back the revision written for them%s; the resume acknowledges this as well", failed, why))
+		return
+	}
+	st.Phase, st.Reason = api.FabricRolloutPaused, api.FabricRolloutReasonFailed
+	st.Message = fmt.Sprintf("Batch %d: %s rolled back the revision released to them; resume the rollout to continue%s", st.BatchNumber, failed, why)
+}
+
+// maxStickyMessage bounds the message of a sticky pause, which grows by
+// what noteWhilePaused adds while the rollout waits for an operator.
+const maxStickyMessage = 16 << 10
+
+// stickyMessageFull ends a sticky pause's message that has no room for
+// another note.
+const stickyMessageFull = "; more happened while paused than this message holds: see status.rollout.failed, status.rollout.stalled and status.rollout.batch before you resume"
+
+// noteWhilePaused adds to the message of a sticky pause what happened
+// since the pause was set. The message stays until an operator resumes, and
+// a resume acknowledges what it reports.
+func noteWhilePaused(st *api.FabricRolloutStatus, note string) {
+	switch {
+	case strings.HasSuffix(st.Message, stickyMessageFull):
+	case len(st.Message)+2+len(note)+len(stickyMessageFull) > maxStickyMessage:
+		st.Message += stickyMessageFull
+	default:
+		st.Message += ". " + note
 	}
 }
 
