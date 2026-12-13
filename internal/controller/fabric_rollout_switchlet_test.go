@@ -489,3 +489,45 @@ func TestRolloutOutOfOrderApplyDoesNotClaimADeliveryChange(t *testing.T) {
 		t.Fatalf("want a pause that says what the rollout sees, got %s/%s: %s", st.Phase, st.Reason, st.Message)
 	}
 }
+
+// The compiler writes a held revision only while the batch lists the
+// revision it has just compiled: a batch that lists an older revision of the
+// switch (compiled from inputs that changed since) gets the switch nothing,
+// and the freshly compiled revision is held. So the rollout's compile check
+// on a release only keeps such a release from taking a place in the batch;
+// it is not what keeps a stale revision off the switch.
+func TestRolloutDecisionWritesOnlyTheReleasedRevision(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = api.AddToScheme(scheme)
+	for _, tc := range []struct {
+		name     string
+		released string
+		held     bool
+	}{
+		{"an older revision is released", "Stale", true},
+		{"the compiled revision is released", "New", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fabric := &api.Fabric{ObjectMeta: metav1.ObjectMeta{Name: "dc1"}, Spec: api.FabricSpec{Rollout: &api.FabricRollout{}},
+				Status: api.FabricStatus{Rollout: &api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing,
+					Batch: []api.FabricRolloutRelease{{Switch: "s", Revision: unitRevision(tc.released)}}}}}
+			sw := &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: "s", Labels: map[string]string{api.FabricLabel: "dc1"}}}
+			current := &api.SwitchConfig{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "s", Generation: 2}, Spec: unitSpec("Old")}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(fabric, sw, current).Build()
+			if err := c.Get(context.Background(), client.ObjectKeyFromObject(current), current); err != nil {
+				t.Fatal(err)
+			}
+			r := &SwitchConfigReconciler{Client: c, APIReader: c, StagedRollout: true}
+			desired := current.DeepCopy()
+			desired.Spec = unitSpec("New")
+			_, held, err := r.rolloutDecision(context.Background(), sw, current, true, desired)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (held != "") != tc.held || (tc.held && held != unitRevision("New")) {
+				t.Fatalf("want held=%t (the freshly compiled revision), got %q", tc.held, held)
+			}
+		})
+	}
+}

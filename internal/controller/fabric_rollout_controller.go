@@ -441,11 +441,12 @@ func stepRollout(in rolloutInput, prev *api.FabricRolloutStatus) (*api.FabricRol
 		return st, 0
 	}
 	var wait *rolloutWait
+	var held []string
 	switch {
 	case st.Aborted || in.spec.Paused || len(st.Batch) > 0:
 	case len(candidates) > 0:
 		var after time.Duration
-		if wait, after = in.release(st, names, candidates, stages, spines); after > 0 {
+		if wait, held, after = in.release(st, names, candidates, stages, spines); after > 0 {
 			requeue = after
 		}
 	default:
@@ -456,6 +457,9 @@ func stepRollout(in rolloutInput, prev *api.FabricRolloutStatus) (*api.FabricRol
 	}
 	in.countFailures(st, names)
 	in.setPhase(st, len(candidates), pendingCount, wait)
+	if len(held) > 0 {
+		st.Message += "; held back: " + summarizeIDs(held)
+	}
 	return st, requeue
 }
 
@@ -1003,9 +1007,21 @@ func (in *rolloutInput) gate(st *api.FabricRolloutStatus, c string, groups []rel
 // first, in name order, subject to gate. A switch of a later stage that
 // gate must release before a switch of stage first (an unsettled MLAG peer
 // or spine whose newer revision is pending) is released ahead of its stage,
-// and before the others: without it the earlier switch could never go. It
-// returns why candidates were left out.
-func selectBatch(in rolloutInput, st *api.FabricRolloutStatus, candidates []string, first int, stages []labels.Selector, spines labels.Selector) ([]api.FabricRolloutRelease, []string) {
+// and before the others: without it the earlier switch could never go.
+//
+// Such a switch is released only once the compiler compiled it against its
+// current inputs (release checks this for stage first and earlier): its
+// held revision may have been compiled from inputs that changed since, for
+// example before the change it rolled back was reverted. Until then it is
+// held back, and with it the switches gate keeps behind it; the others of
+// the batch go. The compiler would not write a stale revision anyway (it
+// writes a held revision only while the batch lists the revision it just
+// compiled, see rolloutDecision), but a release that can never be written
+// would only take a place in the batch until it is superseded.
+//
+// It returns why candidates were left out, and the candidates held back
+// because they are not compiled.
+func selectBatch(in rolloutInput, st *api.FabricRolloutStatus, candidates []string, first int, stages []labels.Selector, spines labels.Selector) ([]api.FabricRolloutRelease, []string, []string) {
 	isSpine := func(name string) bool { return spines.Matches(labels.Set(in.members[name].Labels)) }
 	var spineNames []string
 	for name := range in.members {
@@ -1055,9 +1071,15 @@ func selectBatch(in rolloutInput, st *api.FabricRolloutStatus, candidates []stri
 	type waitReason struct{ c, reason, ahead string }
 	var waits []waitReason
 	picked := map[string]bool{}
+	var uncompiled []string
 	for _, c := range order {
 		if len(batch) >= in.batchSize() {
 			break
+		}
+		if !in.compiled(c) {
+			uncompiled = append(uncompiled, c)
+			waits = append(waits, waitReason{c: c, reason: fmt.Sprintf("%s (not compiled against its current inputs)", in.notCompiled([]string{c}, stages, -1)[0])})
+			continue
 		}
 		ok, ahead, reason := in.gate(st, c, groupsOf(c), picked)
 		if !ok {
@@ -1085,7 +1107,7 @@ func selectBatch(in rolloutInput, st *api.FabricRolloutStatus, candidates []stri
 			why = append(why, w.reason+", in a later batch)")
 		}
 	}
-	return batch, why
+	return batch, why, uncompiled
 }
 
 // FabricRolloutReconciler runs the staged rollout of each Fabric with
@@ -1327,8 +1349,10 @@ func rolloutSummary(fabric, revision string) string {
 }
 
 // release picks the next batch from the candidates, or returns why it
-// waits; and when the step must run again, or 0.
-func (in *rolloutInput) release(st *api.FabricRolloutStatus, names, candidates []string, stages []labels.Selector, spines labels.Selector) (*rolloutWait, time.Duration) {
+// waits; the switches of the stage held back because a switch is not
+// compiled yet, with the reason, when it released a batch all the same; and
+// when the step must run again, or 0.
+func (in *rolloutInput) release(st *api.FabricRolloutStatus, names, candidates []string, stages []labels.Selector, spines labels.Selector) (*rolloutWait, []string, time.Duration) {
 	first := len(stages)
 	for _, c := range candidates {
 		first = min(first, in.stageOf(c, stages))
@@ -1337,29 +1361,30 @@ func (in *rolloutInput) release(st *api.FabricRolloutStatus, names, candidates [
 		// A switch of this or an earlier stage may still get a change:
 		// releasing now could update a later stage first.
 		return &rolloutWait{api.FabricRolloutProgressing, api.FabricRolloutReasonWaitingForCompile,
-			fmt.Sprintf("Batch %d waits until the compiler has compiled %s against the current inputs", st.BatchNumber+1, summarizeIDs(lagging))}, 0
+			fmt.Sprintf("Batch %d waits until the compiler has compiled %s against the current inputs", st.BatchNumber+1, summarizeIDs(lagging))}, nil, 0
 	}
 	if settled := in.newestPending().Add(in.settle()); in.now.Before(settled) {
 		return &rolloutWait{api.FabricRolloutProgressing, api.FabricRolloutReasonSettling,
-			fmt.Sprintf("Batch %d waits until no new revision was held for %s", st.BatchNumber+1, in.settle())}, settled.Sub(in.now) + time.Second
+			fmt.Sprintf("Batch %d waits until no new revision was held for %s", st.BatchNumber+1, in.settle())}, nil, settled.Sub(in.now) + time.Second
 	}
-	batch, why := selectBatch(*in, st, candidates, first, stages, spines)
-	if len(batch) == 0 {
-		return &rolloutWait{api.FabricRolloutPaused, api.FabricRolloutReasonBlocked,
-			fmt.Sprintf("Batch %d waits: %s. This clears when the switch named in parentheses applies its revision, when a newer revision is compiled for it (for example by reverting the change), or when it leaves the fabric or its SwitchMLAG is removed", st.BatchNumber+1, summarizeIDs(why))}, 0
-	}
-	// A switch released ahead of its stage (the repair of an MLAG peer or
-	// spine) passes the same gate as its stage: its held revision may have
-	// been compiled from inputs that changed since, for example before the
-	// change it rolled back was reverted.
-	if lagging := in.notCompiled(releaseNames(batch), stages, -1); len(lagging) > 0 {
+	batch, why, uncompiled := selectBatch(*in, st, candidates, first, stages, spines)
+	switch {
+	case len(batch) > 0:
+	case len(uncompiled) > 0:
 		return &rolloutWait{api.FabricRolloutProgressing, api.FabricRolloutReasonWaitingForCompile,
-			fmt.Sprintf("Batch %d waits until the compiler has compiled %s against the current inputs", st.BatchNumber+1, summarizeIDs(lagging))}, 0
+			fmt.Sprintf("Batch %d waits until the compiler has compiled %s against the current inputs: %s", st.BatchNumber+1, summarizeIDs(uncompiled), summarizeIDs(why))}, nil, 0
+	default:
+		return &rolloutWait{api.FabricRolloutPaused, api.FabricRolloutReasonBlocked,
+			fmt.Sprintf("Batch %d waits: %s. This clears when the switch named in parentheses applies its revision, when a newer revision is compiled for it (for example by reverting the change), or when it leaves the fabric or its SwitchMLAG is removed", st.BatchNumber+1, summarizeIDs(why))}, nil, 0
 	}
 	st.Batch = batch
 	// A stalled switch released again is tracked by its batch.
 	st.Stalled = slices.DeleteFunc(st.Stalled, func(name string) bool { return inBatch(st, name) })
 	st.BatchNumber++
 	st.BatchStartedAt = &metav1.Time{Time: in.now}
-	return nil, in.deadline() + time.Second
+	var held []string
+	if len(uncompiled) > 0 {
+		held = why
+	}
+	return nil, held, in.deadline() + time.Second
 }
