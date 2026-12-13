@@ -689,6 +689,7 @@ _Appears in:_
 | `kind` _string_ | Kind is the device kind, for example SwitchVLAN. |  |  |
 | `name` _string_ | Name is the device object's name. |  |  |
 | `switch` _string_ | Switch is the switch the device object configures. |  |  |
+| `uid` _[UID](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#uid-types-pkg)_ | UID is the UID of the device object the intent compiler created. Only<br />the manager writes an intent object's status, so the UID recorded here<br />is the evidence that the intent compiler created (or took, see the<br />documentation) exactly that object; its name, labels and owner<br />references are no such evidence. A status written by an earlier version<br />lists objects without UID; the object of that name is then taken as the<br />product once and its UID recorded. |  |  |
 
 
 #### IntentStatus
@@ -709,7 +710,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `observedGeneration` _integer_ | ObservedGeneration is the generation the intent compiler last processed. |  |  |
 | `switches` _string array_ | Switches lists the switches the intent object is compiled for, in name<br />order. |  |  |
-| `deviceObjects` _[IntentDeviceObject](#intentdeviceobject) array_ | DeviceObjects lists the device objects produced for this intent object,<br />in kind and name order. |  |  |
+| `deviceObjects` _[IntentDeviceObject](#intentdeviceobject) array_ | DeviceObjects lists the device objects produced for this intent object,<br />in kind and name order, with their UIDs. It is the intent compiler's<br />only record of which device objects are its products: an object that is<br />not listed here (by UID) is never treated as one, whatever its name,<br />labels or owner references. |  |  |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#condition-v1-meta) array_ | Conditions are Compiled and Applied. Each aggregates the condition of<br />the same type of every produced device object; the message names the<br />objects that are not yet True. |  |  |
 
 
@@ -1400,14 +1401,14 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `observedGeneration` _integer_ | ObservedGeneration is the generation the intent compiler last processed. |  |  |
 | `switches` _string array_ | Switches lists the switches the intent object is compiled for, in name<br />order. |  |  |
-| `deviceObjects` _[IntentDeviceObject](#intentdeviceobject) array_ | DeviceObjects lists the device objects produced for this intent object,<br />in kind and name order. |  |  |
+| `deviceObjects` _[IntentDeviceObject](#intentdeviceobject) array_ | DeviceObjects lists the device objects produced for this intent object,<br />in kind and name order, with their UIDs. It is the intent compiler's<br />only record of which device objects are its products: an object that is<br />not listed here (by UID) is never treated as one, whatever its name,<br />labels or owner references. |  |  |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#condition-v1-meta) array_ | Conditions are Compiled and Applied. Each aggregates the condition of<br />the same type of every produced device object; the message names the<br />objects that are not yet True. |  |  |
 | `vlanID` _integer_ | VLANID is the VLAN allocated to the Subnet on every switch of its VPC.<br />It is allocated once and kept for the life of the Subnet, also across<br />manager restarts. |  |  |
 | `vni` _integer_ | VNI is the L2VNI allocated to the Subnet. Allocated like VLANID. |  |  |
 | `routeTarget` _[RouteIdentifier](#routeidentifier)_ | RouteTarget is the import and export route target of the Subnet's<br />L2VNI. Allocated like VLANID. |  | MaxLength: 21 <br />Pattern: `^((0\|[1-9][0-9]\{0,9\})\|([0-9]\{1,3\}\.)\{3\}[0-9]\{1,3\}):(0\|[1-9][0-9]\{0,9\})$` <br /> |
 | `releasedVLANs` _[SubnetReleasedVLAN](#subnetreleasedvlan) array_ | ReleasedVLANs records the SwitchVLANs with members that the intent<br />compiler released while the Subnet exists, for example because their<br />switch left the VPC. Only the intent compiler writes the Subnet's<br />status, so a record here proves that the SwitchVLAN object (by UID) is<br />one the Subnet itself released. The Subnet takes such a SwitchVLAN back<br />when its switch is in the VPC again and the object is unchanged since<br />the release. |  | MaxItems: 512 <br /> |
 | `vlanMembers` _[SubnetVLANMembers](#subnetvlanmembers) array_ | VLANMembers records, per switch, every port the intent compiler has<br />decided to put into the Subnet's SwitchVLAN on that switch. A port is<br />recorded before the SwitchVLAN carries it, and stays recorded while it<br />may be in the VLAN on the switch (the VLAN write path never removes a<br />member), until the SwitchVLAN is released. Only the intent compiler<br />writes the Subnet's status, so a member of the Subnet's SwitchVLAN that<br />is not recorded here was not put there by the intent compiler; a<br />recorded port is held by the Subnet even while its SwitchVLAN does not<br />exist. |  | MaxItems: 1024 <br /> |
-| `vlanMembersRecorded` _boolean_ | VLANMembersRecorded is set by an intent compiler that records members<br />in VLANMembers, at its first write of the Subnet's status. A status<br />that lists device objects but does not have it was written by a<br />version without member records: only then are the members of the<br />Subnet's SwitchVLANs that an attachment asks for recorded from the<br />SwitchVLANs. A new Subnet never adopts a member from a SwitchVLAN. |  |  |
+| `vlanMembersRecorded` _boolean_ | VLANMembersRecorded is set by an intent compiler that records members<br />in VLANMembers, at its first write of the Subnet's status. A status<br />that lists device objects but does not have it was written by a<br />version without member records: only then are the members of the<br />Subnet's SwitchVLANs that the status lists and an attachment asks for<br />recorded from the SwitchVLANs. A Subnet whose status was lost never<br />re-learns members or values from device objects. |  |  |
 
 
 #### SubnetVLANMembers
@@ -4080,7 +4081,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `observedGeneration` _integer_ | ObservedGeneration is the generation the intent compiler last processed. |  |  |
 | `switches` _string array_ | Switches lists the switches the intent object is compiled for, in name<br />order. |  |  |
-| `deviceObjects` _[IntentDeviceObject](#intentdeviceobject) array_ | DeviceObjects lists the device objects produced for this intent object,<br />in kind and name order. |  |  |
+| `deviceObjects` _[IntentDeviceObject](#intentdeviceobject) array_ | DeviceObjects lists the device objects produced for this intent object,<br />in kind and name order, with their UIDs. It is the intent compiler's<br />only record of which device objects are its products: an object that is<br />not listed here (by UID) is never treated as one, whatever its name,<br />labels or owner references. |  |  |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#condition-v1-meta) array_ | Conditions are Compiled and Applied. Each aggregates the condition of<br />the same type of every produced device object; the message names the<br />objects that are not yet True. |  |  |
 | `vrf` _string_ | VRF is the VRF name allocated to the VPC on every switch. It is<br />allocated once and kept for the life of the VPC, also across manager<br />restarts. |  | MaxLength: 15 <br /> |
 
