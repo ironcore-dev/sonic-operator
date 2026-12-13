@@ -193,12 +193,10 @@ func (r *randomRollout) canDeliver(name string) bool {
 }
 
 // deliver sends the switch's written generation if canDeliver allows it.
-func (r *randomRollout) deliver(name string, done bool) bool {
-	if !r.canDeliver(name) {
-		return false
+func (r *randomRollout) deliver(name string, done bool) {
+	if r.canDeliver(name) {
+		r.send(name, done)
 	}
-	r.send(name, done)
-	return true
 }
 
 func (r *randomRollout) pick(filter func(string) bool) string {
