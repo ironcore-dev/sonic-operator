@@ -370,3 +370,79 @@ func TestPolicyDeniedLeaseUpdateDoesNotReenrollAsAnotherSwitchObject(t *testing.
 	f.s.leaseRenewed(f.s.RenewLease(t.Context()))
 	waitFor(t, "re-enrollment once the identity probe is refused", func() bool { return f.s.Username() == otherObject })
 }
+
+// The heartbeat records the evidence of a refused identity probe before it
+// wakes rotation: a rotation woken by the refusal must find the evidence,
+// or it would not re-enroll as another Switch object until the next
+// identity interval. The test holds the switchlet's lock while the
+// heartbeat judges the refused read, so that recording the evidence
+// blocks; a wake that arrives meanwhile arrived before the evidence.
+func TestHeartbeatRecordsTheRefusalBeforeWakingRotation(t *testing.T) {
+	lapi := newLeaseAPI(t)
+	f := newIdentityFixtureAt(t, time.Hour, testUser, lapi.endpoint())
+	f.s.cfg.RenewInterval = time.Hour
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	f.s.cfg.Now = func() time.Time { return now }
+	lapi.answer(apiStatus(http.StatusForbidden, metav1.StatusReasonForbidden, `leases.coordination.k8s.io "leaf1" is forbidden: RBAC: access denied`), nil)
+
+	f.s.mu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			f.s.mu.Unlock()
+		}
+	}()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); f.s.heartbeat(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+
+	select {
+	case <-f.s.identityWake:
+		recorded := !f.s.identityRefusedAt.IsZero()
+		if !recorded {
+			t.Fatal("rotation was woken before the heartbeat recorded the refusal of the identity probe")
+		}
+	case <-time.After(time.Second):
+		// The heartbeat waits for the lock to record the evidence; no
+		// wake before it.
+	}
+	f.s.mu.Unlock()
+	locked = false
+	select {
+	case <-f.s.identityWake:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the refused identity probe did not wake rotation")
+	}
+	if !f.s.identityRefused() {
+		t.Fatal("the refusal of the identity probe is not recorded")
+	}
+	lapi.mu.Lock()
+	gets := lapi.gets
+	lapi.mu.Unlock()
+	if gets != 1 {
+		t.Fatalf("%d Lease reads, want the heartbeat's one", gets)
+	}
+}
+
+// End to end through the heartbeat goroutine: a refused read of the
+// switch's own Lease makes rotation re-enroll as the bootstrap's other
+// Switch object at once, not after the identity interval.
+func TestHeartbeatRefusalReenrollsWithoutWaitingForTheInterval(t *testing.T) {
+	const otherObject = "switch:leaf1:ba9876543210:1"
+	lapi := newLeaseAPI(t)
+	f := newIdentityFixtureAt(t, time.Hour, testUser, lapi.endpoint())
+	f.s.cfg.RenewInterval = time.Hour
+	f.bootstrap.Store([2]string{"leaf1", otherObject})
+	f.run(t)
+	time.Sleep(100 * time.Millisecond)
+	if n := f.reenrolled.Load(); n != 0 {
+		t.Fatalf("re-enrolled %d times while the identity works", n)
+	}
+	lapi.answer(apiStatus(http.StatusForbidden, metav1.StatusReasonForbidden, `leases.coordination.k8s.io "leaf1" is forbidden: RBAC: access denied`), nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); f.s.heartbeat(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	waitFor(t, "re-enrollment after the heartbeat's refused read", func() bool { return f.s.Username() == otherObject })
+}
