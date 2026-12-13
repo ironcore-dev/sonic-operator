@@ -39,7 +39,17 @@
 #     exactly one subject, a User switch:<switch>:...;
 #   - an update or delete is allowed only of an object that already carries
 #     the per-switch labels of its name, so the approver cannot rewrite or
-#     delete its own grants or anyone else's objects.
+#     delete its own grants or anyone else's objects. One exception, so that
+#     revocation is not stopped by someone (a GitOps tool that re-labels
+#     what it adopts, for example) removing a label: a ClusterRole,
+#     ClusterRoleBinding, Role or RoleBinding named after a switch may be
+#     deleted without the labels if it has an owner reference to the Switch
+#     <switch>, or is a binding whose every subject is a User
+#     switch:<switch>:.... A delete confers nothing; this admits deleting
+#     only what grants that switch's identities, or what the Switch owns,
+#     not the approver's own grants, other bindings in sonic-switches or
+#     any cluster-wide object outside the sonic-switch-renewal-<switch>
+#     names. Such an object is never updated without the labels.
 # What it does not and cannot enforce:
 #   - The approver may delete the per-switch objects of every switch. That
 #     is its job: revoking a switch's access deletes them.
@@ -116,15 +126,29 @@ spec:
       {'sonic.k8c.io/switch': string(variables.switchName),
        'app.kubernetes.io/component': 'switch-access',
        'app.kubernetes.io/managed-by': 'sonic-operator'}
+  - name: unlabelledDelete
+    # A delete of an RBAC object named after a switch that lost the
+    # per-switch labels, and that is still the switch's: owned by the Switch
+    # of its name, or a binding whose every subject is a user of that
+    # switch. Evaluated only for a DELETE of an RBAC object.
+    expression: >-
+      (has(oldObject.metadata.ownerReferences) &&
+       oldObject.metadata.ownerReferences.exists(o, o.apiVersion == 'sonic.k8c.io/v1alpha1' && o.kind == 'Switch' && o.name == variables.switchName)) ||
+      ((variables.kind == 'RoleBinding' || variables.kind == 'ClusterRoleBinding') &&
+       has(oldObject.subjects) && size(oldObject.subjects) > 0 &&
+       oldObject.subjects.all(s, s.kind == 'User' && s.name.startsWith('switch:' + variables.switchName + ':')))
   validations:
   - expression: "variables.switchName != ''"
     message: the CSR approver may write and delete only the per-switch objects, ClusterRoles and ClusterRoleBindings named sonic-switch-renewal-<switch>
   - expression: >-
-      has(variables.obj.metadata.labels) &&
-      variables.labels.all(k, k in variables.obj.metadata.labels && variables.obj.metadata.labels[k] == variables.labels[k]) &&
-      (request.operation != 'UPDATE' || (has(oldObject.metadata.labels) &&
-        variables.labels.all(k, k in oldObject.metadata.labels && oldObject.metadata.labels[k] == variables.labels[k])))
-    message: the CSR approver may update and delete only objects that carry the per-switch labels of their name
+      (has(variables.obj.metadata.labels) &&
+       variables.labels.all(k, k in variables.obj.metadata.labels && variables.obj.metadata.labels[k] == variables.labels[k]) &&
+       (request.operation != 'UPDATE' || (has(oldObject.metadata.labels) &&
+         variables.labels.all(k, k in oldObject.metadata.labels && oldObject.metadata.labels[k] == variables.labels[k])))) ||
+      (request.operation == 'DELETE' && variables.kind != 'Lease' && variables.unlabelledDelete)
+    message: >-
+      the CSR approver may update and delete only objects that carry the per-switch labels of their name, and delete,
+      without them, only an RBAC object owned by the Switch of its name or a binding of only that switch's identities
   - expression: "!variables.write || object.metadata.labels == variables.labels"
     message: the CSR approver may set exactly the per-switch labels sonic.k8c.io/switch=<switch>, app.kubernetes.io/component=switch-access and app.kubernetes.io/managed-by=sonic-operator
   - expression: >-
