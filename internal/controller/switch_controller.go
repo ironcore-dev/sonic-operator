@@ -410,7 +410,10 @@ func (r *SwitchReconciler) switchNamespace() string {
 // connected, but with reason LeaseReadFailed, which names the manager's
 // failing reads, not the switch, as the cause. The failed read is retried
 // with a jittered backoff, and never earlier than kube-apiserver asked
-// (Retry-After of a throttled read).
+// (Retry-After of a throttled read). A Retry-After delays the next read, not
+// the next judgement: the Switch is requeued no later than the lapse of the
+// last renewal the manager saw, and a reconcile before the Retry-After
+// passed judges from the record without sending a read.
 type switchletLeases struct {
 	mu   sync.Mutex
 	seen map[string]switchletLeaseRecord
@@ -426,6 +429,11 @@ type switchletLeases struct {
 type leaseReadFailures struct {
 	count int
 	since time.Time
+	// notBefore is when, by the manager's clock, kube-apiserver allows
+	// the next read (Retry-After of the last failed read), or zero.
+	notBefore time.Time
+	// err is the error of the last failed read.
+	err error
 }
 
 // Backoff of failed Lease reads: switchletReadRetry for the first retry,
@@ -528,6 +536,8 @@ type leaseReadFailure struct {
 	// notBefore is how long kube-apiserver asked the manager to wait
 	// (Retry-After), or 0. No read is sent earlier.
 	notBefore time.Duration
+	// err is the error of the failed read.
+	err error
 }
 
 // readFailed counts a failed read of a Lease at now and returns the record
@@ -546,20 +556,40 @@ func (l *switchletLeases) readFailed(namespace, name string, now time.Time, err 
 		f.since = now
 	}
 	f.count++
-	l.failures[key] = f
+	f.err, f.notBefore = err, time.Time{}
 	backoff := switchletReadRetry
 	for i := 1; i < f.count && backoff < switchletHeartbeatCheck; i++ {
 		backoff *= 2
 	}
 	backoff = min(backoff, switchletHeartbeatCheck)
 	backoff -= time.Duration(float64(backoff) / 4 * l.jitterFactor())
-	out := leaseReadFailure{since: f.since, backoff: backoff}
+	out := leaseReadFailure{since: f.since, backoff: backoff, err: err}
 	if seconds, ok := apierrors.SuggestsClientDelay(err); ok && seconds > 0 {
 		out.notBefore = min(time.Duration(seconds)*time.Second, switchletReadRetryAfterCap)
 		out.backoff = max(out.backoff, out.notBefore)
+		f.notBefore = now.Add(out.notBefore)
 	}
+	l.failures[key] = f
 	out.rec, out.seen = l.seen[key]
 	return out
+}
+
+// readHeldBack returns, while kube-apiserver's Retry-After of the last failed
+// read of a Lease has not passed at now, what readFailed returned for that
+// read, with the wait until the Retry-After passes. No read may be sent
+// meanwhile.
+func (l *switchletLeases) readHeldBack(namespace, name string, now time.Time) (leaseReadFailure, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	key := leaseKey(namespace, name)
+	f, ok := l.failures[key]
+	if !ok || !now.Before(f.notBefore) {
+		return leaseReadFailure{}, false
+	}
+	wait := f.notBefore.Sub(now)
+	out := leaseReadFailure{since: f.since, backoff: wait, notBefore: wait, err: f.err}
+	out.rec, out.seen = l.seen[key]
+	return out, true
 }
 
 // condition returns the SwitchletConnected condition from the switch's Lease
@@ -568,6 +598,11 @@ func (l *switchletLeases) readFailed(namespace, name string, now time.Time, err 
 // without any event.
 func (l *switchletLeases) condition(ctx context.Context, reader client.Reader, namespace, name string, now time.Time) (metav1.Condition, time.Duration) {
 	c := metav1.Condition{Type: networkingv1alpha1.SwitchConditionSwitchletConnected, Status: metav1.ConditionFalse}
+	if f, held := l.readHeldBack(namespace, name, now); held {
+		// kube-apiserver asked for no read before now+f.backoff: judge
+		// from what the manager saw, as after a failed read, without one.
+		return judgeUnread(namespace, name, f, now)
+	}
 	lease := &coordinationv1.Lease{}
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, lease); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -576,31 +611,7 @@ func (l *switchletLeases) condition(ctx context.Context, reader client.Reader, n
 			c.Message = fmt.Sprintf("Lease %s/%s does not exist; the switch is not enrolled yet", namespace, name)
 			return c, switchletHeartbeatCheck
 		}
-		// Not evidence either way: keep what was seen of the Lease. The
-		// messages carry when the failed reads began, not the time of this
-		// read, so that a failing read changes the Switch status only when
-		// something else changed.
-		f := l.readFailed(namespace, name, now, err)
-		since := f.since.UTC().Format(time.RFC3339)
-		if !f.seen {
-			c.Status, c.Reason = metav1.ConditionUnknown, switchletReasonUnreadable
-			c.Message = truncateMessage(fmt.Sprintf("The manager cannot read Lease %s/%s: every read since %s by its own clock failed (%v). It has not read this Lease before, so it cannot tell whether the switchlet renews it; it retries the read", namespace, name, since, err))
-			return c, f.backoff
-		}
-		c, requeue := judgeSwitchletLease(namespace, name, f.rec, now)
-		if c.Reason == switchletReasonLeaseExpired && f.since.Before(f.rec.changed.Add(f.rec.duration)) {
-			// The reads failed before the lease duration passed: the
-			// manager did not see the Lease stop changing, it could not
-			// look. Still not reported connected, but not blamed on the
-			// switch either.
-			c.Reason = switchletReasonLeaseReadFailed
-			c.Message = fmt.Sprintf("The manager could not read Lease %s/%s since %s by its own clock (%v). The last renewal it saw was at %s by its own clock, longer ago than the lease duration %s, so it cannot confirm that the switchlet is connected. This is a failure of the manager's reads, not evidence that the switch is down; the switch keeps its last applied configuration. The manager retries the read",
-				namespace, name, since, err, f.rec.changed.UTC().Format(time.RFC3339), f.rec.duration)
-		} else {
-			c.Message = fmt.Sprintf("%s. Reads of the Lease by the manager have failed since %s by its own clock (%v); the manager judges the Lease by its last successful read and retries", c.Message, since, err)
-		}
-		c.Message = truncateMessage(c.Message)
-		return c, max(min(requeue, f.backoff), f.notBefore)
+		return judgeUnread(namespace, name, l.readFailed(namespace, name, now, err), now)
 	}
 	if lease.Spec.RenewTime == nil || lease.Spec.LeaseDurationSeconds == nil || *lease.Spec.LeaseDurationSeconds <= 0 {
 		l.forget(namespace, name)
@@ -609,6 +620,41 @@ func (l *switchletLeases) condition(ctx context.Context, reader client.Reader, n
 	}
 	lease.Namespace, lease.Name = namespace, name
 	return judgeSwitchletLease(namespace, name, l.observe(lease, now), now)
+}
+
+// judgeUnread returns the SwitchletConnected condition when the Lease
+// could not be read at now (failed reads, or a read held back by
+// Retry-After), and the wait until the next reconcile: the earlier of the
+// next judgement from the record (a lapse of the last renewal seen) and the
+// next read (backoff, never before Retry-After). A reconcile before
+// Retry-After passed sends no read.
+//
+// Not evidence either way: keep what was seen of the Lease. The messages
+// carry when the failed reads began, not the time of this read, so that a
+// failing read changes the Switch status only when something else changed.
+func judgeUnread(namespace, name string, f leaseReadFailure, now time.Time) (metav1.Condition, time.Duration) {
+	err := f.err
+	c := metav1.Condition{Type: networkingv1alpha1.SwitchConditionSwitchletConnected, Status: metav1.ConditionFalse}
+	since := f.since.UTC().Format(time.RFC3339)
+	if !f.seen {
+		c.Status, c.Reason = metav1.ConditionUnknown, switchletReasonUnreadable
+		c.Message = truncateMessage(fmt.Sprintf("The manager cannot read Lease %s/%s: every read since %s by its own clock failed (%v). It has not read this Lease before, so it cannot tell whether the switchlet renews it; it retries the read", namespace, name, since, err))
+		return c, f.backoff
+	}
+	c, requeue := judgeSwitchletLease(namespace, name, f.rec, now)
+	if c.Reason == switchletReasonLeaseExpired && f.since.Before(f.rec.changed.Add(f.rec.duration)) {
+		// The reads failed before the lease duration passed: the
+		// manager did not see the Lease stop changing, it could not
+		// look. Still not reported connected, but not blamed on the
+		// switch either.
+		c.Reason = switchletReasonLeaseReadFailed
+		c.Message = fmt.Sprintf("The manager could not read Lease %s/%s since %s by its own clock (%v). The last renewal it saw was at %s by its own clock, longer ago than the lease duration %s, so it cannot confirm that the switchlet is connected. This is a failure of the manager's reads, not evidence that the switch is down; the switch keeps its last applied configuration. The manager retries the read",
+			namespace, name, since, err, f.rec.changed.UTC().Format(time.RFC3339), f.rec.duration)
+	} else {
+		c.Message = fmt.Sprintf("%s. Reads of the Lease by the manager have failed since %s by its own clock (%v); the manager judges the Lease by its last successful read and retries", c.Message, since, err)
+	}
+	c.Message = truncateMessage(c.Message)
+	return c, max(min(requeue, f.backoff), time.Second)
 }
 
 // judgeSwitchletLease returns the SwitchletConnected condition from what the

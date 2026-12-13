@@ -473,29 +473,89 @@ func TestSwitchletLeaseUnreadable(t *testing.T) {
 
 // A Lease read throttled by API Priority and Fairness (429 with Retry-After)
 // is not retried before the server asked, both for a Lease never read and
-// for one with a record; throttling must not turn into more load.
+// for one with a record; throttling must not turn into more load. A
+// reconcile before the Retry-After passed (for the judgement at the lapse
+// of the last renewal seen) judges from the record and sends no read.
 func TestSwitchletLeaseReadThrottledHonoursRetryAfter(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	throttled := apierrors.NewTooManyRequests("the server has received too many requests and has asked us to try again later", 20)
 
 	f := newLeaseFixture(t, ptr.To(now), "")
-	failing := false
-	r := &failingReader{Reader: f.c, err: throttled, fail: func() bool { return failing }}
+	failing, reads := false, 0
+	r := &failingReader{Reader: f.c, err: throttled, fail: func() bool { reads++; return failing }}
 	// A healthy record first.
 	f.leases.condition(t.Context(), r, "ns", "leaf", now)
 	f.renew(now.Add(10 * time.Second))
 	_, healthy := f.leases.condition(t.Context(), r, "ns", "leaf", now.Add(10*time.Second))
 	failing = true
-	_, requeue := f.leases.condition(t.Context(), r, "ns", "leaf", now.Add(10*time.Second+healthy))
-	if requeue < 20*time.Second {
-		t.Fatalf("throttled read (Retry-After 20s) retried after %s; a healthy read waited %s", requeue, healthy)
+	at := now.Add(10*time.Second + healthy)
+	before := reads
+	_, requeue := f.leases.condition(t.Context(), r, "ns", "leaf", at)
+	if reads != before+1 {
+		t.Fatalf("the throttled read was not sent")
+	}
+	// Reconciles until the Retry-After passed, each at the requeue the
+	// last one asked for, send no read.
+	for at.Add(requeue).Before(now.Add(10*time.Second + healthy + 20*time.Second)) {
+		at = at.Add(requeue)
+		_, requeue = f.leases.condition(t.Context(), r, "ns", "leaf", at)
+		if reads != before+1 {
+			t.Fatalf("a read was sent %s after a throttled read with Retry-After 20s", at.Sub(now.Add(10*time.Second+healthy)))
+		}
+		if requeue <= 0 {
+			t.Fatalf("requeue %s", requeue)
+		}
+	}
+	f.leases.condition(t.Context(), r, "ns", "leaf", at.Add(requeue))
+	if reads != before+2 {
+		t.Fatalf("the read is not sent again once the Retry-After passed")
 	}
 
 	never := newLeaseFixture(t, ptr.To(now), "")
 	r = &failingReader{Reader: never.c, err: throttled, fail: func() bool { return true }}
 	if _, requeue := never.leases.condition(t.Context(), r, "ns", "leaf", now); requeue < 20*time.Second {
 		t.Fatalf("throttled first read (Retry-After 20s) retried after %s", requeue)
+	}
+}
+
+// A switchlet renewed its Lease (duration 40s) at t0+10s; the manager saw
+// it. The next read, 1s later, is throttled with Retry-After 300s. The
+// judgement at the lapse (t0+50s by the manager's clock) needs no read, so
+// the Switch is requeued for it rather than for the Retry-After, and the
+// condition is no longer True then; the read itself waits for the
+// Retry-After.
+func TestSwitchletLeaseRetryAfterDoesNotDelayTheLapse(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	f := newLeaseFixture(t, ptr.To(now), "")
+	failing, reads := false, 0
+	r := &failingReader{Reader: f.c, err: apierrors.NewTooManyRequests("the server has received too many requests and has asked us to try again later", 300), fail: func() bool { reads++; return failing }}
+	f.leases.condition(t.Context(), r, "ns", "leaf", now)
+	f.renew(now.Add(10 * time.Second))
+	if c, _ := f.leases.condition(t.Context(), r, "ns", "leaf", now.Add(10*time.Second)); c.Status != metav1.ConditionTrue {
+		t.Fatalf("setup: %+v", c)
+	}
+	failing = true
+	at := now.Add(11 * time.Second)
+	c, requeue := f.leases.condition(t.Context(), r, "ns", "leaf", at)
+	lapse := now.Add(50 * time.Second)
+	if c.Status == metav1.ConditionTrue && at.Add(requeue).After(lapse.Add(switchletSkewTolerance)) {
+		t.Fatalf("a connected condition is next re-judged %s after the lease lapses by the manager's clock", at.Add(requeue).Sub(lapse))
+	}
+	sent := reads
+	for at.Add(requeue).Before(now.Add(11*time.Second + 300*time.Second)) {
+		at = at.Add(requeue)
+		c, requeue = f.leases.condition(t.Context(), r, "ns", "leaf", at)
+		if reads != sent {
+			t.Fatalf("a read was sent at %s, before the Retry-After", at.Sub(now))
+		}
+		if !at.Before(lapse) && c.Status == metav1.ConditionTrue {
+			t.Fatalf("still connected at %s, after the lapse at %s: %+v", at.Sub(now), lapse.Sub(now), c)
+		}
+	}
+	if c.Status == metav1.ConditionTrue || c.Reason != switchletReasonLeaseReadFailed {
+		t.Fatalf("after the lapse, judged without a read: %+v", c)
 	}
 }
 

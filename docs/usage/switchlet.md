@@ -103,7 +103,11 @@ With the flag, for a `Switchlet` switch the manager:
   switches do not stay in step), doubling up to 30 seconds while reads keep
   failing. A read that kube-apiserver throttled (`429` with `Retry-After`,
   for example from API Priority and Fairness) is not retried before the
-  server asked, at most 5 minutes later. The condition message does not
+  server asked, at most 5 minutes later. The wait delays the next read,
+  not the next judgement: the Switch is still reconciled when the last
+  renewal the manager saw lapses, and judged from that record without a
+  read, so a long `Retry-After` does not keep a lapsed switch reported
+  connected. The condition message does not
   carry the time of each read, and the manager writes the Switch status only
   when it changed, so failing reads do not cost a status write each.
 
@@ -217,23 +221,29 @@ and tries again every five minutes instead of with error backoff:
   generation dropped): the generation is not reported applied, no
   `appliedGeneration` is recorded, the switch's acceptance of the ownership
   is not recorded, and the generation is not reported as an unknown or
-  pending outcome. `status.attemptedGeneration` goes back to where it was
-  before the refused send: the switch never tried to apply it. The manager
-  records it before every send (so that a send whose outcome is lost still
-  counts as attempted) and keeps the value it replaced in
-  `status.attemptedGenerationBeforeSend` until a send's outcome is
-  recorded, so the next refused round restores it also after a failed
-  status write or a manager restart between the two writes. A send that a
-  push agent answered, and an `attemptedGeneration` the switchlet wrote
-  itself, are not taken back by a later refusal. The slow retry applies to
-  the refused round only; the next round that is not refused retries with
+  pending outcome. `status.attemptedGeneration` is not lowered: the
+  manager records it before every send (so that a send whose outcome is
+  lost still counts as attempted) and never takes it back, also not after
+  a refusal. Whether an earlier send of the same generation reached the
+  switch cannot be told once its outcome was lost (a failed status write,
+  a manager restart between the write before the send and the write of
+  its outcome), and the agent may run as switchlet while the Switch says
+  `Push`, in which case the switchlet applies the generation from its
+  `SwitchConfig` anyway. A refusal is reported through the conditions
+  only (reason `SwitchletRefusesPush`). The same holds for any send that
+  reached no handler: no connection to the agent, the Switch could not be
+  read, a switch blocked as not transactional, or an agent that does not
+  serve `ApplySwitchConfig` (see below). The slow retry applies to the
+  refused round only; the next round that is not refused retries with
   the ordinary backoff;
 - `SwitchInterface` (`AdminPersistenceReady`), `SwitchVLAN` (additive and
   authoritative, `Ready` and `Synced`, also for the delete and the release
   of an authoritative VLAN, whose finalizer stays), `SwitchPortBreakout` (which is not
   left `Pending`), the host kinds (`SwitchManagement` and `SwitchSystem`)
   and `SwitchArtifact`, on `Ready` and their other conditions. What they
-  read from the switch before the refused write stays in their status.
+  read from the switch before the refused write stays in their status,
+  also when the refused write is the confirmation of a host change over a
+  fresh connection (`ConfirmHost`).
 
 A refused write confirms nothing. `Ready` and `Synced` are never `True`
 after a refused write, also when what the controller read before the
@@ -245,6 +255,62 @@ adopt-only write confirms the adoption. No confirmed or owned state
 refused write.
 Set `spec.configDelivery: Switchlet` and run the manager with
 `--enable-switchlet-delivery`, or run the agent without `--switchlet`.
+
+#### A refused send counts as sent for the staged rollout
+
+Because `attemptedGeneration` is never lowered, the staged rollout (see
+[Staged rollout](/usage/staged-rollout)) reads a generation whose push was
+refused, or reached no handler at all, as sent. For a push switch with
+`--deliver-switchconfig` this means:
+
+- A released switch whose send was refused or never reached the switch
+  stays in its batch until it reports the generation applied, rolls it
+  back, or the progress deadline passes (reason `DeadlineExceeded`). It no
+  longer leaves its batch as "never sent". While it is in the batch, it
+  holds back its MLAG peer and the other spines as any released switch
+  does.
+- If a newer revision is held for such a switch, the rollout pauses with
+  reason `Superseded` and lists it in `status.rollout.stalled`, as for a
+  generation that reached the switch and did not apply; resume the rollout
+  to continue. Before, a refused or unsent generation let the switch leave
+  its batch silently and get the newest revision in order.
+- The compiler no longer treats the refused generation as unsent, so it is
+  not held back as a change that still needs a release.
+
+This is deliberate: a switch whose agent runs as switchlet while its
+`spec.configDelivery` says `Push` applies the generation from its
+`SwitchConfig` regardless of the refusal, and a send whose outcome was lost
+may be applying. The rollout must keep tracking both. The refusal itself is
+visible on the `SwitchConfig` (reason `SwitchletRefusesPush` on
+`Configured`, `Running` and `Persisted`) and on the source objects.
+
+Upgrading: the previous release stored the value that a refusal restored
+in `status.attemptedGenerationBeforeSend`. The field is gone from the CRD;
+kube-apiserver prunes a stored value on the next status write, and the
+manager ignores it. A generation that the previous release restored to
+"not attempted" stays so until its next send.
+
+#### Agents without ApplySwitchConfig
+
+`--deliver-switchconfig` needs an agent that serves `ApplySwitchConfig`,
+that is an agent of the same release as the manager. An older agent
+answers the call with gRPC `Unimplemented` before any handler runs: the
+round applies and deletes nothing, and `Configured`, `Running` and
+`Persisted` are `False` with reason `AgentLacksSwitchConfig` (not
+`WriteOutcomeUnknown`), retried with the ordinary backoff until the agent
+is upgraded. As every send, it counts as attempted.
+
+#### Ownership resent after a manager restart
+
+The manager keeps in memory which generation's ownership claims the switch
+accepted. After a restart it sends the claims of an applied generation
+once more (a delivery of the ownership only). If that resend gets no
+answer (no connection, or an unknown outcome), the generation stays
+applied: `Configured`, `Running` and `Persisted` keep their state and the
+message names the failed resend, which is retried with the ordinary
+backoff. A resend that the switch answers with a failure, or refuses as
+switchlet, is reported as such; so is a resend that carries an operator's
+confirmation of this generation (`sonic.k8c.io/confirm-ownership`).
 
 ### What it does
 

@@ -204,10 +204,16 @@ func (r *HostReconciler) Reconcile(ctx context.Context, key ctrl.Request) (resul
 		if e = fresh(); e != nil {
 			return result, e
 		}
-		observed, e = freshHost.ConfirmHost(ctx, host.Confirmation{Owner: q.Owner, Target: q.Target, Transaction: observed.Transaction, Challenge: observed.Challenge})
+		confirmed, e := freshHost.ConfirmHost(ctx, host.Confirmation{Owner: q.Owner, Target: q.Target, Transaction: observed.Transaction, Challenge: observed.Challenge})
 		if e != nil {
+			if _, refusal := switchletRefused(common.SwitchRef.Name, e); !refusal {
+				observed = confirmed
+			}
+			// A refused confirmation confirmed nothing: what GetHost read
+			// over the fresh connection stays in the status.
 			return result, e
 		}
+		observed = confirmed
 	}
 	managed = observed.Owner == q.Owner && observed.Ready()
 	if managed && q.Kind == hostKindManagement && candidateHost(q, sw.Spec.Management.Host) != sw.Spec.Management.Host {
