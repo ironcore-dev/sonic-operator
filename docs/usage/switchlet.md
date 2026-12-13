@@ -178,11 +178,21 @@ a later release, is refused too.
 So a manager that still delivers the switch by push (it runs without
 `--enable-switchlet-delivery`, or the Switch is `Push`) writes nothing next
 to the switchlet and leaves no push-delivery record that would make the
-switchlet refuse every generation with `PushDeliveryState`. The manager
-reports the refusal on the per-kind network objects (`SwitchVRF` and so on)
-with reason `SwitchletRefusesPush` on `Ready` and the other conditions, and
-tries again every five minutes. Every other controller that writes to the
-switch gets the same error and retries with its error backoff.
+switchlet refuse every generation with `PushDeliveryState`. Every
+controller that writes to the switch reports the refusal as what it is, a
+definite refusal with nothing written, with reason `SwitchletRefusesPush`,
+and tries again every five minutes instead of with error backoff:
+
+- the per-kind network objects (`SwitchVRF` and so on), on `Ready` and the
+  other conditions, also for a refused recovery;
+- SwitchConfig delivery: `Applied` on every object of the refused
+  generation, and the SwitchConfig's `Configured` condition names them; the
+  generation is not reported as an unknown or pending outcome;
+- `SwitchInterface` (`AdminPersistenceReady`), `SwitchVLAN` (additive and
+  authoritative, `Ready` and `Synced`), `SwitchPortBreakout` (which is not
+  left `Pending`), the host kinds (`SwitchManagement` and `SwitchSystem`)
+  and `SwitchArtifact`, on `Ready` and their other conditions. What they
+  read from the switch before the refused write stays in their status.
 Set `spec.configDelivery: Switchlet` and run the manager with
 `--enable-switchlet-delivery`, or run the agent without `--switchlet`.
 

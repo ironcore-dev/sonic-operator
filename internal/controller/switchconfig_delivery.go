@@ -194,6 +194,9 @@ type SwitchConfigDelivery struct {
 	// agent applied a delivery without its transaction engine although
 	// Network.RecoveryOnSwitch required it.
 	notTransactional map[string]types.UID
+	// switchletRefused holds the switches whose agent refused the last
+	// delivery because it runs as switchlet.
+	switchletRefused map[string]bool
 }
 
 // ownershipSent is the generation and confirmation an agent accepted.
@@ -377,11 +380,28 @@ func (d *SwitchConfigDelivery) retryAfter(switchName string, generation int64, a
 	}
 	u.rounds++
 	d.unapplied[switchName] = u
+	if d.switchletRefused[switchName] {
+		// The switch's agent runs as switchlet and refuses every delivery
+		// until it or the Switch is reconfigured.
+		delete(d.switchletRefused, switchName)
+		return switchletRefusalRetry
+	}
 	delay := switchConfigDeliveryRetry
 	for i := 1; i < u.rounds && delay < switchConfigDeliveryMaxRetry; i++ {
 		delay *= 2
 	}
 	return min(delay, switchConfigDeliveryMaxRetry)
+}
+
+// markSwitchletRefused records that the switch's agent refused the last
+// delivery as switchlet, so that the next round waits switchletRefusalRetry.
+func (d *SwitchConfigDelivery) markSwitchletRefused(switchName string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.switchletRefused == nil {
+		d.switchletRefused = map[string]bool{}
+	}
+	d.switchletRefused[switchName] = true
 }
 
 // forget drops the backoff state of a deleted switch.
@@ -391,6 +411,7 @@ func (d *SwitchConfigDelivery) forget(switchName string) {
 	delete(d.unapplied, switchName)
 	delete(d.ownershipSent, switchName)
 	delete(d.switchReports, switchName)
+	delete(d.switchletRefused, switchName)
 }
 
 // sourceApply is the delivery state of one compiled source object.
@@ -647,6 +668,13 @@ func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, s
 	}
 	results, switchReport, err := applySwitchConfig(ctx, deliverer, delivery)
 	results, switchReport, problem, err = d.confirm(ctx, connect, delivery, results, switchReport, err)
+	if refused, ok := switchletRefused(sw.Name, err); ok {
+		// Refused before any handler ran: the outcome is known, nothing
+		// was written. Retried slowly (retryAfter).
+		d.markSwitchletRefused(sw.Name)
+		fail(networkReasonSwitchletRefusesPush, refused)
+		return
+	}
 	if message := d.appliedWithoutEngine(sw, sc.Generation, results, switchReport, err); message != "" {
 		fail(appliedReasonNotTransactional, message)
 		return

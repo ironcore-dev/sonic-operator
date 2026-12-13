@@ -17,6 +17,7 @@ import (
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	switchUtil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
 	corev1 "k8s.io/api/core/v1"
@@ -61,6 +62,11 @@ func (r *SwitchVLANReconciler) reconcileVLANAuthority(ctx context.Context, req c
 	defer func() {
 		if removed {
 			return
+		}
+		if refused, ok := switchletRefused(v.Spec.SwitchRef.Name, retErr); ok {
+			// A definite refusal, not an error: retried slowly.
+			retErr, result = nil, ctrl.Result{RequeueAfter: switchletRefusalRetry}
+			reason, message, synced = networkReasonSwitchletRefusesPush, truncateMessage(refused), false
 		}
 		state := metav1.ConditionFalse
 		if retErr != nil {
@@ -180,6 +186,10 @@ func (r *SwitchVLANReconciler) reconcileVLANAuthority(ctx context.Context, req c
 			}
 			if v.Spec.DeletionPolicy == api.VLANDeletionPolicyDelete {
 				response, err := vc.ReconcileVLANAuthority(ctx, &agent.VLANAuthorityRequest{OwnerID: owner, VLAN: &agent.VLAN{ID: v.Spec.VLANID}, Delete: true})
+				if agenterrors.IsSwitchletRefusal(err) {
+					// Nothing was written: the observation stands.
+					return result, err
+				}
 				v.Status.Exists, v.Status.Members = nil, nil
 				v.Status.RuntimeVerified, v.Status.PersistenceVerified = false, false
 				if err != nil {
@@ -261,6 +271,10 @@ func (r *SwitchVLANReconciler) reconcileVLANAuthority(ctx context.Context, req c
 		return result, err
 	}
 	response, err := vc.ReconcileVLANAuthority(ctx, &agent.VLANAuthorityRequest{OwnerID: owner, VLAN: desired, AdoptionDigest: v.Spec.AdoptionDigest})
+	if agenterrors.IsSwitchletRefusal(err) {
+		// Nothing was written: the observation stands.
+		return result, err
+	}
 	v.Status.Exists, v.Status.Members = nil, nil
 	v.Status.RuntimeVerified, v.Status.PersistenceVerified = false, false
 	if err != nil {

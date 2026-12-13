@@ -15,6 +15,7 @@ import (
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	switchutil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
 	corev1 "k8s.io/api/core/v1"
@@ -65,6 +66,11 @@ func (r *SwitchPortBreakoutReconciler) Reconcile(ctx context.Context, req ctrl.R
 	b.Status.Mode, b.Status.Children, b.Status.SupportedModes = "", nil, nil
 	b.Status.Message = ""
 	defer func() {
+		if refused, ok := switchletRefused(b.Spec.SwitchRef.Name, retErr); ok {
+			// A definite refusal, not an error: retried slowly.
+			retErr, result = nil, ctrl.Result{RequeueAfter: switchletRefusalRetry}
+			reason, message = networkReasonSwitchletRefusesPush, truncateMessage(refused)
+		}
 		if retErr != nil {
 			message = retErr.Error()
 		}
@@ -195,6 +201,7 @@ func (r *SwitchPortBreakoutReconciler) Reconcile(ctx context.Context, req ctrl.R
 		reason, message = reasonBreakoutPrepared, "Prior children recorded; retry before the operation"
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
+	observed := b.Status.DeepCopy()
 	b.Status.Pending = true
 	b.Status.ConfigurationVerified, b.Status.RuntimeVerified, b.Status.PersistenceVerified = false, false, false
 	b.Status.Mode, b.Status.Children = "", nil
@@ -202,6 +209,12 @@ func (r *SwitchPortBreakoutReconciler) Reconcile(ctx context.Context, req ctrl.R
 	writeCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	response, err := bc.ReconcilePortBreakout(writeCtx, &agent.PortBreakoutRequest{Port: b.Spec.Port, Mode: b.Spec.Mode, ChildAdminState: string(state), AdoptOnly: adoptOnly})
 	cancel()
+	if agenterrors.IsSwitchletRefusal(err) {
+		// Refused before any handler ran: nothing was written, nothing is
+		// pending, and the observation of this pass stands.
+		b.Status = *observed
+		return result, err
+	}
 	if err != nil {
 		// Keep pending on an unknown outcome; the agent's durable journal decides
 		// whether the next request can finish saving or needs manual recovery.

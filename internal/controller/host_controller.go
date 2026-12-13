@@ -59,6 +59,11 @@ func (r *HostReconciler) Reconcile(ctx context.Context, key ctrl.Request) (resul
 	observed := host.Result{}
 	managed := false
 	defer func() {
+		refused, isRefusal := switchletRefused(common.SwitchRef.Name, retErr)
+		if isRefusal {
+			// A definite refusal, not an error: retried slowly.
+			retErr, result = nil, ctrl.Result{RequeueAfter: switchletRefusalRetry}
+		}
 		st.ConfigurationVerified = observed.ConfigurationVerified
 		st.RuntimeVerified = observed.RuntimeVerified
 		st.PersistenceVerified = observed.PersistenceVerified
@@ -70,7 +75,9 @@ func (r *HostReconciler) Reconcile(ctx context.Context, key ctrl.Request) (resul
 		}{{"Ready", managed && observed.Ready()}, {"ConfigurationReady", observed.ConfigurationVerified}, {"RuntimeReady", observed.RuntimeVerified}, {"PersistenceReady", observed.PersistenceVerified}, {"RecoveryReady", observed.Recovery != "Pending" && observed.Recovery != "RollbackRequired" && observed.Recovery != ""}} {
 			state := metav1.ConditionFalse
 			reason, message := "Unverified", "Host evidence is incomplete"
-			if retErr != nil {
+			if isRefusal {
+				reason, message = networkReasonSwitchletRefusesPush, truncateMessage(refused)
+			} else if retErr != nil {
 				reason = "HostOperationFailed"
 				message = "Typed host configuration could not be verified"
 			} else if v.ok {
