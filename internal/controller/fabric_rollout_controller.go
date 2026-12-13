@@ -395,7 +395,7 @@ func stepRollout(in rolloutInput, prev *api.FabricRolloutStatus) (*api.FabricRol
 			batch, why := selectBatch(in, st, candidates, first, stages, spines)
 			if len(batch) == 0 {
 				wait = &rolloutWait{api.FabricRolloutPaused, api.FabricRolloutReasonBlocked,
-					fmt.Sprintf("Batch %d waits: %s; fix or remove those switches", st.BatchNumber+1, summarizeIDs(why))}
+					fmt.Sprintf("Batch %d waits: %s. This clears when the switch named in parentheses applies its revision, when a newer revision is compiled for it (for example by reverting the change), or when it leaves the fabric or its SwitchMLAG is removed", st.BatchNumber+1, summarizeIDs(why))}
 				break
 			}
 			st.Batch = batch
@@ -627,49 +627,138 @@ func rolloutSelectors(spec *api.FabricRollout) ([]labels.Selector, labels.Select
 	return stages, spines, nil
 }
 
-// selectBatch picks the next batch from stage first, in name order: at most
-// batchSize switches, at most one spine, never both members of an MLAG pair,
-// no switch whose MLAG peer has not converged, and no spine while another
-// spine has not converged. It returns why candidates were left out.
+// releaseGroup is a set of members of which at most one may change at a
+// time: an MLAG pair, or the spines of the fabric.
+type releaseGroup struct {
+	kind    string   // how a member names the others: "MLAG peer" or "spine"
+	members []string // in name order, including the switch itself
+}
+
+// groupsOf returns the release groups of a member. MLAG peers outside the
+// fabric are not checked.
+func (in *rolloutInput) groupsOf(name string, spines []string, isSpine func(string) bool) []releaseGroup {
+	var groups []releaseGroup
+	for _, p := range in.peers[name] {
+		if p == name || in.members[p] == nil {
+			continue
+		}
+		pair := []string{name, p}
+		sort.Strings(pair)
+		groups = append(groups, releaseGroup{kind: "MLAG peer", members: pair})
+	}
+	if isSpine(name) {
+		groups = append(groups, releaseGroup{kind: "spine", members: spines})
+	}
+	return groups
+}
+
+// gate applies the release rule of MLAG pairs and spines to candidate c, given
+// the switches already picked for the batch. In each group of c:
+//
+//   - no other member is picked for the same batch;
+//   - when no member is unsettled, c may go;
+//   - when a member is unsettled and has no newer revision pending, nothing of
+//     the group goes: that member may still be changing, or waits for a fix,
+//     and only it applying its revision, a newer revision compiled for it, or
+//     it leaving the fabric clears this;
+//   - when every unsettled member has a newer revision pending, only the
+//     first of them in name order goes: the repair comes first and one at a
+//     time.
+//
+// It returns whether c may go; if not, the unsettled member that must be
+// released before c, if any, and why c waits ("" when c merely waits for
+// the next batch).
+func (in *rolloutInput) gate(st *api.FabricRolloutStatus, c string, groups []releaseGroup, picked map[string]bool) (bool, string, string) {
+	for _, g := range groups {
+		var unsettled []string
+		for _, m := range g.members {
+			if m != c && picked[m] {
+				return false, "", ""
+			}
+			if in.unsettled(st, m) != "" {
+				unsettled = append(unsettled, m)
+			}
+		}
+		for _, u := range unsettled {
+			if pendingRevision(in.members[u], in.fabric) == "" || inBatch(st, u) {
+				return false, "", fmt.Sprintf("%s (%s %s %s, and no newer revision is pending for it)", c, g.kind, u, in.unsettled(st, u))
+			}
+		}
+		if len(unsettled) > 0 && unsettled[0] != c {
+			u := unsettled[0]
+			return false, u, fmt.Sprintf("%s (%s %s %s; its newer revision is released first)", c, g.kind, u, in.unsettled(st, u))
+		}
+	}
+	return true, "", ""
+}
+
+// selectBatch picks the next batch: at most batchSize switches from stage
+// first, in name order, subject to gate. A switch of a later stage that
+// gate must release before a switch of stage first (an unsettled MLAG peer
+// or spine whose newer revision is pending) is released ahead of its stage,
+// and before the others: without it the earlier switch could never go. It
+// returns why candidates were left out.
 func selectBatch(in rolloutInput, st *api.FabricRolloutStatus, candidates []string, first int, stages []labels.Selector, spines labels.Selector) ([]api.FabricRolloutRelease, []string) {
 	isSpine := func(name string) bool { return spines.Matches(labels.Set(in.members[name].Labels)) }
-	var unsettledSpine, unsettledSpineWhy string
+	var spineNames []string
 	for name := range in.members {
-		if isSpine(name) && (unsettledSpine == "" || name < unsettledSpine) {
-			if why := in.unsettled(st, name); why != "" {
-				unsettledSpine, unsettledSpineWhy = name, why
+		if isSpine(name) {
+			spineNames = append(spineNames, name)
+		}
+	}
+	sort.Strings(spineNames)
+	groups := map[string][]releaseGroup{}
+	groupsOf := func(name string) []releaseGroup {
+		if _, ok := groups[name]; !ok {
+			groups[name] = in.groupsOf(name, spineNames, isSpine)
+		}
+		return groups[name]
+	}
+
+	// The switches of stage first, and those that must go before one of
+	// them, and so on. The set only grows, so this ends.
+	eligible := map[string]bool{}
+	for _, c := range candidates {
+		if in.stageOf(c, stages) == first {
+			eligible[c] = true
+		}
+	}
+	for added := true; added; {
+		added = false
+		for _, c := range candidates {
+			if !eligible[c] {
+				continue
+			}
+			if _, ahead, _ := in.gate(st, c, groupsOf(c), nil); ahead != "" && !eligible[ahead] && slices.Contains(candidates, ahead) {
+				eligible[ahead], added = true, true
 			}
 		}
 	}
+	// Repairs first, then the others, each in name order.
+	var order []string
+	for _, repair := range []bool{true, false} {
+		for _, c := range candidates {
+			if eligible[c] && (in.unsettled(st, c) != "") == repair {
+				order = append(order, c)
+			}
+		}
+	}
+
 	var batch []api.FabricRolloutRelease
 	var why []string
 	picked := map[string]bool{}
-	spineTaken := false
-	for _, c := range candidates {
+	for _, c := range order {
 		if len(batch) >= in.batchSize() {
 			break
 		}
-		if in.stageOf(c, stages) != first {
-			continue
-		}
-		spine := isSpine(c)
-		if spine && spineTaken {
-			continue
-		}
-		if slices.ContainsFunc(in.peers[c], func(p string) bool { return picked[p] }) {
-			continue
-		}
-		if i := slices.IndexFunc(in.peers[c], func(p string) bool { return in.unsettled(st, p) != "" }); i >= 0 {
-			p := in.peers[c][i]
-			why = append(why, fmt.Sprintf("%s (MLAG peer %s %s)", c, p, in.unsettled(st, p)))
-			continue
-		}
-		if spine && unsettledSpine != "" && unsettledSpine != c {
-			why = append(why, fmt.Sprintf("%s (spine %s %s)", c, unsettledSpine, unsettledSpineWhy))
+		ok, _, reason := in.gate(st, c, groupsOf(c), picked)
+		if !ok {
+			if reason != "" {
+				why = append(why, reason)
+			}
 			continue
 		}
 		picked[c] = true
-		spineTaken = spineTaken || spine
 		batch = append(batch, api.FabricRolloutRelease{Switch: c, Revision: pendingRevision(in.members[c], in.fabric)})
 	}
 	return batch, why

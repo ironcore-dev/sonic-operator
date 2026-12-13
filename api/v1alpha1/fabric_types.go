@@ -67,8 +67,10 @@ const (
 	FabricRolloutReasonSettling = "Settling"
 	// FabricRolloutReasonBlocked pauses a rollout whose next switches cannot
 	// be released because their MLAG peer, or another spine, has not
-	// applied its revision or rolled it back. It clears when that switch
-	// converges or leaves the fabric.
+	// applied its revision or rolled it back, and no newer revision is
+	// pending for it. It clears when that switch applies its revision, when
+	// a newer revision is compiled for it (that switch is then released
+	// first), or when it leaves the fabric or the SwitchMLAG is removed.
 	FabricRolloutReasonBlocked = "Blocked"
 	// FabricRolloutReasonDisabled is the reason of phase Inactive.
 	FabricRolloutReasonDisabled = "StagedRolloutDisabled"
