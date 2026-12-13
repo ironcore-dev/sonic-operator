@@ -87,11 +87,23 @@ func (r *SwitchInterfaceReconciler) reconcile(ctx context.Context, log logr.Logg
 	i.Status.AdminStateDigest = interfaceAdminDigest(i, r.ObserveOnly)
 	persistenceVerified := false
 	defer func() {
+		refused, isRefusal := "", false
+		if i.Spec.SwitchRef != nil {
+			refused, isRefusal = switchletRefused(i.Spec.SwitchRef.Name, retErr)
+		}
+		if isRefusal {
+			// A definite refusal, not an error: retried slowly.
+			retErr, result = nil, ctrl.Result{RequeueAfter: switchletRefusalRetry}
+			i.Status.State = networkingv1alpha1.SwitchInterfaceStateFailed
+		}
 		if retErr != nil {
 			i.Status.State = networkingv1alpha1.SwitchInterfaceStateFailed
 		}
 		condition := metav1.Condition{Type: "AdminPersistenceReady", Status: metav1.ConditionFalse, Reason: "NotVerified", Message: "Managed admin persistence has not been verified", ObservedGeneration: i.Generation}
-		if !i.Status.AdminStateManaged {
+		switch {
+		case isRefusal:
+			condition.Reason, condition.Message = networkReasonSwitchletRefusesPush, truncateMessage(refused)
+		case !i.Status.AdminStateManaged:
 			condition.Reason, condition.Message = "WritesDisabled", "Admin state is observed only; explicit admin opt-in and manager write gate are required"
 		}
 		if persistenceVerified && retErr == nil {

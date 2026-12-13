@@ -27,6 +27,13 @@ type identityFixture struct {
 
 func newIdentityFixture(t *testing.T, interval time.Duration) *identityFixture {
 	t.Helper()
+	return newIdentityFixtureAs(t, interval, testUser)
+}
+
+// newIdentityFixtureAs is newIdentityFixture with a certificate and
+// bootstrap for user.
+func newIdentityFixtureAs(t *testing.T, interval time.Duration, testUser string) *identityFixture {
+	t.Helper()
 	ca := newTestCA(t)
 	creds, err := OpenCredentials(credentialDir(t))
 	if err != nil {
@@ -124,4 +131,40 @@ func TestRefusedRequestChecksTheBootstrapIdentity(t *testing.T) {
 	}
 	f.s.refused(apierrors.NewForbidden(schema.GroupResource{Resource: "leases"}, "leaf1", errors.New("denied")))
 	waitFor(t, "re-enrollment after a refusal", func() bool { return f.s.Username() == newIdentity })
+}
+
+// A bootstrap that names an earlier provisioning generation of this Switch
+// object than the certificate is stale (an old ZTP run, a restored file):
+// the switchlet keeps its identity and does not re-enroll as the old one.
+func TestRotationIgnoresAnEarlierIdentityInTheBootstrap(t *testing.T) {
+	f := newIdentityFixtureAs(t, 20*time.Millisecond, newIdentity)
+	f.bootstrap.Store([2]string{"leaf1", testUser})
+	f.run(t)
+	time.Sleep(200 * time.Millisecond)
+	if n := f.reenrolled.Load(); n != 0 || f.s.Username() != newIdentity {
+		t.Fatalf("re-enrolled %d times as %s for an earlier generation", n, f.s.Username())
+	}
+	// Also when kube-apiserver refuses a request.
+	f.s.refused(apierrors.NewForbidden(schema.GroupResource{Resource: "leases"}, "leaf1", errors.New("denied")))
+	time.Sleep(200 * time.Millisecond)
+	if n := f.reenrolled.Load(); n != 0 {
+		t.Fatalf("re-enrolled %d times as an earlier generation after a refusal", n)
+	}
+}
+
+// A bootstrap for another Switch object of the same name (another tag: the
+// Switch was deleted and created again) cannot be ordered against the
+// certificate's. The switchlet re-enrolls as it only once kube-apiserver
+// refuses the current identity, which it does once the old object is gone.
+func TestRotationReenrollsAsAnotherSwitchObjectOnlyWhenRefused(t *testing.T) {
+	const otherObject = "switch:leaf1:ba9876543210:1"
+	f := newIdentityFixture(t, 20*time.Millisecond)
+	f.bootstrap.Store([2]string{"leaf1", otherObject})
+	f.run(t)
+	time.Sleep(200 * time.Millisecond)
+	if n := f.reenrolled.Load(); n != 0 {
+		t.Fatalf("re-enrolled %d times as another Switch object while the current identity works", n)
+	}
+	f.s.refused(apierrors.NewForbidden(schema.GroupResource{Resource: "leases"}, "leaf1", errors.New("denied")))
+	waitFor(t, "re-enrollment as the new Switch object", func() bool { return f.s.Username() == otherObject })
 }

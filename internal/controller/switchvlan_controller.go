@@ -14,6 +14,7 @@ import (
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	switchUtil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
 	corev1 "k8s.io/api/core/v1"
@@ -63,6 +64,11 @@ func (r *SwitchVLANReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	v.Status.ObservedGeneration = v.Generation
 	v.Status.Exists, v.Status.Members = nil, nil
 	defer func() {
+		if refused, ok := switchletRefused(v.Spec.SwitchRef.Name, retErr); ok {
+			// A definite refusal, not an error: retried slowly.
+			retErr, result = nil, ctrl.Result{RequeueAfter: switchletRefusalRetry}
+			reason, message, synced = networkReasonSwitchletRefusesPush, truncateMessage(refused), false
+		}
 		state := metav1.ConditionFalse
 		if retErr != nil {
 			message = retErr.Error()
@@ -151,8 +157,11 @@ func (r *SwitchVLANReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		updated, err := vlanClient.EnsureVLAN(ctx, desired)
 		if err != nil {
 			// A failed write may have partially applied. Do not report the old
-			// observation as a confirmed post-write state.
-			v.Status.Exists, v.Status.Members = nil, nil
+			// observation as a confirmed post-write state. A switchlet's
+			// refusal wrote nothing: the observation stands.
+			if !agenterrors.IsSwitchletRefusal(err) {
+				v.Status.Exists, v.Status.Members = nil, nil
+			}
 			return ctrl.Result{}, fmt.Errorf("ensure VLAN: %w", err)
 		}
 		v.Status.Exists, v.Status.Members = nil, nil

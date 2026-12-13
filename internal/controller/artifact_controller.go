@@ -73,7 +73,12 @@ func (r *ArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 	obj.Status.RecoveryReason = ""
 	result.RequeueAfter = 15 * time.Second
 	defer func() {
-		ready := retErr == nil && obj.Spec.ManagementPolicy == "Manage" && obj.Status.ConfigurationVerified && obj.Status.RuntimeVerified && obj.Status.PersistenceVerified && obj.Status.RecoveryPhase == "Confirmed"
+		refused, isRefusal := switchletRefused(obj.Spec.SwitchName, retErr)
+		if isRefusal {
+			// A definite refusal, not an error: retried slowly.
+			retErr, result = nil, ctrl.Result{RequeueAfter: switchletRefusalRetry}
+		}
+		ready := !isRefusal && retErr == nil && obj.Spec.ManagementPolicy == "Manage" && obj.Status.ConfigurationVerified && obj.Status.RuntimeVerified && obj.Status.PersistenceVerified && obj.Status.RecoveryPhase == "Confirmed"
 		for _, c := range []struct {
 			name string
 			ok   bool
@@ -83,7 +88,9 @@ func (r *ArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 				state = metav1.ConditionTrue
 			}
 			reason, message := "Reconciling", "Declared artifact lifecycle verification"
-			if retErr != nil {
+			if isRefusal {
+				reason, message = networkReasonSwitchletRefusesPush, truncateMessage(refused)
+			} else if retErr != nil {
 				reason, message = "Blocked", artifactBlockedMessage(retErr)
 			} else if c.ok {
 				reason = "Verified"

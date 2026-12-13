@@ -37,6 +37,7 @@ import (
 	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
+	"github.com/kubermatic-labs/sonic-operator/internal/enrollment"
 )
 
 // Applier is the agent side: the same SwitchConfig path the gRPC
@@ -157,6 +158,10 @@ type RenewalConfig struct {
 	Identity func() (switchName, username string, err error)
 	// IdentityInterval is how often Identity is checked. Default 1m.
 	IdentityInterval time.Duration
+	// ReenrollTimeout bounds one re-enrollment as a new identity that the
+	// bootstrap names while the current certificate is still valid. Default
+	// 2m.
+	ReenrollTimeout time.Duration
 }
 
 // Switchlet runs the watch, the apply loop, the heartbeat and rotation.
@@ -177,6 +182,9 @@ type Switchlet struct {
 	// identityProblem is the last bootstrap identity problem logged, so
 	// that it is logged once.
 	identityProblem string
+	// identityRetryAt is when rotation tries again to re-enroll as the
+	// bootstrap's identity after an attempt failed; rotation only uses it.
+	identityRetryAt time.Time
 
 	mu sync.Mutex
 	// uid is the UID of the SwitchConfig a generation is applied for.
@@ -189,6 +197,9 @@ type Switchlet struct {
 	// refusedReconnect is when a refused request last dropped the
 	// connections.
 	refusedReconnect time.Time
+	// identityRefused is set when kube-apiserver refused a request with 401
+	// or 403, and cleared when it accepts a Lease renewal again.
+	identityRefused bool
 }
 
 // New validates cfg and builds the switchlet. It does not contact the API.
@@ -717,6 +728,10 @@ func (s *Switchlet) heartbeat(ctx context.Context) {
 		if err := s.RenewLease(ctx); err != nil && ctx.Err() == nil {
 			s.cfg.Logf("renewing Lease %s/%s: %v", s.cfg.Namespace, s.cfg.Name, err)
 			s.refused(err)
+		} else if err == nil {
+			s.mu.Lock()
+			s.identityRefused = false
+			s.mu.Unlock()
 		}
 		select {
 		case <-ctx.Done():
@@ -757,9 +772,12 @@ func (s *Switchlet) RenewLease(ctx context.Context) error {
 // names a new identity for this switch.
 func (s *Switchlet) rotate(ctx context.Context) {
 	r := s.cfg.Renewal
-	retry, blocked, interval := r.Retry, r.BlockedRetry, r.IdentityInterval
+	retry, blocked, interval, reenrollTimeout := r.Retry, r.BlockedRetry, r.IdentityInterval, r.ReenrollTimeout
 	if retry <= 0 {
 		retry = time.Minute
+	}
+	if reenrollTimeout <= 0 {
+		reenrollTimeout = 2 * time.Minute
 	}
 	if blocked <= 0 {
 		blocked = time.Hour
@@ -789,7 +807,7 @@ func (s *Switchlet) rotate(ctx context.Context) {
 		_, leaf := s.cfg.Credentials.Current()
 		now := s.cfg.Now()
 		if !Expired(leaf, now) && r.Reenroll != nil {
-			if handled, ok := s.reenrollAsNewIdentity(ctx, leaf.Subject.CommonName, retry); !ok {
+			if handled, ok := s.reenrollAsNewIdentity(ctx, leaf.Subject.CommonName, retry, reenrollTimeout); !ok {
 				return
 			} else if handled {
 				continue
@@ -823,6 +841,8 @@ func (s *Switchlet) rotate(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
+				// Reenroll returns only on success or once ctx ended; the
+				// wait guards an implementation that gives up earlier.
 				s.cfg.Logf("re-enrollment: %v", err)
 				if !sleep(ctx, retry) {
 					return
@@ -880,34 +900,56 @@ func (s *Switchlet) renewOnce(ctx context.Context, renewals *renewer, leaf *x509
 	return err
 }
 
-// reenrollAsNewIdentity re-enrolls when the enrollment bootstrap names
-// another identity of this switch than current. handled reports that it
-// re-enrolled or tried to; ok is false once ctx ended.
-func (s *Switchlet) reenrollAsNewIdentity(ctx context.Context, current string, retry time.Duration) (handled, ok bool) {
+// reenrollAsNewIdentity re-enrolls when the enrollment bootstrap names a
+// newer identity of this switch than current (bootstrapIdentityChanged).
+// One attempt is bounded by timeout: the current certificate is still
+// valid, and while the new identity cannot be enrolled (a spent or refused
+// join token, an unreachable provisioning server) rotation goes on renewing
+// it and tries again after retry. Nothing is installed unless the attempt
+// succeeds. handled reports that it re-enrolled; ok is false once ctx ended.
+func (s *Switchlet) reenrollAsNewIdentity(ctx context.Context, current string, retry, timeout time.Duration) (handled, ok bool) {
+	if time.Now().Before(s.identityRetryAt) {
+		return false, true
+	}
 	username, changed := s.bootstrapIdentityChanged(current)
 	if !changed {
 		return false, true
 	}
 	s.cfg.Logf("the enrollment bootstrap names identity %s, the client certificate is for %s: the cluster replaced this switch's identity (spec.provisioningGeneration); re-enrolling as %s with the existing key", username, current, username)
-	if err := s.cfg.Renewal.Reenroll(ctx); err != nil {
+	attempt, cancel := context.WithTimeout(ctx, timeout)
+	err := s.cfg.Renewal.Reenroll(attempt)
+	cancel()
+	if err != nil {
 		if ctx.Err() != nil {
-			return true, false
+			return false, false
 		}
-		s.cfg.Logf("re-enrollment as %s: %v", username, err)
-		return true, sleep(ctx, retry)
+		s.identityRetryAt = time.Now().Add(retry)
+		s.cfg.Logf("re-enrollment as %s: %v; keeping the current certificate for %s, renewing it when due, and trying again in %s", username, err, current, retry)
+		return false, true
 	}
+	s.identityRetryAt = time.Time{}
 	s.reconnect("re-enrolled as " + s.Username())
 	return true, true
 }
 
 // bootstrapIdentityChanged reads the enrollment bootstrap and reports the
-// identity it names when that is another identity of this switch than
-// current, the identity of the certificate. ZTP writes such a bootstrap
-// after the operator bumped spec.provisioningGeneration, which revokes
-// current: every request is then refused with 403, and only re-enrolling
-// as the new identity lets the switchlet reach kube-apiserver again. A
-// bootstrap that cannot be read or names another switch is logged once and
-// changes nothing.
+// identity it names when this switchlet should re-enroll as it. ZTP writes
+// such a bootstrap after the operator bumped spec.provisioningGeneration,
+// which revokes current: every request is then refused with 403, and only
+// re-enrolling as the new identity lets the switchlet reach kube-apiserver
+// again.
+//
+// Identities are switch:<name>:<tag>:<generation>; the tag is that of the
+// Switch object. A bootstrap of the same object re-enrolls only for a
+// strictly newer generation: one for the same or an earlier generation is
+// stale (an earlier ZTP run, a restored file) and must not replace a newer
+// identity. A bootstrap of another object of the same name (the Switch was
+// deleted and created again) cannot be ordered against current; it
+// re-enrolls only while kube-apiserver refuses current, as it does once the
+// object current belongs to is gone. A certificate whose identity does not
+// parse (the format before tags) is replaced by any other bootstrap identity
+// of this switch. A bootstrap that cannot be read or names another switch is
+// logged once and changes nothing.
 func (s *Switchlet) bootstrapIdentityChanged(current string) (string, bool) {
 	r := s.cfg.Renewal
 	if r.Identity == nil {
@@ -920,6 +962,9 @@ func (s *Switchlet) bootstrapIdentityChanged(current string) (string, bool) {
 		problem = fmt.Sprintf("reading the enrollment bootstrap's identity: %v", err)
 	case name != s.cfg.Name:
 		problem = fmt.Sprintf("the enrollment bootstrap names switch %q, this switchlet runs for %q; restart the agent to run as the bootstrap's switch", name, s.cfg.Name)
+	case username == "" || username == current:
+	default:
+		problem = s.identityOrder(username, current)
 	}
 	s.mu.Lock()
 	logProblem := problem != "" && problem != s.identityProblem
@@ -934,6 +979,67 @@ func (s *Switchlet) bootstrapIdentityChanged(current string) (string, bool) {
 	return username, true
 }
 
+// identityOrder returns why the switchlet does not re-enroll as username,
+// another identity than current, or "".
+func (s *Switchlet) identityOrder(username, current string) string {
+	switch CompareIdentity(username, current, s.cfg.Name) {
+	case IdentityNewer:
+		return ""
+	case IdentityNotNewer:
+		return fmt.Sprintf("the enrollment bootstrap names %s, which is not a newer provisioning generation than the client certificate's %s; keeping it. The bootstrap is stale: run ZTP again to write the current one", username, current)
+	case IdentityOtherObject:
+		s.mu.Lock()
+		refused := s.identityRefused
+		s.mu.Unlock()
+		if refused {
+			return ""
+		}
+		return fmt.Sprintf("the enrollment bootstrap names %s of another Switch object than the client certificate's %s; keeping %s while kube-apiserver accepts it, and re-enrolling as the bootstrap's once it refuses it", username, current, current)
+	default:
+		return fmt.Sprintf("the enrollment bootstrap names %q, which is no identity of switch %q; keeping %s", username, s.cfg.Name, current)
+	}
+}
+
+// IdentityRelation is how a switch identity relates to the identity of the
+// current client certificate.
+type IdentityRelation int
+
+const (
+	// IdentityInvalid: next is no identity of the switch.
+	IdentityInvalid IdentityRelation = iota
+	// IdentityNewer: next is a newer provisioning generation of the same
+	// Switch object, or current is no identity of this switch in the
+	// current format. Re-enroll as next.
+	IdentityNewer
+	// IdentityNotNewer: next is current, or an earlier generation of the
+	// same Switch object. Keep current.
+	IdentityNotNewer
+	// IdentityOtherObject: next belongs to another Switch object of the
+	// same name; the two cannot be ordered.
+	IdentityOtherObject
+)
+
+// CompareIdentity relates next, a switch identity
+// switch:<name>:<tag>:<generation> of switch name, to current.
+func CompareIdentity(next, current, name string) IdentityRelation {
+	n, ok := enrollment.ParseSwitchUsername(next)
+	if !ok || n.Name != name {
+		return IdentityInvalid
+	}
+	c, ok := enrollment.ParseSwitchUsername(current)
+	switch {
+	case !ok || c.Name != n.Name:
+		// Not an identity of this switch at all: it cannot serve it.
+		return IdentityNewer
+	case n.Tag != c.Tag:
+		return IdentityOtherObject
+	case n.Generation > c.Generation:
+		return IdentityNewer
+	default:
+		return IdentityNotNewer
+	}
+}
+
 // refused handles an error of a request to kube-apiserver: a 401 may have
 // run over a connection with an earlier certificate, and a 401 or 403 may
 // mean that the cluster replaced this switch's identity, so rotation reads
@@ -941,6 +1047,9 @@ func (s *Switchlet) bootstrapIdentityChanged(current string) (string, bool) {
 func (s *Switchlet) refused(err error) {
 	s.reconnectIfRefused(err)
 	if apierrors.IsUnauthorized(err) || apierrors.IsForbidden(err) {
+		s.mu.Lock()
+		s.identityRefused = true
+		s.mu.Unlock()
 		select {
 		case s.identityWake <- struct{}{}:
 		default:

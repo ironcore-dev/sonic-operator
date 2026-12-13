@@ -122,6 +122,19 @@ func switchletRefusalMessage(sw string, err error) string {
 		"Deliver the switch through its switchlet (spec.configDelivery: Switchlet with the manager flag --enable-switchlet-delivery), or run the agent without --switchlet. Agent: %v", sw, err)
 }
 
+// switchletRefused reports whether err is the refusal of a write by an
+// agent that runs as switchlet, and returns the status message for it. The
+// agent refuses before any write gate or handler runs, so the outcome is
+// known: nothing was written. A controller reports it with reason
+// SwitchletRefusesPush and retries after switchletRefusalRetry instead of
+// with error backoff.
+func switchletRefused(switchName string, err error) (string, bool) {
+	if err == nil || !agenterrors.IsSwitchletRefusal(err) {
+		return "", false
+	}
+	return switchletRefusalMessage(switchName, err), true
+}
+
 // awaitSwitchConfig is the stage of the per-kind reconciler for kinds that
 // SwitchConfig delivers: it leaves binding and write to the delivery. The
 // object's Compiled condition, written by the compiler, tells whether a

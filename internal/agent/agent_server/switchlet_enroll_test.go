@@ -414,3 +414,94 @@ func TestSwitchletEnrollmentHonoursRetryAfter(t *testing.T) {
 		t.Fatalf("retry after a 429 with Retry-After 2m: %s", wait)
 	}
 }
+
+// installValid installs a certificate for username, valid for an hour, for
+// the switch's key, as an earlier enrollment would have.
+func (f *enrollFixture) installValid(username string) *x509.Certificate {
+	f.t.Helper()
+	creds, err := switchlet.OpenCredentials(f.o.CredentialsDir)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	key, err := creds.Key()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: username, Organization: []string{api.SwitchIdentityGroup}},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, f.caCert, key.Public(), f.caKey)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := creds.Install(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), username); err != nil {
+		f.t.Fatal(err)
+	}
+	_, leaf := creds.Current()
+	return leaf
+}
+
+// A re-enrollment whose join token was already redeemed for a certificate
+// that has expired fails, and leaves the switch's current, valid
+// certificate in place: the expired one is never installed.
+func TestSwitchletEnrollmentKeepsTheValidCertificateWhenTheIssuedOneExpired(t *testing.T) {
+	f := newEnrollFixture(t)
+	valid := f.installValid(api.SwitchIdentityUsername(f.sw.Name, "an-earlier-object", 1))
+	f.ztp()
+	if _, err := f.enroll(500 * time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("pending: %v", err)
+	}
+	csrs := f.csrs()
+	if len(csrs) != 1 {
+		t.Fatalf("%d enrollment requests, want 1", len(csrs))
+	}
+	f.issue(csrs[0].Name, time.Now().Add(-time.Second))
+	creds, err := f.enroll(10 * time.Second)
+	if !errors.Is(err, switchlet.ErrEnrollmentRefused) {
+		t.Fatalf("enrollment that returned an expired certificate: %v", err)
+	}
+	if _, leaf := creds.Current(); leaf == nil || leaf.SerialNumber.Cmp(valid.SerialNumber) != 0 {
+		t.Fatalf("the valid certificate was replaced: %s", describeLeaf(leaf))
+	}
+	// Also on disk.
+	reopened, err := switchlet.OpenCredentials(f.o.CredentialsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, leaf := reopened.Current(); leaf == nil || leaf.SerialNumber.Cmp(valid.SerialNumber) != 0 {
+		t.Fatalf("client.pem holds another certificate: %s", describeLeaf(leaf))
+	}
+}
+
+// At start, a switchlet with a valid certificate enrolls as the bootstrap's
+// identity only when it is newer; a stale bootstrap must not block the
+// start on a spent join token.
+func TestSwitchletEnrollsAtStartOnlyForANewerIdentity(t *testing.T) {
+	const tag, otherTag = "0123456789ab", "ba9876543210"
+	id := func(tag string, gen int) string { return fmt.Sprintf("switch:leaf-1:%s:%d", tag, gen) }
+	for _, tc := range []struct {
+		name, current, bootstrap string
+		renewal, want            bool
+	}{
+		{name: "same", current: id(tag, 2), bootstrap: id(tag, 2), renewal: true},
+		{name: "newer generation", current: id(tag, 1), bootstrap: id(tag, 2), renewal: true, want: true},
+		{name: "earlier generation", current: id(tag, 2), bootstrap: id(tag, 1), renewal: true},
+		{name: "another object, with rotation", current: id(tag, 2), bootstrap: id(otherTag, 1), renewal: true},
+		{name: "another object, without rotation", current: id(tag, 2), bootstrap: id(otherTag, 1), want: true},
+		{name: "certificate of another switch", current: "switch:leaf-2:" + tag + ":1", bootstrap: id(tag, 1), renewal: true, want: true},
+		{name: "certificate in the format before tags", current: "switch:leaf-1:1", bootstrap: id(tag, 1), renewal: true, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &enrollment.Bootstrap{Switch: "leaf-1", Username: tc.bootstrap}
+			if got := enrollAtStart(tc.current, b, switchletOptions{Renewal: tc.renewal, Logf: t.Logf}); got != tc.want {
+				t.Fatalf("enrollAtStart = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func describeLeaf(leaf *x509.Certificate) string {
+	if leaf == nil {
+		return "none"
+	}
+	return fmt.Sprintf("%s, serial %s, valid until %s", leaf.Subject.CommonName, leaf.SerialNumber, leaf.NotAfter.UTC().Format(time.RFC3339))
+}

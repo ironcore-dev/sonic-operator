@@ -51,19 +51,39 @@ With the flag, for a `Switchlet` switch the manager:
 - sets `status.state` from the `SwitchletConnected` condition below, whatever
   the state was under push: `Ready` while the switchlet renews its Lease,
   `Pending` while the Lease is missing or was never renewed (the switch has
-  not enrolled yet), and `Failed` once the Lease lapsed or the certificate
-  expired. Whether a generation was applied is reported by the SwitchConfig
-  and `status.appliedSwitchConfigGeneration`, not by the state, as under
-  push;
+  not enrolled yet) and while the manager has not watched the Lease long
+  enough to tell (`LeaseObserving`), and `Failed` once the Lease lapsed or
+  the certificate expired. Whether a generation was applied is reported by
+  the SwitchConfig and `status.appliedSwitchConfigGeneration`, not by the
+  state, as under push;
 - sets the `SwitchletConnected` condition from the switch's Lease:
 
   | Reason | Meaning |
   |--------|---------|
-  | `LeaseRenewed` | The switchlet renewed its Lease within the lease duration. |
+  | `LeaseRenewed` | The manager saw the switchlet renew its Lease within the last lease duration. |
+  | `LeaseObserving` | The manager has read the Lease but not yet seen it renewed: after a manager restart or leader change, for about one renew interval (10 seconds). Status `Unknown`, state `Pending`. |
   | `LeaseMissing` | The Lease does not exist or cannot be read. The switch has not enrolled yet. |
   | `LeaseNeverRenewed` | The approver created the Lease, but the switchlet has not renewed it yet. |
-  | `LeaseExpired` | The switchlet is down or cannot reach kube-apiserver. It keeps its last applied configuration. |
+  | `LeaseExpired` | The manager saw no renewal for a whole lease duration. The switchlet is down or cannot reach kube-apiserver. It keeps its last applied configuration. |
   | `CertificateExpired` | The client certificate expired. Set `spec.enrollment.reopenWindow` to a new value and run ZTP on the switch again while the window is open; see [Re-enrollment after expiry](#re-enrollment-after-expiry). |
+
+  The switchlet writes `renewTime` from the switch's clock, which may be
+  skewed against the manager's. The manager therefore never compares
+  `renewTime` with its own clock. Like client-go leader election, it
+  remembers the `renewTime` it read last and when, by its own clock, it saw
+  it change: the switch is connected while the last change it saw is less
+  than one lease duration (`leaseDurationSeconds`, 40 seconds) old. It reads
+  the Lease at least every 30 seconds and again right after the Lease would
+  lapse, so a lapse shows without any event, at most about one lease
+  duration plus one read interval after the last renewal. When a renewal
+  shows that the switch's clock is more than 10 seconds off the manager's,
+  the condition message says by how much at least; synchronize the switch's
+  clock (NTP). This record is kept in the manager's memory only: a manager
+  that restarts, or a replica that becomes leader, starts with
+  `LeaseObserving` and never reports a switch connected or lapsed before it
+  has seen a renewal or waited a whole lease duration. The record of a
+  Switch is dropped when the Switch is deleted or no longer delivered by
+  its switchlet.
 
 The manager reads Leases in `sonic-switches` with the Role
 `sonic-operator-switchconfig-compiler` from `config/switchconfig`
@@ -159,11 +179,21 @@ a later release, is refused too.
 So a manager that still delivers the switch by push (it runs without
 `--enable-switchlet-delivery`, or the Switch is `Push`) writes nothing next
 to the switchlet and leaves no push-delivery record that would make the
-switchlet refuse every generation with `PushDeliveryState`. The manager
-reports the refusal on the per-kind network objects (`SwitchVRF` and so on)
-with reason `SwitchletRefusesPush` on `Ready` and the other conditions, and
-tries again every five minutes. Every other controller that writes to the
-switch gets the same error and retries with its error backoff.
+switchlet refuse every generation with `PushDeliveryState`. Every
+controller that writes to the switch reports the refusal as what it is, a
+definite refusal with nothing written, with reason `SwitchletRefusesPush`,
+and tries again every five minutes instead of with error backoff:
+
+- the per-kind network objects (`SwitchVRF` and so on), on `Ready` and the
+  other conditions, also for a refused recovery;
+- SwitchConfig delivery: `Applied` on every object of the refused
+  generation, and the SwitchConfig's `Configured` condition names them; the
+  generation is not reported as an unknown or pending outcome;
+- `SwitchInterface` (`AdminPersistenceReady`), `SwitchVLAN` (additive and
+  authoritative, `Ready` and `Synced`), `SwitchPortBreakout` (which is not
+  left `Pending`), the host kinds (`SwitchManagement` and `SwitchSystem`)
+  and `SwitchArtifact`, on `Ready` and their other conditions. What they
+  read from the switch before the refused write stays in their status.
 Set `spec.configDelivery: Switchlet` and run the manager with
 `--enable-switchlet-delivery`, or run the agent without `--switchlet`.
 
@@ -343,19 +373,45 @@ ran again and wrote the new identity's bootstrap, the switchlet re-enrolls
 as the new identity with its existing key, without an agent restart. It
 reads the bootstrap (with the same `0600` checks as at start) every minute
 and at once when kube-apiserver refuses a request with `401` or `403`, and
-re-enrolls only if the bootstrap names another identity of the same
-switch; a bootstrap for another switch name is logged and needs an agent
-restart. A failed enrollment is retried every minute. Re-enrolling changes
-only the certificate: the transaction engine keeps its applied generation,
-so nothing is applied again or reverted. From then on the switchlet renews
-its Lease and requests renewals as the new identity. This needs
-`--switchlet-renew-certificate` (default `true`), like re-enrollment after
-expiry.
+re-enrolls only if the bootstrap names a newer identity of the same
+switch. Identities are `switch:<name>:<tag>:<generation>`, the tag taken
+from the Switch object's UID:
+
+- a newer generation of the same object re-enrolls;
+- the same or an earlier generation is a stale bootstrap (an earlier ZTP
+  run, a restored file). It is logged and ignored, also at agent start, so
+  that it can neither replace a newer identity nor block the start on a
+  spent join token;
+- another object of the same name (the Switch was deleted and created
+  again) cannot be ordered against the certificate's identity. The
+  switchlet keeps its certificate while kube-apiserver accepts it and
+  re-enrolls once kube-apiserver refuses it with `401` or `403`;
+- a bootstrap for another switch name is logged and needs an agent restart.
+
+One re-enrollment attempt while the certificate is still valid is bounded
+(2 minutes). If it fails, for example because the join token is spent or
+refused, the switchlet keeps its certificate, renews it when it is due, and
+tries again after a minute: it never gives up a working certificate before
+the new one is installed. An issued certificate is checked before it is
+written, so an expired one never replaces a valid `client.pem`.
+Re-enrolling changes only the certificate: the transaction engine keeps its
+applied generation, so nothing is applied again or reverted. From then on
+the switchlet renews its Lease and requests renewals as the new identity.
+This needs `--switchlet-renew-certificate` (default `true`), like
+re-enrollment after expiry.
 
 ## Known gaps
 
 - **Re-enrollment needs a ZTP run.** After expiry the switchlet uses the
   join token of its bootstrap and does not fetch a new one. An operator has
   to reopen the window and run ZTP on the switch again.
+- **`HostService.Get` can run host recovery.** The switchlet serves
+  `HostService.Get` as a read RPC. With the fleet host recovery
+  installation, the agent binds its host recovery engine at start; if the
+  installation was not ready then, the next `HostService.Get` binds it, and
+  binding rolls back an expired pending host transaction from the host
+  journal (`RecoverExpired`). That is local recovery of a transaction the
+  agent recorded earlier, not a write the caller requests, and it predates
+  switchlet mode.
 - The key is a file. A TPM-backed key is not implemented.
 - OpenTelemetry tracing is not implemented.

@@ -409,3 +409,54 @@ func TestNewCertificateReplacesOpenConnections(t *testing.T) {
 		})
 	}
 }
+
+// Re-enrolling as the bootstrap's new identity can fail for good (a spent
+// or refused join token) or hang. The current certificate is still valid:
+// rotation keeps renewing it meanwhile, and tries the re-enrollment again
+// later, so that the switch never runs out of a working certificate.
+func TestRotationRenewsWhileReenrollmentFails(t *testing.T) {
+	ca := newTestCA(t)
+	creds, err := OpenCredentials(credentialDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := creds.Key()
+	start := time.Now()
+	if err := creds.Install(ca.signRequest(t, mustCSR(t, key, testUser), start.Add(-time.Hour), start.Add(time.Hour)), testUser); err != nil {
+		t.Fatal(err)
+	}
+	_, old := creds.Current()
+	sc := &api.SwitchConfig{ObjectMeta: metav1.ObjectMeta{Name: "leaf1", Namespace: api.SwitchConfigNamespace, UID: "uid-1", Generation: 1, ResourceVersion: "7"}}
+	f := newFakeAPI(t, ca, sc)
+	close(f.csrIssued)
+	var attempts atomic.Int32
+	s, err := New(Config{Endpoint: f.endpoint(), Credentials: creds, Name: "leaf1", Username: testUser, Applier: nopApplier{},
+		RequestTimeout: 5 * time.Second, Logf: t.Logf,
+		// Past two thirds of the lifetime: renewal is due.
+		Now: func() time.Time { return time.Now().Add(30 * time.Minute) },
+		Renewal: &RenewalConfig{Retry: 10 * time.Millisecond, IdentityInterval: 10 * time.Millisecond, ReenrollTimeout: 50 * time.Millisecond,
+			Identity: func() (string, string, error) { return "leaf1", newIdentity, nil },
+			// Like retryUntil with a refused token: it returns only when
+			// its context ends.
+			Reenroll: func(ctx context.Context) error {
+				attempts.Add(1)
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); s.rotate(ctx) }()
+	defer func() { cancel(); <-done }()
+	waitFor(t, "the current certificate is renewed", func() bool {
+		_, leaf := creds.Current()
+		return serial(leaf) != serial(old)
+	})
+	if _, leaf := creds.Current(); leaf.Subject.CommonName != testUser {
+		t.Fatalf("renewed as %s", leaf.Subject.CommonName)
+	}
+	waitFor(t, "the re-enrollment is tried again", func() bool { return attempts.Load() >= 2 })
+}

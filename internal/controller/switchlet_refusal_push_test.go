@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
+	"github.com/kubermatic-labs/sonic-operator/internal/artifact"
+)
+
+// switchletRefusalError is the agent's answer to a write while it runs as
+// switchlet (switchletGuard).
+func switchletRefusalError() error {
+	return grpcstatus.Error(codes.FailedPrecondition, agenterrors.SwitchletRefusalMessage+" (--switchlet) and takes its configuration only from kube-apiserver: /sonic.SwitchAgentService/X changes state on the switch and is refused")
+}
+
+// reconcileUntilWrite reconciles until a pass does not ask for the quick
+// requeue of a preparation step (binding, finalizer).
+func reconcileUntilWrite(t *testing.T, reconcile func() (ctrl.Result, error)) (ctrl.Result, error) {
+	t.Helper()
+	var result ctrl.Result
+	var err error
+	for range 5 {
+		result, err = reconcile()
+		if err != nil || result.RequeueAfter != time.Second {
+			break
+		}
+	}
+	return result, err
+}
+
+// expectRefusal checks a definite refusal: no error (no error backoff), the
+// slow requeue, and the reason on every condition given.
+func expectRefusal(t *testing.T, result ctrl.Result, err error, conditions []metav1.Condition, types ...string) {
+	t.Helper()
+	if err != nil || result.RequeueAfter != switchletRefusalRetry {
+		t.Fatalf("result %+v err %v, want no error and a requeue after %s", result, err, switchletRefusalRetry)
+	}
+	for _, typ := range types {
+		c := meta.FindStatusCondition(conditions, typ)
+		if c == nil || c.Reason != networkReasonSwitchletRefusesPush || c.Status == metav1.ConditionTrue || !strings.Contains(c.Message, "nothing was written") {
+			t.Fatalf("%s: %+v", typ, c)
+		}
+	}
+}
+
+// Every controller that writes to a switch reports a switchlet's refusal as
+// a definite refusal with reason SwitchletRefusesPush and retries slowly,
+// not as an error with backoff or an unknown outcome.
+
+func TestSwitchInterfaceWriteRefusedBySwitchlet(t *testing.T) {
+	t.Parallel()
+	s, i, a, scheme := adoptionFixture(t)
+	i.Annotations = map[string]string{manageAdminAnnotation: "true"}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(i).WithObjects(s, i).Build()
+	r := &SwitchInterfaceReconciler{Client: c, Scheme: scheme, NewAgentClient: func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error) {
+		return a, nil
+	}}
+	a.writeErr = switchletRefusalError()
+	result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(i)})
+	if len(a.writes) != 1 {
+		t.Fatalf("%d writes", len(a.writes))
+	}
+	got := &api.SwitchInterface{}
+	_ = c.Get(t.Context(), client.ObjectKeyFromObject(i), got)
+	expectRefusal(t, result, err, got.Status.Conditions, "AdminPersistenceReady")
+	if got.Status.State != api.SwitchInterfaceStateFailed {
+		t.Fatalf("state %q", got.Status.State)
+	}
+}
+
+func TestSwitchVLANWriteRefusedBySwitchlet(t *testing.T) {
+	t.Parallel()
+	v, a, scheme := vlanFixture(t)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(v).WithObjects(v).Build()
+	r := vlanReconciler(c, a)
+	a.writeErr = switchletRefusalError()
+	result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(v)})
+	got := &api.SwitchVLAN{}
+	_ = c.Get(t.Context(), client.ObjectKeyFromObject(v), got)
+	expectRefusal(t, result, err, got.Status.Conditions, "Ready", "Synced")
+	if len(a.writes) != 1 || got.Status.Exists == nil || !*got.Status.Exists {
+		t.Fatalf("writes %d, the observation before the refused write must stand: %+v", len(a.writes), got.Status)
+	}
+}
+
+func TestSwitchVLANAuthorityWriteRefusedBySwitchlet(t *testing.T) {
+	t.Parallel()
+	v, _, a, c, r := authorityFixture(t)
+	a.reconcileErr = switchletRefusalError()
+	result, err := reconcileUntilWrite(t, func() (ctrl.Result, error) {
+		return r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(v)})
+	})
+	got := getAuthorityVLAN(t, c, v)
+	expectRefusal(t, result, err, got.Status.Conditions, "Ready", "Synced")
+	if len(a.requests) != 1 || got.Status.Exists == nil {
+		t.Fatalf("requests %d, the observation before the refused write must stand: %+v", len(a.requests), got.Status)
+	}
+}
+
+func TestSwitchPortBreakoutWriteRefusedBySwitchlet(t *testing.T) {
+	t.Parallel()
+	b, _, a, c, r := breakoutFixture(t)
+	a.writeErr = switchletRefusalError()
+	result, err := reconcileUntilWrite(t, func() (ctrl.Result, error) {
+		return r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(b)})
+	})
+	got := getBreakout(t, c, b)
+	expectRefusal(t, result, err, got.Status.Conditions, "Ready", "ConfigurationReady")
+	if len(a.requests) != 1 || got.Status.Pending || got.Status.Mode != "1x100G" {
+		t.Fatalf("requests %d; nothing was written, so nothing is pending and the observation stands: %+v", len(a.requests), got.Status)
+	}
+}
+
+func TestHostWriteRefusedBySwitchlet(t *testing.T) {
+	t.Parallel()
+	scheme := runtime.NewScheme()
+	_ = api.AddToScheme(scheme)
+	obj := &api.SwitchManagement{ObjectMeta: metav1.ObjectMeta{Name: "mgmt", UID: "owner", Generation: 1}, Spec: api.SwitchManagementSpec{NetworkResourceSpec: api.NetworkResourceSpec{SwitchRef: api.NetworkSwitchReference{Name: "sw"}, ManagementPolicy: api.NetworkManagementPolicyManage}, Addresses: []api.ManagementAddress{{Prefix: "10.0.0.11/24", Gateway: "10.0.0.1"}}}}
+	sw := &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: "sw", UID: "switch-uid"}, Spec: api.SwitchSpec{MacAddress: "00:11:22:33:44:55", Management: api.Management{Host: "10.0.0.11", Port: "50051"}}}
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(obj, sw).WithObjects(obj, sw).Build()
+	ensures := 0
+	r := &HostReconciler{Client: kube, APIReader: kube, Kind: "Management", AllowHostConfig: true, NewAgentClient: func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error) {
+		return &hostControllerFake{get: func(int, host.Request) (host.Result, error) { return host.Result{}, nil },
+			ensure: func(int, host.Request) (host.Result, error) {
+				ensures++
+				// As the host client returns it.
+				return host.Result{}, fmt.Errorf("%w: %w", host.ErrNative, switchletRefusalError())
+			}}, nil
+	}}
+	result, err := reconcileUntilWrite(t, func() (ctrl.Result, error) {
+		return r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+	})
+	got := &api.SwitchManagement{}
+	_ = kube.Get(t.Context(), client.ObjectKeyFromObject(obj), got)
+	expectRefusal(t, result, err, got.Status.Conditions, "Ready", "ConfigurationReady")
+	if ensures != 1 {
+		t.Fatalf("%d ensures", ensures)
+	}
+}
+
+// artifactRefusingFake refuses every write as a switchlet does.
+type artifactRefusingFake struct{ artifactBoundaryFake }
+
+func (f *artifactRefusingFake) ArtifactFresh(_ context.Context, q artifact.Request, _ func(context.Context) error) (*artifact.Result, error) {
+	*f.calls = append(*f.calls, q.Operation)
+	// As the artifact client returns it.
+	return nil, fmt.Errorf("artifact content preparation failed: %w", switchletRefusalError())
+}
+
+func TestArtifactWriteRefusedBySwitchlet(t *testing.T) {
+	c, obj, _, _, _ := artifactFreshnessFixture(t)
+	calls := []string{}
+	r := &ArtifactReconciler{Client: c, APIReader: c, AllowArtifacts: true, NewClient: func(context.Context, client.Reader, *api.Switch) (artifactRPC, io.Closer, error) {
+		f := &artifactRefusingFake{artifactBoundaryFake{artifactFake: artifactFake{calls: &calls, observe: artifact.Result{Phase: "Unowned"}}}}
+		return f, f, nil
+	}}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)}
+	var result ctrl.Result
+	var err error
+	for range 3 {
+		if result, err = r.Reconcile(t.Context(), req); err != nil || len(calls) > 0 {
+			break
+		}
+	}
+	got := &api.SwitchArtifact{}
+	_ = c.Get(t.Context(), req.NamespacedName, got)
+	expectRefusal(t, result, err, got.Status.Conditions, "Ready", "ConfigurationReady")
+	if len(calls) != 1 {
+		t.Fatalf("calls %v", calls)
+	}
+}
+
+var _ = Describe("SwitchConfig delivery to a switchlet", func() {
+	BeforeEach(ensureSwitchConfigNamespace)
+
+	It("reports a refused generation as refused, not as an unknown outcome, and retries it slowly", func() {
+		const name = "delivery-refused-leaf"
+		sw := &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: api.SwitchSpec{Management: api.Management{Host: "192.0.2.231", Port: "50051"}}}
+		Expect(k8sClient.Create(ctx, sw)).To(Succeed())
+		vrf := &api.SwitchVRF{ObjectMeta: metav1.ObjectMeta{Name: name + "-vrfa"}, Spec: api.SwitchVRFSpec{
+			NetworkResourceSpec: api.NetworkResourceSpec{SwitchRef: api.NetworkSwitchReference{Name: name}, ManagementPolicy: api.NetworkManagementPolicyManage},
+			Name:                "VrfA",
+		}}
+		Expect(k8sClient.Create(ctx, vrf)).To(Succeed())
+		a := &reportTestAgent{switchConfigTestAgent: &switchConfigTestAgent{networkTestAgent: &networkTestAgent{current: &agent.NetworkResult{Observed: json.RawMessage(`{"present":false}`)}}}, err: switchletRefusalError()}
+		r := &SwitchConfigReconciler{Client: k8sClient, APIReader: k8sClient, Delivery: &SwitchConfigDelivery{Network: NetworkReconciler{
+			Client: k8sClient, APIReader: k8sClient, AllowNetworkConfig: true,
+			NewAgentClient: func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error) {
+				return a, nil
+			},
+		}}}
+		var result ctrl.Result
+		for range 2 {
+			var err error
+			result, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: name}})
+			Expect(err).NotTo(HaveOccurred())
+		}
+		Expect(a.deliveries).To(HaveLen(1))
+		Expect(result.RequeueAfter).To(BeNumerically(">", switchConfigDeliveryMaxRetry/2), "retried slowly, not with the 15s delivery backoff")
+		Expect(result.RequeueAfter).To(BeNumerically("<=", switchletRefusalRetry))
+
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(vrf), vrf)).To(Succeed())
+		c := meta.FindStatusCondition(*compileSourceConditions(vrf), ConditionApplied)
+		Expect(c).NotTo(BeNil())
+		Expect(c.Status).To(Equal(metav1.ConditionFalse))
+		Expect(c.Reason).To(Equal(networkReasonSwitchletRefusesPush))
+		Expect(c.Message).To(ContainSubstring("nothing was written"))
+		Expect(c.Message).NotTo(ContainSubstring("outcome may be pending"))
+
+		sc := &api.SwitchConfig{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: name}, sc)).To(Succeed())
+		Expect(sc.Status.AppliedGeneration).To(BeZero())
+		configured := meta.FindStatusCondition(sc.Status.Conditions, api.SwitchConfigConditionConfigured)
+		Expect(configured).NotTo(BeNil())
+		Expect(configured.Status).To(Equal(metav1.ConditionFalse))
+		Expect(configured.Message).To(ContainSubstring(networkReasonSwitchletRefusesPush))
+		Expect(configured.Message).NotTo(ContainSubstring(appliedReasonOutcomeUnknown))
+	})
+})
