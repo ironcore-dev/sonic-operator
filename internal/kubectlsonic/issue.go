@@ -124,19 +124,59 @@ func issue(ctx context.Context, c client.Client, namespace string, sw *api.Switc
 	return cmd, nil
 }
 
-// Cancel removes the pending request, whichever it is. A request the switch
-// already started keeps running to its end.
-func Cancel(ctx context.Context, c client.Client, namespace, switchName string) (string, error) {
-	cmd := &api.SwitchCommand{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: switchName}, cmd); err != nil {
-		return "", err
+// Cancellation is what Cancel found and did.
+type Cancellation struct {
+	// ID is the request in spec.request; empty when there was none.
+	ID string
+	// Removed is set when Cancel removed it.
+	Removed bool
+	// Phase is the request's phase as the switch reported it; empty when
+	// the switch had not started it.
+	Phase api.SwitchCommandPhase
+}
+
+// ErrAlreadyRunning is returned by Cancel for a request the switch already
+// started and has not finished: it cannot be cancelled and runs to its end.
+var ErrAlreadyRunning = errors.New("the switch already started the request; it cannot be cancelled and runs to its end")
+
+// Cancel removes the pending request if the switch has not started it, so
+// that it never runs, or if the switch has finished it. A request the switch
+// is running is left in place, and Cancel returns ErrAlreadyRunning: removing
+// it would not stop it. The update carries the resourceVersion that was
+// read, so a request the switch starts in between is never reported as
+// cancelled.
+func Cancel(ctx context.Context, c client.Client, namespace, switchName string) (Cancellation, error) {
+	var res Cancellation
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		res = Cancellation{}
+		cmd := &api.SwitchCommand{}
+		if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: switchName}, cmd); err != nil {
+			return err
+		}
+		if cmd.Spec.Request == nil {
+			return nil
+		}
+		res.ID = cmd.Spec.Request.ID
+		if cmd.Status.RequestID == res.ID {
+			res.Phase = cmd.Status.Phase
+			if !api.SwitchCommandTerminal(cmd.Status.Phase) {
+				return nil
+			}
+		}
+		cmd.Spec.Request = nil
+		if err := c.Update(ctx, cmd); err != nil {
+			return err
+		}
+		res.Removed = true
+		return nil
+	})
+	if err != nil {
+		return res, err
 	}
-	if cmd.Spec.Request == nil {
-		return "", nil
+	if res.ID != "" && !res.Removed {
+		return res, fmt.Errorf("%w: request %s on %s is %s", ErrAlreadyRunning, res.ID, switchName, dash(string(res.Phase)))
 	}
-	id := cmd.Spec.Request.ID
-	cmd.Spec.Request = nil
-	return id, c.Update(ctx, cmd)
+	return res, nil
 }
 
 // Withdrawal is what Withdraw did with a request.

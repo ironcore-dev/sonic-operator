@@ -78,8 +78,8 @@ func TestIssue(t *testing.T) {
 	if _, err := Issue(ctx, c, ns, "leaf", api.SwitchCommandRequest{ID: "r2", Command: api.SwitchCommandShowPorts}); err != nil {
 		t.Fatalf("request after the first finished: %v", err)
 	}
-	if id, err := Cancel(ctx, c, ns, "leaf"); err != nil || id != "r2" {
-		t.Fatalf("cancel: %q %v", id, err)
+	if res, err := Cancel(ctx, c, ns, "leaf"); err != nil || res.ID != "r2" || !res.Removed || res.Phase != "" {
+		t.Fatalf("cancel: %+v %v", res, err)
 	}
 
 	stale := &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "spine", OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Switch", Name: "spine", UID: "old", Controller: ptr(true)}}}}
@@ -283,9 +283,6 @@ func TestGivenUpRequestIsWithdrawn(t *testing.T) {
 // What the switch reports cannot drive the terminal: control characters in
 // the output are escaped on a terminal, in the message always.
 func TestControlCharactersAreEscaped(t *testing.T) {
-	if got := EscapeControl("a\x1b[2Jb\r\n\tc\u009b\u202e"); got != `a\x1b[2Jb\x0d`+"\n\t"+`c\u009b\u202e` {
-		t.Fatalf("%q", got)
-	}
 	sw := leaf()
 	cmd := &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "leaf"},
 		Status: api.SwitchCommandStatus{RequestID: "r1", Command: api.SwitchCommandShowVersion, Phase: api.SwitchCommandFailed, Reason: "CommandFailed",

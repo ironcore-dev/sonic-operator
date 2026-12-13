@@ -186,9 +186,13 @@ func (s *Switchlet) currentCommand() *api.SwitchCommand {
 // request found Running after a restart of the switchlet is not run again:
 // it is reported as interrupted, except a Reboot after which the switch
 // runs in another boot (see rebootCompleted), which is reported as
-// succeeded. At most once relies on the integrity of status: whoever may
-// write switchcommands/status can reset status.requestID and so have a
-// pending request run again.
+// succeeded. For a destructive request (Reboot) the switch's durable
+// record of the ids it started (see executedRecord), written before the
+// request runs, refuses an id it holds whatever status and the object say,
+// and the switch's clock is checked against kube-apiserver's (see
+// checkServerClock). For reads, at most once relies on the integrity of
+// status: whoever may write switchcommands/status can reset
+// status.requestID and so have a pending read run again.
 //
 // A request is started only within its validity (see
 // switchcommand.CheckValidity); one the switch comes to later, for example
@@ -217,87 +221,20 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 	}
 	now := metav1.NewTime(s.cfg.Now())
 	if cmd.Status.RequestID == req.ID {
-		if api.SwitchCommandTerminal(cmd.Status.Phase) {
-			return 0
-		}
-		// A Running request of a SwitchCommand of another Switch object of
-		// the same name was not started by this switch: it is left alone.
-		if err := s.checkCommandOwner(cmd); err != nil {
-			s.commands.handled.uid, s.commands.handled.id = cmd.UID, req.ID
-			s.cfg.Logf("SwitchCommand %s is %s but not this switch's; not reporting it: %v", req.ID, cmd.Status.Phase, err)
-			return 0
-		}
-		st := cmd.Status
-		// The switch's own record of the boot ID the reboot started in is
-		// preferred to status, which others may be able to write.
-		if e, err := s.commands.record.Lookup(req.ID, now.Time); err == nil && e != nil && e.BootID != "" && st.Command == api.SwitchCommandReboot {
-			st.BootID = e.BootID
-		}
-		if msg, ok := s.rebootCompleted(req, &st); ok {
-			finish(&st, now, api.SwitchCommandSucceeded, api.SwitchCommandReasonRebooted, msg, nil)
-			s.cfg.Logf("SwitchCommand %s: %s", req.ID, msg)
-			return s.finishCommand(ctx, cmd, st)
-		}
-		msg := "the switchlet restarted while the request was running; it is not run again"
-		if req.Command == api.SwitchCommandReboot {
-			msg += ". The switch runs in the boot in which the request started, or that cannot be told, so the reboot is not reported as completed"
-		}
-		finish(&st, now, api.SwitchCommandFailed, api.SwitchCommandReasonInterrupted, msg, nil)
-		return s.finishCommand(ctx, cmd, st)
+		return s.reportFoundRunning(ctx, cmd, now)
 	}
 	st := api.SwitchCommandStatus{RequestID: req.ID, Command: req.Command, StartTime: &now, ExecutedBy: s.Username()}
-	if err := s.checkCommandOwner(cmd); err != nil {
-		finish(&st, now, api.SwitchCommandRefused, api.SwitchCommandReasonNotForThisSwitch, err.Error(), nil)
-		s.cfg.Logf("SwitchCommand %s refused: %v", req.ID, err)
-		return s.finishCommand(ctx, cmd, st)
-	}
-	// The switch's record of the destructive requests it started decides,
-	// not status or the object's UID: an id it holds never runs again.
-	ran, recordErr := s.commands.record.Lookup(req.ID, now.Time)
-	if ran != nil {
-		msg := fmt.Sprintf("the switch already started request %s (%s) at %s and runs each id at most once; it did not run again. Issue a new command with a new id",
-			req.ID, ran.Command, ran.StartedAt.UTC().Format(time.RFC3339))
-		finish(&st, now, api.SwitchCommandRefused, api.SwitchCommandReasonAlreadyRun, msg, nil)
-		s.cfg.Logf("SwitchCommand %s refused: %s", req.ID, msg)
-		return s.finishCommand(ctx, cmd, st)
-	}
-	def, err := switchcommand.Validate(req)
-	if err == nil {
-		err = switchcommand.CheckValidity(req, now.Time)
-	}
-	if err == nil {
-		err = s.cfg.Commander.Permits(def)
-	}
-	if err != nil {
-		finish(&st, now, api.SwitchCommandRefused, refusalReason(err), err.Error(), nil)
+	def, reason, err := s.admitCommand(ctx, cmd, now.Time)
+	switch {
+	case errors.Is(err, errServerTimeUnavailable):
+		s.cfg.Logf("not running SwitchCommand %s yet: %v", req.ID, err)
+		return retryBackoff
+	case err != nil:
+		finish(&st, now, api.SwitchCommandRefused, reason, err.Error(), nil)
 		s.cfg.Logf("SwitchCommand %s refused: %v", req.ID, err)
 		return s.finishCommand(ctx, cmd, st)
 	}
 	destructive := def.Writes != ""
-	if destructive && recordErr != nil {
-		// Fail closed: without the record, the switch cannot tell whether
-		// it already ran this id.
-		msg := fmt.Sprintf("%v; the %s did not run, since the switch cannot tell whether it already ran this id", recordErr, def.Name)
-		finish(&st, now, api.SwitchCommandRefused, api.SwitchCommandReasonRecordUnavailable, msg, nil)
-		s.cfg.Logf("SwitchCommand %s refused: %s", req.ID, msg)
-		return s.finishCommand(ctx, cmd, st)
-	}
-	if recordErr != nil {
-		s.cfg.Logf("SwitchCommand %s: %v", req.ID, recordErr)
-	}
-	if destructive {
-		// The switch's clock alone decides validity otherwise: one that is
-		// behind would start a request that really expired.
-		switch err := s.checkServerClock(ctx, req); {
-		case errors.Is(err, errServerTimeUnavailable):
-			s.cfg.Logf("not running SwitchCommand %s yet: %v", req.ID, err)
-			return retryBackoff
-		case err != nil:
-			finish(&st, now, api.SwitchCommandRefused, refusalReason(err), err.Error(), nil)
-			s.cfg.Logf("SwitchCommand %s refused: %v", req.ID, err)
-			return s.finishCommand(ctx, cmd, st)
-		}
-	}
 	var release func()
 	defer func() {
 		if release != nil {
@@ -372,6 +309,87 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 	}
 	s.cfg.Logf("SwitchCommand %s: %s %s", req.ID, st.Phase, st.Reason)
 	return s.finishCommand(ctx, cmd, st)
+}
+
+// reportFoundRunning reports a request that status shows as started by
+// this switch and not finished, after a restart of the switchlet: it is
+// never run again.
+func (s *Switchlet) reportFoundRunning(ctx context.Context, cmd *api.SwitchCommand, now metav1.Time) time.Duration {
+	req := cmd.Spec.Request
+	if api.SwitchCommandTerminal(cmd.Status.Phase) {
+		return 0
+	}
+	// A Running request of a SwitchCommand of another Switch object of
+	// the same name was not started by this switch: it is left alone.
+	if err := s.checkCommandOwner(cmd); err != nil {
+		s.commands.handled.uid, s.commands.handled.id = cmd.UID, req.ID
+		s.cfg.Logf("SwitchCommand %s is %s but not this switch's; not reporting it: %v", req.ID, cmd.Status.Phase, err)
+		return 0
+	}
+	st := cmd.Status
+	// The switch's own record of the boot ID the reboot started in is
+	// preferred to status, which others may be able to write.
+	if e, err := s.commands.record.Lookup(req.ID, now.Time); err == nil && e != nil && e.BootID != "" && st.Command == api.SwitchCommandReboot {
+		st.BootID = e.BootID
+	}
+	if msg, ok := s.rebootCompleted(req, &st); ok {
+		finish(&st, now, api.SwitchCommandSucceeded, api.SwitchCommandReasonRebooted, msg, nil)
+		s.cfg.Logf("SwitchCommand %s: %s", req.ID, msg)
+		return s.finishCommand(ctx, cmd, st)
+	}
+	msg := "the switchlet restarted while the request was running; it is not run again"
+	if req.Command == api.SwitchCommandReboot {
+		msg += ". The switch runs in the boot in which the request started, or that cannot be told, so the reboot is not reported as completed"
+	}
+	finish(&st, now, api.SwitchCommandFailed, api.SwitchCommandReasonInterrupted, msg, nil)
+	return s.finishCommand(ctx, cmd, st)
+}
+
+// admitCommand checks a new request before anything about it is written:
+// the owner, the switch's record of executed requests, the allowlist, the
+// validity, the write ceiling, and for a destructive request a usable record
+// and kube-apiserver's clock. It returns the refusal reason with an error,
+// or errServerTimeUnavailable when the check is to be tried again.
+func (s *Switchlet) admitCommand(ctx context.Context, cmd *api.SwitchCommand, now time.Time) (switchcommand.Definition, string, error) {
+	req := cmd.Spec.Request
+	if err := s.checkCommandOwner(cmd); err != nil {
+		return switchcommand.Definition{}, api.SwitchCommandReasonNotForThisSwitch, err
+	}
+	// The switch's record of the destructive requests it started decides,
+	// not status or the object's UID: an id it holds never runs again.
+	ran, recordErr := s.commands.record.Lookup(req.ID, now)
+	if ran != nil {
+		return switchcommand.Definition{}, api.SwitchCommandReasonAlreadyRun, fmt.Errorf(
+			"the switch already started request %s (%s) at %s and runs each id at most once; it did not run again. Issue a new command with a new id",
+			req.ID, ran.Command, ran.StartedAt.UTC().Format(time.RFC3339))
+	}
+	def, err := switchcommand.Validate(req)
+	if err == nil {
+		err = switchcommand.CheckValidity(req, now)
+	}
+	if err == nil {
+		err = s.cfg.Commander.Permits(def)
+	}
+	if err != nil {
+		return def, refusalReason(err), err
+	}
+	if def.Writes == "" {
+		if recordErr != nil {
+			s.cfg.Logf("SwitchCommand %s: %v", req.ID, recordErr)
+		}
+		return def, "", nil
+	}
+	if recordErr != nil {
+		// Fail closed: without the record, the switch cannot tell whether
+		// it already ran this id.
+		return def, api.SwitchCommandReasonRecordUnavailable, fmt.Errorf("%w; the %s did not run, since the switch cannot tell whether it already ran this id", recordErr, def.Name)
+	}
+	// The switch's clock alone decides validity otherwise: one that is
+	// behind would start a request that really expired.
+	if err := s.checkServerClock(ctx, req); err != nil {
+		return def, refusalReason(err), err
+	}
+	return def, "", nil
 }
 
 // errServerTimeUnavailable marks a failure to read kube-apiserver's clock
