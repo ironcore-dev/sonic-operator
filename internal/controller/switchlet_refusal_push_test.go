@@ -348,6 +348,42 @@ func TestSwitchletRefusalNeverReady(t *testing.T) {
 			_ = kube.Get(t.Context(), client.ObjectKeyFromObject(obj), got)
 			return refusalOutcome{result, err, ensures, got.Status.Conditions, []string{"Ready"}, nil}
 		}},
+		{"SwitchManagement confirmation", func(t *testing.T) refusalOutcome {
+			// The switch applied the address (EnsureHost answered Pending);
+			// the agent was restarted as switchlet before the confirmation
+			// over the fresh connection, which it refuses.
+			scheme := runtime.NewScheme()
+			_ = api.AddToScheme(scheme)
+			obj := &api.SwitchManagement{ObjectMeta: metav1.ObjectMeta{Name: "mgmt", UID: "owner", Generation: 1}, Spec: api.SwitchManagementSpec{NetworkResourceSpec: api.NetworkResourceSpec{SwitchRef: api.NetworkSwitchReference{Name: "sw"}, ManagementPolicy: api.NetworkManagementPolicyManage}, Addresses: []api.ManagementAddress{{Prefix: "10.0.0.11/24", Gateway: "10.0.0.1"}}}}
+			sw := &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: "sw", UID: "switch-uid"}, Spec: api.SwitchSpec{MacAddress: "00:11:22:33:44:55", Management: api.Management{Host: "10.0.0.11", Port: "50051"}}}
+			kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(obj, sw).WithObjects(obj, sw).Build()
+			connections, confirms := 0, 0
+			r := &HostReconciler{Client: kube, APIReader: kube, Kind: "Management", AllowHostConfig: true, NewAgentClient: func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error) {
+				f := &hostControllerFake{connection: connections, get: func(c int, q host.Request) (host.Result, error) {
+					if c == 0 {
+						return host.Result{}, nil
+					}
+					return host.Result{ConfigurationVerified: true, RuntimeVerified: true, PersistenceVerified: true, GatewayVerified: true, Recovery: "Pending", Transaction: "tx", Challenge: "challenge", Owner: q.Owner}, nil
+				}, ensure: func(_ int, q host.Request) (host.Result, error) {
+					return host.Result{Recovery: "Pending", Transaction: "tx", Owner: q.Owner}, nil
+				}, confirm: func(int, host.Confirmation) (host.Result, error) {
+					confirms++
+					return host.Result{}, fmt.Errorf("%w: %w", host.ErrNative, switchletRefusalError())
+				}}
+				connections++
+				return f, nil
+			}}
+			result, err := reconcileUntilWrite(t, func() (ctrl.Result, error) {
+				return r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+			})
+			got := &api.SwitchManagement{}
+			_ = kube.Get(t.Context(), client.ObjectKeyFromObject(obj), got)
+			return refusalOutcome{result, err, confirms, got.Status.Conditions, []string{"Ready"}, func(t *testing.T) {
+				if got.Status.Recovery != "Pending" || !got.Status.ConfigurationVerified {
+					t.Fatalf("the observation read before the refused confirmation was dropped: %+v", got.Status)
+				}
+			}}
+		}},
 		{"SwitchArtifact", func(t *testing.T) refusalOutcome {
 			c, obj, _, _, _ := artifactFreshnessFixture(t)
 			calls := []string{}
@@ -557,7 +593,7 @@ var _ = Describe("SwitchConfig delivery to a switchlet", func() {
 		sc := &api.SwitchConfig{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: name}, sc)).To(Succeed())
 		Expect(sc.Status.AppliedGeneration).To(BeZero())
-		Expect(sc.Status.AttemptedGeneration).To(BeZero(), "the switch never tried to apply a refused generation")
+		Expect(sc.Status.AttemptedGeneration).To(Equal(sc.Generation), "the manager never lowers attemptedGeneration; the conditions report the refusal")
 		configured := meta.FindStatusCondition(sc.Status.Conditions, api.SwitchConfigConditionConfigured)
 		Expect(configured).NotTo(BeNil())
 		Expect(configured.Status).To(Equal(metav1.ConditionFalse))
@@ -568,8 +604,7 @@ var _ = Describe("SwitchConfig delivery to a switchlet", func() {
 
 // switchConfigRefusalOutcome is the outcome of a refused SwitchConfig
 // delivery round for TestSwitchletRefusalNeverReady: the reconciler's
-// requeue is the delivery's retry, and the refused round records no
-// attempted generation of its own.
+// requeue is the delivery's retry, and the refused round is not applied.
 func switchConfigRefusalOutcome(t *testing.T, d *SwitchConfigDelivery, report *deliveryReport, err error, sends int, sc *api.SwitchConfig, check func(t *testing.T)) refusalOutcome {
 	t.Helper()
 	if err != nil {
@@ -577,7 +612,7 @@ func switchConfigRefusalOutcome(t *testing.T, d *SwitchConfigDelivery, report *d
 	}
 	result := ctrl.Result{RequeueAfter: d.retryAfter(sc.Name, sc.Generation, report.applied, report.switchletRefused)}
 	return refusalOutcome{result, nil, sends, sc.Status.Conditions, []string{api.SwitchConfigConditionConfigured, api.SwitchConfigConditionRunning, api.SwitchConfigConditionPersisted}, func(t *testing.T) {
-		if report.applied || sc.Status.AttemptedGenerationBeforeSend != nil {
+		if report.applied {
 			t.Fatalf("report applied %t, status %+v", report.applied, sc.Status)
 		}
 		if check != nil {

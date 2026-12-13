@@ -17,12 +17,13 @@ import (
 	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	switchutil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -63,6 +64,11 @@ const (
 	// for example one of a per-kind kind or of an object whose write gates
 	// are closed. Its own recovery has to complete it first.
 	appliedReasonOperationPending = "NetworkOperationPending"
+	// appliedReasonAgentUnsupported: the switch's agent does not serve
+	// ApplySwitchConfig (gRPC Unimplemented): it predates SwitchConfig
+	// delivery. Nothing was applied; the agent must be upgraded to the
+	// manager's release.
+	appliedReasonAgentUnsupported = "AgentLacksSwitchConfig"
 
 	networkReasonSwitchConfigStaged  = "SwitchConfigStaged"
 	networkReasonSwitchConfigPending = "SwitchConfigPending"
@@ -360,7 +366,8 @@ type unappliedRounds struct {
 }
 
 // retryAfter returns when to run the next round for a switch: zero once the
-// generation is applied, switchletRefusalRetry when the switch's agent
+// generation is applied and nothing is outstanding (deliveryReport.settled),
+// switchletRefusalRetry when the switch's agent
 // refused this round because it runs as switchlet, otherwise a backoff that
 // starts at switchConfigDeliveryRetry for each new generation. The refusal
 // is a property of the round (deliveryReport.switchletRefused), not state
@@ -455,9 +462,24 @@ type deliveryReport struct {
 	// never applied.
 	round *sourceApply
 	// nothingSent: the round recorded a send in attemptedGeneration, but
-	// nothing reached a handler on the switch: the send was not made, or
-	// the agent refused it as switchlet before any handler ran.
+	// nothing reached a handler on the switch: the send was not made, the
+	// agent refused it as switchlet before any handler ran, or the agent
+	// does not serve ApplySwitchConfig. attemptedGeneration still counts
+	// it: the manager never lowers it (recordSend).
 	nothingSent bool
+	// resendFailed is set, instead of round, when a delivery of the
+	// ownership only that resent the claims of a generation already
+	// applied (after a manager restart; no operator confirmation of this
+	// generation) got no answer from the switch. The generation stays
+	// applied, and its conditions stay True with this failure in their
+	// message; the resend is retried with the ordinary backoff.
+	resendFailed *sourceApply
+}
+
+// settled reports whether the switch needs no further round for this
+// generation: it is applied and no resend of its ownership is outstanding.
+func (r *deliveryReport) settled() bool {
+	return r.applied && r.resendFailed == nil
 }
 
 // failRound records the outcome of the round as a whole and the same state
@@ -529,8 +551,7 @@ func (d *SwitchConfigDelivery) deliver(ctx context.Context, sc *api.SwitchConfig
 	if d.Ownership && (len(staged) > 0 || (!report.pending() && d.sendOwnershipOnly(sc))) {
 		ownership = d.ownership(ctx, sc, sources)
 	}
-	sending := len(staged) > 0 || ownership != nil
-	if sending {
+	if len(staged) > 0 || ownership != nil {
 		if err := d.writeStatus(ctx, sc, func(st *api.SwitchConfigStatus) { recordSend(st, sc.Generation) }); err != nil {
 			return nil, err
 		}
@@ -538,8 +559,14 @@ func (d *SwitchConfigDelivery) deliver(ctx context.Context, sc *api.SwitchConfig
 		if ownership != nil && report.switchReport != nil {
 			d.rememberReport(sc.Name, sc.Generation, report.switchReport)
 		}
+		if len(staged) == 0 && ownershipResend(sc, ownership) && report.unanswered() {
+			// The generation was applied, and its ownership accepted, before
+			// this manager process remembered it: a resend that the switch
+			// did not answer changes nothing on the switch.
+			report.resendFailed, report.round = report.round, nil
+		}
 	}
-	if report.round == nil && !report.pending() && d.sendOwnershipOnly(sc) {
+	if report.round == nil && report.resendFailed == nil && !report.pending() && d.sendOwnershipOnly(sc) {
 		// The switch has not accepted this generation's ownership, so it
 		// has not deleted what the generation dropped: the claims could not
 		// be listed, or nothing was sent. The generation is not applied
@@ -551,55 +578,37 @@ func (d *SwitchConfigDelivery) deliver(ctx context.Context, sc *api.SwitchConfig
 		report.switchReport = d.lastReport(sc.Name, sc.Generation)
 	}
 	return report, d.writeStatus(ctx, sc, func(st *api.SwitchConfigStatus) {
-		if sending {
-			recordSendOutcome(st, report.nothingSent)
-		}
 		report.summarize(sc.Generation, st)
 	})
 }
 
-// recordSend records, before a generation is sent, that the switch may be
-// applying it: attemptedGeneration is the generation, so that a send whose
-// outcome is lost still counts as attempted. The value it replaces is kept
-// in attemptedGenerationBeforeSend until a send's outcome is recorded; an
-// earlier value that is still kept there is not replaced, so that it
-// survives rounds whose final status write failed.
-func recordSend(st *api.SwitchConfigStatus, generation int64) {
-	if st.AttemptedGeneration == generation {
-		return
-	}
-	if st.AttemptedGenerationBeforeSend == nil {
-		st.AttemptedGenerationBeforeSend = ptr.To(st.AttemptedGeneration)
-	}
-	st.AttemptedGeneration = generation
+// ownershipResend reports whether a delivery of ownership o resends the
+// claims of a generation that the status records as applied: the switch
+// accepted them in an earlier manager process (applied requires it), and o
+// carries no operator confirmation of this generation, which the switch
+// may not have seen.
+func ownershipResend(sc *api.SwitchConfig, o *agent.SwitchConfigOwnership) bool {
+	return o != nil && sc.Status.AppliedGeneration == sc.Generation && o.ConfirmedGeneration != sc.Generation
 }
 
-// recordSendOutcome records the outcome of a round that sent, in the same
-// status write as its conditions. A round in which nothing reached a
-// handler (nothingSent: not sent, or refused by a switchlet) attempted
-// nothing: attemptedGeneration goes back to what it was before the
-// outstanding send, or to appliedGeneration or failedGeneration if the
-// switch has since applied or rolled back a later generation. Any other
-// outcome, also an unknown one, counts as attempted and keeps it.
-//
-// The value to go back to is read from the status, not from this round's
-// start: a refused round whose final write failed, or a manager that
-// stopped between the two writes, leaves attemptedGeneration at the refused
-// generation, and the next refused round still restores it. A send of the
-// same generation that a non-switchlet agent answered earlier cleared
-// attemptedGenerationBeforeSend, so a later refusal does not take back what
-// was attempted; nor does it take back an attemptedGeneration the
-// switchlet wrote itself, which no send replaced. The status patch carries
-// the resourceVersion read at the round's start or of the write before the
-// send, so it never undoes a write of the switch in between.
-func recordSendOutcome(st *api.SwitchConfigStatus, nothingSent bool) {
-	before := st.AttemptedGenerationBeforeSend
-	st.AttemptedGenerationBeforeSend = nil
-	if !nothingSent || before == nil {
-		return
-	}
-	if restore := max(*before, st.AppliedGeneration, st.FailedGeneration); st.AttemptedGeneration > restore {
-		st.AttemptedGeneration = restore
+// unanswered reports whether the round failed without an answer of the
+// switch to the generation: nothing reached a handler, or the outcome is
+// unknown. A refusal by a switchlet is an answer.
+func (r *deliveryReport) unanswered() bool {
+	return r.round != nil && !r.switchletRefused && (r.nothingSent || r.round.reason == appliedReasonOutcomeUnknown)
+}
+
+// recordSend records, before a generation is sent, that the switch may be
+// applying it, so that a send whose outcome is lost still counts as
+// attempted. The manager never lowers attemptedGeneration: what reached the
+// switch cannot be told apart from what did not once the outcome of a round
+// is lost (a failed status write, a manager restart between the writes), so
+// every send counts, also one that reached no handler (no connection, a
+// refusal by a switchlet). The conditions report why such a send applied
+// nothing.
+func recordSend(st *api.SwitchConfigStatus, generation int64) {
+	if st.AttemptedGeneration < generation {
+		st.AttemptedGeneration = generation
 	}
 }
 
@@ -747,6 +756,13 @@ func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, s
 	// Only a refusal of the first send means that nothing of this round
 	// reached a handler; a refused confirmation follows an answered send.
 	_, firstRefused := switchletRefused(sw.Name, err)
+	if results == nil && grpcstatus.Code(err) == codes.Unimplemented {
+		// The agent's gRPC server does not know ApplySwitchConfig: no
+		// handler ran, nothing was applied or deleted.
+		report.nothingSent = true
+		fail(appliedReasonAgentUnsupported, fmt.Sprintf("the switch's agent does not serve ApplySwitchConfig (%v); nothing was applied or deleted. Upgrade the agent to the manager's release", err))
+		return
+	}
 	results, switchReport, problem, err = d.confirm(ctx, connect, delivery, results, switchReport, err)
 	if refused, ok := switchletRefused(sw.Name, err); ok {
 		// Refused before any handler ran: the outcome is known, nothing
@@ -1002,8 +1018,8 @@ func (r *deliveryReport) summarize(generation int64, st *api.SwitchConfigStatus)
 		if r.round.status == metav1.ConditionFalse {
 			reason = switchConfigReasonFailed
 		}
-		if r.round.reason == networkReasonSwitchletRefusesPush {
-			reason = networkReasonSwitchletRefusesPush
+		if r.round.reason == networkReasonSwitchletRefusesPush || r.round.reason == appliedReasonAgentUnsupported {
+			reason = r.round.reason
 		}
 		message = fmt.Sprintf("Generation %d: %s: %s", generation, r.round.reason, r.round.message)
 		if len(blocking) > 0 {
@@ -1013,6 +1029,9 @@ func (r *deliveryReport) summarize(generation int64, st *api.SwitchConfigStatus)
 		reason, message = switchConfigReasonFailed, fmt.Sprintf("Generation %d: %s", generation, summarizeIDs(failed))
 	case len(blocking) > 0:
 		reason, message = switchConfigReasonPending, fmt.Sprintf("Generation %d: waiting for %s", generation, summarizeIDs(blocking))
+	}
+	if f := r.resendFailed; f != nil {
+		message = fmt.Sprintf("%s; resending the generation's ownership claims after a manager restart got no answer (%s: %s), retried", message, f.reason, f.message)
 	}
 	for _, c := range []struct {
 		name string

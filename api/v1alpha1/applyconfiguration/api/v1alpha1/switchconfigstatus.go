@@ -22,18 +22,12 @@ type SwitchConfigStatusApplyConfiguration struct {
 	AppliedGeneration *int64 `json:"appliedGeneration,omitempty"`
 	// AttemptedGeneration is the generation the switch is applying or last
 	// tried to apply. Writing it over a fresh connection confirms the apply.
+	// The manager's push delivery (--deliver-switchconfig) records it before
+	// every send, so that a send whose outcome is lost still counts as
+	// attempted, and never lowers it: a send that did not reach the switch
+	// (no connection, or refused by an agent that runs as switchlet) also
+	// counts as attempted, and the conditions say why nothing was applied.
 	AttemptedGeneration *int64 `json:"attemptedGeneration,omitempty"`
-	// AttemptedGenerationBeforeSend is written only by the manager's push
-	// delivery (--deliver-switchconfig). Before it sends a generation it
-	// records attemptedGeneration as that generation, so that a send whose
-	// outcome is lost (the manager stops mid-send) still counts as
-	// attempted; the value it replaced is kept here until a send's outcome
-	// is recorded. A send that the switch's agent refuses because it runs as
-	// switchlet attempted nothing: attemptedGeneration is then set back to
-	// the largest of this value, appliedGeneration and failedGeneration, in
-	// every refused round until that status write succeeds. Unset while no
-	// send's outcome is outstanding.
-	AttemptedGenerationBeforeSend *int64 `json:"attemptedGenerationBeforeSend,omitempty"`
 	// FailedGeneration is the last generation that was rolled back or crashed
 	// the switch twice. It is not retried until the generation changes.
 	FailedGeneration *int64 `json:"failedGeneration,omitempty"`
@@ -66,14 +60,6 @@ func (b *SwitchConfigStatusApplyConfiguration) WithAppliedGeneration(value int64
 // If called multiple times, the AttemptedGeneration field is set to the value of the last call.
 func (b *SwitchConfigStatusApplyConfiguration) WithAttemptedGeneration(value int64) *SwitchConfigStatusApplyConfiguration {
 	b.AttemptedGeneration = &value
-	return b
-}
-
-// WithAttemptedGenerationBeforeSend sets the AttemptedGenerationBeforeSend field in the declarative configuration to the given value
-// and returns the receiver, so that objects can be built by chaining "With" function invocations.
-// If called multiple times, the AttemptedGenerationBeforeSend field is set to the value of the last call.
-func (b *SwitchConfigStatusApplyConfiguration) WithAttemptedGenerationBeforeSend(value int64) *SwitchConfigStatusApplyConfiguration {
-	b.AttemptedGenerationBeforeSend = &value
 	return b
 }
 

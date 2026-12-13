@@ -333,7 +333,7 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		if retry := r.Delivery.retryAfter(sw.Name, written.Generation, report.applied, report.switchletRefused); retry > 0 && requeue > retry {
+		if retry := r.Delivery.retryAfter(sw.Name, written.Generation, report.settled(), report.switchletRefused); retry > 0 && requeue > retry {
 			requeue = retry
 		}
 	}
