@@ -66,6 +66,28 @@ vlab::log "kubectl sonic status:"$'\n'"${out}"
 header="$(head -n1 <<<"${out}")"
 [[ "${header}" == SWITCH*STATE*DELIVERY*CONNECTED*CONFIG*APPLIED*FAILED*CONFIGURED*COMMAND ]] ||
   vlab::die "unexpected header: ${header}"
+# fleet_column NAME ROW prints the value of column NAME of a row of the fleet
+# table, cut at the column positions of the header: a value may contain
+# spaces (CONNECTED and CONFIGURED read like "False (LeaseExpired)"), so
+# the row is not split on white space.
+fleet_column() {
+  awk -v hdr="${header}" -v name="$1" -v row="$2" 'BEGIN {
+    n = split("SWITCH STATE DELIVERY CONNECTED CONFIG APPLIED FAILED CONFIGURED COMMAND", cols, " ")
+    # The first match of each name, in order: CONFIG is found before
+    # CONFIGURED.
+    from = 1
+    for (i = 1; i <= n; i++) {
+      start[i] = index(substr(hdr, from), cols[i]) + from - 1
+      from = start[i] + length(cols[i])
+    }
+    for (i = 1; i <= n; i++) {
+      if (cols[i] != name) continue
+      v = (i < n) ? substr(row, start[i], start[i + 1] - start[i]) : substr(row, start[i])
+      gsub(/^ +| +$/, "", v)
+      print v
+    }
+  }'
+}
 for sw in "${switches[@]}"; do
   row="$(awk -v sw="${sw}" '$1 == sw' <<<"${out}")"
   if [[ -z "${row}" ]]; then
@@ -73,7 +95,10 @@ for sw in "${switches[@]}"; do
     fail=1
     continue
   fi
-  read -r _ state delivery _ config applied _ <<<"${row}"
+  state="$(fleet_column STATE "${row}")"
+  delivery="$(fleet_column DELIVERY "${row}")"
+  config="$(fleet_column CONFIG "${row}")"
+  applied="$(fleet_column APPLIED "${row}")"
   want_state="$(kubectl get switch "${sw}" -o jsonpath='{.status.state}')"
   want_config="$(sc_field "${sw}" '{.metadata.generation}')"
   want_applied="$(sc_field "${sw}" '{.status.appliedGeneration}')"
@@ -101,7 +126,7 @@ if [[ "$(kubectl get switch "${sw}" -o jsonpath='{.spec.configDelivery}')" != "S
   elif ! grep -q "did not report the request in time" <<<"${diff_out}"; then
     vlab::log "diff of the push-delivered ${sw} failed differently:"$'\n'"${diff_out}"
     fail=1
-  elif ! grep -q "was removed before the switch started it" <<<"${diff_out}"; then
+  elif ! grep -q "was removed before the switch reported starting it" <<<"${diff_out}"; then
     vlab::log "diff of the push-delivered ${sw} did not remove its request:"$'\n'"${diff_out}"
     fail=1
   fi

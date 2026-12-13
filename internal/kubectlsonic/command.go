@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	"path"
 	"strings"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"golang.org/x/term"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -59,10 +62,7 @@ func (o *Options) terminal() bool {
 	return ok && term.IsTerminal(int(f.Fd()))
 }
 
-func (o *Options) client() (client.Client, error) {
-	if o.Client != nil {
-		return o.Client, nil
-	}
+func (o *Options) restConfig() (*rest.Config, error) {
 	rules := clientcmd.NewDefaultClientConfigLoadingRules()
 	rules.ExplicitPath = o.Kubeconfig
 	cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, &clientcmd.ConfigOverrides{CurrentContext: o.Context}).ClientConfig()
@@ -70,6 +70,56 @@ func (o *Options) client() (client.Client, error) {
 		return nil, err
 	}
 	cfg.UserAgent = "kubectl-sonic"
+	return cfg, nil
+}
+
+// serverNow returns kube-apiserver's clock, from the Date header of a read
+// of /version over the kubeconfig's connection; with Options.Client set (in
+// tests), Options.Now.
+func (o *Options) serverNow(ctx context.Context) (time.Time, error) {
+	if o.Client != nil {
+		return o.Now(), nil
+	}
+	cfg, err := o.restConfig()
+	if err != nil {
+		return time.Time{}, err
+	}
+	hc, err := rest.HTTPClientFor(cfg)
+	if err != nil {
+		return time.Time{}, err
+	}
+	u, _, err := rest.DefaultServerUrlFor(cfg)
+	if err != nil {
+		return time.Time{}, err
+	}
+	u.Path = path.Join(u.Path, "/version")
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return time.Time{}, err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return time.Time{}, err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
+	t, err := http.ParseTime(resp.Header.Get("Date"))
+	if err != nil {
+		return time.Time{}, fmt.Errorf("kube-apiserver's answer (%s) carries no usable Date header", resp.Status)
+	}
+	return t, nil
+}
+
+func (o *Options) client() (client.Client, error) {
+	if o.Client != nil {
+		return o.Client, nil
+	}
+	cfg, err := o.restConfig()
+	if err != nil {
+		return nil, err
+	}
 	scheme := runtime.NewScheme()
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {
 		return nil, err
@@ -195,7 +245,7 @@ func (o *Options) execute(ctx context.Context, switchName string, req api.Switch
 	}
 	if f.noWait {
 		_, _ = fmt.Fprintf(o.out(), "request %s (%s) issued to %s; the switch starts it only until %s, and refuses it as Expired after that. kubectl sonic cancel %s removes it\n",
-			req.ID, req.Command, switchName, req.NotAfter.UTC().Format(time.RFC3339), switchName)
+			EscapeLine(req.ID), EscapeLine(string(req.Command)), EscapeLine(switchName), req.NotAfter.UTC().Format(time.RFC3339), EscapeLine(switchName))
 		return nil, nil
 	}
 	wait := f.wait
@@ -221,7 +271,7 @@ func (o *Options) execute(ctx context.Context, switchName string, req api.Switch
 		return nil, fmt.Errorf("%w; %s, removing request %s failed (%v): the switch may still start it until %s; remove it with kubectl sonic cancel %s",
 			err, why, req.ID, werr, req.NotAfter.UTC().Format(time.RFC3339), switchName)
 	case w == Withdrawn:
-		return nil, fmt.Errorf("%w; %s, request %s was removed before the switch started it (best effort: it never runs now)", err, why, req.ID)
+		return nil, fmt.Errorf("%w; %s, request %s was removed before the switch reported starting it (best effort: the switch does not start it now)", err, why, req.ID)
 	case w == AlreadyStarted:
 		return nil, fmt.Errorf("%w; %s, request %s was already started by the switch and runs to its end; kubectl sonic result %s shows it", err, why, req.ID, switchName)
 	}
@@ -248,10 +298,11 @@ func (o *Options) printResult(switchName string, st *api.SwitchCommandStatus) er
 		_, _ = fmt.Fprintf(out, "[output cut at %d of %d bytes]\n", len(st.Output), st.OutputBytes)
 	}
 	if st.Phase != api.SwitchCommandSucceeded {
+		// Escaped to one line (see escapedError).
 		return escapeError(fmt.Errorf("%s on %s: %s %s: %s", st.Command, switchName, st.Phase, st.Reason, st.Message))
 	}
 	if st.Message != "" {
-		_, _ = fmt.Fprintf(out, "[%s]\n", st.Message)
+		_, _ = fmt.Fprintf(out, "[%s]\n", EscapeLine(st.Message))
 	}
 	return nil
 }
@@ -449,7 +500,7 @@ func resultCommand(o *Options) *cobra.Command {
 			if sc.Status.RequestID == "" {
 				return fmt.Errorf("switch %s has not reported a command", args[0])
 			}
-			_, _ = fmt.Fprintf(o.out(), "# request %s %s: %s %s\n", sc.Status.RequestID, sc.Status.Command, sc.Status.Phase, sc.Status.Reason)
+			_, _ = fmt.Fprintf(o.out(), "# request %s %s: %s %s\n", EscapeLine(sc.Status.RequestID), EscapeLine(string(sc.Status.Command)), EscapeLine(string(sc.Status.Phase)), EscapeLine(sc.Status.Reason))
 			return o.printResult(args[0], &sc.Status)
 		},
 	}
@@ -466,12 +517,16 @@ the switch started and has not finished cannot be cancelled: cancel leaves it
 in place and exits with 2.
 
 --abandon also removes a started request that the switch has not reported by
-the time it should have (its start time plus its timeout plus 15 minutes):
-for a switch that does not come back after a reboot, a result the switch gave
-up, a Switch that is gone, or a switch that does not serve the SwitchCommand.
-It does not stop the request; it may still be running, or may have run. It
-records the request in the annotation ` + AnnotationAbandoned + `. The switch
-never runs a Reboot id it started again, and a new command gets a new id.`,
+the time it should have: its timeout plus 15 minutes after kube-apiserver
+recorded the status write that started it, on kube-apiserver's clock (never
+the switch's, which may be off). It is for a switch that does not come back
+after a reboot, a result the switch gave up, a Switch that is gone, or a
+switch that does not serve the SwitchCommand. It does not stop the request;
+it may still be running, or may have run. It records the request in the
+annotation ` + AnnotationAbandoned + `. The switch never runs a Reboot id it
+started again, but a new command gets a new id: a new Reboot after an
+abandoned one reboots the switch again once it is back. The check is advisory:
+whoever may edit the SwitchCommand can remove spec.request without it.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := o.client()
@@ -480,32 +535,42 @@ never runs a Reboot id it started again, and a new command gets a new id.`,
 			}
 			var res Cancellation
 			if abandon {
-				res, err = Abandon(cmd.Context(), c, o.Namespace, args[0], o.Now())
+				// The overdue check compares two times of kube-apiserver's
+				// clock, never the switch's or this machine's.
+				now, err := o.serverNow(cmd.Context())
+				if err != nil {
+					return fmt.Errorf("reading kube-apiserver's clock for --abandon: %w", err)
+				}
+				res, err = Abandon(cmd.Context(), c, o.Namespace, args[0], now)
+				if err != nil {
+					return err
+				}
 			} else {
 				res, err = Cancel(cmd.Context(), c, o.Namespace, args[0])
 			}
+			id, command, name := EscapeLine(res.ID), EscapeLine(string(res.Command)), EscapeLine(args[0])
 			switch {
 			case err != nil:
 				return err
 			case res.ID == "":
-				_, _ = fmt.Fprintf(o.out(), "%s has no pending request\n", args[0])
+				_, _ = fmt.Fprintf(o.out(), "%s has no pending request\n", name)
 			case res.Abandoned:
 				started := "at an unknown time"
-				if res.StartTime != nil {
-					started = "at " + res.StartTime.UTC().Format(time.RFC3339)
+				if res.StartedAt != nil {
+					started = "by " + res.StartedAt.UTC().Format(time.RFC3339) + " (kube-apiserver's clock)"
 				}
 				_, _ = fmt.Fprintf(o.out(), "WARNING: request %s (%s) on %s was abandoned: the switch started it %s and has not reported it. "+
 					"It was removed from the SwitchCommand but NOT stopped: it may still be running, or may have run (a Reboot may have rebooted the switch). "+
-					"The switch does not run this id again; a new command gets a new id. Annotation %s records it\n",
-					res.ID, res.Command, args[0], started, AnnotationAbandoned)
+					"The switch does not run this id again, but a new command gets a new id: a new Reboot reboots the switch again once it is back. Annotation %s records it\n",
+					id, command, name, started, AnnotationAbandoned)
 			case res.Phase == "":
-				_, _ = fmt.Fprintf(o.out(), "request %s removed from %s before the switch started it; it never runs\n", res.ID, args[0])
+				_, _ = fmt.Fprintf(o.out(), "request %s removed from %s before the switch reported starting it; the switch does not start it now\n", id, name)
 			default:
-				_, _ = fmt.Fprintf(o.out(), "request %s had already finished on %s (%s); removed it, nothing was cancelled\n", res.ID, args[0], res.Phase)
+				_, _ = fmt.Fprintf(o.out(), "request %s had already finished on %s (%s); removed it, nothing was cancelled\n", id, name, EscapeLine(string(res.Phase)))
 			}
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&abandon, "abandon", false, "Also remove a request the switch started and has not reported by its start time plus its timeout plus 15m; it is not stopped")
+	cmd.Flags().BoolVar(&abandon, "abandon", false, "Also remove a request the switch started and has not reported by its timeout plus 15m after kube-apiserver recorded its start; it is not stopped")
 	return cmd
 }

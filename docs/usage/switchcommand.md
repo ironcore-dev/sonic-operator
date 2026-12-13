@@ -50,31 +50,17 @@ status:
   once.
 - For a `Reboot`, the switch itself guarantees that, independent of
   `status` and of the object: before it runs a `Reboot` it writes the id
-  (with `issuedAt`, `notAfter`, the object's UID and the boot ID) to a
-  record on the switch (agent flag `--switchlet-command-record-dir`, a
-  `0700` directory owned by the agent's user; the file is `0600`, owned by
-  that user, replaced atomically and fsynced), which survives restarts of
-  the switchlet and reboots. The directory is created with its missing
-  parents (each `0700`); no component of its path may be a symbolic link,
-  and every existing parent must be a directory owned by root or the
-  agent's user that not everyone can write to (unless it has the sticky
-  bit). The directory must be on host storage that survives both a reboot
-  and a replacement of the agent: when the agent runs in a container, mount
-  it from the host (for example `-v
-  /var/lib/sonic-operator:/var/lib/sonic-operator`), or an upgrade of the
-  agent loses the record, and a `Reboot` id could run again within its
-  validity. The agent logs the record's path at startup, and whether a
-  `Reboot` can run with it. An id in the
+  to its record of executed requests (see
+  [The switch's record of executed Reboots](#the-switchs-record-of-executed-reboots)),
+  which survives restarts of the switchlet, reboots, and a replacement of
+  the agent whose record directory is mounted from the host. An id in the
   record is refused (`Refused`, reason `AlreadyRun`), also when another
   request ran in between, when the `SwitchCommand` was deleted and created
-  again, or when `status` was reset. An entry is kept until an hour after
-  its `notAfter` on the switch's clock; by then the request is refused as
-  `Expired` anyway. The record holds at most 256 entries. If it cannot be
-  read or written, or is full, no `Reboot` runs (`Refused`, reason
-  `RecordUnavailable`); this is checked, by writing the record, before
-  `status` says `Running`. Read commands still run. A `Reboot` found
-  `Running` after a restart is judged by the record alone, never by
-  `status` (see below).
+  again, or when `status` was reset. If the record cannot be read or
+  written, or is full, no `Reboot` runs (`Refused`, reason
+  `RecordUnavailable`); this is checked before `status` says `Running`.
+  Read commands still run. A `Reboot` found `Running` after a restart is
+  judged by the record alone, never by `status` (see below).
 - A request is immutable. kube-apiserver refuses a new request while the
   previous one has not finished (`status.requestID` equals its id and
   `status.phase` is `Succeeded`, `Failed` or `Refused`), and a new request
@@ -97,11 +83,16 @@ status:
   be able to write it. The record entry is written before every reboot, so
   a `Reboot` whose id the record does not hold never ran (the switchlet
   stopped between the `Running` write and the record, or someone else
-  wrote `status`): it is reported `Failed`/`Interrupted` with a message
-  that says so, and its id is recorded then, so it never runs later
-  either. Without evidence (the same boot, no boot ID in the record, a boot
-  ID that cannot be read, or a record that cannot be read) a `Reboot` stays
-  `Failed`/`Interrupted`. The boot ID does not move with steps of the wall
+  wrote `status`), unless the record was created after the request was
+  issued (an earlier record may have been lost; then no claim is made
+  either way). The switch records that id first, so that it does not run
+  later, and only then reports it `Failed`/`Interrupted` with a message
+  that says so. While the id cannot be recorded (the record is read-only,
+  full or the disk is full), `status` stays `Running`, its message says
+  why, and the switch tries again. Without evidence (the same boot, no
+  boot ID in the record, a boot ID that cannot be read, or a record that
+  cannot be read) a `Reboot` is reported `Failed`/`Interrupted`; the switch
+  does not run it while it cannot read its record. The boot ID does not move with steps of the wall
   clock, unlike a boot time. The switchlet cannot tell a boot the request
   caused from another restart after it. A `Running` request of a
   `SwitchCommand` of another `Switch` object of the same name is left as it
@@ -154,11 +145,13 @@ valid until it is removed.
 `issuedAt` is the issuer's clock, `notAfter` is checked against the
 switch's clock. The switch refuses a request whose `issuedAt` lies more
 than 2 minutes after its own clock (`Refused`, reason `NotYetValid`), so a
-request starts at most 1h plus 2 minutes after the switch's clock read its
-`issuedAt`. Keep the switch's and the operators' clocks within a minute or
-so (NTP): a switch clock behind the issuer's by d starts requests up to d
-after `notAfter`, one ahead by more than the validity refuses every request
-as `Expired`.
+read starts at most 1h plus 2 minutes after the switch's clock read its
+`issuedAt`. A switch's clock is often hours off right after a boot, until
+NTP corrects it: a switch clock behind the issuer's by d starts reads up to
+d after `notAfter`, one ahead by more than the validity refuses every
+request as `Expired`. A `Reboot` is checked against kube-apiserver's clock
+as well (below), and nothing that keeps a `Reboot` from running twice
+depends on the switch's clock.
 
 Before a `Reboot` the switch also reads kube-apiserver's clock, from the
 HTTP `Date` header of a read of its `SwitchCommand` over its own
@@ -172,8 +165,9 @@ expired. A request whose `Date` header cannot be read is retried; one
 without a usable header is refused. Reads are checked against the switch's
 clock only. What remains: the check is as good as kube-apiserver's clock
 and its `Date` header (a second's resolution plus half the round trip), and the
-switch's clock may still be up to 2 minutes off for what it writes to
-`status` and for when its record drops an entry. Neither time is set by kube-apiserver: a user who may write
+times the switch writes to `status` (`startTime`, `completionTime`) are its
+own clock, up to 2 minutes off from kube-apiserver's for a `Reboot` and
+unbounded for a read. `issuedAt` and `notAfter` are not set by kube-apiserver: a user who may write
 `SwitchCommand` and sets `issuedAt` in the future while no switchlet serves
 the switch can still schedule a request for when the switch's clock
 reaches that time (minus 2 minutes), within the 1h window. That user may
@@ -189,6 +183,62 @@ end). `--no-wait` prints until when the switch may start the request.
 A request refused as `Expired`, `NotYetValid` or `ClockMismatch` never runs
 later; once the clocks are fixed, issue it again (`kubectl sonic` gives it a
 new id).
+
+### The switch's record of executed Reboots
+
+The switch keeps the ids of the `Reboot` requests it started in a record on
+its own storage: agent flag `--switchlet-command-record-dir` (default
+`/var/lib/sonic-operator/switchlet-commands`), one file
+`executed-requests.json` with each id, `issuedAt`, `notAfter`, the time the
+switch started it (on its own clock, for people only), the boot ID and the
+object's UID.
+
+- The directory is `0700` and owned by the agent's user; the file is
+  `0600`, owned by that user, replaced atomically (written, fsynced,
+  renamed, the directory fsynced). The directory is created with its
+  missing parents (each `0700`, each parent fsynced after it). The switch
+  walks the path from `/` one component at a time, never following a
+  symbolic link, and works through the opened directory, so the path
+  cannot be swapped between check and use. `/` and every parent must be
+  owned by root or the agent's user and must not be writable by its group
+  or everyone, unless it has the sticky bit (like `/tmp`): otherwise
+  another user could rename the record away. A record that is missing is
+  never read as an empty one.
+- It must be on host storage that survives both a reboot and a
+  replacement of the agent: when the agent runs in a container, mount it
+  from the host (for example
+  `-v /var/lib/sonic-operator:/var/lib/sonic-operator`). An agent replaced
+  with the host directory mounted keeps working with the same record.
+- Reading the record never changes it, and no entry expires. The switch's
+  wall clock is not trusted for anything that keeps an id in the record:
+  it is often hours off after a boot until NTP corrects it, and it may
+  step back as well.
+- The record holds at most 256 entries. Only to make room for a new one,
+  the switch drops the oldest entry that provably cannot be replayed:
+  kube-apiserver's clock, read by the switchlet just before (the clock
+  check above), is more than an hour past the entry's `notAfter`, and
+  neither the entry's `issuedAt` nor its start time lies after it. The
+  switch starts a `Reboot` only while kube-apiserver's clock is not past
+  its `notAfter`, so a replay of that request is refused as `Expired`
+  anyway (as long as kube-apiserver's clock does not step back by more
+  than the hour). An entry without a `notAfter` is never dropped. When the
+  record is full and no entry may be dropped, every `Reboot` is refused
+  (`RecordUnavailable`, "it is full"). To clear it: stop the agent, remove
+  from the file the entries whose `notAfter` lies more than an hour in the
+  past on a correct clock (keep the file `0600` and valid JSON), and start
+  the agent again. Do not delete the file: see below.
+- A new record is created (when the switchlet starts, or when a `Reboot`
+  comes and there is none) with kube-apiserver's clock as its creation
+  time, and the agent logs a warning, louder when the `SwitchCommand`'s
+  status shows a request this switch handled. A missing record may mean
+  that one was lost: a new disk, an agent container without the host
+  directory mounted, a removed directory. A new record therefore refuses
+  every `Reboot` issued before it was created, or up to 7 minutes after
+  (the issuer's clock may be 2 minutes ahead), with reason
+  `RecordUnavailable`: such a request may have run against the lost record.
+  Issue the reboot again; `kubectl sonic` gives it a new id. On a new
+  switch the record is created when the switchlet first starts, so this
+  affects only a `Reboot` issued before or right after that.
 
 ### A request that is never reported
 
@@ -212,21 +262,36 @@ no longer serves this `SwitchCommand`.
   not started with `cancel`, wait for a started one, or abandon it once it
   is overdue.
 - `kubectl sonic cancel SWITCH --abandon` removes a started request once it
-  is overdue (or has no `status.startTime`), and refuses before that. It
-  does **not** stop the request: it may still be running, or may have run
-  (a `Reboot` may have rebooted the switch), and the plugin prints a
-  warning that says so. It writes, in the same update (with the
-  `resourceVersion` it read), the annotation
+  is overdue, and refuses before that. Overdue is counted on
+  kube-apiserver's clock only: from the time kube-apiserver recorded for
+  the latest write of the `SwitchCommand`'s status (the `managedFields`
+  entry of the `status` subresource; the switch started the request by
+  then) plus the request's timeout plus 15 minutes, against the `Date` of
+  a kube-apiserver response. `status.startTime` is the switch's clock,
+  which may be hours off, and is not used for it. Without such a time the
+  request is not abandoned. It does **not** stop the request: it may still
+  be running, or may have run (a `Reboot` may have rebooted the switch),
+  and the plugin prints a warning that says so. It writes, in the same
+  update (with the `resourceVersion` it read), the annotation
   `sonic.k8c.io/abandoned-request` (`<id> <command> <phase> since <start>,
-  abandoned at <time>`), which `kubectl sonic status` shows; the API audit
-  log records who did it. `switchcommand-editor-role` permits it; `status`
-  is not touched. The switch ignores the annotation.
-- At most once still holds after an abandon: the switch's record refuses a
-  `Reboot` id it started, kube-apiserver refuses a new request whose id
-  `status.requestID` holds, and `kubectl sonic` gives every new command a
-  new id. If the abandoned request is still running, the switch runs the
-  next request after it, one at a time, and the abandoned request's result,
-  if it is written, names its own id.
+  abandoned at <time>`); the API audit log records who did it.
+  `switchcommand-editor-role` permits it; `status` is not touched. The
+  switch ignores the annotation.
+- The overdue check is advisory: whoever may edit the `SwitchCommand` (the
+  same `switchcommand-editor-role`) can remove `spec.request` with `kubectl
+  edit` without it, and can write the annotation. `kubectl sonic status`
+  therefore shows the annotation as a claim: "marked abandoned by
+  annotation".
+- Removing a `Running` `Reboot` and issuing a new one makes the switch
+  reboot again when it comes back: the new request has a new id, and the
+  switch runs it. Abandon a `Reboot` only when the switch is not coming
+  back, or when a second reboot is acceptable.
+- At most once per id still holds after an abandon: the switch's record
+  refuses a `Reboot` id it started, kube-apiserver refuses a new request
+  whose id `status.requestID` holds, and `kubectl sonic` gives every new
+  command a new id. If the abandoned request is still running, the switch
+  runs the next request after it, one at a time, and the abandoned
+  request's result, if it is written, names its own id.
 - Deleting the `SwitchCommand` also clears it; `kubectl sonic` creates it
   again on the next command. Prefer `--abandon`: it keeps `status` and
   records what was done.
@@ -358,8 +423,8 @@ cp bin/kubectl-sonic /usr/local/bin/
 | `kubectl sonic run SWITCH COMMAND [--interface] [--vrf]` | Runs any read command of the allowlist by its name. |
 | `kubectl sonic reboot SWITCH --yes` | Cold-reboots the switch (see the warning under [Who may run commands](#who-may-run-commands)). |
 | `kubectl sonic result SWITCH` | Prints the last result again. |
-| `kubectl sonic cancel SWITCH` | Removes the pending request if the switch has not started it (it never runs then), or if the switch finished it, and says which. A request the switch is running cannot be cancelled: `cancel` leaves it in place and exits with 2. |
-| `kubectl sonic cancel SWITCH --abandon` | Also removes a started request that the switch has not reported by its start time plus its timeout plus 15 minutes, without stopping it, and records that in an annotation (see [A request that is never reported](#a-request-that-is-never-reported)). |
+| `kubectl sonic cancel SWITCH` | Removes the pending request if the switch has not reported starting it (the switch does not start it after that), or if the switch finished it, and says which. A request the switch is running cannot be cancelled: `cancel` leaves it in place and exits with 2. |
+| `kubectl sonic cancel SWITCH --abandon` | Also removes a started request that the switch has not reported by its timeout plus 15 minutes after kube-apiserver recorded its start, without stopping it, and records that in an annotation (see [A request that is never reported](#a-request-that-is-never-reported)). |
 
 Common flags: `--kubeconfig`, `--context`, `-n` (default `sonic-switches`),
 `--raw-output`, `--timeout` (run time on the switch), `--wait` (how long to
@@ -369,13 +434,19 @@ wait for the result), `--valid-for` (see [Validity](#validity)) and
 Everything the plugin reads from the cluster (names, labels, spec and
 status of `Switch`, `SwitchConfig` and `SwitchCommand`, and errors that
 embed them) passes one escaping step before it reaches standard output or
-standard error, in every subcommand: control characters other than newline
-and tab (C0 and C1 controls, Unicode bidi controls, the line and paragraph
-separators) are printed as `\x1b` or `\u009b`, and bytes that are not
-UTF-8 as `\xNN`, so that what a switch reports cannot drive the terminal.
-In the tables of `kubectl sonic status` tabs and newlines in values are
-escaped as `\t` and `\n` too, so a value cannot add a column or a row.
-The one exception is a command's output (`status.output`) with
+standard error, in every subcommand: control characters (C0 and C1
+controls, Unicode bidi controls, the line and paragraph separators) and
+invisible format characters (Unicode category Cf, such as zero-width space
+and joiner, word joiner, byte order mark and soft hyphen) are printed as
+`\x1b` or `\u200b`, and bytes that are not UTF-8 as `\xNN`, so that what a
+switch reports cannot drive the terminal or make two values print alike.
+Every value printed on one line (names, phases, reasons, `status.message`,
+hints, annotations, the tables of `kubectl sonic status`, the lines of
+`kubectl sonic diff`, and every error) has its tabs and newlines escaped as
+`\t` and `\n` too, so that it cannot add a column, or a line that looks
+like the plugin's own; a message cut to fit a table is cut between
+characters and escapes. Only a command's output (`status.output`) prints
+newlines as they are. The one exception to escaping is a command's output (`status.output`) with
 `--raw-output` to a file or another program, which is passed on as the
 switch reported it; without `--raw-output`, and on a terminal always, it is
 escaped too. Whoever uses `--raw-output` takes the risk that the raw output

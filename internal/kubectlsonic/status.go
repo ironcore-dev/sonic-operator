@@ -135,7 +135,8 @@ func SwitchStatus(ctx context.Context, c client.Reader, namespace, name string, 
 			row("Last command", fmt.Sprintf("%s %s: %s %s", st.RequestID, st.Command, st.Phase, st.Reason))
 		}
 		if a := v.command.Annotations[AnnotationAbandoned]; a != "" {
-			row("Abandoned request", a)
+			// Anyone who may write the SwitchCommand can write it.
+			row("Abandoned request (annotation, a claim)", a)
 		}
 	}
 	if err := w.Flush(); err != nil {
@@ -164,17 +165,15 @@ func printConditions(out io.Writer, title string, conditions []metav1.Condition)
 }
 
 // cell returns s for one cell of a table, escaped before it reaches
-// tabwriter: EscapeControl escapes the control characters, among them the
-// ones tabwriter acts on (vertical tab, form feed, carriage return), and a
-// byte that is not UTF-8, such as tabwriter's escape byte 0xff; cell also
-// escapes tab and newline, which EscapeControl keeps, so that a value from
-// the cluster can add neither a column nor a row. The only real tabs and
-// newlines of a table are the ones the plugin writes between cells.
+// tabwriter: EscapeLine escapes the control characters, among them the
+// ones tabwriter acts on (vertical tab, form feed, carriage return), a
+// byte that is not UTF-8, such as tabwriter's escape byte 0xff, and tab and
+// newline, so that a value from the cluster can add neither a column nor a
+// row. The only real tabs and newlines of a table are the ones the plugin
+// writes between cells.
 func cell(s string) string {
-	return cellEscaper.Replace(EscapeControl(s))
+	return EscapeLine(s)
 }
-
-var cellEscaper = strings.NewReplacer("\t", `\t`, "\n", `\n`)
 
 func cells(values ...string) []any {
 	out := make([]any, len(values))
@@ -184,12 +183,11 @@ func cells(values ...string) []any {
 	return out
 }
 
+// oneLine returns s on one line of at most n bytes, escaped (see
+// EscapeLineCut): runs of white space are one space, and a cut falls
+// between runes and escapes.
 func oneLine(s string, n int) string {
-	s = EscapeControl(strings.Join(strings.Fields(s), " "))
-	if len(s) > n {
-		return s[:n-3] + "..."
-	}
-	return s
+	return EscapeLineCut(strings.Join(strings.Fields(s), " "), n)
 }
 
 func dash(s string) string {
@@ -274,7 +272,9 @@ func (v *switchView) lastCommand() string {
 	}
 	if st := v.command.Status; st.RequestID != "" {
 		if v.command.Spec.Request == nil && !api.SwitchCommandTerminal(st.Phase) && abandonedID(v.command) == st.RequestID {
-			return fmt.Sprintf("%s %s (abandoned)", st.Command, st.Phase)
+			// A claim: anyone who may write the SwitchCommand can write
+			// the annotation.
+			return fmt.Sprintf("%s %s (marked abandoned by annotation)", st.Command, st.Phase)
 		}
 		return fmt.Sprintf("%s %s", st.Command, st.Phase)
 	}

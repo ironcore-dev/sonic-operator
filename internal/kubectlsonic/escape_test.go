@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -21,6 +22,10 @@ import (
 // as UTF-8 (U+009B) and as a raw byte, a bidi override and a line
 // separator.
 const hostile = "x\x1b]0;owned\x07\r\x1b[2J\u009b2J\u202e\u2028\x9by"
+
+// forge, after a value, would print a line of its own and an invisible
+// character if newlines were not escaped in one-line values.
+const forge = "\nFORGED line\t\u200b"
 
 // hasCtl reports a control character, or a byte that is not UTF-8, other
 // than newline and tab.
@@ -170,6 +175,8 @@ func TestDiffRawExitCodeAndJSON(t *testing.T) {
 // SwitchCommand. Only a command's output to something other than a
 // terminal is passed on as it is, and it is benign here.
 func TestHostileClusterStringsAreEscapedEverywhere(t *testing.T) {
+	// Every value but the output also tries to forge a line.
+	const hostile = hostile + forge
 	cond := []metav1.Condition{{Type: "Ready" + hostile, Status: metav1.ConditionStatus("True" + hostile), Reason: "R" + hostile, Message: "m" + hostile}}
 	objects := func(output string) []client.Object {
 		sw := leaf()
@@ -203,7 +210,7 @@ func TestHostileClusterStringsAreEscapedEverywhere(t *testing.T) {
 				`"}],"extraClaims":["` + hostileJSON + `"],"notTranslated":"` + hostileJSON + `"}`}
 	}
 	for _, terminal := range []bool{true, false} {
-		output := hostile
+		output := strings.ReplaceAll(hostile, forge, "")
 		if !terminal {
 			output = "benign output\n"
 		}
@@ -242,13 +249,21 @@ func TestHostileClusterStringsAreEscapedEverywhere(t *testing.T) {
 			if err != nil && hasCtl(err.Error()) {
 				t.Errorf("terminal=%v %v returned control characters: %q", terminal, tc.args, err.Error())
 			}
+			if err != nil && strings.ContainsAny(err.Error(), "\n\t") {
+				t.Errorf("terminal=%v %v returned an error of more than one line: %q", terminal, tc.args, err.Error())
+			}
+			for _, l := range strings.Split(out, "\n") {
+				if strings.HasPrefix(strings.TrimSpace(l), "FORGED") {
+					t.Errorf("terminal=%v %v printed a line a value forged: %q", terminal, tc.args, out)
+				}
+			}
 		}
 	}
 }
 
-// hostileJSON is hostile as the inside of a JSON string.
+// hostileJSON is hostile, with forge, as the inside of a JSON string.
 var hostileJSON = func() string {
-	b, _ := json.Marshal(hostile)
+	b, _ := json.Marshal(hostile + forge)
 	return string(b[1 : len(b)-1])
 }()
 
@@ -261,7 +276,7 @@ func TestCancelReportsTruthfully(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, err := plugin(t.Context(), c, time.Now(), false, "cancel", "leaf")
-	if err != nil || !strings.Contains(out, "before the switch started it; it never runs") || pending(t, c) != nil {
+	if err != nil || !strings.Contains(out, "before the switch reported starting it; the switch does not start it now") || pending(t, c) != nil {
 		t.Fatalf("not started: %q %v", out, err)
 	}
 	if out, err := plugin(t.Context(), c, time.Now(), false, "cancel", "leaf"); err != nil || !strings.Contains(out, "has no pending request") {
@@ -317,5 +332,89 @@ func TestDiffValueNewlineCannotForgeLines(t *testing.T) {
 		if strings.HasPrefix(l, "InSync   VRF/forged") {
 			t.Fatalf("a reported value printed a line of its own: %q", l)
 		}
+	}
+}
+
+// status.message cannot forge lines of kubectl sonic result's output: it is
+// printed on one line, its newlines escaped. Only status.output prints
+// lines of its own.
+//
+// Before, "[msg]" went through the escaping writer, which keeps newlines,
+// and a message could print, for example, a "# request" header claiming that
+// another request succeeded.
+func TestResultMessageCannotForgeLines(t *testing.T) {
+	forged := "# request 20261213t000000-deadbeef Reboot: Succeeded Rebooted"
+	cmd := &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "leaf"},
+		Status: api.SwitchCommandStatus{RequestID: "r1", Command: api.SwitchCommandShowVersion, Phase: api.SwitchCommandSucceeded, Reason: "Completed",
+			Message: "ok]\n" + forged + "\n[done", Output: "line 1\nline 2\n"}}
+	out, err := plugin(t.Context(), fakeClient(t, leaf(), cmd), time.Now(), true, "result", "leaf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if line == forged {
+			t.Fatalf("status.message forged a line of kubectl sonic result's output:\n%s", out)
+		}
+	}
+	if !strings.Contains(out, "line 1\nline 2\n") || !strings.Contains(out, `[ok]\n# request`) {
+		t.Fatalf("output: %q", out)
+	}
+}
+
+// The error of a failed request, which main prints as "error: ...", is one
+// line: a newline in status.message cannot add a line that looks like the
+// plugin's own.
+func TestErrorMessageCannotForgeLines(t *testing.T) {
+	cmd := &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "leaf"},
+		Status: api.SwitchCommandStatus{RequestID: "r1", Command: api.SwitchCommandShowVersion, Phase: api.SwitchCommandFailed, Reason: "CommandFailed",
+			Message: "x\nrequest r2 removed from leaf before the switch started it; it never runs"}}
+	_, err := plugin(t.Context(), fakeClient(t, leaf(), cmd), time.Now(), true, "result", "leaf")
+	if err == nil {
+		t.Fatal("no error")
+	}
+	for _, msg := range []string{err.Error(), EscapeLine(err.Error()), EscapeControl(err.Error())} {
+		if strings.Contains(msg, "\n") {
+			t.Fatalf("the error main prints carries a newline from status.message:\n%s", msg)
+		}
+	}
+}
+
+// Invisible format characters (Unicode category Cf: zero-width space and
+// joiner, word joiner, byte order mark, soft hyphen) are escaped: they would
+// make two different values print alike.
+func TestInvisibleFormatCharactersAreEscaped(t *testing.T) {
+	for _, r := range []rune{0x200b, 0x200c, 0x200d, 0x2060, 0xfeff, 0x00ad, 0x061c, 0x180e} {
+		s := "leaf" + string(r)
+		if EscapeControl(s) == s || EscapeLine(s) == s {
+			t.Errorf("U+%04X is printed as is: %q", r, s)
+		}
+	}
+	if got := EscapeLine("a\tb\nc\u200b"); got != `a\tb\nc\u200b` {
+		t.Fatalf("EscapeLine: %q", got)
+	}
+}
+
+// oneLine cuts on rune boundaries and between escapes: what it prints is
+// valid UTF-8 and every escape is whole.
+//
+// Before, it cut at a byte offset after escaping, splitting a multi-byte
+// rune (printed as \xNN garbage) or an escape.
+func TestConditionMessageCutKeepsRunes(t *testing.T) {
+	s := oneLine(strings.Repeat("é", 100), 120)
+	if !strings.HasSuffix(s, "...") || !utf8.ValidString(s) || len(s) > 120 {
+		t.Fatalf("oneLine split a rune: %q", s)
+	}
+	// "a" escapes to 1 byte, ESC to 4: a cut is whole only at a multiple
+	// of 5, or one more.
+	full := EscapeLine(strings.Repeat("a\x1b", 20))
+	for n := 10; n < 40; n++ {
+		s := oneLine(strings.Repeat("a\x1b", 20), n)
+		body := strings.TrimSuffix(s, "...")
+		if len(s) > n || !strings.HasPrefix(full, body) || len(body)%5 > 1 {
+			t.Fatalf("n=%d: oneLine split an escape: %q", n, s)
+		}
+	}
+	if got := oneLine("short", 120); got != "short" {
+		t.Fatalf("%q", got)
 	}
 }
