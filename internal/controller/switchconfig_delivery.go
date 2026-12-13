@@ -697,6 +697,12 @@ func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, s
 		fail(appliedReasonOutcomeUnknown, fmt.Sprintf("deliver SwitchConfig generation %d (outcome may be pending): %s", sc.Generation, message))
 		return
 	}
+	recordAnswer(staged, results, err, report, fail)
+}
+
+// recordAnswer records the agent's answer to a generation it answered with
+// one result per entry.
+func recordAnswer(staged []*stagedEntry, results []agent.SwitchConfigEntryResult, err error, report *deliveryReport, fail func(reason, message string)) {
 	switch agentclient.SwitchConfigStatusCode(err) {
 	case agenterrors.TRANSACTION_REQUIRED:
 		fail(appliedReasonNotTransactional, err.Error())

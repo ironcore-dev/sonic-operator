@@ -637,7 +637,15 @@ func TestRenewalAfterACrashDuringInstallRenewal(t *testing.T) {
 	if err := creds.Install(ca.signRequest(t, mustCSR(t, key, testUser), now.Add(-20*time.Hour), now.Add(10*time.Hour)), testUser); err != nil {
 		t.Fatal(err)
 	}
-	cs, _ := renewalAPI(testUser)
+	// kube-apiserver records the requester; the fake does not.
+	cs := fake.NewClientset()
+	created := 0
+	cs.PrependReactor("create", "certificatesigningrequests", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		created++
+		csr := a.(k8stesting.CreateAction).GetObject().(*certificatesv1.CertificateSigningRequest)
+		csr.Spec.Username, csr.UID = testUser, types.UID(fmt.Sprintf("renewal-%d", created))
+		return false, nil, nil
+	})
 	r := &renewer{cs: cs, creds: creds, switchName: "leaf1"}
 	if _, err := r.renew(t.Context(), testUser, 30*time.Hour); !errors.Is(err, errRenewalPending) {
 		t.Fatal(err)
