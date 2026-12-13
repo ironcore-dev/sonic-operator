@@ -593,6 +593,47 @@ func TestManySourcesDoNotLockOutNewSwitches(t *testing.T) {
 	}
 }
 
+// A client rotating through addresses must not keep the table of tracked
+// sources full either: a refused request does not keep its source tracked,
+// so only sources the global limit admits recently stay, and a switch that
+// was never seen before finds room.
+func TestRefusedRequestsDoNotKeepSourcesTracked(t *testing.T) {
+	start := time.Unix(1_700_000_000, 0)
+	now := start
+	l := newLimiter(RateLimit{}, func() time.Time { return now })
+	prefix := netip.MustParsePrefix("2001:db8:1:2::/64").Addr().As16()
+	next := uint32(0)
+	newAddr := func() netip.Addr {
+		a := prefix
+		next++
+		a[12], a[13], a[14], a[15] = byte(next>>24), byte(next>>16), byte(next>>8), byte(next)
+		return netip.AddrFrom16(a)
+	}
+	// For 400 s: 100 new addresses per second, and every second one more
+	// request from every address the table tracks, so that none of them
+	// looks idle.
+	for step := range 4000 {
+		now = start.Add(time.Duration(step) * 100 * time.Millisecond)
+		for range 10 {
+			l.allow(newAddr())
+		}
+		if step%10 == 0 {
+			tracked := make([]netip.Addr, 0, len(l.sources))
+			for a := range l.sources {
+				tracked = append(tracked, a)
+			}
+			for _, a := range tracked {
+				l.allow(a)
+			}
+		}
+	}
+	// The flood pauses for two seconds, so the global limit has room again.
+	now = now.Add(2 * time.Second)
+	if ok, _ := l.allow(netip.MustParseAddr("192.0.2.77")); !ok {
+		t.Fatalf("a new switch was refused; %d sources tracked", len(l.sources))
+	}
+}
+
 // Refused requests are counted, but raise one event per switch and reason
 // at a time, not one per request.
 func TestRefusalsDoNotFloodEvents(t *testing.T) {

@@ -39,9 +39,10 @@ const (
 
 	// maxRateSources bounds the per-source table. A source is forgotten once
 	// its bucket is full again; while the table is full of active sources,
-	// new sources are refused. Sources enter the table only within the
-	// global limit, so with the defaults it holds at most
-	// DefaultRateGlobalBurst + DefaultRateGlobal * 10 s = 700 active sources.
+	// new sources are refused. Sources enter the table, and stay active,
+	// only with requests the global limit served, so with the defaults it
+	// holds at most DefaultRateGlobalBurst + DefaultRateGlobal * 10 s = 700
+	// active sources.
 	maxRateSources = 10000
 )
 
@@ -89,23 +90,32 @@ func newLimiter(cfg RateLimit, now func() time.Time) *limiter {
 // does not use up the global budget. A new source starts with a full bucket,
 // so only the global limit decides its first request, and it is tracked only
 // once the global limit let it through. New sources therefore enter the
-// table no faster than the global rate, and a client rotating through many
-// addresses (an IPv6 /64, for example) cannot fill the table and lock out
-// switches that have not been seen yet; it can only use up the global
-// budget, which bounds every client together anyway.
+// table no faster than the global rate. A source stays tracked by requests
+// that are served, not by refused ones: a refused request takes no token
+// from its source's bucket and does not count as activity, so a source
+// whose last served request lies one refill period back is idle and can be
+// forgotten (forgetIdle). Served requests are bounded by the global rate,
+// so a client rotating through many addresses (an IPv6 /64, for example)
+// can neither fill the table nor keep it full, and cannot lock out switches
+// that have not been seen yet; it can only use up the global budget, which
+// bounds every client together anyway.
 func (l *limiter) allow(addr netip.Addr) (ok bool, retryAfter int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
 	perSource, global := retrySeconds(l.cfg.PerSource), retrySeconds(l.cfg.Global)
 	if src, ok := l.sources[addr]; ok {
-		src.seen = now
-		if !src.limiter.AllowN(now, 1) {
+		r := src.limiter.ReserveN(now, 1)
+		if !r.OK() || r.DelayFrom(now) > 0 {
+			r.CancelAt(now)
 			return false, perSource
 		}
 		if !l.global.AllowN(now, 1) {
+			// Not served: the source keeps its token.
+			r.CancelAt(now)
 			return false, global
 		}
+		src.seen = now
 		return true, 0
 	}
 	if len(l.sources) >= maxRateSources {
@@ -129,8 +139,9 @@ func retrySeconds(perSecond float64) int {
 	return int(max(1, math.Ceil(1/perSecond)))
 }
 
-// forgetIdle drops sources whose bucket has refilled; they are recreated
-// full, so forgetting them changes nothing.
+// forgetIdle drops sources whose bucket has refilled: seen is the time of
+// the source's last served request, the last time it took a token. They are
+// recreated full, so forgetting them changes nothing.
 func (l *limiter) forgetIdle(now time.Time) {
 	refill := time.Duration(float64(l.cfg.PerSourceBurst) / l.cfg.PerSource * float64(time.Second))
 	for addr, src := range l.sources {
