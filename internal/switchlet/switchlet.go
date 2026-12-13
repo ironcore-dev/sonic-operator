@@ -130,6 +130,10 @@ type Config struct {
 	// MaxCommandOutput bounds the output kept of one command. Default 64 KiB,
 	// at most 256 KiB.
 	MaxCommandOutput int
+	// CommandRecordDir is the private (0700) directory of the switch's
+	// durable record of the destructive SwitchCommand requests it started
+	// (see executedRecord). Without it, no Reboot runs.
+	CommandRecordDir string
 	// RebootApplyHold is how long the switchlet applies no generation after
 	// the switch accepted a Reboot, while it shuts down. Default 10m; the
 	// process normally ends before.

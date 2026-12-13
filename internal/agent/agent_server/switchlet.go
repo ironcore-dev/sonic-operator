@@ -153,6 +153,8 @@ type switchletOptions struct {
 	// Commands serves SwitchCommand (--switchlet-commands).
 	Commands      bool
 	CommandOutput int
+	// CommandRecordDir is switchlet.Config.CommandRecordDir.
+	CommandRecordDir string
 	// EnrollPoll is the interval between enrollment certificate polls.
 	// Default switchlet.DefaultEnrollPoll.
 	EnrollPoll time.Duration
@@ -175,10 +177,11 @@ func switchletOptionsFromFlags() switchletOptions {
 		Device: func() (switchlet.Device, error) {
 			return switchlet.ReadDevice(*switchletSerialNumber, *switchletMACAddress, *switchletMACAddressFile)
 		},
-		Renewal:       *switchletRenewal,
-		Commands:      *switchletCommands,
-		CommandOutput: *switchletCommandOutput,
-		Logf:          log.Printf,
+		Renewal:          *switchletRenewal,
+		Commands:         *switchletCommands,
+		CommandOutput:    *switchletCommandOutput,
+		CommandRecordDir: *switchletCommandRecord,
+		Logf:             log.Printf,
 	}
 }
 
@@ -268,7 +271,7 @@ func startSwitchlet(ctx context.Context, server *proxyServer, writes ceiling.Cei
 	s, err := switchlet.New(switchlet.Config{
 		Endpoint: switchlet.EndpointOf(b), Credentials: creds, Name: b.Switch, Username: b.Username,
 		Applier: newSwitchletApplier(server, writes), DriverVersion: releaseinfo.Current().SourceCommit, Renewal: renewal,
-		Commander: commander, MaxCommandOutput: o.CommandOutput, Logf: o.Logf,
+		Commander: commander, MaxCommandOutput: o.CommandOutput, CommandRecordDir: o.CommandRecordDir, Logf: o.Logf,
 	})
 	if err != nil {
 		return err

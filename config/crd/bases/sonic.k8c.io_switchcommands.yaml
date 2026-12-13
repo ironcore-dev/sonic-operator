@@ -90,7 +90,10 @@ spec:
                   id:
                     description: |-
                       ID identifies the request. The switch runs each id at most once and
-                      reports it in status.requestID.
+                      reports it in status.requestID. For a Reboot the switch keeps a
+                      durable record of the ids it started, until an hour after their
+                      notAfter, and refuses an id it holds (reason AlreadyRun), also from a
+                      re-created SwitchCommand or after other requests ran in between.
                     maxLength: 63
                     minLength: 1
                     pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
@@ -161,6 +164,7 @@ spec:
                   Reboot found Running after the switchlet restarted is reported as
                   Rebooted only if the switch now runs in another boot.
                 maxLength: 64
+                pattern: ^[A-Za-z0-9-]*$
                 type: string
               command:
                 description: Command is the command of that request.
@@ -180,8 +184,11 @@ spec:
                 format: date-time
                 type: string
               executedBy:
-                description: ExecutedBy is the identity of the switch that ran the
-                  request.
+                description: |-
+                  ExecutedBy is the identity of the switch that ran the request,
+                  switch:<name>:<tag>:<generation>.
+                maxLength: 320
+                pattern: ^[!-~]*$
                 type: string
               message:
                 description: Message explains the phase.
@@ -212,9 +219,13 @@ spec:
                 type: string
               reason:
                 description: Reason is a CamelCase reason for the phase.
+                maxLength: 64
+                pattern: ^[A-Za-z][A-Za-z0-9]*$
                 type: string
               requestID:
                 description: RequestID is the id of the request this status describes.
+                maxLength: 63
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                 type: string
               startTime:
                 description: StartTime is when the switch started the request.

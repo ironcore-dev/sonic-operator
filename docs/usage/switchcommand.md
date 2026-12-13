@@ -48,6 +48,21 @@ status:
 
 - `spec.request.id` identifies the request. The switch runs each id at most
   once.
+- For a `Reboot`, the switch itself guarantees that, independent of
+  `status` and of the object: before it runs a `Reboot` it writes the id
+  (with `issuedAt`, `notAfter`, the object's UID and the boot ID) to a
+  record on the switch (agent flag `--switchlet-command-record-dir`, a
+  `0700` directory; the file is `0600`, replaced atomically and fsynced),
+  which survives restarts of the switchlet and reboots. An id in the
+  record is refused (`Refused`, reason `AlreadyRun`), also when another
+  request ran in between, when the `SwitchCommand` was deleted and created
+  again, or when `status` was reset. An entry is kept until an hour after
+  its `notAfter` on the switch's clock; by then the request is refused as
+  `Expired` anyway. The record holds at most 256 entries. If it cannot be
+  read or written, or is full, no `Reboot` runs (`Refused`, reason
+  `RecordUnavailable`); read commands still run. A `Reboot` found
+  `Running` after a restart is judged by the boot ID in the record rather
+  than the one in `status`.
 - A request is immutable. kube-apiserver refuses a new request while the
   previous one has not finished (`status.requestID` equals its id and
   `status.phase` is `Succeeded`, `Failed` or `Refused`), and a new request
@@ -69,11 +84,12 @@ status:
   caused from another restart after it. A `Running` request of a
   `SwitchCommand` of another `Switch` object of the same name is left as it
   is.
-- At most once relies on the integrity of `status`. Whoever may write
-  `switchcommands/status` (the switch itself, and any cluster user granted
-  it, such as an approver ServiceAccount with broad status rights) can reset
-  `status.requestID` and so make the switch run a still pending request
-  again. Grant that write to nobody but the switch.
+- For read commands, at most once relies on the integrity of `status`.
+  Whoever may write `switchcommands/status` (the switch itself, and any
+  cluster user granted it, such as an approver ServiceAccount with broad
+  status rights) can reset `status.requestID` and so make the switch run a
+  still pending read again; a `Reboot` is protected by the switch's record.
+  Grant that write to nobody but the switch.
 - One switchlet serves a switch. A second switchlet process for the same
   switch (for example a second agent started by hand) would find the first
   one's `Running` request and report it `Interrupted` while it still runs;
@@ -118,7 +134,22 @@ request starts at most 1h plus 2 minutes after the switch's clock read its
 `issuedAt`. Keep the switch's and the operators' clocks within a minute or
 so (NTP): a switch clock behind the issuer's by d starts requests up to d
 after `notAfter`, one ahead by more than the validity refuses every request
-as `Expired`. Neither time is set by kube-apiserver: a user who may write
+as `Expired`.
+
+Before a `Reboot` the switch also reads kube-apiserver's clock, from the
+HTTP `Date` header of a read of its `SwitchCommand` over its own
+connection (its client certificate, the pinned kube-apiserver CA), and
+refuses the request (`Refused`, reason `ClockMismatch`) when its clock and
+kube-apiserver's differ by more than 2 minutes (plus the round trip and the
+header's one-second resolution), and as `Expired` or `NotYetValid` when
+the request is outside its window on kube-apiserver's clock. A switch
+whose clock is behind therefore does not start a `Reboot` that has really
+expired. A request whose `Date` header cannot be read is retried; one
+without a usable header is refused. Reads are checked against the switch's
+clock only. What remains: the check is as good as kube-apiserver's clock
+and its `Date` header (a second's resolution plus the round trip), and the
+switch's clock may still be up to 2 minutes off for what it writes to
+`status` and for when its record drops an entry. Neither time is set by kube-apiserver: a user who may write
 `SwitchCommand` and sets `issuedAt` in the future while no switchlet serves
 the switch can still schedule a request for when the switch's clock
 reaches that time (minus 2 minutes), within the 1h window. That user may

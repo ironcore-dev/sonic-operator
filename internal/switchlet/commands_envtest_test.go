@@ -5,6 +5,7 @@ package switchlet
 import (
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -101,6 +102,9 @@ type commandEnv struct {
 	ep    Endpoint
 	creds *Credentials
 	user  string
+	// record is the switch's record directory: it outlives the switchlets
+	// a test starts, as it outlives restarts and reboots on a switch.
+	record string
 }
 
 const switchUID = types.UID("0b6c1d1e-0000-4000-8000-000000000001")
@@ -146,7 +150,8 @@ func newCommandEnv(t *testing.T) *commandEnv {
 	}
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(uc.CAData)
-	return &commandEnv{t: t, env: env, cfg: cfg, admin: admin, ep: Endpoint{Server: uc.Host, CA: pool}, creds: creds, user: username}
+	return &commandEnv{t: t, env: env, cfg: cfg, admin: admin, ep: Endpoint{Server: uc.Host, CA: pool}, creds: creds, user: username,
+		record: filepath.Join(t.TempDir(), "commands")}
 }
 
 // credentialsOf returns the credentials of a new user without any
@@ -190,7 +195,7 @@ func (e *commandEnv) startWith(c Commander, a Applier) (sl *Switchlet, stop func
 func (e *commandEnv) startConfig(c Commander, a Applier, mod func(*Config)) (sl *Switchlet, stop func()) {
 	e.t.Helper()
 	cfg := Config{Endpoint: e.ep, Credentials: e.creds, Name: "leaf", Username: e.user, Applier: a, Commander: c,
-		MinBackoff: 50 * time.Millisecond, MaxBackoff: 200 * time.Millisecond, RequestTimeout: 5 * time.Second, MaxCommandOutput: 16, Logf: e.t.Logf}
+		MinBackoff: 50 * time.Millisecond, MaxBackoff: 200 * time.Millisecond, RequestTimeout: 5 * time.Second, MaxCommandOutput: 16, CommandRecordDir: e.record, Logf: e.t.Logf}
 	if mod != nil {
 		mod(&cfg)
 	}
@@ -732,5 +737,230 @@ func TestRefusedCommandWatchChecksTheBootstrapIdentity(t *testing.T) {
 	case <-s.identityWake:
 	case <-time.After(20 * time.Second):
 		t.Fatal("a refused SwitchCommand watch did not ask for an identity check")
+	}
+}
+
+// The switch runs a Reboot id at most once, whatever status and the object
+// say: not again after another request ran in between (A, B, A within the
+// validity), which the CRD's rule cannot see, and not again from a deleted
+// and re-created SwitchCommand. The switch's own record refuses it.
+func TestRebootIDNotReplayedAfterOtherID(t *testing.T) {
+	e := newCommandEnv(t)
+	reboot := valid(api.SwitchCommandRequest{ID: "boot-1", Command: api.SwitchCommandReboot})
+	if err := e.admin.Create(t.Context(), &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "leaf", OwnerReferences: owner(switchUID)},
+		Spec: api.SwitchCommandSpec{Request: &reboot}}); err != nil {
+		t.Fatal(err)
+	}
+	// First boot: the reboot runs.
+	fc1 := &fakeCommander{boot: "boot-a"}
+	stop := e.start(fc1)
+	if st := e.waitFor("boot-1"); st.Phase != api.SwitchCommandSucceeded {
+		t.Fatalf("boot-1: %+v", st)
+	}
+	stop()
+	// After the reboot: a new switchlet process.
+	fc2 := &fakeCommander{boot: "boot-b"}
+	e.start(fc2)
+	if err := e.issue(api.SwitchCommandRequest{ID: "show-1", Command: api.SwitchCommandShowVersion}); err != nil {
+		t.Fatal(err)
+	}
+	e.waitFor("show-1")
+	// The very same Reboot request again.
+	if err := e.issue(reboot); err != nil {
+		t.Logf("kube-apiserver refused the replay: %v", err)
+		return
+	}
+	st := e.waitFor("boot-1")
+	if got := fc2.runs(); len(got) > 1 {
+		t.Fatalf("Reboot id boot-1 ran twice (second process runs %v), status %s %s", got, st.Phase, st.Reason)
+	}
+	if st.Phase != api.SwitchCommandRefused || st.Reason != api.SwitchCommandReasonAlreadyRun || !strings.Contains(st.Message, "at most once") {
+		t.Fatalf("replayed boot-1: %+v", st)
+	}
+}
+
+func TestRebootIDNotReplayedAfterRecreate(t *testing.T) {
+	e := newCommandEnv(t)
+	reboot := valid(api.SwitchCommandRequest{ID: "boot-1", Command: api.SwitchCommandReboot})
+	mk := func() *api.SwitchCommand {
+		r := reboot
+		return &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "leaf", OwnerReferences: owner(switchUID)},
+			Spec: api.SwitchCommandSpec{Request: &r}}
+	}
+	if err := e.admin.Create(t.Context(), mk()); err != nil {
+		t.Fatal(err)
+	}
+	fc1 := &fakeCommander{boot: "boot-a"}
+	stop := e.start(fc1)
+	e.waitFor("boot-1")
+	stop()
+	if err := e.admin.Delete(t.Context(), e.get()); err != nil {
+		t.Fatal(err)
+	}
+	fc2 := &fakeCommander{boot: "boot-b"}
+	e.start(fc2)
+	if err := e.admin.Create(t.Context(), mk()); err != nil {
+		t.Logf("refused: %v", err)
+		return
+	}
+	st := e.waitFor("boot-1")
+	if got := fc2.runs(); len(got) > 0 {
+		t.Fatalf("Reboot id boot-1 ran again after delete and re-create: runs %v, status %s %s", got, st.Phase, st.Reason)
+	}
+	if st.Phase != api.SwitchCommandRefused || st.Reason != api.SwitchCommandReasonAlreadyRun {
+		t.Fatalf("re-created boot-1: %+v", st)
+	}
+}
+
+// A Reboot the switch accepted and that took the switch down before its
+// result was written is reported after the reboot from the boot ID the
+// switch recorded durably, not from status, which others may write: a
+// forged status.bootID does not turn a restart of the switchlet into a
+// completed reboot. The request does not run again, also not once its
+// SwitchCommand is re-created.
+func TestRebootRecordSurvivesRestartAndReboot(t *testing.T) {
+	e := newCommandEnv(t)
+	for _, tc := range []struct {
+		id, bootAfter string
+		reason        string
+	}{
+		// Only the switchlet restarted, and status claims another boot.
+		{"down-1", "boot-a", api.SwitchCommandReasonInterrupted},
+		// The switch rebooted.
+		{"down-2", "boot-b", api.SwitchCommandReasonRebooted},
+	} {
+		r := valid(api.SwitchCommandRequest{ID: tc.id, Command: api.SwitchCommandReboot, TimeoutSeconds: 300})
+		if tc.id == "down-1" {
+			if err := e.admin.Create(t.Context(), &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "leaf", OwnerReferences: owner(switchUID)},
+				Spec: api.SwitchCommandSpec{Request: &r}}); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := e.issue(r); err != nil {
+			t.Fatal(err)
+		}
+		// The switch goes down while the reboot runs: the process ends
+		// before it writes a result.
+		fc1 := &fakeCommander{boot: "boot-a", block: map[api.SwitchCommandName]time.Duration{api.SwitchCommandReboot: time.Hour}}
+		stop := e.start(fc1)
+		deadline := time.Now().Add(20 * time.Second)
+		for len(fc1.runs()) == 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s did not start", tc.id)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		stop()
+		c := e.get()
+		if c.Status.Phase != api.SwitchCommandRunning || c.Status.BootID != "boot-a" {
+			t.Fatalf("%s: status after the switch went down: %+v", tc.id, c.Status)
+		}
+		c.Status.BootID = "forged"
+		if err := e.admin.Status().Update(t.Context(), c); err != nil {
+			t.Fatal(err)
+		}
+		fc2 := &fakeCommander{boot: tc.bootAfter}
+		stop = e.start(fc2)
+		st := e.waitFor(tc.id)
+		if st.Reason != tc.reason || len(fc2.runs()) != 0 {
+			t.Fatalf("%s after the restart: runs %v, %+v", tc.id, fc2.runs(), st)
+		}
+		stop()
+	}
+	// Re-created with the same request: refused from the record.
+	r := valid(api.SwitchCommandRequest{ID: "down-2", Command: api.SwitchCommandReboot})
+	if err := e.admin.Delete(t.Context(), e.get()); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.admin.Create(t.Context(), &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "leaf", OwnerReferences: owner(switchUID)},
+		Spec: api.SwitchCommandSpec{Request: &r}}); err != nil {
+		t.Fatal(err)
+	}
+	fc3 := &fakeCommander{boot: "boot-c"}
+	e.start(fc3)
+	if st := e.waitFor("down-2"); st.Reason != api.SwitchCommandReasonAlreadyRun || len(fc3.runs()) != 0 {
+		t.Fatalf("re-created down-2: runs %v, %+v", fc3.runs(), st)
+	}
+}
+
+// Without a usable record a Reboot does not run (fail closed): no directory
+// configured, a directory others can read, a record that cannot be parsed,
+// and a full record. A read still runs.
+func TestRebootRefusedWithoutUsableRecord(t *testing.T) {
+	e := newCommandEnv(t)
+	if err := e.admin.Create(t.Context(), &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "leaf", OwnerReferences: owner(switchUID)}}); err != nil {
+		t.Fatal(err)
+	}
+	private := func(t *testing.T) string {
+		d := filepath.Join(t.TempDir(), "commands")
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	full := private(t)
+	var entries []executedEntry
+	for i := range maxExecutedRecords {
+		entries = append(entries, executedEntry{ID: fmt.Sprintf("old-%d", i), KeepUntil: time.Now().Add(time.Hour)})
+	}
+	data, _ := json.Marshal(executedFile{Version: 1, Entries: entries})
+	if err := os.WriteFile(filepath.Join(full, executedRecordFile), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	corrupt := private(t)
+	if err := os.WriteFile(filepath.Join(corrupt, executedRecordFile), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	open := filepath.Join(t.TempDir(), "open")
+	if err := os.Mkdir(open, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(open, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i, dir := range []string{"", open, corrupt, full} {
+		fc := &fakeCommander{boot: "boot-a"}
+		_, stop := e.startConfig(fc, nopApplier{}, func(c *Config) { c.CommandRecordDir = dir })
+		id := fmt.Sprintf("rec-%d", i)
+		if err := e.issue(valid(api.SwitchCommandRequest{ID: id, Command: api.SwitchCommandReboot})); err != nil {
+			t.Fatal(err)
+		}
+		if st := e.waitFor(id); st.Phase != api.SwitchCommandRefused || st.Reason != api.SwitchCommandReasonRecordUnavailable {
+			t.Fatalf("%q: %+v", dir, st)
+		}
+		read := fmt.Sprintf("read-%d", i)
+		if err := e.issue(api.SwitchCommandRequest{ID: read, Command: api.SwitchCommandShowVersion}); err != nil {
+			t.Fatal(err)
+		}
+		if st := e.waitFor(read); st.Phase != api.SwitchCommandSucceeded {
+			t.Fatalf("read with record %q: %+v", dir, st)
+		}
+		stop()
+		if got := fc.runs(); strings.Join(got, ",") != read {
+			t.Fatalf("%q: runs %v", dir, got)
+		}
+	}
+}
+
+// A switch whose clock is behind does not start a Reboot that really
+// expired: the switch checks its clock against kube-apiserver's Date header
+// and refuses a destructive request when they disagree.
+func TestRebootRefusedWhenSwitchClockDisagrees(t *testing.T) {
+	e := newCommandEnv(t)
+	real := time.Now()
+	r := api.SwitchCommandRequest{ID: "late", Command: api.SwitchCommandReboot,
+		IssuedAt: ptrTo(metav1.NewTime(real.Add(-61 * time.Minute).Truncate(time.Second))), NotAfter: ptrTo(metav1.NewTime(real.Add(-time.Minute).Truncate(time.Second)))}
+	if err := e.admin.Create(t.Context(), &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "leaf", OwnerReferences: owner(switchUID)},
+		Spec: api.SwitchCommandSpec{Request: &r}}); err != nil {
+		t.Fatal(err)
+	}
+	// The switch's clock is 30 minutes behind: on it, the request is valid.
+	fc := &fakeCommander{boot: "boot-a"}
+	e.startConfig(fc, nopApplier{}, func(c *Config) { c.Now = func() time.Time { return time.Now().Add(-30 * time.Minute) } })
+	st := e.waitFor("late")
+	if len(fc.runs()) != 0 {
+		t.Fatalf("a really expired Reboot ran on a switch whose clock is behind: %+v", st)
+	}
+	if st.Phase != api.SwitchCommandRefused || st.Reason != api.SwitchCommandReasonClockMismatch || !strings.Contains(st.Message, "kube-apiserver") {
+		t.Fatalf("late: %+v", st)
 	}
 }

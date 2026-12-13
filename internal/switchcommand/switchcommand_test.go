@@ -265,3 +265,33 @@ func TestCheckValidity(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// A destructive request is checked against kube-apiserver's clock: the
+// clocks must agree within ClockSkew, and the request must be valid on
+// kube-apiserver's clock as well.
+func TestCheckServerClock(t *testing.T) {
+	server := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	r := &api.SwitchCommandRequest{ID: "r", Command: api.SwitchCommandReboot,
+		IssuedAt: &metav1.Time{Time: server.Add(-61 * time.Minute)}, NotAfter: &metav1.Time{Time: server.Add(-time.Minute)}}
+	// Behind by 30m: valid on the switch, expired in truth.
+	if err := CheckValidity(r, server.Add(-30*time.Minute)); err != nil {
+		t.Fatalf("the switch's clock alone: %v", err)
+	}
+	if err := CheckServerClock(r, server.Add(-30*time.Minute), server, time.Second); !errors.Is(err, ErrClockMismatch) {
+		t.Fatalf("30m behind: %v", err)
+	}
+	// Within the skew, but expired on kube-apiserver's clock.
+	if err := CheckServerClock(r, server.Add(-time.Minute-10*time.Second), server, time.Second); !errors.Is(err, ErrExpired) {
+		t.Fatalf("expired on the server: %v", err)
+	}
+	fresh := &api.SwitchCommandRequest{ID: "r", Command: api.SwitchCommandReboot,
+		IssuedAt: &metav1.Time{Time: server}, NotAfter: &metav1.Time{Time: server.Add(5 * time.Minute)}}
+	if err := CheckServerClock(fresh, server.Add(time.Minute), server, time.Second); err != nil {
+		t.Fatalf("within the skew: %v", err)
+	}
+	future := &api.SwitchCommandRequest{ID: "r", Command: api.SwitchCommandReboot,
+		IssuedAt: &metav1.Time{Time: server.Add(10 * time.Minute)}, NotAfter: &metav1.Time{Time: server.Add(15 * time.Minute)}}
+	if err := CheckServerClock(future, server, server, time.Second); !errors.Is(err, ErrNotYetValid) {
+		t.Fatalf("issued in the future of the server: %v", err)
+	}
+}

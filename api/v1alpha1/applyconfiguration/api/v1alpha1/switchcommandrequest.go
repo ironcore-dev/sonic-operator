@@ -17,7 +17,10 @@ import (
 // command is a new request with a new id.
 type SwitchCommandRequestApplyConfiguration struct {
 	// ID identifies the request. The switch runs each id at most once and
-	// reports it in status.requestID.
+	// reports it in status.requestID. For a Reboot the switch keeps a
+	// durable record of the ids it started, until an hour after their
+	// notAfter, and refuses an id it holds (reason AlreadyRun), also from a
+	// re-created SwitchCommand or after other requests ran in between.
 	ID *string `json:"id,omitempty"`
 	// Command is one command of the allowlist.
 	Command *apiv1alpha1.SwitchCommandName `json:"command,omitempty"`

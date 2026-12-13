@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -69,6 +71,9 @@ const DefaultRebootApplyHold = 10 * time.Minute
 type commandRunner struct {
 	informer cache.SharedIndexInformer
 	wake     chan struct{}
+	// record is the switch's durable record of the destructive requests
+	// it started; nil without Config.CommandRecordDir.
+	record *executedRecord
 
 	mu sync.Mutex
 	// pending is a finished request whose status could not be written
@@ -94,7 +99,7 @@ type pendingResult struct {
 
 func (s *Switchlet) newCommandRunner() error {
 	lw := cache.NewListWatchFromClient(s.clients.switchConfigs, "switchcommands", s.cfg.Namespace, fields.OneTermEqualSelector("metadata.name", s.cfg.Name))
-	r := &commandRunner{wake: make(chan struct{}, 1)}
+	r := &commandRunner{wake: make(chan struct{}, 1), record: newExecutedRecord(s.cfg.CommandRecordDir)}
 	r.informer = cache.NewSharedIndexInformer(lw, &api.SwitchCommand{}, 10*time.Minute, cache.Indexers{})
 	// A refused watch or list of SwitchCommand is handled like one of
 	// SwitchConfig: reconnect on a 401 with a valid certificate, and read
@@ -223,6 +228,11 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 			return 0
 		}
 		st := cmd.Status
+		// The switch's own record of the boot ID the reboot started in is
+		// preferred to status, which others may be able to write.
+		if e, err := s.commands.record.Lookup(req.ID, now.Time); err == nil && e != nil && e.BootID != "" && st.Command == api.SwitchCommandReboot {
+			st.BootID = e.BootID
+		}
 		if msg, ok := s.rebootCompleted(req, &st); ok {
 			finish(&st, now, api.SwitchCommandSucceeded, api.SwitchCommandReasonRebooted, msg, nil)
 			s.cfg.Logf("SwitchCommand %s: %s", req.ID, msg)
@@ -241,6 +251,16 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 		s.cfg.Logf("SwitchCommand %s refused: %v", req.ID, err)
 		return s.finishCommand(ctx, cmd, st)
 	}
+	// The switch's record of the destructive requests it started decides,
+	// not status or the object's UID: an id it holds never runs again.
+	ran, recordErr := s.commands.record.Lookup(req.ID, now.Time)
+	if ran != nil {
+		msg := fmt.Sprintf("the switch already started request %s (%s) at %s and runs each id at most once; it did not run again. Issue a new command with a new id",
+			req.ID, ran.Command, ran.StartedAt.UTC().Format(time.RFC3339))
+		finish(&st, now, api.SwitchCommandRefused, api.SwitchCommandReasonAlreadyRun, msg, nil)
+		s.cfg.Logf("SwitchCommand %s refused: %s", req.ID, msg)
+		return s.finishCommand(ctx, cmd, st)
+	}
 	def, err := switchcommand.Validate(req)
 	if err == nil {
 		err = switchcommand.CheckValidity(req, now.Time)
@@ -252,6 +272,31 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 		finish(&st, now, api.SwitchCommandRefused, refusalReason(err), err.Error(), nil)
 		s.cfg.Logf("SwitchCommand %s refused: %v", req.ID, err)
 		return s.finishCommand(ctx, cmd, st)
+	}
+	destructive := def.Writes != ""
+	if destructive && recordErr != nil {
+		// Fail closed: without the record, the switch cannot tell whether
+		// it already ran this id.
+		msg := fmt.Sprintf("%v; the %s did not run, since the switch cannot tell whether it already ran this id", recordErr, def.Name)
+		finish(&st, now, api.SwitchCommandRefused, api.SwitchCommandReasonRecordUnavailable, msg, nil)
+		s.cfg.Logf("SwitchCommand %s refused: %s", req.ID, msg)
+		return s.finishCommand(ctx, cmd, st)
+	}
+	if recordErr != nil {
+		s.cfg.Logf("SwitchCommand %s: %v", req.ID, recordErr)
+	}
+	if destructive {
+		// The switch's clock alone decides validity otherwise: one that is
+		// behind would start a request that really expired.
+		switch err := s.checkServerClock(ctx, req); {
+		case errors.Is(err, errServerTimeUnavailable):
+			s.cfg.Logf("not running SwitchCommand %s yet: %v", req.ID, err)
+			return retryBackoff
+		case err != nil:
+			finish(&st, now, api.SwitchCommandRefused, refusalReason(err), err.Error(), nil)
+			s.cfg.Logf("SwitchCommand %s refused: %v", req.ID, err)
+			return s.finishCommand(ctx, cmd, st)
+		}
 	}
 	var release func()
 	defer func() {
@@ -287,6 +332,16 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 		s.cfg.Logf("not running SwitchCommand %s: %v", req.ID, err)
 		return retryBackoff
 	}
+	if destructive {
+		// Recorded durably before it runs: a request the switch may have
+		// started is never started again, whatever status says later.
+		if err := s.commands.record.Add(entryFor(req, cmd.UID, st.BootID, now.Time), now.Time); err != nil {
+			msg := fmt.Sprintf("%v; the %s did not run", err, def.Name)
+			finish(&st, metav1.NewTime(s.cfg.Now()), api.SwitchCommandRefused, api.SwitchCommandReasonRecordUnavailable, msg, nil)
+			s.cfg.Logf("SwitchCommand %s refused: %s", req.ID, msg)
+			return s.finishCommand(ctx, cmd, st)
+		}
+	}
 	s.cfg.Logf("running SwitchCommand %s: %s", req.ID, describe(req))
 	out := &switchcommand.LimitedBuffer{Limit: s.outputLimit()}
 	runCtx, cancel := context.WithTimeout(ctx, switchcommand.Timeout(req))
@@ -317,6 +372,47 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 	}
 	s.cfg.Logf("SwitchCommand %s: %s %s", req.ID, st.Phase, st.Reason)
 	return s.finishCommand(ctx, cmd, st)
+}
+
+// errServerTimeUnavailable marks a failure to read kube-apiserver's clock
+// that may pass: the request is tried again later.
+var errServerTimeUnavailable = errors.New("kube-apiserver's clock could not be read")
+
+// checkServerClock reads kube-apiserver's clock from the Date header of a
+// read of the switch's SwitchCommand, over the switchlet's own connection
+// (the switch's client certificate, kube-apiserver's pinned CA), and checks
+// the request against it (see switchcommand.CheckServerClock). Nobody who
+// may only write the SwitchCommand can set that header. A response without a
+// usable Date header refuses the request.
+func (s *Switchlet) checkServerClock(ctx context.Context, req *api.SwitchCommandRequest) error {
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.RequestTimeout)
+	defer cancel()
+	u := s.clients.switchConfigs.Get().Namespace(s.cfg.Namespace).Resource("switchcommands").Name(s.cfg.Name).URL()
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return err
+	}
+	hreq.Header.Set("Accept", "application/json")
+	hreq.Header.Set("User-Agent", "sonic-switchlet")
+	before := s.cfg.Now()
+	resp, err := (&http.Client{Transport: s.clients.transport}).Do(hreq)
+	after := s.cfg.Now()
+	if err != nil {
+		return fmt.Errorf("%w: %v", errServerTimeUnavailable, err)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxStatusBody))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%w: kube-apiserver answered %s", errServerTimeUnavailable, resp.Status)
+	}
+	server, err := http.ParseTime(resp.Header.Get("Date"))
+	if err != nil {
+		return fmt.Errorf("%w: kube-apiserver's response carries no usable Date header (%q), so the switch cannot check its clock; the request did not run",
+			switchcommand.ErrClockMismatch, resp.Header.Get("Date"))
+	}
+	rtt := max(after.Sub(before), 0)
+	mid := before.Add(rtt / 2)
+	return switchcommand.CheckServerClock(req, mid, server, rtt/2+time.Second)
 }
 
 // rebootCompleted reports whether a Reboot found Running after a restart of
@@ -437,6 +533,8 @@ func refusalReason(err error) string {
 		return api.SwitchCommandReasonExpired
 	case errors.Is(err, switchcommand.ErrNotYetValid):
 		return api.SwitchCommandReasonNotYetValid
+	case errors.Is(err, switchcommand.ErrClockMismatch):
+		return api.SwitchCommandReasonClockMismatch
 	}
 	return api.SwitchCommandReasonInvalidRequest
 }
@@ -520,6 +618,31 @@ func (s *Switchlet) flushPendingResult(ctx context.Context) (time.Duration, bool
 	return 0, true
 }
 
+// bootIDPattern is the CRD's pattern of status.bootID.
+var bootIDPattern = regexp.MustCompile(`^[A-Za-z0-9-]{0,64}$`)
+
+// fitCommandStatus fits the strings of st into the CRD's bounds, so that a
+// result is never refused for a field the switch reports: a message is cut
+// with a marker, a boot ID the CRD would not accept is dropped (a Reboot
+// found Running after a restart is then reported as interrupted), and the
+// identity is cut with a marker.
+func fitCommandStatus(st api.SwitchCommandStatus) api.SwitchCommandStatus {
+	st.Message = truncate(strings.ToValidUTF8(st.Message, "?"), commandMessageLimit)
+	if !bootIDPattern.MatchString(st.BootID) {
+		st.BootID = ""
+	}
+	st.ExecutedBy = truncate(strings.Map(func(r rune) rune {
+		if r < '!' || r > '~' {
+			return '?'
+		}
+		return r
+	}, st.ExecutedBy), maxExecutedBy)
+	return st
+}
+
+// maxExecutedBy is the CRD's bound of status.executedBy.
+const maxExecutedBy = 320
+
 // errStatusTooLarge is returned by patchCommandStatus for a status that
 // would make the object larger than maxStatusBody.
 var errStatusTooLarge = errors.New("the encoded SwitchCommand with this result is larger than the switchlet writes")
@@ -576,7 +699,7 @@ func (s *Switchlet) patchCommandStatus(ctx context.Context, uid types.UID, check
 		if err := check(cur); err != nil {
 			return err
 		}
-		cur.Status = st
+		cur.Status = fitCommandStatus(st)
 		cur.APIVersion, cur.Kind = api.GroupVersion.String(), "SwitchCommand"
 		body, err := json.Marshal(cur)
 		if err != nil {
