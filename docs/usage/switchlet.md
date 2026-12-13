@@ -410,8 +410,21 @@ from the Switch object's UID:
 - another object of the same name (the Switch was deleted and created
   again) cannot be ordered against the certificate's identity. The
   switchlet keeps its certificate while kube-apiserver accepts it and
-  re-enrolls once kube-apiserver refuses it with `401` or `403`;
+  re-enrolls once kube-apiserver refuses it (see below);
 - a bootstrap for another switch name is logged and needs an agent restart.
+
+kube-apiserver refuses the certificate when it answers any request with
+`401 Unauthorized`, or when it answers the heartbeat's read of the
+switch's own Lease with `401` or `403`. RBAC grants that read to every
+enrolled identity (the per-switch Role), and no admission policy sees a
+read, so a `403` there means the identity was revoked. A `403` (or `422`)
+on any other request is not taken as a refused certificate: the admission
+policies in `config/switch-access/switch_policy.yaml` deny a write of a
+valid identity this way, and so does RBAC for a Role the approver has not
+created yet. Once the Lease read is answered again, the certificate counts
+as accepted, also when the Lease update that follows is denied. One
+refusal counts for three renew intervals (at least 30 seconds); the
+heartbeat renews the evidence every 10 seconds while the refusal lasts.
 
 One re-enrollment attempt while the certificate is still valid is bounded
 (2 minutes). If it fails, for example because the join token is spent or

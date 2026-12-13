@@ -197,9 +197,10 @@ type Switchlet struct {
 	// refusedReconnect is when a refused request last dropped the
 	// connections.
 	refusedReconnect time.Time
-	// identityRefused is set when kube-apiserver refused a request with 401
-	// or 403, and cleared when it accepts a Lease renewal again.
-	identityRefused bool
+	// identityRefusedAt is when kube-apiserver last showed that it does not
+	// accept the switch's credential (identityRefusal); zero once it
+	// accepted it again. It counts only for identityRefusalEvidence.
+	identityRefusedAt time.Time
 }
 
 // New validates cfg and builds the switchlet. It does not contact the API.
@@ -725,13 +726,8 @@ func (s *Switchlet) secretValues(ctx context.Context, keys []string) (map[string
 // approver does, because create cannot be restricted by name.
 func (s *Switchlet) heartbeat(ctx context.Context) {
 	for {
-		if err := s.RenewLease(ctx); err != nil && ctx.Err() == nil {
-			s.cfg.Logf("renewing Lease %s/%s: %v", s.cfg.Namespace, s.cfg.Name, err)
-			s.refused(err)
-		} else if err == nil {
-			s.mu.Lock()
-			s.identityRefused = false
-			s.mu.Unlock()
+		if err := s.RenewLease(ctx); err == nil || ctx.Err() == nil {
+			s.leaseRenewed(err)
 		}
 		select {
 		case <-ctx.Done():
@@ -741,14 +737,44 @@ func (s *Switchlet) heartbeat(ctx context.Context) {
 	}
 }
 
-// RenewLease renews the Lease once, with a GET and an update.
+// leaseRenewed judges the outcome of one Lease renewal. The GET of the
+// switch's own Lease is the probe of its identity: RBAC grants it to every
+// enrolled identity (the per-switch Role), and no admission policy sees a
+// read. Refused with 401 or 403, kube-apiserver does not accept the
+// credential; answered, it does, also when the update that follows is
+// refused (an admission policy, a Role not granted yet).
+func (s *Switchlet) leaseRenewed(err error) {
+	if err == nil {
+		s.identityAccepted()
+		return
+	}
+	s.cfg.Logf("renewing Lease %s/%s: %v", s.cfg.Namespace, s.cfg.Name, err)
+	s.refused(err)
+	var read *leaseReadError
+	switch {
+	case errors.As(err, &read) && (apierrors.IsUnauthorized(err) || apierrors.IsForbidden(err)):
+		s.identityRefusal()
+	case !errors.As(err, &read) && !apierrors.IsUnauthorized(err):
+		// The GET was answered: the credential is accepted.
+		s.identityAccepted()
+	}
+}
+
+// leaseReadError is a failed GET of the switch's own Lease.
+type leaseReadError struct{ err error }
+
+func (e *leaseReadError) Error() string { return "read Lease: " + e.err.Error() }
+func (e *leaseReadError) Unwrap() error { return e.err }
+
+// RenewLease renews the Lease once, with a GET and an update. A failed GET
+// is a *leaseReadError.
 func (s *Switchlet) RenewLease(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.RequestTimeout)
 	defer cancel()
 	leases := s.clients.core.CoordinationV1().Leases(s.cfg.Namespace)
 	lease, err := leases.Get(ctx, s.cfg.Name, metav1.GetOptions{})
 	if err != nil {
-		return err
+		return &leaseReadError{err: err}
 	}
 	now := metav1.NewMicroTime(s.cfg.Now())
 	holder := s.Username()
@@ -988,10 +1014,7 @@ func (s *Switchlet) identityOrder(username, current string) string {
 	case IdentityNotNewer:
 		return fmt.Sprintf("the enrollment bootstrap names %s, which is not a newer provisioning generation than the client certificate's %s; keeping it. The bootstrap is stale: run ZTP again to write the current one", username, current)
 	case IdentityOtherObject:
-		s.mu.Lock()
-		refused := s.identityRefused
-		s.mu.Unlock()
-		if refused {
+		if s.identityRefused() {
 			return ""
 		}
 		return fmt.Sprintf("the enrollment bootstrap names %s of another Switch object than the client certificate's %s; keeping %s while kube-apiserver accepts it, and re-enrolling as the bootstrap's once it refuses it", username, current, current)
@@ -1044,17 +1067,56 @@ func CompareIdentity(next, current, name string) IdentityRelation {
 // run over a connection with an earlier certificate, and a 401 or 403 may
 // mean that the cluster replaced this switch's identity, so rotation reads
 // the bootstrap's identity at once.
+//
+// Only a 401 Unauthorized says that kube-apiserver does not accept the
+// credential. A 403 from any request is no such evidence: admission
+// policies (config/switch-access/switch_policy.yaml) and RBAC refuse
+// requests of a valid identity with 403 too, for example a Lease update a
+// policy denies or a Role the approver has not created yet. The heartbeat's
+// read of the switch's own Lease (leaseRenewed) is the probe that decides
+// for a 403.
 func (s *Switchlet) refused(err error) {
 	s.reconnectIfRefused(err)
+	if apierrors.IsUnauthorized(err) {
+		s.identityRefusal()
+	}
 	if apierrors.IsUnauthorized(err) || apierrors.IsForbidden(err) {
-		s.mu.Lock()
-		s.identityRefused = true
-		s.mu.Unlock()
 		select {
 		case s.identityWake <- struct{}{}:
 		default:
 		}
 	}
+}
+
+// identityRefusal records evidence that kube-apiserver does not accept the
+// switch's credential.
+func (s *Switchlet) identityRefusal() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.identityRefusedAt = time.Now()
+}
+
+// identityAccepted records that kube-apiserver accepted the credential.
+func (s *Switchlet) identityAccepted() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.identityRefusedAt = time.Time{}
+}
+
+// identityRefused reports whether kube-apiserver refused the switch's
+// credential recently: within identityRefusalEvidence of the last evidence.
+// The heartbeat renews that evidence every renew interval while the refusal
+// lasts; without fresh evidence it lapses.
+func (s *Switchlet) identityRefused() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.identityRefusedAt.IsZero() && time.Since(s.identityRefusedAt) < s.identityRefusalEvidence()
+}
+
+// identityRefusalEvidence is how long one refusal of the credential counts:
+// three renew intervals, at least 30 seconds.
+func (s *Switchlet) identityRefusalEvidence() time.Duration {
+	return max(3*s.cfg.RenewInterval, 30*time.Second)
 }
 
 // reconnect drops every connection of the switchlet's pool, also the one
