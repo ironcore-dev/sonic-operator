@@ -142,14 +142,23 @@ KUBECONFIG=kc-sw kubectl get csr "$CSR" 2>&1 | grep -qi forbidden && ok "switch 
 KUBECONFIG=kc-sw kubectl get csr 2>&1 | grep -qi forbidden && ok "switch cannot list requests" || ko "switch lists requests"
 KUBECONFIG=kc-sw kubectl delete csr "$RENEW" >/dev/null 2>&1 && ok "switch deleted its renewal request" || ko "switch cannot delete its renewal request"
 
-# Fix round 1, item 2: a switch squats a renewal name with a signer the
-# approver cannot deny; the approver deletes it.
+# Fix round 1, item 2, and review round 3: a switch cannot squat another
+# switch's renewal name, nor its own with another signer
+# (switch_policy.yaml); the approver would delete such a squat as well.
 OTHER=sonic-switch-renewal-other-switch
-jq -n --arg n "$OTHER" --arg r "$(base64 -w0 <sw2.csr)" \
+switchpolicy() { echo "$1" | grep -q "sonic-operator-switch-csr"; }
+out=$(mkrenew "$OTHER" | KUBECONFIG=kc-sw kubectl create -f - 2>&1) \
+  && ko "switch created $OTHER" || { switchpolicy "$out" && ok "switch cannot create another switch's renewal request" || ko "unexpected: $out"; }
+out=$(jq -n --arg n "$RENEW" --arg r "$(base64 -w0 <sw2.csr)" \
   '{apiVersion:"certificates.k8s.io/v1",kind:"CertificateSigningRequest",metadata:{name:$n},spec:{request:$r,signerName:"example.com/squat",usages:["digital signature","server auth"]}}' \
-  | KUBECONFIG=kc-sw kubectl create -f - >/dev/null 2>&1 && ok "switch created $OTHER for example.com/squat" || ko "switch could not create the squat"
-for i in $(seq 20); do kubectl get csr $OTHER >/dev/null 2>&1 || break; sleep 1; done
-kubectl get csr $OTHER >/dev/null 2>&1 && ko "squat on a renewal name left in place" || ok "squat on a renewal name deleted by the approver"
+  | KUBECONFIG=kc-sw kubectl create -f - 2>&1) \
+  && ko "switch created $RENEW for example.com/squat" || { switchpolicy "$out" && ok "switch cannot squat its renewal name with another signer" || ko "unexpected: $out"; }
+kubectl delete csr "$OTHER" "$RENEW" --ignore-not-found >/dev/null 2>&1
+# A switch may change only what the switchlet writes on its Lease.
+# (The switch holds get and update on it, not patch.)
+out=$(KUBECONFIG=kc-sw kubectl -n sonic-switches get lease $SW -o json | jq '.metadata.finalizers=["example.com/hold"]' \
+  | KUBECONFIG=kc-sw kubectl replace -f - 2>&1) \
+  && ko "switch added a finalizer to its Lease" || { echo "$out" | grep -q "sonic-operator-switch-lease" && ok "switch cannot add a finalizer to its Lease" || ko "unexpected: $out"; }
 
 # Fix round 1, item 3: the approver's ServiceAccount cannot write RBAC
 # outside the per-switch renewal grants.

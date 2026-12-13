@@ -1,0 +1,140 @@
+# Limits what a switch identity (group sonic-operator:switches) may write.
+# RBAC cannot express either limit.
+#
+# sonic-operator-switch-lease: a switch may update its own Lease
+# (per-switch Role, resourceNames), and RBAC cannot restrict which fields.
+# A switch could otherwise add a finalizer, labels or owner references to
+# it: a finalizer keeps the Lease past the Switch, and anything the CSR
+# approver's own policy (approver_rbac_policy.yaml) does not admit could
+# stop the approver from handing the Lease to a re-created Switch of the
+# same name. A switch may change only what the switchlet writes
+# (internal/switchlet, RenewLease): spec.holderIdentity (its own user name
+# only), spec.acquireTime, spec.leaseDurationSeconds, spec.renewTime and the
+# annotation sonic.k8c.io/client-certificate-not-after. Labels, finalizers,
+# owner references, every other annotation and the other spec fields stay
+# as they are.
+#
+# sonic-operator-switch-csr: the switch group may create
+# CertificateSigningRequests (switch_role.yaml), and RBAC cannot restrict
+# create by name. A compromised switch could otherwise create another
+# switch's renewal request, sonic-switch-renewal-<other>, again and again:
+# the approver denies and deletes it, but until then the other switch's
+# renewal fails with AlreadyExists, and an attacker who wins the race often
+# enough stalls it until its certificate expires. A switch may create only
+# the renewal request of its own name, sonic-switch-renewal-<switch> for
+# the user switch:<switch>:<tag>:<generation>, and only for the
+# kubernetes.io/kube-apiserver-client signer. The approver still checks
+# everything else (subject, usages, lifetime, that the identity is
+# enrolled).
+#
+# A switch has no create or delete on Leases (RBAC), so only updates are
+# checked. Both need ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1,
+# Kubernetes 1.30 or later). failurePolicy Fail: if a policy cannot be
+# evaluated, the switch's write is refused.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  labels:
+    app.kubernetes.io/name: sonic-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: sonic-operator-switch-lease
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - coordination.k8s.io
+      apiVersions:
+      - '*'
+      operations:
+      - UPDATE
+      resources:
+      - leases
+  matchConditions:
+  - name: switch
+    expression: "'sonic-operator:switches' in request.userInfo.groups"
+  variables:
+  - name: annotation
+    expression: "'sonic.k8c.io/client-certificate-not-after'"
+  - name: newAnnotations
+    expression: "object.metadata.?annotations.orValue({})"
+  - name: oldAnnotations
+    expression: "oldObject.metadata.?annotations.orValue({})"
+  validations:
+  - expression: >-
+      object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({}) &&
+      object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([]) &&
+      object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([])
+    message: a switch may not change the labels, finalizers or owner references of its Lease
+  - expression: >-
+      variables.newAnnotations.all(k, k == variables.annotation ||
+        (k in variables.oldAnnotations && variables.oldAnnotations[k] == variables.newAnnotations[k])) &&
+      variables.oldAnnotations.all(k, k == variables.annotation || k in variables.newAnnotations)
+    message: a switch may change only the annotation sonic.k8c.io/client-certificate-not-after of its Lease
+  - expression: >-
+      object.?spec.?holderIdentity.orValue(request.userInfo.username) == request.userInfo.username &&
+      object.?spec.?leaseTransitions.orValue(-1) == oldObject.?spec.?leaseTransitions.orValue(-1) &&
+      object.?spec.?strategy.orValue('') == oldObject.?spec.?strategy.orValue('') &&
+      object.?spec.?preferredHolder.orValue('') == oldObject.?spec.?preferredHolder.orValue('')
+    message: a switch may hold its Lease only under its own user name, and may change only spec.holderIdentity, spec.acquireTime, spec.leaseDurationSeconds and spec.renewTime
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  labels:
+    app.kubernetes.io/name: sonic-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: sonic-operator-switch-lease
+spec:
+  policyName: sonic-operator-switch-lease
+  validationActions:
+  - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  labels:
+    app.kubernetes.io/name: sonic-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: sonic-operator-switch-csr
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - certificates.k8s.io
+      apiVersions:
+      - '*'
+      operations:
+      - CREATE
+      resources:
+      - certificatesigningrequests
+  matchConditions:
+  - name: switch
+    expression: "'sonic-operator:switches' in request.userInfo.groups"
+  variables:
+  - name: parts
+    expression: "request.userInfo.username.split(':')"
+  - name: switchName
+    expression: >-
+      size(variables.parts) == 4 && variables.parts[0] == 'switch' ? variables.parts[1] : ''
+  validations:
+  - expression: >-
+      variables.switchName != '' && object.metadata.name == 'sonic-switch-renewal-' + variables.switchName
+    messageExpression: >-
+      'a switch may create only its own renewal request' +
+      (variables.switchName != '' ? ', sonic-switch-renewal-' + variables.switchName : '')
+  - expression: "object.spec.signerName == 'kubernetes.io/kube-apiserver-client'"
+    message: a switch may create renewal requests only for the kubernetes.io/kube-apiserver-client signer
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  labels:
+    app.kubernetes.io/name: sonic-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: sonic-operator-switch-csr
+spec:
+  policyName: sonic-operator-switch-csr
+  validationActions:
+  - Deny

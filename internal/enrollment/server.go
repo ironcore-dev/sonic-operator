@@ -424,6 +424,7 @@ func (s *Server) IssueToken(ctx context.Context, sw *api.Switch) (string, error)
 			}
 			record.SupersededTokenHashes = append(old.SupersededTokenHashes, old.TokenHash)
 			record.SupersededPresentedAt = old.SupersededPresentedAt
+			record.BindingMismatches = old.BindingMismatches
 			reissue = true
 		}
 		encodeTokenSecret(existing, record)
@@ -614,13 +615,27 @@ func (s *Server) Redeem(ctx context.Context, req *EnrollRequest) (*EnrollRespons
 		s.reportConflict(ctx, sw, window, conflictSupersededToken)
 		return nil, 0, refuse(http.StatusConflict, ReasonConflict, "a replaced join token of switch %q was presented in this provisioning window; open a new window", sw.Name)
 	}
+	if record.BindingMismatches >= maxBindingMismatches {
+		s.reportConflict(ctx, sw, window, conflictBindingMismatch)
+		return nil, 0, refuse(http.StatusConflict, ReasonConflict,
+			"the join token of switch %q was presented with a serial number or MAC address that does not match too often; open a new window", sw.Name)
+	}
 	if !WindowOpen(sw, s.now()) || !s.now().Before(record.ExpiresAt) {
 		return nil, 0, refuse(http.StatusForbidden, ReasonWindowClosed, refused)
 	}
 	mac, macErr := NormalizeMAC(req.MACAddress)
 	if macErr != nil || mac != record.MACAddress || strings.TrimSpace(req.SerialNumber) != record.SerialNumber {
+		// Counted, so that whoever holds the token cannot guess the
+		// binding for as long as the window is open.
+		n, err := s.countBindingMismatch(ctx, sw, window)
+		if err != nil {
+			return nil, 0, err
+		}
 		s.event(sw, corev1.EventTypeWarning, "EnrollmentRejected", "RedeemJoinToken",
 			"Refused an enrollment request whose serial number or MAC address does not match the switch")
+		if n >= maxBindingMismatches {
+			s.reportConflict(ctx, sw, window, conflictBindingMismatch)
+		}
 		return nil, 0, refuse(http.StatusForbidden, ReasonBindingMismatch, refused)
 	}
 	if csrErr != nil {
@@ -708,6 +723,7 @@ const (
 	conflictSupersededToken
 	conflictIssueAfterRedemption
 	conflictForeignRequest
+	conflictBindingMismatch
 )
 
 func (c conflictCause) describe() string {
@@ -716,6 +732,8 @@ func (c conflictCause) describe() string {
 		return "A join token that a later ZTP response of this provisioning window replaced was presented"
 	case conflictIssueAfterRedemption:
 		return "The ZTP script was requested again after this provisioning window's join token had been redeemed"
+	case conflictBindingMismatch:
+		return fmt.Sprintf("The join token of this provisioning window was presented %d times with a serial number or MAC address that does not match the Switch, and is not redeemed any more; check spec.serialNumber and spec.macAddress and open a new window", maxBindingMismatches)
 	case conflictForeignRequest:
 		return "Someone else created a CertificateSigningRequest under the name of this provisioning window's enrollment request"
 	default:
@@ -746,6 +764,35 @@ func (s *Server) markSupersededPresented(ctx context.Context, sw *api.Switch, wi
 		return fmt.Errorf("recording a superseded join token of switch %q: %w", sw.Name, err)
 	}
 	return nil
+}
+
+// countBindingMismatch records in the token Secret that the window's token
+// was presented with a binding that does not match, and returns how often
+// that happened in the window.
+func (s *Server) countBindingMismatch(ctx context.Context, sw *api.Switch, window string) (int, error) {
+	n := 0
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		secret, err := s.getTokenSecret(ctx, sw)
+		if err != nil {
+			return err
+		}
+		record, err := decodeTokenSecret(secret)
+		if err != nil {
+			return err
+		}
+		if record.Window != window || record.redeemed() {
+			n = record.BindingMismatches
+			return nil
+		}
+		record.BindingMismatches++
+		n = record.BindingMismatches
+		encodeTokenSecret(secret, record)
+		return s.secrets.Update(ctx, secret)
+	})
+	if err != nil {
+		return 0, fmt.Errorf("recording a binding mismatch of switch %q: %w", sw.Name, err)
+	}
+	return n, nil
 }
 
 func (s *Server) reportConflict(ctx context.Context, sw *api.Switch, window string, cause conflictCause) {

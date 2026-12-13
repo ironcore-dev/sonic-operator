@@ -170,6 +170,14 @@ func csrHash(der []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// EnrollmentCSRPrefix starts the name of every enrollment request. It is
+// disjoint from RenewalCSRPrefix: neither is a prefix of the other, so no
+// enrollment request of any Switch, whatever its name, is ever taken for a
+// renewal. An earlier version named enrollment requests
+// sonic-switch-<name>-..., which for a Switch named renewal-<x> fell into
+// the renewal names, and the approver denied and deleted them.
+const EnrollmentCSRPrefix = "sonic-enrollment-"
+
 // csrName is deterministic per switch, window and request, so that a retried
 // redemption of the same request finds the same object, while re-enrollment
 // with the same key in a later window gets a new one.
@@ -180,7 +188,7 @@ func csrName(switchName string, generation int64, window, hash string) string {
 		name = name[:200]
 	}
 	sum := sha256.Sum256([]byte(window + "\x00" + hash))
-	return fmt.Sprintf("sonic-switch-%s-g%d-%s", name, generation, hex.EncodeToString(sum[:])[:12])
+	return fmt.Sprintf("%s%s-g%d-%s", EnrollmentCSRPrefix, name, generation, hex.EncodeToString(sum[:])[:12])
 }
 
 // newCSR builds the CertificateSigningRequest for a redeemed join token.

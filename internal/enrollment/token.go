@@ -39,6 +39,7 @@ const (
 	keyCSRName                = "csrName"
 	keySupersededTokenHashes  = "supersededTokenHashes"
 	keySupersededPresentedAt  = "supersededPresentedAt"
+	keyBindingMismatches      = "bindingMismatches"
 
 	tokenBytes = 32
 
@@ -47,6 +48,14 @@ const (
 	// its later use is recognized; beyond this many reissues no further token
 	// is issued until a new window opens.
 	maxSupersededTokens = 32
+
+	// maxBindingMismatches is how often a genuine join token may be
+	// presented with a serial number or MAC address that does not match the
+	// Switch before the window's token is not redeemed any more. The switch
+	// itself knows its serial number and MAC address; a mismatch means that
+	// the spec is wrong, which no retry fixes, or that someone else holds
+	// the token and guesses them.
+	maxBindingMismatches = 5
 )
 
 // newToken returns a random join token and its hash.
@@ -103,6 +112,10 @@ type tokenRecord struct {
 	// before the window's token was redeemed. From then on the window's
 	// token is not redeemed any more; a new window is needed.
 	SupersededPresentedAt time.Time
+	// BindingMismatches counts the presentations of a genuine token of this
+	// window with a serial number or MAC address that does not match. It
+	// survives a reissue within the window.
+	BindingMismatches int
 }
 
 func (t *tokenRecord) redeemed() bool { return !t.RedeemedAt.IsZero() }
@@ -135,6 +148,13 @@ func decodeTokenSecret(s *corev1.Secret) (*tokenRecord, error) {
 	}
 	if v := d(keySupersededTokenHashes); v != "" {
 		r.SupersededTokenHashes = strings.Split(v, "\n")
+	}
+	if v := d(keyBindingMismatches); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("secret %s/%s: invalid %s %q", s.Namespace, s.Name, keyBindingMismatches, v)
+		}
+		r.BindingMismatches = n
 	}
 	for key, dst := range map[string]*time.Time{
 		keyExpiresAt: &r.ExpiresAt, keyIssuedAt: &r.IssuedAt, keyRedeemedAt: &r.RedeemedAt,
@@ -174,6 +194,9 @@ func encodeTokenSecret(s *corev1.Secret, r *tokenRecord) {
 	}
 	if !r.SupersededPresentedAt.IsZero() {
 		s.Data[keySupersededPresentedAt] = ts(r.SupersededPresentedAt)
+	}
+	if r.BindingMismatches > 0 {
+		s.Data[keyBindingMismatches] = []byte(strconv.Itoa(r.BindingMismatches))
 	}
 	if r.redeemed() {
 		s.Data[keyRedeemedAt] = ts(r.RedeemedAt)

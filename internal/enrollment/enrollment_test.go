@@ -405,6 +405,59 @@ func TestUnknownTokenIsNoConflict(t *testing.T) {
 	}
 }
 
+// A genuine token presented with a serial number or MAC address that does
+// not match is counted; after maxBindingMismatches the window's token is not
+// redeemed any more, also not with the right binding or after a reissue,
+// and the conflict is reported. Fewer mismatches leave it redeemable.
+func TestBindingMismatchesInvalidateTheToken(t *testing.T) {
+	wrong := func(f *fixture, token string) *EnrollRequest {
+		req := f.request(t, token)
+		req.SerialNumber = "SN-guess"
+		return req
+	}
+	f := newFixture(t)
+	token := f.issue(t)
+	for range maxBindingMismatches - 1 {
+		if _, _, err := f.server.Redeem(context.Background(), wrong(f, token)); status(err) != http.StatusForbidden {
+			t.Fatalf("binding mismatch: %v", err)
+		}
+	}
+	if f.conflictSet(t) {
+		t.Fatal("EnrollmentConflict set below the mismatch limit")
+	}
+	if _, code, err := f.server.Redeem(context.Background(), f.request(t, token)); err != nil || code != http.StatusCreated {
+		t.Fatalf("redeeming with the right binding below the limit: %d %v", code, err)
+	}
+
+	f = newFixture(t)
+	before := conflictCount()
+	token = f.issue(t)
+	for range maxBindingMismatches - 1 {
+		if _, _, err := f.server.Redeem(context.Background(), wrong(f, token)); status(err) != http.StatusForbidden {
+			t.Fatalf("binding mismatch: %v", err)
+		}
+	}
+	// A reissue within the window keeps the count.
+	token = f.issue(t)
+	if _, _, err := f.server.Redeem(context.Background(), wrong(f, token)); status(err) != http.StatusForbidden {
+		t.Fatalf("binding mismatch: %v", err)
+	}
+	if !f.conflictSet(t) || conflictCount() == before {
+		t.Error("reaching the mismatch limit was not reported as a conflict")
+	}
+	if _, _, err := f.server.Redeem(context.Background(), f.request(t, token)); status(err) != http.StatusConflict {
+		t.Fatalf("redeeming with the right binding after %d mismatches: %v", maxBindingMismatches, err)
+	}
+	token = f.issue(t)
+	if _, _, err := f.server.Redeem(context.Background(), f.request(t, token)); status(err) != http.StatusConflict {
+		t.Fatalf("redeeming a reissued token after %d mismatches: %v", maxBindingMismatches, err)
+	}
+	csrs := &certificatesv1.CertificateSigningRequestList{}
+	if err := f.c.List(context.Background(), csrs); err != nil || len(csrs.Items) != 0 {
+		t.Fatalf("%d CertificateSigningRequests created, want 0 (%v)", len(csrs.Items), err)
+	}
+}
+
 func TestReissueIsBounded(t *testing.T) {
 	f := newFixture(t)
 	for range maxSupersededTokens + 1 {
@@ -590,6 +643,47 @@ func TestManySourcesDoNotLockOutNewSwitches(t *testing.T) {
 	now = now.Add(time.Second)
 	if ok, _ := l.allow(netip.MustParseAddr("192.0.2.77")); !ok {
 		t.Fatal("a new switch was refused after a flood of other source addresses")
+	}
+}
+
+// A client rotating through addresses must not keep the table of tracked
+// sources full either: a refused request does not keep its source tracked,
+// so only sources the global limit admits recently stay, and a switch that
+// was never seen before finds room.
+func TestRefusedRequestsDoNotKeepSourcesTracked(t *testing.T) {
+	start := time.Unix(1_700_000_000, 0)
+	now := start
+	l := newLimiter(RateLimit{}, func() time.Time { return now })
+	prefix := netip.MustParsePrefix("2001:db8:1:2::/64").Addr().As16()
+	next := uint32(0)
+	newAddr := func() netip.Addr {
+		a := prefix
+		next++
+		a[12], a[13], a[14], a[15] = byte(next>>24), byte(next>>16), byte(next>>8), byte(next)
+		return netip.AddrFrom16(a)
+	}
+	// For 400 s: 100 new addresses per second, and every second one more
+	// request from every address the table tracks, so that none of them
+	// looks idle.
+	for step := range 4000 {
+		now = start.Add(time.Duration(step) * 100 * time.Millisecond)
+		for range 10 {
+			l.allow(newAddr())
+		}
+		if step%10 == 0 {
+			tracked := make([]netip.Addr, 0, len(l.sources))
+			for a := range l.sources {
+				tracked = append(tracked, a)
+			}
+			for _, a := range tracked {
+				l.allow(a)
+			}
+		}
+	}
+	// The flood pauses for two seconds, so the global limit has room again.
+	now = now.Add(2 * time.Second)
+	if ok, _ := l.allow(netip.MustParseAddr("192.0.2.77")); !ok {
+		t.Fatalf("a new switch was refused; %d sources tracked", len(l.sources))
 	}
 }
 
