@@ -198,6 +198,33 @@ type SubnetStatus struct {
 	// +listType=map
 	// +listMapKey=name
 	ReleasedVLANs []SubnetReleasedVLAN `json:"releasedVLANs,omitempty"`
+	// VLANMembers records, per switch, every port the intent compiler has
+	// decided to put into the Subnet's SwitchVLAN on that switch. A port is
+	// recorded before the SwitchVLAN carries it, and stays recorded while it
+	// may be in the VLAN on the switch (the VLAN write path never removes a
+	// member), until the SwitchVLAN is released. Only the intent compiler
+	// writes the Subnet's status, so a member of the Subnet's SwitchVLAN that
+	// is not recorded here was not put there by the intent compiler; a
+	// recorded port is held by the Subnet even while its SwitchVLAN does not
+	// exist.
+	// +optional
+	// +kubebuilder:validation:MaxItems=1024
+	// +listType=map
+	// +listMapKey=switch
+	VLANMembers []SubnetVLANMembers `json:"vlanMembers,omitempty"`
+}
+
+// SubnetVLANMembers are the ports the intent compiler put into the Subnet's
+// SwitchVLAN on one switch.
+type SubnetVLANMembers struct {
+	// Switch is the name of the switch.
+	// +required
+	Switch string `json:"switch"`
+	// Members of the Subnet's SwitchVLAN on the switch.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=512
+	Members []SwitchVLANMember `json:"members,omitempty"`
 }
 
 // SubnetReleasedVLAN is a SwitchVLAN as the intent compiler released it.

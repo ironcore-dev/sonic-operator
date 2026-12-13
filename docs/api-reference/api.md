@@ -1402,6 +1402,25 @@ _Appears in:_
 | `vni` _integer_ | VNI is the L2VNI allocated to the Subnet. Allocated like VLANID. |  |  |
 | `routeTarget` _[RouteIdentifier](#routeidentifier)_ | RouteTarget is the import and export route target of the Subnet's<br />L2VNI. Allocated like VLANID. |  | MaxLength: 21 <br />Pattern: `^((0\|[1-9][0-9]\{0,9\})\|([0-9]\{1,3\}\.)\{3\}[0-9]\{1,3\}):(0\|[1-9][0-9]\{0,9\})$` <br /> |
 | `releasedVLANs` _[SubnetReleasedVLAN](#subnetreleasedvlan) array_ | ReleasedVLANs records the SwitchVLANs with members that the intent<br />compiler released while the Subnet exists, for example because their<br />switch left the VPC. Only the intent compiler writes the Subnet's<br />status, so a record here proves that the SwitchVLAN object (by UID) is<br />one the Subnet itself released. The Subnet takes such a SwitchVLAN back<br />when its switch is in the VPC again and the object is unchanged since<br />the release. |  | MaxItems: 512 <br /> |
+| `vlanMembers` _[SubnetVLANMembers](#subnetvlanmembers) array_ | VLANMembers records, per switch, every port the intent compiler has<br />decided to put into the Subnet's SwitchVLAN on that switch. A port is<br />recorded before the SwitchVLAN carries it, and stays recorded while it<br />may be in the VLAN on the switch (the VLAN write path never removes a<br />member), until the SwitchVLAN is released. Only the intent compiler<br />writes the Subnet's status, so a member of the Subnet's SwitchVLAN that<br />is not recorded here was not put there by the intent compiler; a<br />recorded port is held by the Subnet even while its SwitchVLAN does not<br />exist. |  | MaxItems: 1024 <br /> |
+
+
+#### SubnetVLANMembers
+
+
+
+SubnetVLANMembers are the ports the intent compiler put into the Subnet's
+SwitchVLAN on one switch.
+
+
+
+_Appears in:_
+- [SubnetStatus](#subnetstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `switch` _string_ | Switch is the name of the switch. |  |  |
+| `members` _[SwitchVLANMember](#switchvlanmember) array_ | Members of the Subnet's SwitchVLAN on the switch. |  | MaxItems: 512 <br /> |
 
 
 #### Switch
@@ -3609,6 +3628,7 @@ SwitchVLANMember declares a Layer-2 membership.
 
 _Appears in:_
 - [SubnetReleasedVLAN](#subnetreleasedvlan)
+- [SubnetVLANMembers](#subnetvlanmembers)
 - [SwitchVLANSpec](#switchvlanspec)
 
 | Field | Description | Default | Validation |

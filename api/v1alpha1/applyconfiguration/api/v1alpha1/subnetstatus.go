@@ -33,6 +33,16 @@ type SubnetStatusApplyConfiguration struct {
 	// when its switch is in the VPC again and the object is unchanged since
 	// the release.
 	ReleasedVLANs []SubnetReleasedVLANApplyConfiguration `json:"releasedVLANs,omitempty"`
+	// VLANMembers records, per switch, every port the intent compiler has
+	// decided to put into the Subnet's SwitchVLAN on that switch. A port is
+	// recorded before the SwitchVLAN carries it, and stays recorded while it
+	// may be in the VLAN on the switch (the VLAN write path never removes a
+	// member), until the SwitchVLAN is released. Only the intent compiler
+	// writes the Subnet's status, so a member of the Subnet's SwitchVLAN that
+	// is not recorded here was not put there by the intent compiler; a
+	// recorded port is held by the Subnet even while its SwitchVLAN does not
+	// exist.
+	VLANMembers []SubnetVLANMembersApplyConfiguration `json:"vlanMembers,omitempty"`
 }
 
 // SubnetStatusApplyConfiguration constructs a declarative configuration of the SubnetStatus type for use with
@@ -118,6 +128,19 @@ func (b *SubnetStatusApplyConfiguration) WithReleasedVLANs(values ...*SubnetRele
 			panic("nil value passed to WithReleasedVLANs")
 		}
 		b.ReleasedVLANs = append(b.ReleasedVLANs, *values[i])
+	}
+	return b
+}
+
+// WithVLANMembers adds the given value to the VLANMembers field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the VLANMembers field.
+func (b *SubnetStatusApplyConfiguration) WithVLANMembers(values ...*SubnetVLANMembersApplyConfiguration) *SubnetStatusApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithVLANMembers")
+		}
+		b.VLANMembers = append(b.VLANMembers, *values[i])
 	}
 	return b
 }

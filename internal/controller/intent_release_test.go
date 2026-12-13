@@ -10,6 +10,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -165,6 +166,10 @@ var _ = Describe("Intent release records", func() {
 		Expect(reconcile(compilerWith(faulty))).NotTo(Succeed())
 		Expect(records()).To(Equal(record))
 		Expect(k8sClient.Delete(ctx, vlan())).To(Succeed())
+		// The finalizer holds the deletion until the compiler has recorded
+		// the members, which then hold the ports.
+		Expect(reconcile(c)).To(Succeed())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: name}, &api.SwitchVLAN{}))).To(BeTrue())
 		forged := &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: map[string]string{IntentReleasedByAnnotation: releasedBy(intentKindSubnet, subnet)}},
 			Spec: api.SwitchVLANSpec{SwitchRef: api.SwitchVLANReference{Name: sw}, VLANID: subnet.Status.VLANID, ManagementPolicy: api.VLANManagementPolicyObserve, Members: members}}
 		Expect(k8sClient.Create(ctx, forged)).To(Succeed())
