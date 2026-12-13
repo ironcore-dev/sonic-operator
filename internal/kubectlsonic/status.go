@@ -31,6 +31,7 @@ type switchView struct {
 // FleetStatus prints one line per switch: every Switch, and every
 // SwitchConfig or SwitchCommand in namespace without one.
 func FleetStatus(ctx context.Context, c client.Reader, namespace string, out io.Writer) error {
+	out = escaping(out)
 	views := map[string]*switchView{}
 	view := func(name string) *switchView {
 		if views[name] == nil {
@@ -74,6 +75,7 @@ func FleetStatus(ctx context.Context, c client.Reader, namespace string, out io.
 
 // SwitchStatus prints the status of one switch.
 func SwitchStatus(ctx context.Context, c client.Reader, namespace, name string, out io.Writer) error {
+	out = escaping(out)
 	v := &switchView{name: name}
 	sw := &api.Switch{}
 	switch err := c.Get(ctx, client.ObjectKey{Name: name}, sw); {
@@ -130,7 +132,7 @@ func SwitchStatus(ctx context.Context, c client.Reader, namespace, name string, 
 			row("Pending request", fmt.Sprintf("%s %s (%s%s)", r.ID, r.Command, phaseOf(v.command, r.ID), valid))
 		}
 		if st := v.command.Status; st.RequestID != "" {
-			row("Last command", fmt.Sprintf("%s %s: %s %s", st.RequestID, st.Command, st.Phase, EscapeControl(st.Reason)))
+			row("Last command", fmt.Sprintf("%s %s: %s %s", st.RequestID, st.Command, st.Phase, st.Reason))
 		}
 	}
 	if err := w.Flush(); err != nil {

@@ -136,6 +136,7 @@ agent --switchlet --switchconfig-transactions \
 | `--switchlet-renew-certificate` | `true` | Rotate the certificate through the CSR API. |
 | `--switchlet-commands` | `false` | Run the pending request of the switch's `SwitchCommand` and write the result to its status. See [Operator commands and kubectl sonic](switchcommand.md). |
 | `--switchlet-command-output-bytes` | `65536` | Output kept of one command, at most 262144 bytes. |
+| `--switchlet-command-record-dir` | `/var/lib/sonic-operator/switchlet-commands` | Directory (mode `0700`, created if missing) on storage that survives a reboot, for the switch's record of the `Reboot` requests it started. Without a usable record no `Reboot` runs. See [Operator commands and kubectl sonic](switchcommand.md). |
 
 The write ceiling, the per-kind gates and observe-only mode apply to
 switchlet generations exactly as they apply to gRPC requests.

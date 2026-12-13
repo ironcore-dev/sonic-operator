@@ -1906,7 +1906,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `id` _string_ | ID identifies the request. The switch runs each id at most once and<br />reports it in status.requestID. |  | MaxLength: 63 <br />MinLength: 1 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$` <br /> |
+| `id` _string_ | ID identifies the request. The switch runs each id at most once and<br />reports it in status.requestID. For a Reboot the switch keeps a<br />durable record of the ids it started, until an hour after their<br />notAfter, and refuses an id it holds (reason AlreadyRun), also from a<br />re-created SwitchCommand or after other requests ran in between. |  | MaxLength: 63 <br />MinLength: 1 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$` <br /> |
 | `command` _[SwitchCommandName](#switchcommandname)_ | Command is one command of the allowlist. |  | Enum: [ShowVersion ShowInterfaces ShowInterface ShowPorts ShowBGPSummary ShowIPRoute Diff Reboot] <br /> |
 | `interface` _string_ | Interface is the interface of ShowInterface, for example Ethernet0,<br />PortChannel1, Vlan100, Loopback0 or Ethernet0.10. |  | MaxLength: 24 <br />Pattern: `^(Ethernet\|PortChannel\|Vlan\|Loopback\|Eth\|Po)[0-9]\{1,5\}(\.[0-9]\{1,4\})?$` <br /> |
 | `vrf` _string_ | VRF selects the routing table of ShowIPRoute: default, mgmt or a VRF<br />whose name starts with Vrf. |  | MaxLength: 15 <br />Pattern: `^(default\|mgmt\|Vrf[A-Za-z0-9_-]\{1,12\})$` <br /> |
@@ -1944,18 +1944,18 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `requestID` _string_ | RequestID is the id of the request this status describes. |  |  |
+| `requestID` _string_ | RequestID is the id of the request this status describes. |  | MaxLength: 63 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$` <br /> |
 | `command` _[SwitchCommandName](#switchcommandname)_ | Command is the command of that request. |  | Enum: [ShowVersion ShowInterfaces ShowInterface ShowPorts ShowBGPSummary ShowIPRoute Diff Reboot] <br /> |
 | `phase` _[SwitchCommandPhase](#switchcommandphase)_ | Phase is the request's state. |  | Enum: [Running Succeeded Failed Refused] <br /> |
-| `reason` _string_ | Reason is a CamelCase reason for the phase. |  |  |
+| `reason` _string_ | Reason is a CamelCase reason for the phase. |  | MaxLength: 64 <br />Pattern: `^[A-Za-z][A-Za-z0-9]*$` <br /> |
 | `message` _string_ | Message explains the phase. |  | MaxLength: 4096 <br /> |
 | `startTime` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#time-v1-meta)_ | StartTime is when the switch started the request. |  |  |
 | `completionTime` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#time-v1-meta)_ | CompletionTime is when the request finished, failed or was refused. |  |  |
 | `output` _string_ | Output is the command's output, cut at the switch's output limit. |  | MaxLength: 262144 <br /> |
 | `outputBytes` _integer_ | OutputBytes is the size of the whole output, also of the part that was<br />cut. |  |  |
 | `outputTruncated` _boolean_ | OutputTruncated is true when the output was cut at the limit. |  |  |
-| `executedBy` _string_ | ExecutedBy is the identity of the switch that ran the request. |  |  |
-| `bootID` _string_ | BootID is the switch's kernel boot ID when it started the request. A<br />Reboot found Running after the switchlet restarted is reported as<br />Rebooted only if the switch now runs in another boot. |  | MaxLength: 64 <br /> |
+| `executedBy` _string_ | ExecutedBy is the identity of the switch that ran the request,<br />switch:<name>:<tag>:<generation>. |  | MaxLength: 320 <br />Pattern: `^[!-~]*$` <br /> |
+| `bootID` _string_ | BootID is the switch's kernel boot ID when it started the request. A<br />Reboot found Running after the switchlet restarted is reported as<br />Rebooted only if the switch now runs in another boot. |  | MaxLength: 64 <br />Pattern: `^[A-Za-z0-9-]*$` <br /> |
 
 
 #### SwitchConfig

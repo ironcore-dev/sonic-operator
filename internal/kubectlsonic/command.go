@@ -10,7 +10,6 @@ import (
 	"os"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -42,9 +41,9 @@ type Options struct {
 	// PollInterval is how often a command's status is read. Default 1s.
 	PollInterval time.Duration
 	Out          io.Writer
-	// Terminal is set when Out is a terminal: control characters in what
-	// the switch reports are escaped then. Default: whether Out is an
-	// *os.File on a terminal.
+	// Terminal is set when Out is a terminal: control characters in a
+	// command's output are escaped then; everything else is always escaped.
+	// Default: whether Out is an *os.File on a terminal.
 	Terminal *bool
 	Now      func() time.Time
 }
@@ -106,10 +105,24 @@ did. The plugin never connects to a switch.`,
 	root.PersistentFlags().StringVarP(&o.Namespace, "namespace", "n", o.Namespace, "Namespace of the SwitchConfigs and SwitchCommands")
 	root.SetOut(o.out())
 	root.AddCommand(statusCommand(o), diffCommand(o), runCommand(o), showCommand(o), rebootCommand(o), resultCommand(o), cancelCommand(o))
+	// Every error a command returns embeds what it read from the cluster;
+	// it is escaped in one place (see escape.go).
+	for _, c := range root.Commands() {
+		if run := c.RunE; run != nil {
+			c.RunE = func(cmd *cobra.Command, args []string) error { return escapeError(run(cmd, args)) }
+		}
+	}
 	return root
 }
 
+// out is where the plugin prints: everything written to it is escaped.
 func (o *Options) out() io.Writer {
+	return &escapingWriter{w: o.rawOut()}
+}
+
+// rawOut is Out without escaping, only for a command's output to something
+// other than a terminal.
+func (o *Options) rawOut() io.Writer {
 	if o.Out == nil {
 		return io.Discard
 	}
@@ -211,55 +224,31 @@ func (o *Options) execute(ctx context.Context, switchName string, req api.Switch
 }
 
 // printResult prints a finished request and returns an error unless it
-// succeeded. On a terminal, control characters in the output are escaped;
-// the message is always escaped.
+// succeeded. The output is passed on as the switch reported it to
+// something other than a terminal, and escaped on a terminal; everything
+// else is always escaped.
 func (o *Options) printResult(switchName string, st *api.SwitchCommandStatus) error {
 	out := o.out()
 	if st.Output != "" {
-		text := st.Output
-		if o.terminal() {
-			text = EscapeControl(text)
+		w := out
+		if !o.terminal() {
+			w = o.rawOut()
 		}
-		_, _ = fmt.Fprint(out, text)
-		if !strings.HasSuffix(text, "\n") {
-			_, _ = fmt.Fprintln(out)
+		_, _ = fmt.Fprint(w, st.Output)
+		if !strings.HasSuffix(st.Output, "\n") {
+			_, _ = fmt.Fprintln(w)
 		}
 	}
 	if st.OutputTruncated {
 		_, _ = fmt.Fprintf(out, "[output cut at %d of %d bytes]\n", len(st.Output), st.OutputBytes)
 	}
 	if st.Phase != api.SwitchCommandSucceeded {
-		return fmt.Errorf("%s on %s: %s %s: %s", st.Command, switchName, st.Phase, st.Reason, EscapeControl(st.Message))
+		return escapeError(fmt.Errorf("%s on %s: %s %s: %s", st.Command, switchName, st.Phase, st.Reason, st.Message))
 	}
 	if st.Message != "" {
-		_, _ = fmt.Fprintf(out, "[%s]\n", EscapeControl(st.Message))
+		_, _ = fmt.Fprintf(out, "[%s]\n", st.Message)
 	}
 	return nil
-}
-
-// EscapeControl escapes the control characters of s other than newline and
-// tab, so that what a switch reports cannot drive the terminal it is shown
-// on (escape sequences, carriage returns that overwrite a line).
-func EscapeControl(s string) string {
-	if !strings.ContainsFunc(s, isControl) {
-		return s
-	}
-	var b strings.Builder
-	for _, r := range s {
-		switch {
-		case !isControl(r):
-			b.WriteRune(r)
-		case r < 0x80:
-			fmt.Fprintf(&b, "\\x%02x", r)
-		default:
-			fmt.Fprintf(&b, "\\u%04x", r)
-		}
-	}
-	return b.String()
-}
-
-func isControl(r rune) bool {
-	return r != '\n' && r != '\t' && (unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || unicode.In(r, unicode.Bidi_Control))
 }
 
 func commandNames() []string {
@@ -365,19 +354,28 @@ SwitchConfig, or on any other error.`,
 			if err != nil || st == nil {
 				return err
 			}
-			if st.Phase != api.SwitchCommandSucceeded || raw {
+			if st.Phase != api.SwitchCommandSucceeded {
 				return o.printResult(args[0], st)
 			}
 			rep, err := ParseDiff(st.Output)
 			if err != nil {
 				return err
 			}
-			PrintDiff(o.out(), rep)
+			if raw {
+				// Valid JSON, with every control character escaped.
+				b, err := escapeJSON([]byte(st.Output))
+				if err != nil {
+					return err
+				}
+				_, _ = o.out().Write(b)
+			} else {
+				PrintDiff(o.out(), rep)
+			}
 			return DiffResult(rep)
 		},
 	}
 	f.add(cmd, false)
-	cmd.Flags().BoolVar(&raw, "raw", false, "Print the switch's diff report as JSON")
+	cmd.Flags().BoolVar(&raw, "raw", false, "Print the switch's diff report as JSON, with control characters in its strings escaped; the exit code is the same as without --raw")
 	return cmd
 }
 
@@ -446,7 +444,7 @@ func resultCommand(o *Options) *cobra.Command {
 			if sc.Status.RequestID == "" {
 				return fmt.Errorf("switch %s has not reported a command", args[0])
 			}
-			_, _ = fmt.Fprintf(o.out(), "# request %s %s: %s %s\n", sc.Status.RequestID, sc.Status.Command, sc.Status.Phase, EscapeControl(sc.Status.Reason))
+			_, _ = fmt.Fprintf(o.out(), "# request %s %s: %s %s\n", sc.Status.RequestID, sc.Status.Command, sc.Status.Phase, sc.Status.Reason)
 			return o.printResult(args[0], &sc.Status)
 		},
 	}
@@ -455,22 +453,24 @@ func resultCommand(o *Options) *cobra.Command {
 func cancelCommand(o *Options) *cobra.Command {
 	return &cobra.Command{
 		Use:   "cancel SWITCH",
-		Short: "Remove the pending request; a request the switch started runs to its end",
+		Short: "Remove the pending request before the switch starts it; a request the switch is running cannot be cancelled (exit 2)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := o.client()
 			if err != nil {
 				return err
 			}
-			id, err := Cancel(cmd.Context(), c, o.Namespace, args[0])
-			if err != nil {
+			res, err := Cancel(cmd.Context(), c, o.Namespace, args[0])
+			switch {
+			case err != nil:
 				return err
-			}
-			if id == "" {
+			case res.ID == "":
 				_, _ = fmt.Fprintf(o.out(), "%s has no pending request\n", args[0])
-				return nil
+			case res.Phase == "":
+				_, _ = fmt.Fprintf(o.out(), "request %s removed from %s before the switch started it; it never runs\n", res.ID, args[0])
+			default:
+				_, _ = fmt.Fprintf(o.out(), "request %s had already finished on %s (%s); removed it, nothing was cancelled\n", res.ID, args[0], res.Phase)
 			}
-			_, _ = fmt.Fprintf(o.out(), "request %s removed from %s\n", id, args[0])
 			return nil
 		},
 	}

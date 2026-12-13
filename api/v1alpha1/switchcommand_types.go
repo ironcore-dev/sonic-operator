@@ -81,6 +81,20 @@ const (
 	// because spec.request.issuedAt lies further in the future on the
 	// switch's clock than the clock skew it tolerates.
 	SwitchCommandReasonNotYetValid = "NotYetValid"
+	// SwitchCommandReasonAlreadyRun: the switch did not run the request
+	// because its own record of executed requests holds its id: it already
+	// started a request with that id, possibly from an earlier
+	// SwitchCommand object or before another request was written in
+	// between.
+	SwitchCommandReasonAlreadyRun = "AlreadyRun"
+	// SwitchCommandReasonRecordUnavailable: the switch did not run a Reboot
+	// because its record of executed requests could not be read or written,
+	// or is full, so it cannot guarantee that the id runs at most once.
+	SwitchCommandReasonRecordUnavailable = "RecordUnavailable"
+	// SwitchCommandReasonClockMismatch: the switch did not run a Reboot
+	// because its clock and kube-apiserver's disagree by more than the
+	// clock skew it tolerates, or kube-apiserver's clock could not be read.
+	SwitchCommandReasonClockMismatch = "ClockMismatch"
 )
 
 // SwitchCommandMaxValidity bounds spec.request.notAfter - issuedAt.
@@ -95,7 +109,10 @@ const SwitchCommandMaxValidity = time.Hour
 // +kubebuilder:validation:XValidation:rule="self.command != 'Reboot' || has(self.notAfter)",message="a Reboot needs issuedAt and notAfter, so that it cannot run at an unplanned time"
 type SwitchCommandRequest struct {
 	// ID identifies the request. The switch runs each id at most once and
-	// reports it in status.requestID.
+	// reports it in status.requestID. For a Reboot the switch keeps a
+	// durable record of the ids it started, until an hour after their
+	// notAfter, and refuses an id it holds (reason AlreadyRun), also from a
+	// re-created SwitchCommand or after other requests ran in between.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
@@ -146,6 +163,8 @@ type SwitchCommandSpec struct {
 // SwitchCommandStatus is written by the switch.
 type SwitchCommandStatus struct {
 	// RequestID is the id of the request this status describes.
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	// +optional
 	RequestID string `json:"requestID,omitempty"`
 	// Command is the command of that request.
@@ -155,6 +174,8 @@ type SwitchCommandStatus struct {
 	// +optional
 	Phase SwitchCommandPhase `json:"phase,omitempty"`
 	// Reason is a CamelCase reason for the phase.
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:Pattern=`^[A-Za-z][A-Za-z0-9]*$`
 	// +optional
 	Reason string `json:"reason,omitempty"`
 	// Message explains the phase.
@@ -178,13 +199,17 @@ type SwitchCommandStatus struct {
 	// OutputTruncated is true when the output was cut at the limit.
 	// +optional
 	OutputTruncated bool `json:"outputTruncated,omitempty"`
-	// ExecutedBy is the identity of the switch that ran the request.
+	// ExecutedBy is the identity of the switch that ran the request,
+	// switch:<name>:<tag>:<generation>.
+	// +kubebuilder:validation:MaxLength=320
+	// +kubebuilder:validation:Pattern=`^[!-~]*$`
 	// +optional
 	ExecutedBy string `json:"executedBy,omitempty"`
 	// BootID is the switch's kernel boot ID when it started the request. A
 	// Reboot found Running after the switchlet restarted is reported as
 	// Rebooted only if the switch now runs in another boot.
 	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9-]*$`
 	// +optional
 	BootID string `json:"bootID,omitempty"`
 }

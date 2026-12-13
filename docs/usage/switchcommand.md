@@ -48,13 +48,29 @@ status:
 
 - `spec.request.id` identifies the request. The switch runs each id at most
   once.
+- For a `Reboot`, the switch itself guarantees that, independent of
+  `status` and of the object: before it runs a `Reboot` it writes the id
+  (with `issuedAt`, `notAfter`, the object's UID and the boot ID) to a
+  record on the switch (agent flag `--switchlet-command-record-dir`, a
+  `0700` directory; the file is `0600`, replaced atomically and fsynced),
+  which survives restarts of the switchlet and reboots. An id in the
+  record is refused (`Refused`, reason `AlreadyRun`), also when another
+  request ran in between, when the `SwitchCommand` was deleted and created
+  again, or when `status` was reset. An entry is kept until an hour after
+  its `notAfter` on the switch's clock; by then the request is refused as
+  `Expired` anyway. The record holds at most 256 entries. If it cannot be
+  read or written, or is full, no `Reboot` runs (`Refused`, reason
+  `RecordUnavailable`); read commands still run. A `Reboot` found
+  `Running` after a restart is judged by the boot ID in the record rather
+  than the one in `status`.
 - A request is immutable. kube-apiserver refuses a new request while the
   previous one has not finished (`status.requestID` equals its id and
   `status.phase` is `Succeeded`, `Failed` or `Refused`), and a new request
   whose id equals `status.requestID`: the switch already reported that id
-  and would never run it. Removing `spec.request` (`kubectl sonic cancel`)
-  allows a new request with a new id at once, but a request the switch
-  already started runs to its end.
+  and would never run it. Removing `spec.request` allows a new request
+  with a new id at once, but a request the switch already started runs to
+  its end; `kubectl sonic cancel` therefore removes only a request the
+  switch has not started or has finished.
 - The switchlet runs one request at a time. It sets `status.phase: Running`,
   with the kernel's boot ID (`/proc/sys/kernel/random/boot_id`) in
   `status.bootID`, before it runs anything, and runs nothing if that write
@@ -69,11 +85,12 @@ status:
   caused from another restart after it. A `Running` request of a
   `SwitchCommand` of another `Switch` object of the same name is left as it
   is.
-- At most once relies on the integrity of `status`. Whoever may write
-  `switchcommands/status` (the switch itself, and any cluster user granted
-  it, such as an approver ServiceAccount with broad status rights) can reset
-  `status.requestID` and so make the switch run a still pending request
-  again. Grant that write to nobody but the switch.
+- For read commands, at most once relies on the integrity of `status`.
+  Whoever may write `switchcommands/status` (the switch itself, and any
+  cluster user granted it, such as an approver ServiceAccount with broad
+  status rights) can reset `status.requestID` and so make the switch run a
+  still pending read again; a `Reboot` is protected by the switch's record.
+  Grant that write to nobody but the switch.
 - One switchlet serves a switch. A second switchlet process for the same
   switch (for example a second agent started by hand) would find the first
   one's `Running` request and report it `Interrupted` while it still runs;
@@ -118,7 +135,22 @@ request starts at most 1h plus 2 minutes after the switch's clock read its
 `issuedAt`. Keep the switch's and the operators' clocks within a minute or
 so (NTP): a switch clock behind the issuer's by d starts requests up to d
 after `notAfter`, one ahead by more than the validity refuses every request
-as `Expired`. Neither time is set by kube-apiserver: a user who may write
+as `Expired`.
+
+Before a `Reboot` the switch also reads kube-apiserver's clock, from the
+HTTP `Date` header of a read of its `SwitchCommand` over its own
+connection (its client certificate, the pinned kube-apiserver CA), and
+refuses the request (`Refused`, reason `ClockMismatch`) when its clock and
+kube-apiserver's differ by more than 2 minutes (plus the round trip and the
+header's one-second resolution), and as `Expired` or `NotYetValid` when
+the request is outside its window on kube-apiserver's clock. A switch
+whose clock is behind therefore does not start a `Reboot` that has really
+expired. A request whose `Date` header cannot be read is retried; one
+without a usable header is refused. Reads are checked against the switch's
+clock only. What remains: the check is as good as kube-apiserver's clock
+and its `Date` header (a second's resolution plus the round trip), and the
+switch's clock may still be up to 2 minutes off for what it writes to
+`status` and for when its record drops an entry. Neither time is set by kube-apiserver: a user who may write
 `SwitchCommand` and sets `issuedAt` in the future while no switchlet serves
 the switch can still schedule a request for when the switch's clock
 reaches that time (minus 2 minutes), within the 1h window. That user may
@@ -253,21 +285,29 @@ cp bin/kubectl-sonic /usr/local/bin/
 | --- | --- |
 | `kubectl sonic status` | One line per switch: state, delivery, `SwitchletConnected`, SwitchConfig generation, applied and failed generation, `Configured`, last command. |
 | `kubectl sonic status SWITCH` | The same for one switch, with the conditions of `Switch` and `SwitchConfig`. |
-| `kubectl sonic diff SWITCH` | Runs `Diff` and prints each entry that is `Drifted`, `Missing` or `Error`, the differing values (`-` running, `+` desired), configuration the switch owns that the generation does not contain (`Extra`), and the count of entries in sync. A report cut at the output limit is shown as a partial diff. Exits with 1 when anything differs or the report is partial, and with 2 when an entry is `Error` or the switch cannot translate the SwitchConfig (and on any other error). `--raw` prints the switch's JSON. |
+| `kubectl sonic diff SWITCH` | Runs `Diff` and prints each entry that is `Drifted`, `Missing` or `Error`, the differing values (`-` running, `+` desired), configuration the switch owns that the generation does not contain (`Extra`), and the count of entries in sync. A report cut at the output limit is shown as a partial diff. Exits with 1 when anything differs or the report is partial, and with 2 when an entry is `Error` or the switch cannot translate the SwitchConfig (and on any other error). `--raw` prints the switch's report as indented JSON, with the same exit codes. |
 | `kubectl sonic show SWITCH version\|interfaces\|interface NAME\|ports\|bgp-summary\|ip-route [--vrf VRF]` | Runs a show command and prints its output. |
 | `kubectl sonic run SWITCH COMMAND [--interface] [--vrf]` | Runs any read command of the allowlist by its name. |
 | `kubectl sonic reboot SWITCH --yes` | Cold-reboots the switch (see the warning under [Who may run commands](#who-may-run-commands)). |
 | `kubectl sonic result SWITCH` | Prints the last result again. |
-| `kubectl sonic cancel SWITCH` | Removes the pending request. |
+| `kubectl sonic cancel SWITCH` | Removes the pending request if the switch has not started it (it never runs then), or if the switch finished it, and says which. A request the switch is running cannot be cancelled: `cancel` leaves it in place and exits with 2. |
 
 Common flags: `--kubeconfig`, `--context`, `-n` (default `sonic-switches`),
 `--timeout` (run time on the switch), `--wait` (how long to wait for the
 result), `--valid-for` (see [Validity](#validity)) and `--no-wait`.
 
-On a terminal the plugin escapes control characters in a command's output
-(`\x1b` for ESC, for example), so that what a switch reports cannot drive
-the terminal; in `status.message` it always escapes them. Output piped to a
-file or another program is passed on as the switch reported it.
+Everything the plugin reads from the cluster (names, labels, spec and
+status of `Switch`, `SwitchConfig` and `SwitchCommand`, and errors that
+embed them) passes one escaping step before it reaches standard output or
+standard error, in every subcommand: control characters other than newline
+and tab (C0 and C1 controls, Unicode bidi controls, the line and paragraph
+separators) are printed as `\x1b` or `\u009b`, and bytes that are not
+UTF-8 as `\xNN`, so that what a switch reports cannot drive the terminal.
+The one exception is a command's output (`status.output`) printed to a
+file or another program, which is passed on as the switch reported it; on
+a terminal it is escaped too. `diff --raw` is valid JSON in which the
+encoder escapes every control character in strings as `\uXXXX`, C1 and
+bidi controls included.
 
 The plugin reads `Switch`, `SwitchConfig` and `SwitchCommand` objects and
 writes only `SwitchCommand`. It never connects to a switch.

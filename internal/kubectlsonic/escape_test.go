@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package kubectlsonic
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+)
+
+// hostile is a string with every kind of control character the plugin must
+// not print as it is: ESC sequences (OSC and CSI), BEL, CR, the 8-bit CSI
+// as UTF-8 (U+009B) and as a raw byte, a bidi override and a line
+// separator.
+const hostile = "x\x1b]0;owned\x07\r\x1b[2J\u009b2J\u202e\u2028\x9by"
+
+// hasCtl reports a control character, or a byte that is not UTF-8, other
+// than newline and tab.
+func hasCtl(s string) bool {
+	return EscapeControl(s) != s
+}
+
+func TestEscapeControl(t *testing.T) {
+	if got := EscapeControl("a\x1b[2Jb\r\n\tc\u009b\u202e"); got != `a\x1b[2Jb\x0d`+"\n\t"+`c\u009b\u202e` {
+		t.Fatalf("%q", got)
+	}
+	if got := EscapeControl("a\x9bb é"); got != `a\x9bb é` {
+		t.Fatalf("raw 8-bit CSI: %q", got)
+	}
+	// A rune split across two writes is escaped once it is complete.
+	var out bytes.Buffer
+	w := &escapingWriter{w: &out}
+	csi := []byte("\u009b")
+	_, _ = w.Write(append([]byte("a"), csi[0]))
+	_, _ = w.Write(append(csi[1:], 'b'))
+	if out.String() != `a\u009bb` {
+		t.Fatalf("split rune: %q", out.String())
+	}
+	if err := escapeError(errors.Join(ErrDifferences, errors.New(hostile))); !errors.Is(err, ErrDifferences) || hasCtl(err.Error()) {
+		t.Fatalf("escaped error: %v", err)
+	}
+}
+
+// result prints status.requestID and status.reason escaped, and the error
+// of a failed request (printed to stderr by main) carries status.reason
+// escaped.
+func TestResultFieldsAreEscaped(t *testing.T) {
+	cmd := &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "leaf"},
+		Status: api.SwitchCommandStatus{RequestID: "r1\x1b]0;owned\x07", Command: api.SwitchCommandShowVersion, Phase: api.SwitchCommandSucceeded, Reason: "Completed"}}
+	out, _ := plugin(t.Context(), fakeClient(t, leaf(), cmd), time.Now(), true, "result", "leaf")
+	if hasCtl(out) {
+		t.Fatalf("result prints status.requestID raw: %q", out)
+	}
+	cmd = &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "leaf"},
+		Status: api.SwitchCommandStatus{RequestID: "r1", Command: api.SwitchCommandShowVersion, Phase: api.SwitchCommandFailed, Reason: "X\x1b[2J"}}
+	_, err := plugin(t.Context(), fakeClient(t, leaf(), cmd), time.Now(), true, "result", "leaf")
+	if err == nil || hasCtl(err.Error()) {
+		t.Fatalf("error carries status.reason raw: %v", err)
+	}
+}
+
+func TestStatusFieldsAreEscaped(t *testing.T) {
+	sw := leaf()
+	sw.Status.SKU, sw.Status.FirmwareVersion = "sku\x1b[2J", "fw"
+	cmd := &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "leaf"},
+		Status: api.SwitchCommandStatus{RequestID: "r1\r\x1b[1A", Command: api.SwitchCommandShowVersion, Phase: api.SwitchCommandSucceeded}}
+	out, _ := plugin(t.Context(), fakeClient(t, sw, cmd), time.Now(), true, "status", "leaf")
+	if hasCtl(out) {
+		t.Fatalf("status prints switch-reported fields raw: %q", out)
+	}
+}
+
+func TestDiffHeaderAndValuesAreEscaped(t *testing.T) {
+	rep, err := ParseDiff(`{"switchConfig":"leaf\u001b]0;owned\u0007","generation":1,"appliedGeneration":1,"entries":[` +
+		`{"source":"VRF/a","kind":"VRF","state":"Drifted","desired":{"name":"a"},"observed":{"name":"a\u202e\u009b2J"}}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	PrintDiff(&out, rep)
+	if hasCtl(out.String()) {
+		t.Fatalf("diff prints switch-reported text raw: %q", out.String())
+	}
+}
+
+// answer plays the switch: it reports every request written to the
+// SwitchCommand with the status st returns for it.
+func answer(t *testing.T, c client.Client, st func(id string) api.SwitchCommandStatus) {
+	t.Helper()
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done) })
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+			cmd := &api.SwitchCommand{}
+			if c.Get(t.Context(), client.ObjectKey{Namespace: ns, Name: "leaf"}, cmd) != nil || cmd.Spec.Request == nil || cmd.Status.RequestID == cmd.Spec.Request.ID {
+				continue
+			}
+			cmd.Status = st(cmd.Spec.Request.ID)
+			_ = c.Status().Update(t.Context(), cmd)
+		}
+	}()
+}
+
+const driftedReport = `{"switchConfig":"leaf","generation":1,"appliedGeneration":1,"entries":[{"source":"VRF/a","state":"Drifted","desired":{"vni":1},"observed":{"vni":2}}]}`
+
+// diff --raw follows the documented exit codes, like diff: 1 when the
+// switch differs, and prints valid JSON with every control character
+// escaped, C1 and bidi controls included.
+func TestDiffRawExitCodeAndJSON(t *testing.T) {
+	for _, tc := range []struct {
+		report string
+		want   error
+	}{
+		{driftedReport, ErrDifferences},
+		{`{"switchConfig":"leaf","generation":1,"appliedGeneration":1,"inSyncEntries":2}`, nil},
+		{`{"switchConfig":"leaf","entries":[{"source":"VRF/a","state":"Error"}]}`, ErrDiffIncomplete},
+		{`{"switchConfig":"leaf","generation":1,"truncated":true,"omittedEntries":3}`, ErrDifferences},
+	} {
+		for _, raw := range []bool{false, true} {
+			c := fakeClient(t, leaf())
+			answer(t, c, func(id string) api.SwitchCommandStatus {
+				now := metav1.Now()
+				return api.SwitchCommandStatus{RequestID: id, Command: api.SwitchCommandDiff, Phase: api.SwitchCommandSucceeded, CompletionTime: &now, Output: tc.report}
+			})
+			args := []string{"diff", "leaf"}
+			if raw {
+				args = append(args, "--raw")
+			}
+			_, err := plugin(t.Context(), c, time.Now(), false, args...)
+			if (tc.want == nil) != (err == nil) || (tc.want != nil && !errors.Is(err, tc.want)) || (tc.want == ErrDiffIncomplete && errors.Is(err, ErrDifferences)) {
+				t.Errorf("raw=%v report %s: err %v, want %v", raw, tc.report, err, tc.want)
+			}
+		}
+	}
+
+	c := fakeClient(t, leaf())
+	report := `{"switchConfig":"leaf\u001b]0;x\u0007","entries":[{"source":"VRF/a` + "\u009b\u202e" + `","state":"Drifted","desired":{"n":"a"},"observed":{"n":"b` + "\u2066" + `"}}]}`
+	answer(t, c, func(id string) api.SwitchCommandStatus {
+		return api.SwitchCommandStatus{RequestID: id, Command: api.SwitchCommandDiff, Phase: api.SwitchCommandSucceeded, Output: report}
+	})
+	out, err := plugin(t.Context(), c, time.Now(), false, "diff", "leaf", "--raw")
+	if !errors.Is(err, ErrDifferences) {
+		t.Fatalf("--raw: %v", err)
+	}
+	if hasCtl(out) || !json.Valid([]byte(out)) {
+		t.Fatalf("--raw is not escaped, valid JSON: %q", out)
+	}
+	rep, err := ParseDiff(out)
+	if err != nil || rep.SwitchConfig != "leaf\x1b]0;x\x07" || rep.Entries[0].Source != "VRF/a\u009b\u202e" {
+		t.Fatalf("--raw does not decode to the switch's report: %+v %v", rep, err)
+	}
+}
+
+// Every subcommand, in table, plain and error output, on a terminal and
+// not, escapes what it read from the cluster: names, labels, and every
+// field a switch writes in the status of Switch, SwitchConfig and
+// SwitchCommand. Only a command's output to something other than a
+// terminal is passed on as it is, and it is benign here.
+func TestHostileClusterStringsAreEscapedEverywhere(t *testing.T) {
+	cond := []metav1.Condition{{Type: "Ready" + hostile, Status: metav1.ConditionStatus("True" + hostile), Reason: "R" + hostile, Message: "m" + hostile}}
+	objects := func(output string) []client.Object {
+		sw := leaf()
+		sw.Labels = map[string]string{"l": hostile}
+		sw.Spec.ConfigDelivery = api.ConfigDelivery("Switchlet" + hostile)
+		sw.Status.SKU, sw.Status.FirmwareVersion, sw.Status.State = hostile, hostile, api.SwitchState(hostile)
+		sw.Status.Conditions = append(cond, metav1.Condition{Type: api.SwitchConditionSwitchletConnected, Status: metav1.ConditionFalse, Reason: hostile})
+		other := &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: "spine" + hostile, UID: "uid-spine"}}
+		sc := &api.SwitchConfig{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "leaf", Generation: 2},
+			Status: api.SwitchConfigStatus{Driver: &api.SwitchConfigDriverStatus{Name: hostile, Version: hostile, Capabilities: []string{hostile}},
+				Conditions: append(cond, metav1.Condition{Type: api.SwitchConfigConditionConfigured, Status: metav1.ConditionFalse, Reason: hostile})}}
+		cmd := &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "leaf", Labels: map[string]string{LabelSwitch: hostile},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Switch", Name: "leaf", UID: "uid-leaf", Controller: ptr(true)}}},
+			Spec: api.SwitchCommandSpec{Request: &api.SwitchCommandRequest{ID: "pending" + hostile, Command: api.SwitchCommandName("Show" + hostile)}},
+			Status: api.SwitchCommandStatus{RequestID: hostile, Command: api.SwitchCommandName(hostile), Phase: api.SwitchCommandPhase("Running" + hostile),
+				Reason: hostile, Message: hostile, Output: output, ExecutedBy: hostile, BootID: hostile}}
+		return []client.Object{sw, other, sc, cmd}
+	}
+	// The switch reports every request with hostile strings in every field.
+	reply := func(output string) func(string) api.SwitchCommandStatus {
+		return func(id string) api.SwitchCommandStatus {
+			now := metav1.Now()
+			return api.SwitchCommandStatus{RequestID: id, Command: api.SwitchCommandName(hostile), Phase: api.SwitchCommandFailed, Reason: hostile, Message: hostile,
+				Output: output, ExecutedBy: hostile, BootID: hostile, StartTime: &now, CompletionTime: &now}
+		}
+	}
+	diffReply := func(id string) api.SwitchCommandStatus {
+		return api.SwitchCommandStatus{RequestID: id, Command: api.SwitchCommandDiff, Phase: api.SwitchCommandSucceeded, Message: hostile,
+			Output: `{"switchConfig":"` + hostileJSON + `","entries":[{"source":"` + hostileJSON + `","kind":"` + hostileJSON + `","state":"Drifted","message":"` + hostileJSON +
+				`","desired":{"` + hostileJSON + `":"` + hostileJSON + `"},"observed":{"` + hostileJSON + `":1}},{"source":"b","state":"` + hostileJSON +
+				`"}],"extraClaims":["` + hostileJSON + `"],"notTranslated":"` + hostileJSON + `"}`}
+	}
+	for _, terminal := range []bool{true, false} {
+		output := hostile
+		if !terminal {
+			output = "benign output\n"
+		}
+		for _, tc := range []struct {
+			args  []string
+			reply func(string) api.SwitchCommandStatus
+			fresh bool
+		}{
+			{args: []string{"status"}},
+			{args: []string{"status", "leaf"}},
+			{args: []string{"result", "leaf"}},
+			{args: []string{"cancel", "leaf"}},
+			{args: []string{"show", "leaf", "version"}, reply: reply(output), fresh: true},
+			{args: []string{"run", "leaf", "ShowPorts"}, reply: reply(output), fresh: true},
+			{args: []string{"reboot", "leaf", "--yes"}, reply: reply(output), fresh: true},
+			{args: []string{"diff", "leaf"}, reply: diffReply, fresh: true},
+			{args: []string{"diff", "leaf", "--raw"}, reply: diffReply, fresh: true},
+			{args: []string{"show", "leaf", "version", "--wait", "50ms"}, fresh: true},
+			{args: []string{"show", "leaf", "version", "--no-wait"}, fresh: true},
+			{args: []string{"status", "spine" + hostile}},
+		} {
+			objs := objects(output)
+			if tc.fresh {
+				// No request pending, so that a new one can be issued.
+				objs[3].(*api.SwitchCommand).Spec.Request = nil
+				objs[3].(*api.SwitchCommand).Status.Phase = api.SwitchCommandSucceeded
+			}
+			c := fakeClient(t, objs...)
+			if tc.reply != nil {
+				answer(t, c, tc.reply)
+			}
+			out, err := plugin(t.Context(), c, time.Now(), terminal, tc.args...)
+			if hasCtl(out) {
+				t.Errorf("terminal=%v %v printed control characters: %q", terminal, tc.args, out)
+			}
+			if err != nil && hasCtl(err.Error()) {
+				t.Errorf("terminal=%v %v returned control characters: %q", terminal, tc.args, err.Error())
+			}
+		}
+	}
+}
+
+// hostileJSON is hostile as the inside of a JSON string.
+var hostileJSON = func() string {
+	b, _ := json.Marshal(hostile)
+	return string(b[1 : len(b)-1])
+}()
+
+// cancel removes a request the switch has not started, and one it
+// finished, and says which; a request the switch is running cannot be
+// cancelled: it is left in place and cancel fails.
+func TestCancelReportsTruthfully(t *testing.T) {
+	c := fakeClient(t, leaf())
+	if _, err := plugin(t.Context(), c, time.Now(), false, "show", "leaf", "version", "--no-wait"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := plugin(t.Context(), c, time.Now(), false, "cancel", "leaf")
+	if err != nil || !strings.Contains(out, "before the switch started it; it never runs") || pending(t, c) != nil {
+		t.Fatalf("not started: %q %v", out, err)
+	}
+	if out, err := plugin(t.Context(), c, time.Now(), false, "cancel", "leaf"); err != nil || !strings.Contains(out, "has no pending request") {
+		t.Fatalf("nothing pending: %q %v", out, err)
+	}
+
+	setStatus := func(phase api.SwitchCommandPhase) string {
+		if _, err := plugin(t.Context(), c, time.Now(), false, "reboot", "leaf", "--yes", "--no-wait"); err != nil {
+			t.Fatal(err)
+		}
+		cmd := &api.SwitchCommand{}
+		if err := c.Get(t.Context(), client.ObjectKey{Namespace: ns, Name: "leaf"}, cmd); err != nil {
+			t.Fatal(err)
+		}
+		cmd.Status = api.SwitchCommandStatus{RequestID: cmd.Spec.Request.ID, Command: api.SwitchCommandReboot, Phase: phase}
+		if err := c.Status().Update(t.Context(), cmd); err != nil {
+			t.Fatal(err)
+		}
+		return cmd.Spec.Request.ID
+	}
+	id := setStatus(api.SwitchCommandRunning)
+	out, err = plugin(t.Context(), c, time.Now(), false, "cancel", "leaf")
+	if !errors.Is(err, ErrAlreadyRunning) || strings.Contains(out, "removed") || !strings.Contains(err.Error(), id) {
+		t.Fatalf("running: %q %v", out, err)
+	}
+	if r := pending(t, c); r == nil || r.ID != id {
+		t.Fatalf("a running request was removed: %+v", r)
+	}
+
+	cmd := &api.SwitchCommand{}
+	if err := c.Get(t.Context(), client.ObjectKey{Namespace: ns, Name: "leaf"}, cmd); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Status.Phase = api.SwitchCommandSucceeded
+	if err := c.Status().Update(t.Context(), cmd); err != nil {
+		t.Fatal(err)
+	}
+	out, err = plugin(t.Context(), c, time.Now(), false, "cancel", "leaf")
+	if err != nil || !strings.Contains(out, "had already finished") || !strings.Contains(out, "nothing was cancelled") || pending(t, c) != nil {
+		t.Fatalf("finished: %q %v", out, err)
+	}
+}

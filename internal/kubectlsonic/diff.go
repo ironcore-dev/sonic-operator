@@ -25,7 +25,9 @@ func ParseDiff(output string) (*switchcommand.DiffReport, error) {
 // entry that differs the paths whose values differ, "-" running and "+"
 // desired. Entries in sync are counted; a report cut at the switch's output
 // limit is shown as a partial diff and says so.
-func PrintDiff(out io.Writer, rep *switchcommand.DiffReport) {
+func PrintDiff(w io.Writer, rep *switchcommand.DiffReport) {
+	// Everything in the report comes from the switch.
+	out := escaping(w)
 	p := func(format string, args ...any) { _, _ = fmt.Fprintf(out, format, args...) }
 	p("SwitchConfig %s generation %d (applied %d)\n", rep.SwitchConfig, rep.Generation, rep.AppliedGeneration)
 	if rep.NotTranslated != "" {
@@ -34,7 +36,7 @@ func PrintDiff(out io.Writer, rep *switchcommand.DiffReport) {
 	counts := map[switchcommand.DiffState]int{}
 	for _, e := range rep.Entries {
 		counts[e.State]++
-		p("%-8s %s", EscapeControl(string(e.State)), EscapeControl(e.Source))
+		p("%-8s %s", e.State, e.Source)
 		if e.Message != "" {
 			p("  (%s)", oneLine(e.Message, 160))
 		}
@@ -47,7 +49,7 @@ func PrintDiff(out io.Writer, rep *switchcommand.DiffReport) {
 			observed = map[string]string{}
 		}
 		for _, path := range slices.Sorted(maps.Keys(union(desired, observed))) {
-			shown := EscapeControl(path)
+			shown := path
 			d, inD := desired[path]
 			o, inO := observed[path]
 			switch {
@@ -64,7 +66,7 @@ func PrintDiff(out io.Writer, rep *switchcommand.DiffReport) {
 		}
 	}
 	for _, c := range rep.ExtraClaims {
-		p("%-8s %s  (owned on the switch, not in the desired generation)\n", "Extra", EscapeControl(c))
+		p("%-8s %s  (owned on the switch, not in the desired generation)\n", "Extra", c)
 	}
 	if rep.Truncated {
 		p("! partial diff: the report was cut at the switch's output limit; %d more differing entries and %d more extra claims are not shown (raise the switch's --switchlet-command-output-bytes to see them)\n",

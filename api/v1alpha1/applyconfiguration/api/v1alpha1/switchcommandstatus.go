@@ -36,7 +36,8 @@ type SwitchCommandStatusApplyConfiguration struct {
 	OutputBytes *int64 `json:"outputBytes,omitempty"`
 	// OutputTruncated is true when the output was cut at the limit.
 	OutputTruncated *bool `json:"outputTruncated,omitempty"`
-	// ExecutedBy is the identity of the switch that ran the request.
+	// ExecutedBy is the identity of the switch that ran the request,
+	// switch:<name>:<tag>:<generation>.
 	ExecutedBy *string `json:"executedBy,omitempty"`
 	// BootID is the switch's kernel boot ID when it started the request. A
 	// Reboot found Running after the switchlet restarted is reported as

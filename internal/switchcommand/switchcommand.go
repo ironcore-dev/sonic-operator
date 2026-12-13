@@ -176,6 +176,37 @@ func CheckValidity(r *api.SwitchCommandRequest, now time.Time) error {
 	return nil
 }
 
+// ErrClockMismatch marks a destructive request refused because the switch's
+// clock and kube-apiserver's disagree by more than ClockSkew.
+var ErrClockMismatch = errors.New("the switch's clock disagrees with kube-apiserver's")
+
+// CheckServerClock checks a destructive request against kube-apiserver's
+// clock, serverNow, read at switchNow on the switch's clock within
+// uncertainty (the round trip and the one-second resolution of the HTTP
+// Date header). CheckValidity trusts the switch's clock alone, and a switch
+// whose clock is behind would start a request that really expired; issuedAt
+// is set by the issuer and bounds nothing on its own. The clocks must agree
+// within ClockSkew, and the request must be valid on kube-apiserver's clock
+// too.
+func CheckServerClock(r *api.SwitchCommandRequest, switchNow, serverNow time.Time, uncertainty time.Duration) error {
+	if d := switchNow.Sub(serverNow).Abs(); d > ClockSkew+uncertainty {
+		return fmt.Errorf("%w: the switch's clock read %s and kube-apiserver's %s, %s apart, more than the %s the switch tolerates; the request did not run. Fix the switch's time (NTP) and issue it again",
+			ErrClockMismatch, stamp(switchNow), stamp(serverNow), d.Round(time.Second), ClockSkew)
+	}
+	if r.NotAfter == nil || r.IssuedAt == nil {
+		return nil
+	}
+	if serverNow.After(r.NotAfter.Add(uncertainty)) {
+		return fmt.Errorf("%w: kube-apiserver's clock read %s, after the request's notAfter %s; it did not run. Issue it again if it is still wanted",
+			ErrExpired, stamp(serverNow), stamp(r.NotAfter.Time))
+	}
+	if r.IssuedAt.Sub(serverNow) > ClockSkew+uncertainty {
+		return fmt.Errorf("%w: issuedAt %s lies more than %s after kube-apiserver's clock (%s); the request did not run. Check the issuer's clock",
+			ErrNotYetValid, stamp(r.IssuedAt.Time), ClockSkew, stamp(serverNow))
+	}
+	return nil
+}
+
 func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 
 // Timeout returns the request's timeout.
