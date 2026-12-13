@@ -326,17 +326,17 @@ const switchletSkewTolerance = 10 * time.Second
 
 // Reasons of the SwitchletConnected condition.
 const (
-	switchletReasonRenewing           = "LeaseRenewed"
-	switchletReasonObserving          = "LeaseObserving"
-	switchletReasonNoLease            = "LeaseMissing"
-	switchletReasonUnreadable         = "LeaseUnreadable"
-	switchletReasonNeverRenewed       = "LeaseNeverRenewed"
-	switchletReasonLeaseExpired       = "LeaseExpired"
+	switchletReasonRenewing     = "LeaseRenewed"
+	switchletReasonObserving    = "LeaseObserving"
+	switchletReasonNoLease      = "LeaseMissing"
+	switchletReasonUnreadable   = "LeaseUnreadable"
+	switchletReasonNeverRenewed = "LeaseNeverRenewed"
+	switchletReasonLeaseExpired = "LeaseExpired"
 	// switchletReasonLeaseReadFailed: the manager's own reads of the Lease
 	// failed for longer than a lease duration after the last renewal it
 	// saw, so it can neither confirm the switchlet connected nor tell that
 	// it stopped renewing.
-	switchletReasonLeaseReadFailed = "LeaseReadFailed"
+	switchletReasonLeaseReadFailed    = "LeaseReadFailed"
 	switchletReasonCertificateExpired = "CertificateExpired"
 	switchletReasonDeliveryDisabled   = "SwitchletDeliveryDisabled"
 )
