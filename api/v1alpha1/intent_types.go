@@ -36,6 +36,12 @@ const (
 	// configured on the switches. It is False (reason IRBNotSupported) while
 	// the switch agent refuses a VLAN interface on a VLAN with an L2VNI.
 	SubnetConditionGateway = "Gateway"
+	// IntentConditionProductPolicy is False while the manager did not find
+	// the admission policy that reserves the intent layer's device objects
+	// for it (config/intent-products) at startup. Without it, whoever may
+	// write device objects may also change which ports are in a tenant's
+	// Subnet. It is absent while the policy is in place.
+	IntentConditionProductPolicy = "ProductPolicy"
 )
 
 // IntentDeviceObject names one device object an intent object produced.
@@ -212,6 +218,14 @@ type SubnetStatus struct {
 	// +listType=map
 	// +listMapKey=switch
 	VLANMembers []SubnetVLANMembers `json:"vlanMembers,omitempty"`
+	// VLANMembersRecorded is set by an intent compiler that records members
+	// in VLANMembers, at its first write of the Subnet's status. A status
+	// that lists device objects but does not have it was written by a
+	// version without member records: only then are the members of the
+	// Subnet's SwitchVLANs that an attachment asks for recorded from the
+	// SwitchVLANs. A new Subnet never adopts a member from a SwitchVLAN.
+	// +optional
+	VLANMembersRecorded bool `json:"vlanMembersRecorded,omitempty"`
 }
 
 // SubnetVLANMembers are the ports the intent compiler put into the Subnet's
