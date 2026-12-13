@@ -67,8 +67,39 @@ type IntentDeviceObject struct {
 	UID types.UID `json:"uid,omitempty"`
 }
 
+// IntentCreation is the write-ahead record of a device object the intent
+// compiler is about to create: it is written into the intent object's status
+// before the object is created, so that the compiler recognizes its own
+// object when the status write that records its UID fails (a crash, a
+// conflict). An object it matches is taken as the product only when it
+// carries no member the intent object did not ask for (see the
+// documentation); its UID is then recorded and the record dropped.
+type IntentCreation struct {
+	// Kind is the device kind, for example SwitchVLAN.
+	// +required
+	Kind string `json:"kind"`
+	// Switch is the switch the device object configures.
+	// +required
+	Switch string `json:"switch"`
+	// Name is the name the object is created under, when it is created under
+	// a fixed name.
+	// +optional
+	Name string `json:"name,omitempty"`
+	// GenerateName is the generateName the object is created under, when it
+	// is created under a generated name (the API server appends five
+	// characters).
+	// +optional
+	GenerateName string `json:"generateName,omitempty"`
+}
+
 // IntentStatus is shared by the intent kinds.
 type IntentStatus struct {
+	// Creating lists the device objects the intent compiler started to create
+	// and has not recorded in deviceObjects yet (write-ahead records, see
+	// IntentCreation).
+	// +optional
+	// +listType=atomic
+	Creating []IntentCreation `json:"creating,omitempty"`
 	// ObservedGeneration is the generation the intent compiler last processed.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`

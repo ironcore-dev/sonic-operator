@@ -14,6 +14,10 @@ import (
 //
 // IntentStatus is shared by the intent kinds.
 type IntentStatusApplyConfiguration struct {
+	// Creating lists the device objects the intent compiler started to create
+	// and has not recorded in deviceObjects yet (write-ahead records, see
+	// IntentCreation).
+	Creating []IntentCreationApplyConfiguration `json:"creating,omitempty"`
 	// ObservedGeneration is the generation the intent compiler last processed.
 	ObservedGeneration *int64 `json:"observedGeneration,omitempty"`
 	// Switches lists the switches the intent object is compiled for, in name
@@ -35,6 +39,19 @@ type IntentStatusApplyConfiguration struct {
 // apply.
 func IntentStatus() *IntentStatusApplyConfiguration {
 	return &IntentStatusApplyConfiguration{}
+}
+
+// WithCreating adds the given value to the Creating field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the Creating field.
+func (b *IntentStatusApplyConfiguration) WithCreating(values ...*IntentCreationApplyConfiguration) *IntentStatusApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithCreating")
+		}
+		b.Creating = append(b.Creating, *values[i])
+	}
+	return b
 }
 
 // WithObservedGeneration sets the ObservedGeneration field in the declarative configuration to the given value

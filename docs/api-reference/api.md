@@ -670,6 +670,33 @@ _Appears in:_
 | `key` _string_ |  |  | MaxLength: 253 <br />MinLength: 1 <br /> |
 
 
+#### IntentCreation
+
+
+
+IntentCreation is the write-ahead record of a device object the intent
+compiler is about to create: it is written into the intent object's status
+before the object is created, so that the compiler recognizes its own
+object when the status write that records its UID fails (a crash, a
+conflict). An object it matches is taken as the product only when it
+carries no member the intent object did not ask for (see the
+documentation); its UID is then recorded and the record dropped.
+
+
+
+_Appears in:_
+- [IntentStatus](#intentstatus)
+- [SubnetStatus](#subnetstatus)
+- [VPCStatus](#vpcstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `kind` _string_ | Kind is the device kind, for example SwitchVLAN. |  |  |
+| `switch` _string_ | Switch is the switch the device object configures. |  |  |
+| `name` _string_ | Name is the name the object is created under, when it is created under<br />a fixed name. |  |  |
+| `generateName` _string_ | GenerateName is the generateName the object is created under, when it<br />is created under a generated name (the API server appends five<br />characters). |  |  |
+
+
 #### IntentDeviceObject
 
 
@@ -707,6 +734,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
+| `creating` _[IntentCreation](#intentcreation) array_ | Creating lists the device objects the intent compiler started to create<br />and has not recorded in deviceObjects yet (write-ahead records, see<br />IntentCreation). |  |  |
 | `observedGeneration` _integer_ | ObservedGeneration is the generation the intent compiler last processed. |  |  |
 | `switches` _string array_ | Switches lists the switches the intent object is compiled for, in name<br />order. |  |  |
 | `deviceObjects` _[IntentDeviceObject](#intentdeviceobject) array_ | DeviceObjects lists the device objects produced for this intent object,<br />in kind and name order, with their UIDs. It is the intent compiler's<br />only record of which device objects are its products: an object that is<br />not listed here (by UID) is never treated as one, whatever its name,<br />labels or owner references. |  |  |
@@ -1398,6 +1426,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
+| `creating` _[IntentCreation](#intentcreation) array_ | Creating lists the device objects the intent compiler started to create<br />and has not recorded in deviceObjects yet (write-ahead records, see<br />IntentCreation). |  |  |
 | `observedGeneration` _integer_ | ObservedGeneration is the generation the intent compiler last processed. |  |  |
 | `switches` _string array_ | Switches lists the switches the intent object is compiled for, in name<br />order. |  |  |
 | `deviceObjects` _[IntentDeviceObject](#intentdeviceobject) array_ | DeviceObjects lists the device objects produced for this intent object,<br />in kind and name order, with their UIDs. It is the intent compiler's<br />only record of which device objects are its products: an object that is<br />not listed here (by UID) is never treated as one, whatever its name,<br />labels or owner references. |  |  |
@@ -4079,6 +4108,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
+| `creating` _[IntentCreation](#intentcreation) array_ | Creating lists the device objects the intent compiler started to create<br />and has not recorded in deviceObjects yet (write-ahead records, see<br />IntentCreation). |  |  |
 | `observedGeneration` _integer_ | ObservedGeneration is the generation the intent compiler last processed. |  |  |
 | `switches` _string array_ | Switches lists the switches the intent object is compiled for, in name<br />order. |  |  |
 | `deviceObjects` _[IntentDeviceObject](#intentdeviceobject) array_ | DeviceObjects lists the device objects produced for this intent object,<br />in kind and name order, with their UIDs. It is the intent compiler's<br />only record of which device objects are its products: an object that is<br />not listed here (by UID) is never treated as one, whatever its name,<br />labels or owner references. |  |  |

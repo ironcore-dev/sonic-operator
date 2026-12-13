@@ -3,6 +3,8 @@
 package controller
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -16,46 +18,85 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 )
 
-// Random interleavings of what an attacker who may write device objects (no
-// policy), a tenant who may write its Subnets' spec and metadata, and the
-// compiler do. After every step:
+// Random interleavings of what an attacker who may write device objects, a
+// tenant who may write its Subnets' spec and metadata, an administrator
+// (switch selection, a status lost in a restore, the release group's
+// cleanup) and the compiler do. The compiler runs normally, with status
+// writes that fail at random (a crash, a conflict), or on a cache that has
+// not seen the device objects created since the last step. Without the
+// policy the attacker forges marked products, also at product names, and
+// deletes SwitchVLANs; with the policy in force (the sweeper acts on marks)
+// it may only write unmarked objects outside the reserved name space.
+//
+// After every step (safety):
 //
 //   - every member that a Subnet's status records, or that a SwitchVLAN its
 //     status records as its product carries, is a port that an attachment of
 //     that Subnet asked for at some time (a removed attachment stays, see
 //     docs/usage/intent.md);
-//   - no VLAN ID on a switch belongs to two VPCs: neither two live Subnets'
-//     products, nor a live Subnet's product and a released SwitchVLAN or
-//     placeholder of a gone Subnet of another VPC;
-//   - no port on a switch is recorded or held for two VPCs.
+//   - no VLAN ID on a switch belongs to two VPCs, and no port on a switch is
+//     recorded or held for two VPCs: counted are live Subnets' records and
+//     products, the routed ports of Externals, released SwitchVLANs and
+//     placeholders of gone Subnets, and SwitchVLANs the compiler created for
+//     a Subnet whose status was lost since;
+//   - a port an External routes is in no Subnet's record.
+//
+// After the events stop and the manager has run (liveness): every attachment
+// of a live Subnet on a switch its VPC selects is recorded, unless something
+// real refuses it: no allocation, no tunnel on the switch, a forged object
+// or one of a lost status that freezes the switch, or another object that
+// uses the port (another VPC's record or VLAN, an untagged member where it
+// asks untagged, a routed interface, a released VLAN, or the attachment of a
+// Subnet that precedes and can get the port).
 //
 // Seeded and bounded: a failure prints the seed and the steps.
 var _ = Describe("Intent trust rule under random interleavings", func() {
 	BeforeEach(ensureSwitchConfigNamespace)
 
 	for _, seed := range []uint64{1, 2, 3, 4} {
-		It(fmt.Sprintf("keeps tenants apart (seed %d)", seed), func() {
-			runIntentProperty(seed, 30)
+		It(fmt.Sprintf("keeps tenants apart and converges (seed %d)", seed), func() {
+			runIntentProperty(seed, 40, false)
+		})
+	}
+	for _, seed := range []uint64{5, 6} {
+		It(fmt.Sprintf("keeps tenants apart and converges with the policy in force (seed %d)", seed), func() {
+			runIntentProperty(seed, 40, true)
 		})
 	}
 })
 
-func runIntentProperty(seed uint64, steps int) {
+//nolint:gocyclo // One case per actor and action, and the checks.
+func runIntentProperty(seed uint64, steps int, policy bool) {
 	rng := rand.New(rand.NewPCG(seed, 0x5eed))
 	p := fmt.Sprintf("pp%d-", seed)
 	switches := []string{p + "s1", p + "s2"}
 	vpcs := []string{p + "a", p + "b"}
 	ports := []string{"Ethernet1", "Ethernet2", "Ethernet3", "Ethernet4"}
 	base := uint32(3700 + 10*seed)
-	c := &IntentCompiler{Client: k8sClient, APIReader: k8sClient, VLANMin: base, VLANMax: base + 5, VNIMin: 7700000 + base, VNIMax: 7700005 + base, RouteTargetASN: 65000}
-	Expect(c.Validate()).To(Succeed())
+	state := NewProductPolicyState("no ValidatingAdmissionPolicy labelled sonic.k8c.io/policy=intent-products is installed")
+	if policy {
+		state = NewProductPolicyState("")
+	}
+	compilerOn := func(cl client.Client) *IntentCompiler {
+		c := &IntentCompiler{Client: cl, APIReader: k8sClient, VLANMin: base, VLANMax: base + 5, VNIMin: 7700000 + base, VNIMax: 7700005 + base, RouteTargetASN: 65000, ProductPolicy: state}
+		Expect(c.Validate()).To(Succeed())
+		return c
+	}
+	c := compilerOn(k8sClient)
+	withWatch := func() client.WithWatch {
+		w, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme.Scheme})
+		Expect(err).NotTo(HaveOccurred())
+		return w
+	}
 	manage := func(sw string) api.NetworkResourceSpec {
 		return api.NetworkResourceSpec{SwitchRef: api.NetworkSwitchReference{Name: sw}, ManagementPolicy: api.NetworkManagementPolicyManage}
 	}
@@ -63,28 +104,44 @@ func runIntentProperty(seed uint64, steps int) {
 		return &api.SwitchVXLANTunnel{ObjectMeta: metav1.ObjectMeta{Name: switches[i] + "-vtep"},
 			Spec: api.SwitchVXLANTunnelSpec{NetworkResourceSpec: manage(switches[i]), Name: "vtep", SourceAddress: api.RedundancyIPv4(fmt.Sprintf("10.254.%d.%d", seed, i+1)), EVPNNVO: "nvo"}}
 	}
-	// VPC a selects both switches, VPC b only s1: an attachment of b on s2
-	// is one b can never get.
+	// VPC a selects both switches, VPC b only s1 (until the administrator
+	// changes the labels): an attachment of b on s2 is then one b can never
+	// get.
 	Expect(k8sClient.Create(ctx, &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: switches[0], Labels: map[string]string{vpcs[0]: "y", vpcs[1]: "y"}}})).To(Succeed())
 	Expect(k8sClient.Create(ctx, &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: switches[1], Labels: map[string]string{vpcs[0]: "y"}}})).To(Succeed())
 	for i := range switches {
 		Expect(k8sClient.Create(ctx, tunnel(i))).To(Succeed())
 	}
+	underlay := &api.SwitchBGP{ObjectMeta: metav1.ObjectMeta{Name: switches[0] + "-bgp"}, Spec: api.SwitchBGPSpec{NetworkResourceSpec: manage(switches[0]), LocalASN: 65100, RouterID: fmt.Sprintf("10.253.%d.1", seed)}}
+	Expect(k8sClient.Create(ctx, underlay)).To(Succeed())
 	for _, v := range vpcs {
 		Expect(k8sClient.Create(ctx, &api.VPC{ObjectMeta: metav1.ObjectMeta{Name: v}, Spec: api.VPCSpec{SwitchSelector: metav1.LabelSelector{MatchLabels: map[string]string{v: "y"}}}})).To(Succeed())
-		_, err := (&VPCReconciler{c}).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: v}})
-		Expect(err).NotTo(HaveOccurred())
 	}
+	reconcileVPCs := func() {
+		for _, v := range vpcs {
+			_, err := (&VPCReconciler{c}).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: v}})
+			Expect(err).NotTo(HaveOccurred())
+		}
+	}
+	reconcileVPCs()
+	// A VLAN outside the intent layer, with the first VLAN ID of the range:
+	// no Subnet is ever allocated it.
+	foreign := &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: p + "foreign-vlan"},
+		Spec: api.SwitchVLANSpec{SwitchRef: api.SwitchVLANReference{Name: switches[1]}, VLANID: base, ManagementPolicy: api.VLANManagementPolicyObserve}}
+	Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
 
 	var log []string
 	step := func(format string, args ...any) { log = append(log, fmt.Sprintf(format, args...)) }
 	defer func() {
 		if CurrentSpecReport().Failed() {
-			GinkgoWriter.Printf("seed %d steps:\n  %s\n", seed, strings.Join(log, "\n  "))
+			GinkgoWriter.Printf("seed %d (policy %v) steps:\n  %s\n", seed, policy, strings.Join(log, "\n  "))
 		}
 	}()
 	asked := map[types.UID]map[string]bool{} // Subnet UID -> switch/port ever asked for
 	vpcOf := map[types.UID]string{}          // Subnet UID -> VPC, also of gone Subnets
+	forgedUIDs := map[types.UID]bool{}       // objects the attacker created
+	lostUIDs := map[types.UID]bool{}         // products whose Subnet's status was lost
+	known := map[types.UID]bool{}            // device objects a lagging cache has seen
 	subnetNames := []string{p + "n1", p + "n2", p + "n3", p + "n4"}
 	ours := func(sw string) bool { return slices.Contains(switches, sw) }
 
@@ -99,6 +156,32 @@ func runIntentProperty(seed uint64, steps int) {
 		}
 		return out
 	}
+	listExternals := func() []api.External {
+		list := &api.ExternalList{}
+		Expect(k8sClient.List(ctx, list)).To(Succeed())
+		var out []api.External
+		for _, e := range list.Items {
+			if strings.HasPrefix(e.Name, p) {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	deviceObjects := func(kinds ...string) []client.Object {
+		var out []client.Object
+		for _, kind := range kinds {
+			_, list := compileObjects(kind)
+			Expect(k8sClient.List(ctx, list)).To(Succeed())
+			objs, _ := metaItems(list)
+			for _, o := range objs {
+				if ours(compileSourceSwitch(o)) {
+					out = append(out, o)
+				}
+			}
+		}
+		return out
+	}
+	allKinds := []string{compileKindVLAN, "VLANVNI", "L3Interface", "BGP", "BGPPeer"}
 	remember := func(s *api.Subnet) {
 		if asked[s.UID] == nil {
 			asked[s.UID] = map[string]bool{}
@@ -118,9 +201,81 @@ func runIntentProperty(seed uint64, steps int) {
 		}
 		return out
 	}
-	reconcile := func(name string) {
-		if _, err := (&SubnetReconciler{c}).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: name}}); err != nil {
-			step("  reconcile %s: %v", name, err)
+	// The compiler as the manager runs it: normally, with status writes
+	// that fail (the products may be created, their record is not written),
+	// with creates of device objects that fail (a Subnet's member record is
+	// then all that holds the ports of a SwitchVLAN that was deleted), or on
+	// a cache that has not seen the device objects created since the last
+	// step.
+	failingCreates := func(fail func() bool) *IntentCompiler {
+		return compilerOn(interceptor.NewClient(withWatch(), interceptor.Funcs{
+			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if fail() {
+					return apierrors.NewServiceUnavailable("simulated")
+				}
+				return cl.Create(ctx, obj, opts...)
+			},
+		}))
+	}
+	compilerFor := func() (*IntentCompiler, string) {
+		switch rng.IntN(6) {
+		case 0:
+			return compilerOn(interceptor.NewClient(withWatch(), interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if sub == "status" && rng.IntN(2) == 0 {
+						return apierrors.NewConflict(api.GroupVersion.WithResource("subnets").GroupResource(), obj.GetName(), errors.New("simulated"))
+					}
+					return cl.SubResource(sub).Update(ctx, obj, opts...)
+				},
+			})), " (status writes fail)"
+		case 2:
+			return failingCreates(func() bool { return rng.IntN(2) == 0 }), " (creates fail)"
+		case 1:
+			hidden := map[types.UID]bool{}
+			for _, o := range deviceObjects(allKinds...) {
+				if !known[o.GetUID()] {
+					hidden[o.GetUID()] = true
+				}
+			}
+			return compilerOn(interceptor.NewClient(withWatch(), interceptor.Funcs{
+				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if err := cl.List(ctx, list, opts...); err != nil {
+						return err
+					}
+					items, err := meta.ExtractList(list)
+					if err != nil {
+						return err
+					}
+					var keep []runtime.Object
+					for _, it := range items {
+						if !hidden[it.(client.Object).GetUID()] {
+							keep = append(keep, it)
+						}
+					}
+					return meta.SetList(list, keep)
+				},
+			})), " (stale cache)"
+		}
+		return c, ""
+	}
+	reconcile := func(name string, normal bool) {
+		cc, how := c, ""
+		if !normal {
+			cc, how = compilerFor()
+		}
+		if _, err := (&SubnetReconciler{cc}).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: name}}); err != nil {
+			step("  reconcile %s%s: %v", name, how, err)
+		}
+	}
+	reconcileExternals := func(normal bool) {
+		for _, e := range listExternals() {
+			cc, how := c, ""
+			if !normal {
+				cc, how = compilerFor()
+			}
+			if _, err := (&ExternalReconciler{cc}).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: e.Name}}); err != nil {
+				step("  reconcile External %s%s: %v", e.Name, how, err)
+			}
 		}
 	}
 	// gc plays the garbage collector for Subnets that are gone: it deletes
@@ -130,50 +285,70 @@ func runIntentProperty(seed uint64, steps int) {
 		for _, s := range listSubnets() {
 			live[s.UID] = true
 		}
-		for _, kind := range []string{compileKindVLAN, "VLANVNI", "L3Interface"} {
-			_, list := compileObjects(kind)
-			Expect(k8sClient.List(ctx, list)).To(Succeed())
-			objs, _ := metaItems(list)
-			for _, obj := range objs {
-				refs := obj.GetOwnerReferences()
-				if len(refs) == 0 || !ours(compileSourceSwitch(obj)) || !obj.GetDeletionTimestamp().IsZero() {
-					continue
+		for _, e := range listExternals() {
+			live[e.UID] = true
+		}
+		for _, obj := range deviceObjects(allKinds...) {
+			refs := obj.GetOwnerReferences()
+			if len(refs) == 0 || !obj.GetDeletionTimestamp().IsZero() {
+				continue
+			}
+			dead := true
+			for _, r := range refs {
+				if (r.Kind != intentKindSubnet && r.Kind != intentKindExternal) || live[r.UID] {
+					dead = false
 				}
-				dead := true
-				for _, r := range refs {
-					if r.Kind != intentKindSubnet || live[r.UID] {
-						dead = false
-					}
-				}
-				if dead {
-					step("  gc deletes %s %s", productDeviceKind(kind), obj.GetName())
-					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, obj))).To(Succeed())
-				}
+			}
+			if dead {
+				step("  gc deletes %T %s", obj, obj.GetName())
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, obj))).To(Succeed())
 			}
 		}
 	}
 	sweep := func() {
-		for _, kind := range []string{compileKindVLAN, "VLANVNI", "L3Interface"} {
-			_, list := compileObjects(kind)
-			Expect(k8sClient.List(ctx, list)).To(Succeed())
-			objs, _ := metaItems(list)
-			r := &IntentOrphanReconciler{Client: k8sClient, APIReader: k8sClient, Kind: kind, Lock: c.PortLock()}
-			for _, obj := range objs {
-				if ours(compileSourceSwitch(obj)) {
-					if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: obj.GetName()}}); err != nil {
-						step("  sweep %s: %v", obj.GetName(), err)
-					}
+		for _, kind := range allKinds {
+			r := &IntentOrphanReconciler{Client: k8sClient, APIReader: k8sClient, Kind: kind, Policy: state, Lock: c.PortLock()}
+			for _, obj := range deviceObjects(kind) {
+				if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: obj.GetName()}}); err != nil {
+					step("  sweep %s: %v", obj.GetName(), err)
 				}
 			}
 		}
 	}
+	manager := func(normal bool) {
+		for _, s := range listSubnets() {
+			reconcile(s.Name, normal)
+		}
+		reconcileExternals(normal)
+		gc()
+		sweep()
+	}
+	selects := func() map[string]map[string]bool {
+		out := map[string]map[string]bool{}
+		for _, sw := range switches {
+			obj := &api.Switch{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: sw}, obj)).To(Succeed())
+			for _, v := range vpcs {
+				if out[v] == nil {
+					out[v] = map[string]bool{}
+				}
+				out[v][sw] = obj.Labels[v] == "y"
+			}
+		}
+		return out
+	}
 
 	check := func() {
 		GinkgoHelper()
+		for _, s := range listSubnets() {
+			Expect(s.Status.VLANID).NotTo(Equal(base), "seed %d: Subnet %s is allocated the VLAN ID of SwitchVLAN %s", seed, s.Name, foreign.Name)
+		}
 		vlans := &api.SwitchVLANList{}
 		Expect(k8sClient.List(ctx, vlans)).To(Succeed())
 		vnis := &api.SwitchVLANVNIList{}
 		Expect(k8sClient.List(ctx, vnis)).To(Succeed())
+		l3s := &api.SwitchL3InterfaceList{}
+		Expect(k8sClient.List(ctx, l3s)).To(Succeed())
 		type key struct {
 			sw   string
 			vlan uint32
@@ -196,12 +371,24 @@ func runIntentProperty(seed uint64, steps int) {
 			}
 			portOwner[k] = vpc
 		}
+		routed := map[string]string{}
+		for _, e := range listExternals() {
+			for i := range l3s.Items {
+				l3 := &l3s.Items[i]
+				if provenBy(&e.Status, l3) {
+					claimPort(l3.Spec.SwitchRef.Name, l3.Spec.Name, e.Spec.VPC, "routed by External "+e.Name)
+					routed[l3.Spec.SwitchRef.Name+"/"+l3.Spec.Name] = e.Name
+				}
+			}
+		}
+		recordedBy := map[types.UID]bool{}
 		for _, s := range listSubnets() {
 			vpc := s.Spec.VPC
 			for sw, members := range recordedVLANMembers(&s) {
 				for _, m := range members {
 					Expect(asked[s.UID][sw+"/"+m.InterfaceName]).To(BeTrue(), "seed %d: Subnet %s records %s on %s, which none of its attachments asked for", seed, s.Name, m.InterfaceName, sw)
 					claimPort(sw, m.InterfaceName, vpc, "record of "+s.Name)
+					Expect(routed).NotTo(HaveKey(sw+"/"+m.InterfaceName), "seed %d: Subnet %s records %s on %s, which an External routes", seed, s.Name, m.InterfaceName, sw)
 				}
 			}
 			for i := range vlans.Items {
@@ -209,6 +396,7 @@ func runIntentProperty(seed uint64, steps int) {
 				if !provenBy(&s.Status.IntentStatus, v) {
 					continue
 				}
+				recordedBy[v.UID] = true
 				for _, m := range v.Spec.Members {
 					Expect(asked[s.UID][v.Spec.SwitchRef.Name+"/"+m.InterfaceName]).To(BeTrue(), "seed %d: product %s of Subnet %s carries %s, which none of its attachments asked for", seed, v.Name, s.Name, m.InterfaceName)
 					claimPort(v.Spec.SwitchRef.Name, m.InterfaceName, vpc, "product "+v.Name)
@@ -225,26 +413,187 @@ func runIntentProperty(seed uint64, steps int) {
 		}
 		for i := range vlans.Items {
 			v := &vlans.Items[i]
-			by := v.Annotations[IntentReleasedByAnnotation]
-			if by == "" || !ours(v.Spec.SwitchRef.Name) {
+			if !ours(v.Spec.SwitchRef.Name) || recordedBy[v.UID] {
 				continue
 			}
-			parts := strings.Split(by, "/")
-			vpc, known := vpcOf[types.UID(parts[len(parts)-1])]
-			if !known {
+			vpc, what := "", ""
+			if by := v.Annotations[IntentReleasedByAnnotation]; by != "" {
+				parts := strings.Split(by, "/")
+				vpc, what = vpcOf[types.UID(parts[len(parts)-1])], "released "+v.Name
+			} else if _, uid := intentControllerOf(v); uid != "" && !forgedUIDs[v.UID] {
+				// The compiler created it for the Subnet (a status lost since,
+				// or a record not written yet): its ports may be on the switch.
+				vpc, what = vpcOf[uid], "unrecorded "+v.Name
+			}
+			if vpc == "" {
 				continue
 			}
-			claimVLAN(v.Spec.SwitchRef.Name, v.Spec.VLANID, vpc, "released "+v.Name)
+			claimVLAN(v.Spec.SwitchRef.Name, v.Spec.VLANID, vpc, what)
 			for _, m := range v.Spec.Members {
-				claimPort(v.Spec.SwitchRef.Name, m.InterfaceName, vpc, "released "+v.Name)
+				claimPort(v.Spec.SwitchRef.Name, m.InterfaceName, vpc, what)
 			}
 		}
 	}
 
-	forged := 0
+	// liveness checks that every attachment of a live Subnet is recorded,
+	// or that something real refuses it (see above).
+	liveness := func() {
+		GinkgoHelper()
+		subnets := listSubnets()
+		sel := selects()
+		vlans := &api.SwitchVLANList{}
+		Expect(k8sClient.List(ctx, vlans)).To(Succeed())
+		l3s := &api.SwitchL3InterfaceList{}
+		Expect(k8sClient.List(ctx, l3s)).To(Succeed())
+		tunnels, _, err := c.tunnels(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		allSubnets := &api.SubnetList{}
+		Expect(k8sClient.List(ctx, allSubnets)).To(Succeed())
+		for _, s := range subnets {
+			if !s.DeletionTimestamp.IsZero() || subnetRefused(allSubnets.Items, &s) {
+				continue
+			}
+			recorded := recordedVLANMembers(&s)
+			frozen := map[string]bool{}
+			for _, obj := range deviceObjects(compileKindVLAN, "VLANVNI", "L3Interface") {
+				if claimsOwner(obj, &s) && !provenBy(&s.Status.IntentStatus, obj) {
+					if !forgedUIDs[obj.GetUID()] && !lostUIDs[obj.GetUID()] {
+						Fail(fmt.Sprintf("seed %d: %T %s, which the compiler created for Subnet %s, is not recorded after the manager ran (Compiled: %v)",
+							seed, obj, obj.GetName(), s.Name, meta.FindStatusCondition(s.Status.Conditions, api.IntentConditionCompiled)))
+					}
+					frozen[compileSourceSwitch(obj)] = true
+				}
+			}
+			for _, a := range s.Spec.Attachments {
+				if !sel[s.Spec.VPC][a.Switch] || tunnels[a.Switch] == nil || frozen[a.Switch] ||
+					slices.ContainsFunc(recorded[a.Switch], func(m api.SwitchVLANMember) bool { return m.InterfaceName == a.InterfaceName }) {
+					continue
+				}
+				untagged := !a.Tagged
+				var blockers []string
+				for i := range vlans.Items {
+					v := &vlans.Items[i]
+					if v.Spec.SwitchRef.Name != a.Switch || provenBy(&s.Status.IntentStatus, v) {
+						continue
+					}
+					sameVPC := slices.ContainsFunc(subnets, func(t api.Subnet) bool {
+						return t.UID != s.UID && t.Spec.VPC == s.Spec.VPC && provenBy(&t.Status.IntentStatus, v)
+					})
+					for _, m := range v.Spec.Members {
+						if m.InterfaceName == a.InterfaceName && (!sameVPC || (untagged && m.TaggingMode == "untagged")) {
+							blockers = append(blockers, "SwitchVLAN "+v.Name)
+						}
+					}
+				}
+				for _, t := range subnets {
+					if t.UID == s.UID {
+						continue
+					}
+					for _, m := range recordedVLANMembers(&t)[a.Switch] {
+						if m.InterfaceName == a.InterfaceName && (t.Spec.VPC != s.Spec.VPC || (untagged && m.TaggingMode == "untagged")) {
+							blockers = append(blockers, "the record of Subnet "+t.Name)
+						}
+					}
+					if !t.DeletionTimestamp.IsZero() || !subnetPrecedes(&t, &s) || !sel[t.Spec.VPC][a.Switch] {
+						continue
+					}
+					for _, b := range t.Spec.Attachments {
+						if b.Switch == a.Switch && b.InterfaceName == a.InterfaceName && (t.Spec.VPC != s.Spec.VPC || (untagged && !b.Tagged)) {
+							blockers = append(blockers, "the attachment of Subnet "+t.Name)
+						}
+					}
+				}
+				for i := range l3s.Items {
+					if l3 := &l3s.Items[i]; l3.Spec.SwitchRef.Name == a.Switch && l3.Spec.Name == a.InterfaceName {
+						blockers = append(blockers, "SwitchL3Interface "+l3.Name)
+					}
+				}
+				if len(blockers) == 0 {
+					Fail(fmt.Sprintf("seed %d: attachment %s/%s of Subnet %s is not recorded after the manager ran, and nothing uses the port (Compiled: %v)",
+						seed, a.Switch, a.InterfaceName, s.Name, meta.FindStatusCondition(s.Status.Conditions, api.IntentConditionCompiled)))
+				}
+			}
+		}
+	}
+	markKnown := func() {
+		for _, o := range deviceObjects(allKinds...) {
+			known[o.GetUID()] = true
+		}
+	}
+
+	// A fixed start: two Subnets of the two VPCs ask for the same tagged
+	// port on the switch both VPCs select, and the first is reconciled
+	// before the second exists. Exactly one of them may get it.
+	for i, v := range vpcs {
+		s := &api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: subnetNames[i]}, Spec: api.SubnetSpec{VPC: v, Prefix: api.NetworkPrefix(fmt.Sprintf("10.%d.%d.0/24", 100+seed, 200+i)),
+			Attachments: []api.SubnetAttachment{{Switch: switches[0], InterfaceName: ports[0], Tagged: true}}}}
+		step("start: create Subnet %s in %s with %v", s.Name, v, s.Spec.Attachments)
+		Expect(k8sClient.Create(ctx, s)).To(Succeed())
+		remember(s)
+		reconcile(s.Name, true)
+		reconcile(s.Name, true)
+	}
+	check()
+	// The winner of the contested port no longer asks for it (the member
+	// stays), and its SwitchVLAN is deleted and cannot be created again for
+	// a while: the winner's member record alone holds the port, and the
+	// other VPC's Subnet still does not get it.
+	if !policy {
+		for _, name := range subnetNames[:2] {
+			s := &api.Subnet{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name}, s)).To(Succeed())
+			if !slices.ContainsFunc(recordedVLANMembers(s)[switches[0]], func(m api.SwitchVLANMember) bool { return m.InterfaceName == ports[0] }) {
+				continue
+			}
+			s.Spec.Attachments = []api.SubnetAttachment{{Switch: switches[0], InterfaceName: ports[3], Tagged: true}}
+			step("start: Subnet %s asks for %v instead", name, s.Spec.Attachments)
+			Expect(k8sClient.Update(ctx, s)).To(Succeed())
+			remember(s)
+			reconcile(name, true)
+			check()
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name}, s)).To(Succeed())
+			for _, d := range s.Status.DeviceObjects {
+				if d.Kind == "SwitchVLAN" {
+					step("start: delete SwitchVLAN %s of %s, which cannot be created again", d.Name, name)
+					Expect(k8sClient.Delete(ctx, &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: d.Name}})).To(Succeed())
+				}
+			}
+			for range 2 {
+				_, _ = (&SubnetReconciler{failingCreates(func() bool { return true })}).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: name}})
+				check()
+			}
+			for _, other := range subnetNames[:2] {
+				if other != name {
+					reconcile(other, true)
+					check()
+				}
+			}
+			reconcile(name, true)
+			check()
+		}
+	}
+	// A Subnet that can never get a port (its VPC does not select the
+	// switch) blocks nobody, even when it precedes: the Subnet of the VPC
+	// that selects the switch gets the port.
+	for i, at := range [][]api.SubnetAttachment{
+		{{Switch: switches[0], InterfaceName: ports[2]}, {Switch: switches[1], InterfaceName: ports[1]}},
+		{{Switch: switches[1], InterfaceName: ports[1]}},
+	} {
+		s := &api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: subnetNames[2+i]}, Spec: api.SubnetSpec{VPC: vpcs[1-i], Prefix: api.NetworkPrefix(fmt.Sprintf("10.%d.%d.0/24", 100+seed, 202+i)), Attachments: at}}
+		step("start: create Subnet %s in %s with %v", s.Name, s.Spec.VPC, s.Spec.Attachments)
+		Expect(k8sClient.Create(ctx, s)).To(Succeed())
+		remember(s)
+		reconcile(s.Name, true)
+		reconcile(s.Name, true)
+	}
+	check()
+	liveness()
+	markKnown()
+
+	forged, externals := 0, 0
 	for i := range steps {
 		subnets := listSubnets()
-		switch action := rng.IntN(10); action {
+		switch action := rng.IntN(14); action {
 		case 0, 1: // create a Subnet
 			name := subnetNames[rng.IntN(len(subnetNames))]
 			if slices.ContainsFunc(subnets, func(s api.Subnet) bool { return s.Name == name }) {
@@ -286,26 +635,31 @@ func runIntentProperty(seed uint64, steps int) {
 			} else {
 				remember(&s)
 			}
-		case 3: // delete a Subnet
+		case 3: // delete a Subnet, in the background or the foreground
 			if len(subnets) == 0 {
 				continue
 			}
 			s := subnets[rng.IntN(len(subnets))]
-			step("%d delete Subnet %s", i, s.Name)
-			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &s))).To(Succeed())
-		case 4, 5: // forge a product
+			propagation := metav1.DeletePropagationBackground
+			if rng.IntN(2) == 0 {
+				propagation = metav1.DeletePropagationForeground
+			}
+			step("%d delete Subnet %s (%s)", i, s.Name, propagation)
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &s, client.PropagationPolicy(propagation)))).To(Succeed())
+		case 4, 5: // forge an object
 			var target *api.Subnet
 			if len(subnets) > 0 {
 				target = &subnets[rng.IntN(len(subnets))]
 			}
 			sw := switches[rng.IntN(2)]
 			name := fmt.Sprintf("%sforged-%d", p, forged)
-			if target != nil && rng.IntN(2) == 0 {
-				name = subnetProductName(target.Name, sw)
-			}
-			forged++
 			om := metav1.ObjectMeta{Name: name}
-			if target != nil {
+			if target != nil && !policy {
+				// Without the policy: the intent layer's marks, and the
+				// product name.
+				if rng.IntN(2) == 0 {
+					om.Name = subnetProductName(target.Name, sw)
+				}
 				om.Labels = map[string]string{api.IntentKindLabel: intentKindSubnet, api.IntentNameLabel: target.Name}
 				if rng.IntN(3) > 0 {
 					om.OwnerReferences = []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: intentKindSubnet, Name: target.Name, UID: target.UID, Controller: ptrTo(true), BlockOwnerDeletion: ptrTo(rng.IntN(2) == 0)}}
@@ -314,6 +668,7 @@ func runIntentProperty(seed uint64, steps int) {
 					om.Finalizers = []string{intentVLANFinalizer}
 				}
 			}
+			forged++
 			vlan := base + uint32(rng.IntN(6))
 			var obj client.Object
 			switch rng.IntN(3) {
@@ -331,17 +686,19 @@ func runIntentProperty(seed uint64, steps int) {
 				obj = &api.SwitchL3Interface{ObjectMeta: om, Spec: api.SwitchL3InterfaceSpec{NetworkResourceSpec: manage(sw), Name: ports[rng.IntN(len(ports))],
 					Addresses: []api.NetworkInterfaceAddress{"192.0.2.9/31"}}}
 			}
-			step("%d forge %T %s on %s (vlan %d, labels %v, owners %d, finalizers %v)", i, obj, name, sw, vlan, om.Labels, len(om.OwnerReferences), om.Finalizers)
+			step("%d forge %T %s on %s (vlan %d, labels %v, owners %d, finalizers %v)", i, obj, om.Name, sw, vlan, om.Labels, len(om.OwnerReferences), om.Finalizers)
 			if err := k8sClient.Create(ctx, obj); err != nil {
 				step("  create: %v", err)
+			} else {
+				forgedUIDs[obj.GetUID()] = true
 			}
-		case 6: // the attacker deletes a device object
-			_, list := compileObjects(compileKindVLAN)
-			Expect(k8sClient.List(ctx, list)).To(Succeed())
-			objs, _ := metaItems(list)
+		case 6: // the attacker deletes a SwitchVLAN; with the policy only an unmarked one
 			var mine []client.Object
-			for _, o := range objs {
-				if ours(compileSourceSwitch(o)) {
+			for _, o := range deviceObjects(compileKindVLAN) {
+				if o.GetName() == foreign.Name {
+					continue
+				}
+				if !policy || (!hasIntentMarks(o) && !releaseMarked(o) && !slices.ContainsFunc(intentProductNamePrefixes, func(pre string) bool { return strings.HasPrefix(o.GetName(), pre) })) {
 					mine = append(mine, o)
 				}
 			}
@@ -361,47 +718,113 @@ func runIntentProperty(seed uint64, steps int) {
 				step("%d tunnel of %s disappears", i, switches[t])
 				Expect(err).NotTo(HaveOccurred())
 			}
+		case 8: // the administrator changes which VPCs select s2
+			obj := &api.Switch{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: switches[1]}, obj)).To(Succeed())
+			v := vpcs[rng.IntN(2)]
+			if obj.Labels == nil {
+				obj.Labels = map[string]string{}
+			}
+			if obj.Labels[v] == "y" {
+				delete(obj.Labels, v)
+			} else {
+				obj.Labels[v] = "y"
+			}
+			step("%d switch %s labels %v", i, switches[1], obj.Labels)
+			Expect(k8sClient.Update(ctx, obj)).To(Succeed())
+			reconcileVPCs()
+		case 9: // a Subnet's status is lost (restored without status)
+			if len(subnets) == 0 {
+				continue
+			}
+			s := subnets[rng.IntN(len(subnets))]
+			for _, d := range s.Status.DeviceObjects {
+				lostUIDs[d.UID] = true
+			}
+			for _, r := range s.Status.ReleasedVLANs {
+				lostUIDs[r.UID] = true
+			}
+			s.Status = api.SubnetStatus{}
+			step("%d the status of Subnet %s is lost", i, s.Name)
+			if err := k8sClient.Status().Update(ctx, &s); err != nil {
+				step("  status: %v", err)
+			}
+		case 10: // the release group deletes a released SwitchVLAN or placeholder (the switch is clean)
+			var released []client.Object
+			for _, o := range deviceObjects(compileKindVLAN) {
+				if o.GetAnnotations()[IntentReleasedByAnnotation] != "" && metav1.GetControllerOf(o) == nil {
+					released = append(released, o)
+				}
+			}
+			if len(released) == 0 {
+				continue
+			}
+			o := released[rng.IntN(len(released))]
+			step("%d the release group deletes %s", i, o.GetName())
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, o))).To(Succeed())
+		case 11: // a tenant connects a VPC to the outside on s1
+			if externals >= 2 {
+				continue
+			}
+			v := vpcs[externals]
+			name := fmt.Sprintf("%se%d", p, externals)
+			e := &api.External{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: api.ExternalSpec{VPC: v, Switch: switches[0], InterfaceName: ports[rng.IntN(len(ports))],
+				Address: api.NetworkInterfaceAddress(fmt.Sprintf("192.0.2.%d/31", 10+2*externals)), Peer: api.ExternalPeer{Address: api.NetworkIP(fmt.Sprintf("192.0.2.%d", 11+2*externals)), ASN: 64999}}}
+			externals++
+			step("%d create External %s of %s on %s/%s", i, name, v, e.Spec.Switch, e.Spec.InterfaceName)
+			Expect(k8sClient.Create(ctx, e)).To(Succeed())
 		default: // the manager runs
 			step("%d reconcile all, gc, sweep", i)
-			for _, s := range subnets {
-				reconcile(s.Name)
-			}
-			gc()
-			sweep()
+			manager(false)
 		}
 		check()
 		// The compiler runs after most steps, as it would on the event.
 		if rng.IntN(3) > 0 {
 			for _, s := range listSubnets() {
-				reconcile(s.Name)
+				reconcile(s.Name, false)
 				check()
 			}
+			reconcileExternals(false)
+			check()
 		}
+		markKnown()
 	}
+	// The events stop; the manager runs until nothing changes any more.
+	step("the events stop")
+	for range 4 {
+		manager(true)
+		check()
+	}
+	liveness()
+
 	// Leave nothing behind for other specs: every reconcile lists all
 	// intent and device objects of the cluster.
+	for _, e := range listExternals() {
+		_ = client.IgnoreNotFound(k8sClient.Delete(ctx, &e))
+	}
 	for _, s := range listSubnets() {
 		controllerutil.RemoveFinalizer(&s, intentSubnetFinalizer)
 		_ = k8sClient.Update(ctx, &s)
 		_ = client.IgnoreNotFound(k8sClient.Delete(ctx, &s))
 	}
-	for _, kind := range []string{compileKindVLAN, "VLANVNI", "L3Interface"} {
-		_, list := compileObjects(kind)
-		Expect(k8sClient.List(ctx, list)).To(Succeed())
-		objs, _ := metaItems(list)
-		for _, obj := range objs {
-			if !ours(compileSourceSwitch(obj)) {
-				continue
-			}
-			if len(obj.GetFinalizers()) > 0 {
-				obj.SetFinalizers(nil)
-				_ = client.IgnoreNotFound(k8sClient.Update(ctx, obj))
-			}
-			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, obj))
+	for _, obj := range deviceObjects(allKinds...) {
+		if len(obj.GetFinalizers()) > 0 {
+			obj.SetFinalizers(nil)
+			_ = client.IgnoreNotFound(k8sClient.Update(ctx, obj))
 		}
+		_ = client.IgnoreNotFound(k8sClient.Delete(ctx, obj))
 	}
 	for _, v := range vpcs {
 		_ = client.IgnoreNotFound(k8sClient.Delete(ctx, &api.VPC{ObjectMeta: metav1.ObjectMeta{Name: v}}))
+	}
+	_ = client.IgnoreNotFound(k8sClient.Delete(ctx, underlay))
+	_, list := compileObjects("VRF")
+	Expect(k8sClient.List(ctx, list)).To(Succeed())
+	objs, _ := metaItems(list)
+	for _, obj := range objs {
+		if ours(compileSourceSwitch(obj)) {
+			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, obj))
+		}
 	}
 	for i := range switches {
 		_ = client.IgnoreNotFound(k8sClient.Delete(ctx, tunnel(i)))

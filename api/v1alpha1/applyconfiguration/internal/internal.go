@@ -449,6 +449,21 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: namespace
       type:
         scalar: string
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.IntentCreation
+  map:
+    fields:
+    - name: generateName
+      type:
+        scalar: string
+    - name: kind
+      type:
+        scalar: string
+    - name: name
+      type:
+        scalar: string
+    - name: switch
+      type:
+        scalar: string
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.IntentDeviceObject
   map:
     fields:
@@ -475,6 +490,12 @@ var schemaYAML = typed.YAMLObject(`types:
           elementRelationship: associative
           keys:
           - type
+    - name: creating
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.IntentCreation
+          elementRelationship: atomic
     - name: deviceObjects
       type:
         list:
@@ -692,6 +713,12 @@ var schemaYAML = typed.YAMLObject(`types:
           elementRelationship: associative
           keys:
           - type
+    - name: creating
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.IntentCreation
+          elementRelationship: atomic
     - name: deviceObjects
       type:
         list:
@@ -3346,6 +3373,12 @@ var schemaYAML = typed.YAMLObject(`types:
           elementRelationship: associative
           keys:
           - type
+    - name: creating
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.IntentCreation
+          elementRelationship: atomic
     - name: deviceObjects
       type:
         list:

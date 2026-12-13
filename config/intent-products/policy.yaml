@@ -54,11 +54,24 @@
 #     status records which ports and values the intent compiler gave a
 #     tenant; it is the compiler's evidence and nobody else's to write.
 #
-# The garbage collector (system:serviceaccount:kube-system:
-# generic-garbage-collector) deletes the products of a deleted intent object
-# and removes owner references when an intent object is deleted with
+# The garbage collector deletes the products of a deleted intent object and
+# removes owner references when an intent object is deleted with
 # propagationPolicy Orphan; whoever may delete intent objects may already
-# remove a tenant.
+# remove a tenant. It runs as system:serviceaccount:kube-system:
+# generic-garbage-collector when kube-controller-manager runs with
+# --use-service-account-credentials (kubeadm and most distributions), and as
+# system:kube-controller-manager otherwise; both are exempt. Being exempt,
+# either user may also create, change or delete any of the intent layer's
+# device objects and write the status of intent objects, as far as RBAC lets
+# it: the garbage collector's ServiceAccount is bound to delete and update
+# every resource, and kube-controller-manager's own user needs the same when
+# it runs the garbage collector itself. Both are the control plane's own
+# credentials, which can already change any object of the cluster; they are
+# not given to people. If your kube-controller-manager runs with
+# --use-service-account-credentials, you may remove
+# system:kube-controller-manager from the condition; the manager then logs a
+# warning, because a garbage collector that is refused leaves the products of
+# deleted intent objects behind and lets foreground deletions hang.
 #
 # The manager is matched by its exact user name,
 # system:serviceaccount:sonic-operator-system:sonic-operator-controller-manager,
@@ -128,8 +141,11 @@ spec:
   matchConditions:
   - name: not-the-intent-manager
     expression: "request.userInfo.username != 'system:serviceaccount:sonic-operator-system:sonic-operator-controller-manager'"
+  # The garbage collector: its own ServiceAccount when kube-controller-manager
+  # runs with --use-service-account-credentials, kube-controller-manager's
+  # own user otherwise.
   - name: not-the-garbage-collector
-    expression: "request.userInfo.username != 'system:serviceaccount:kube-system:generic-garbage-collector'"
+    expression: "!(request.userInfo.username in ['system:serviceaccount:kube-system:generic-garbage-collector', 'system:kube-controller-manager'])"
   variables:
   - name: status
     expression: "has(request.subResource) && request.subResource == 'status'"

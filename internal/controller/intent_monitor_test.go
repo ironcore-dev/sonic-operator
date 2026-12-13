@@ -4,6 +4,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -11,7 +12,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
@@ -78,6 +81,63 @@ func TestIntentPolicyMonitorFollowsThePolicy(t *testing.T) {
 	m.Check(ctx)
 	if m.Check(ctx); state.InForce() {
 		t.Fatalf("a removed binding must take the policy out of force")
+	}
+}
+
+// One API error is no evidence that the policy is gone: the last result is
+// kept until intentPolicyCheckFailures checks in a row failed. When the
+// policy comes into force, the orphan sweeper is woken (WhenInForce).
+func TestIntentPolicyMonitorKeepsTheStateOnTransientErrors(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	policy, binding := intentProductPolicy(t)
+	base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(policy, binding).Build()
+	fail := false
+	reader := interceptor.NewClient(base, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if fail {
+				return errors.New("the API server is briefly unavailable")
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	state := &ProductPolicyState{}
+	woken := state.WhenInForce()
+	changes := 0
+	m := &IntentPolicyMonitor{Reader: reader, User: intentManagerUser, ReleaseGroup: DefaultIntentReleaseGroup, State: state,
+		OnChange: func(context.Context) { changes++ }}
+	ctx := context.Background()
+	wakes := func() int {
+		n := 0
+		for {
+			select {
+			case <-woken:
+				n++
+			default:
+				return n
+			}
+		}
+	}
+	if m.Check(ctx); !state.InForce() || changes != 1 || wakes() != 1 {
+		t.Fatalf("the shipped policy: in force %v, changes %d", state.InForce(), changes)
+	}
+	fail = true
+	for i := 1; i < intentPolicyCheckFailures; i++ {
+		if m.Check(ctx); !state.InForce() || changes != 1 {
+			t.Fatalf("failed check %d took the policy out of force (changes %d)", i, changes)
+		}
+	}
+	if p := m.Check(ctx); state.InForce() || changes != 2 || !strings.Contains(p, "could not be checked") {
+		t.Fatalf("%d failed checks in a row: in force %v, changes %d, problem %q", intentPolicyCheckFailures, state.InForce(), changes, p)
+	}
+	fail = false
+	if m.Check(ctx); !state.InForce() || changes != 3 || wakes() != 1 {
+		t.Fatalf("the policy readable again: in force %v, changes %d", state.InForce(), changes)
+	}
+	if m.Check(ctx); wakes() != 0 {
+		t.Fatalf("a policy that stays in force must not wake the sweeper again")
 	}
 }
 

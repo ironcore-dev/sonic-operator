@@ -5,20 +5,29 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 // IntentOrphanReconciler takes care of device objects of one kind that carry
@@ -90,6 +99,13 @@ func claimedOwner(obj client.Object) (kind, name string, uid types.UID) {
 }
 
 func (r *IntentOrphanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	// The common case first, without the lock and without reading from the
+	// API server: a live product is left to its intent object (see
+	// leftToOwner). The deletion of the intent object, or the garbage
+	// collector's change of the object, brings it back here.
+	if cached, _ := compileObjects(r.Kind); r.Get(ctx, req.NamespacedName, cached) == nil && r.leftToOwner(ctx, cached) {
+		return ctrl.Result{}, nil
+	}
 	if r.Lock != nil {
 		r.Lock.Lock()
 		defer r.Lock.Unlock()
@@ -111,7 +127,7 @@ func (r *IntentOrphanReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	kind, name, uid := claimedOwner(obj)
 	if uid != "" {
-		live, err := r.liveOwner(ctx, kind, name, uid)
+		live, err := liveOwner(ctx, r.reader(), kind, name, uid)
 		if err != nil || live {
 			return ctrl.Result{}, err
 		}
@@ -164,20 +180,59 @@ func (r *IntentOrphanReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 }
 
-// liveOwner reports whether the intent object kind/name exists with the UID.
-func (r *IntentOrphanReconciler) liveOwner(ctx context.Context, kind, name string, uid types.UID) (bool, error) {
-	var obj client.Object
+// leftToOwner reports, from the cache, whether obj is left to an intent
+// object as in Reconcile: its controller reference names an intent object
+// that exists, or, without one, the intent object its labels name exists and
+// its status records obj. It only ever makes the sweeper leave an object
+// alone, which is what it would do for a live product anyway; a cache that
+// lags behind a deletion of the intent object delays the sweep until the
+// next event of the object (the garbage collector's change, or the periodic
+// resync).
+func (r *IntentOrphanReconciler) leftToOwner(ctx context.Context, obj client.Object) bool {
+	kind, name, uid := claimedOwner(obj)
+	owner := newIntentObject(kind)
+	if owner == nil || name == "" || r.Get(ctx, client.ObjectKey{Name: name}, owner) != nil {
+		return false
+	}
+	if uid != "" {
+		return owner.GetUID() == uid
+	}
+	return provenBy(intentStatusOf(owner), obj)
+}
+
+// newIntentObject returns an empty intent object of the kind, or nil.
+func newIntentObject(kind string) client.Object {
 	switch kind {
 	case intentKindVPC:
-		obj = &api.VPC{}
+		return &api.VPC{}
 	case intentKindSubnet:
-		obj = &api.Subnet{}
+		return &api.Subnet{}
 	case intentKindExternal:
-		obj = &api.External{}
-	default:
+		return &api.External{}
+	}
+	return nil
+}
+
+// intentStatusOf returns the intent status of an intent object.
+func intentStatusOf(obj client.Object) *api.IntentStatus {
+	switch o := obj.(type) {
+	case *api.VPC:
+		return &o.Status.IntentStatus
+	case *api.Subnet:
+		return &o.Status.IntentStatus
+	case *api.External:
+		return &o.Status
+	}
+	return nil
+}
+
+// liveOwner reports whether the intent object kind/name exists with the UID.
+func liveOwner(ctx context.Context, reader client.Reader, kind, name string, uid types.UID) (bool, error) {
+	obj := newIntentObject(kind)
+	if obj == nil {
 		return false, nil
 	}
-	if err := r.reader().Get(ctx, client.ObjectKey{Name: name}, obj); err != nil {
+	if err := reader.Get(ctx, client.ObjectKey{Name: name}, obj); err != nil {
 		if apierrors.IsNotFound(err) {
 			return false, nil
 		}
@@ -186,22 +241,68 @@ func (r *IntentOrphanReconciler) liveOwner(ctx context.Context, kind, name strin
 	return obj.GetUID() == uid, nil
 }
 
+// orphanCandidate passes the events of objects with the intent layer's marks
+// that can make one an orphan or change what the sweeper does with it:
+// creation, deletion, and updates of the metadata (owner references, labels,
+// annotations, finalizers, deletion timestamp) or the spec (generation).
+// Status-only updates, which the per-kind reconcilers and the delivery write
+// often and which change nothing the sweeper looks at, are dropped; the
+// periodic resync (an update without a new resourceVersion) passes.
+var orphanCandidate = predicate.Funcs{
+	CreateFunc:  func(e event.CreateEvent) bool { return hasIntentMarks(e.Object) },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(e event.GenericEvent) bool { return hasIntentMarks(e.Object) },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		o, n := e.ObjectOld, e.ObjectNew
+		if !hasIntentMarks(o) && !hasIntentMarks(n) {
+			return false
+		}
+		return o.GetResourceVersion() == n.GetResourceVersion() || o.GetGeneration() != n.GetGeneration() ||
+			!equality.Semantic.DeepEqual(o.GetOwnerReferences(), n.GetOwnerReferences()) || !maps.Equal(o.GetLabels(), n.GetLabels()) ||
+			!maps.Equal(o.GetAnnotations(), n.GetAnnotations()) || !slices.Equal(o.GetFinalizers(), n.GetFinalizers()) ||
+			!o.GetDeletionTimestamp().Equal(n.GetDeletionTimestamp())
+	},
+}
+
 // SetupIntentOrphanSweeper registers one IntentOrphanReconciler per product
 // kind. It runs whether or not the intent compiler is enabled; lock is the
-// compiler's port lock (IntentCompiler.PortLock), or nil.
+// compiler's port lock (IntentCompiler.PortLock), or nil. When the policy
+// comes into force, every marked object is looked at again: with the policy
+// the sweeper acts on orphans it left alone without it.
 func SetupIntentOrphanSweeper(mgr ctrl.Manager, policy *ProductPolicyState, group string, lock sync.Locker) error {
-	marked := builder.WithPredicates(predicate.NewPredicateFuncs(hasIntentMarks))
 	for _, kind := range []string{"VRF", compileKindVLAN, "VLANVNI", "L3Interface", "BGP", "BGPPeer"} {
 		obj, _ := compileObjects(kind)
 		r := &IntentOrphanReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Kind: kind, Policy: policy, ReleaseGroup: group, Lock: lock}
-		if err := ctrl.NewControllerManagedBy(mgr).Named("intent-orphans-"+strings.ToLower(productDeviceKind(kind))).
+		b := ctrl.NewControllerManagedBy(mgr).Named("intent-orphans-"+strings.ToLower(productDeviceKind(kind))).
 			WithOptions(crcontroller.Options{MaxConcurrentReconciles: 1}).
-			For(obj, marked).
-			Complete(r); err != nil {
+			For(obj, builder.WithPredicates(orphanCandidate))
+		if policy != nil {
+			b = b.WatchesRawSource(source.Channel(policy.WhenInForce(), r.allMarked()))
+		}
+		if err := b.Complete(r); err != nil {
 			return fmt.Errorf("intent orphan sweeper for %s: %w", productDeviceKind(kind), err)
 		}
 	}
 	return nil
+}
+
+// allMarked enqueues every object of the sweeper's kind with the intent
+// layer's marks.
+func (r *IntentOrphanReconciler) allMarked() handler.EventHandler {
+	return handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+		_, list := compileObjects(r.Kind)
+		if err := r.List(ctx, list); err != nil {
+			return nil
+		}
+		var reqs []reconcile.Request
+		_ = meta.EachListItem(list, func(item runtime.Object) error {
+			if obj := item.(client.Object); hasIntentMarks(obj) {
+				reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+			}
+			return nil
+		})
+		return reqs
+	})
 }
 
 // PortLock is the lock that serializes the port checks of the intent

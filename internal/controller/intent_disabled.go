@@ -36,7 +36,9 @@ const intentReasonCompilerDisabled = "IntentCompilerDisabled"
 // config/intent-products) deletes the released SwitchVLANs and placeholders
 // once the VLANs are removed from the switches. When a step fails, it keeps
 // the finalizer and reports why in the Subnet's Compiled condition (reason
-// IntentCompilerDisabled), and tries again every minute.
+// IntentCompilerDisabled), and tries again every minute. A deleted Subnet
+// whose tenant removed the finalizer but whose status records device objects
+// (a foreground deletion waits for them) is finalized the same way.
 //
 // It looks only at Subnets that are being deleted and carry the finalizer,
 // which only the intent compiler adds, so it writes nothing in a cluster that
@@ -56,7 +58,7 @@ func (r *IntentDisabledSubnetReconciler) Reconcile(ctx context.Context, req ctrl
 	if err := r.Get(ctx, req.NamespacedName, subnet); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if subnet.DeletionTimestamp.IsZero() || !controllerutil.ContainsFinalizer(subnet, intentSubnetFinalizer) {
+	if !finalizing(subnet) {
 		return ctrl.Result{}, nil
 	}
 	reader := r.APIReader
@@ -96,13 +98,17 @@ func (r *IntentDisabledSubnetReconciler) SetupWithManager(mgr ctrl.Manager) erro
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
 	}
-	finalizing := predicate.NewPredicateFuncs(func(o client.Object) bool {
-		return !o.GetDeletionTimestamp().IsZero() && controllerutil.ContainsFinalizer(o, intentSubnetFinalizer)
-	})
 	return ctrl.NewControllerManagedBy(mgr).Named("intent-subnet-finalizer").
 		WithOptions(crcontroller.Options{MaxConcurrentReconciles: 1}).
-		For(&api.Subnet{}, builder.WithPredicates(finalizing)).
+		For(&api.Subnet{}, builder.WithPredicates(predicate.NewPredicateFuncs(finalizing))).
 		Complete(r)
+}
+
+// finalizing reports whether a Subnet is being deleted and has something to
+// finalize: the intent finalizer, or recorded device objects.
+func finalizing(o client.Object) bool {
+	s, ok := o.(*api.Subnet)
+	return ok && !s.DeletionTimestamp.IsZero() && (controllerutil.ContainsFinalizer(s, intentSubnetFinalizer) || len(s.Status.DeviceObjects) > 0)
 }
 
 // SubnetCRDInstalled reports whether the API server serves the Subnet kind,

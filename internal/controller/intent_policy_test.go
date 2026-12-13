@@ -25,6 +25,7 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/yaml"
 
@@ -211,8 +212,29 @@ func TestIntentProductPolicyExemptsTheShippedManager(t *testing.T) {
 		conditions[mc.Name] = mc.Expression
 	}
 	if len(conditions) != 2 || conditions[intentProductPolicyManagerCondition] != "request.userInfo.username != '"+user+"'" ||
-		conditions["not-the-garbage-collector"] != "request.userInfo.username != '"+garbageCollector+"'" {
-		t.Fatalf("the policy exempts more or other users than the manager and the garbage collector: %v", conditions)
+		conditions[intentProductPolicyGCCondition] != "!(request.userInfo.username in ['"+garbageCollectorServiceAccount+"', '"+kubeControllerManagerUser+"'])" {
+		t.Fatalf("the policy exempts more or other users than the manager and the garbage collector (under both its user names): %v", conditions)
+	}
+	if garbageCollectorServiceAccount != garbageCollector {
+		t.Fatalf("the garbage collector's ServiceAccount is %s, the tests assume %s", garbageCollectorServiceAccount, garbageCollector)
+	}
+	reader := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(policy, binding).Build()
+	if w := IntentProductPolicyWarnings(context.Background(), reader); len(w) != 0 {
+		t.Fatalf("the shipped policy draws warnings: %v", w)
+	}
+	narrow := policy.DeepCopy()
+	narrow.ResourceVersion = ""
+	for i := range narrow.Spec.MatchConditions {
+		if narrow.Spec.MatchConditions[i].Name == intentProductPolicyGCCondition {
+			narrow.Spec.MatchConditions[i].Expression = "request.userInfo.username != '" + garbageCollector + "'"
+		}
+	}
+	reader = fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(narrow).Build()
+	if w := IntentProductPolicyWarnings(context.Background(), reader); len(w) != 1 || !strings.Contains(w[0], kubeControllerManagerUser) {
+		t.Fatalf("a policy that exempts only the garbage collector's ServiceAccount must draw one warning naming %s: %v", kubeControllerManagerUser, w)
+	}
+	if problem := intentProductPolicyProblem(narrow, []admissionregistrationv1.ValidatingAdmissionPolicyBinding{*binding}, user, DefaultIntentReleaseGroup); problem != "" {
+		t.Fatalf("the garbage collector's exemption does not decide whether the policy is in force: %s", problem)
 	}
 }
 
@@ -324,6 +346,16 @@ var _ = Describe("Intent product admission policy", Ordered, func() {
 		Expect(CheckIntentProductPolicy(ctx, k8sClient, user, DefaultIntentReleaseGroup)).To(BeEmpty())
 		Expect(CheckIntentProductPolicy(ctx, k8sClient, "system:serviceaccount:other:sonic-operator-controller-manager", DefaultIntentReleaseGroup)).To(ContainSubstring("does not exempt the manager's user name"))
 		Expect(CheckIntentProductPolicy(ctx, k8sClient, user, "example.com:network-admins")).To(ContainSubstring("does not name the release group example.com:network-admins"))
+	})
+
+	It("admits the garbage collector also under kube-controller-manager's own user name", func() {
+		kcm := newClient(kubeControllerManagerUser)
+		other := newClient("pol-not-the-gc")
+		live := &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: "pol-gc-live", Labels: map[string]string{api.IntentKindLabel: intentKindSubnet}},
+			Spec: api.SwitchVLANSpec{SwitchRef: api.SwitchVLANReference{Name: "pol-probe"}, VLANID: 4089, ManagementPolicy: api.VLANManagementPolicyObserve}}
+		Expect(manager.Create(ctx, live)).To(Succeed())
+		Expect(refused(other.Delete(ctx, live))).To(BeTrue(), "a live product is deleted only by the manager and the garbage collector")
+		Expect(kcm.Delete(ctx, live)).To(Succeed())
 	})
 
 	It("refuses every forged product a user who may write device objects can create, and admits the same writes of the manager", func() {

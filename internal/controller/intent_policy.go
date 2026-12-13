@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -39,6 +40,10 @@ const (
 	DefaultIntentReleaseGroup = "sonic.k8c.io:intent-release"
 	// intentPolicyRecheck is how often the manager checks the policy again.
 	intentPolicyRecheck = time.Minute
+	// intentPolicyCheckFailures is how many checks in a row must fail (the
+	// policy could not be read) before a policy found in force is taken out
+	// of force: one API error is no evidence that it is gone.
+	intentPolicyCheckFailures = 3
 )
 
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,verbs=list
@@ -50,6 +55,10 @@ const (
 // condition not-the-intent-manager exempts exactly user (the manager's own
 // user name), whose variable releaseGroup names group, and a binding of it
 // with validation action Deny.
+//
+// That the policy exempts the garbage collector is not part of it: without
+// the exemption tenants are still kept apart, but deleted intent objects
+// leave their products (IntentProductPolicyWarnings reports it).
 //
 // What it cannot verify: that the rest of the policy text is the shipped one
 // (a policy with these properties but edited validations passes), that the
@@ -120,6 +129,47 @@ func intentProductPolicyProblem(p *admissionregistrationv1.ValidatingAdmissionPo
 	return fmt.Sprintf("ValidatingAdmissionPolicy %s has no binding with validation action Deny for all objects", p.Name)
 }
 
+// The user names the garbage collector runs as: its own ServiceAccount when
+// kube-controller-manager runs with --use-service-account-credentials (the
+// default of kubeadm and most distributions), and kube-controller-manager's
+// own user otherwise. The policy exempts both in its match condition
+// not-the-garbage-collector.
+const (
+	intentProductPolicyGCCondition = "not-the-garbage-collector"
+	garbageCollectorServiceAccount = "system:serviceaccount:kube-system:generic-garbage-collector"
+	kubeControllerManagerUser      = "system:kube-controller-manager"
+)
+
+// IntentProductPolicyWarnings returns what is wrong with the installed
+// policies that does not take them out of force: a policy whose match
+// condition not-the-garbage-collector does not exempt both user names the
+// garbage collector may run as. The garbage collector would then be refused:
+// the products of a deleted intent object would stay, and a foreground
+// deletion would not complete. Tenant isolation does not depend on it.
+func IntentProductPolicyWarnings(ctx context.Context, reader client.Reader) []string {
+	policies := &admissionregistrationv1.ValidatingAdmissionPolicyList{}
+	if err := reader.List(ctx, policies, client.MatchingLabels{intentProductPolicyLabel: intentProductPolicyLabelName}); err != nil {
+		return nil
+	}
+	var out []string
+	for i := range policies.Items {
+		p := &policies.Items[i]
+		expr := ""
+		for _, mc := range p.Spec.MatchConditions {
+			if mc.Name == intentProductPolicyGCCondition {
+				expr = mc.Expression
+			}
+		}
+		for _, user := range []string{garbageCollectorServiceAccount, kubeControllerManagerUser} {
+			if !strings.Contains(expr, "'"+user+"'") {
+				out = append(out, fmt.Sprintf("ValidatingAdmissionPolicy %s does not exempt the garbage collector's user name %s in its match condition %s: "+
+					"if the garbage collector runs as that user, it is refused, the products of deleted intent objects stay and foreground deletions do not complete", p.Name, user, intentProductPolicyGCCondition))
+			}
+		}
+	}
+	return out
+}
+
 // ManagerUserName returns the user name the API server authenticates the
 // manager's credentials as.
 func ManagerUserName(ctx context.Context, c client.Client) (string, error) {
@@ -137,6 +187,21 @@ type ProductPolicyState struct {
 	mu      sync.RWMutex
 	checked bool
 	problem string
+	// inForce are the channels Set sends on when the policy comes into
+	// force (see WhenInForce).
+	inForce []chan event.GenericEvent
+}
+
+// WhenInForce returns a channel that receives an event each time the state
+// changes from not in force to in force; a pending event is not repeated.
+// The orphan sweeper watches it: with the policy in force it acts on marked
+// orphans it left alone before.
+func (s *ProductPolicyState) WhenInForce() <-chan event.GenericEvent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ch := make(chan event.GenericEvent, 1)
+	s.inForce = append(s.inForce, ch)
+	return ch
 }
 
 // NewProductPolicyState returns a state with the result of a check.
@@ -148,9 +213,28 @@ func NewProductPolicyState(problem string) *ProductPolicyState {
 func (s *ProductPolicyState) Set(problem string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	was := s.checked && s.problem == ""
 	changed := !s.checked || s.problem != problem
 	s.checked, s.problem = true, problem
+	if !was && problem == "" {
+		for _, ch := range s.inForce {
+			select {
+			case ch <- event.GenericEvent{}:
+			default: // one is pending already
+			}
+		}
+	}
 	return changed
+}
+
+// Checked reports whether a check has been recorded.
+func (s *ProductPolicyState) Checked() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.checked
 }
 
 // Problem is why the policy is not in force, or "".
@@ -187,16 +271,34 @@ type IntentPolicyMonitor struct {
 	State        *ProductPolicyState
 	Interval     time.Duration
 	OnChange     func(context.Context)
+	// failures counts the checks in a row that could not read the policy.
+	failures int
 }
 
-// Check runs the check once and records the result.
+// Check runs the check once and records the result. A check that cannot read
+// the policy (an API error) keeps the last result, unless no check has
+// succeeded yet or intentPolicyCheckFailures checks in a row failed: a single
+// transient error neither takes the policy out of force nor re-runs every
+// intent object.
 func (m *IntentPolicyMonitor) Check(ctx context.Context) string {
+	log := logf.FromContext(ctx).WithName("intent-policy")
 	problem, err := CheckIntentProductPolicy(ctx, m.Reader, m.User, m.ReleaseGroup)
 	if err != nil {
+		m.failures++
+		if m.State.Checked() && m.failures < intentPolicyCheckFailures {
+			log.Info("the admission policy of the intent layer could not be checked; the last result is kept", "error", err.Error(), "failures", m.failures)
+			return m.State.Problem()
+		}
 		problem = fmt.Sprintf("the admission policy of the intent layer could not be checked: %v", err)
+	} else {
+		m.failures = 0
 	}
 	if m.State.Set(problem) {
-		log := logf.FromContext(ctx).WithName("intent-policy")
+		if err == nil {
+			for _, w := range IntentProductPolicyWarnings(ctx, m.Reader) {
+				log.Info("WARNING: " + w)
+			}
+		}
 		if problem != "" {
 			log.Info("WARNING: the admission policy that reserves the intent layer's device objects (config/intent-products) is not in force; "+
 				"whoever may write device objects may change which ports are in a tenant's Subnet", "problem", problem)
