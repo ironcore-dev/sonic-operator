@@ -229,8 +229,9 @@ spec:
    writes and can be deleted; only enrolling it again is refused. The
    provisioning server checks
    the token, the binding and the request, consumes the token and creates a
-   `CertificateSigningRequest` for the `kubernetes.io/kube-apiserver-client`
-   signer with a 30-day lifetime. It can create requests but not approve
+   `CertificateSigningRequest` named
+   `sonic-enrollment-<name>-g<provisioningGeneration>-<hash>` for the
+   `kubernetes.io/kube-apiserver-client` signer with a 30-day lifetime. It can create requests but not approve
    them. The `sonic.k8c.io/enrollment-approval` annotation carries
    `spec.enrollment.approval`.
 4. The switch polls `GET /enroll/certificate/<name>` until the certificate is
@@ -252,7 +253,17 @@ party holds a token of the window. It is refused with `409`, sets the
   keeps the hashes of replaced tokens for the rest of the window. If this
   happens before redemption, the window's current token is refused as well,
   so neither party enrolls until a new window opens;
-- `GET /ztp` is requested again after the window's token was redeemed.
+- `GET /ztp` is requested again after the window's token was redeemed;
+- the window's token was presented five times with a serial number or MAC
+  address that does not match the Switch (each such request is refused with
+  `403` and counted in the token Secret, also across reissues). The switch
+  knows its own serial number and MAC address, so this means a wrong
+  `spec.serialNumber` or `spec.macAddress`, which no retry fixes, or
+  someone else holding the token and guessing them. From then on the
+  window's token is not redeemed any more, also not with the right
+  binding; fix the spec if needed and open a new window. This gives no new
+  way to block a switch: whoever holds a token of the window can already do
+  that by presenting a replaced or redeemed one.
 
 A switch uses the token of its latest ZTP run, so a plain ZTP retry before
 redemption (fetch again, then enroll with the new token) raises no conflict.
@@ -280,10 +291,14 @@ per-source limit is per address as the server sees it: switches behind
 one source NAT, or behind a proxy that does not preserve their addresses,
 share it, so many of them enrolling at once are refused and retry. Raise
 the per-source limit and burst for such a network. Without
-`--enable-enrollment`, `GET /ztp` is not rate limited. A client address is tracked only
-once the global limit let its first request through, so a client rotating
-through many addresses cannot fill the table of tracked addresses and lock
-out switches not seen before; it can only use up the global budget. With
+`--enable-enrollment`, `GET /ztp` is not rate limited. A client address is
+tracked only once the global limit let its first request through, and it
+stays tracked only through requests that are served: a refused request
+takes nothing from the address's own budget and does not keep it tracked.
+Served requests are bounded by the global limit, so a client rotating
+through many addresses can neither fill the table of tracked addresses nor
+keep it full, and cannot lock out switches not seen before; it can only use
+up the global budget, which every client shares. With
 `--enable-enrollment`, the provisioning HTTP server closes
 connections whose request headers take longer than 10 seconds, or whose
 request takes longer than 30 seconds to read, and idle keep-alive
@@ -302,7 +317,14 @@ Switch gets a `TokenSecretConflict` event until it is removed.
 Only a spec change opens a window. The annotation, not status, says which
 window was opened for the current spec; a status that reports anything else
 (wiped, restored from a backup without status, or written by someone else)
-opens and extends nothing. The manager restores it from the annotation and
+opens and extends nothing. Anyone who can write the Switch can write the
+annotation too, so a window it records gets the bounds of a window opened
+now: it ends no later than its opening plus `--provisioning-window` (a
+longer one is shortened, with a `ProvisioningWindowShortened` event), and
+one that opens in the future (more than a minute ahead, the clock skew
+allowed between manager replicas) is refused, recorded as closed and raises
+a `ProvisioningWindowRefused` event. Lowering `--provisioning-window`
+therefore also shortens a window that is open. The manager restores it from the annotation and
 raises a `ProvisioningWindowRestored` event. It reconciles a Switch as soon
 as `status.enrollment` or the window annotation changes, not only on spec
 changes, so the restore is prompt: until it, `GET /ztp` answers `503`,
@@ -329,8 +351,8 @@ manager looks for one before it opens a new window:
   earlier version wrote it, so that an enrollment in progress across the
   upgrade carries on. Anyone who can write `switches/status` can write this,
   so it is adopted only within the bounds of a window opened now: one that
-  opens later than now is refused, recorded as closed and raises a
-  `ProvisioningWindowRefused` event (set `spec.enrollment.reopenWindow` to
+  opens later than now (beyond the clock skew of a minute) is refused,
+  recorded as closed and raises a `ProvisioningWindowRefused` event (set `spec.enrollment.reopenWindow` to
   open a new one); an adopted window ends at its reported expiry or at its
   opening plus `--provisioning-window`, whichever is earlier, so never later
   than now plus `--provisioning-window`.
@@ -367,6 +389,24 @@ Grant `switches/status` only to the manager and the CSR approver.
   API access: the per-switch RBAC controller grants access from that
   field and does not re-check the certificate. The approver itself grants
   only for requests that pass its checks.
+- Someone who can write both the Switch (the window annotation) and
+  `switches/status` can forge a window of any length. The manager shortens
+  it to `--provisioning-window` on its next reconcile, which follows the
+  write at once; until then the provisioning server and the approver, which
+  do not know the window length, honour it. Whoever can write the Switch
+  can open a window through `spec.enrollment.reopenWindow` anyway.
+- A compromised CSR approver can write a switch's Lease, `renewTime`
+  included, so `SwitchletConnected` cannot be trusted against that
+  attacker: it can report a switch as connected that is not.
+- A Lease that a switch tampered with before `switch_policy.yaml` was
+  applied (a removed per-switch label) is no longer the approver's to
+  change; its admission policy refuses the write. The approver leaves it
+  alone and the switch keeps update on it. Delete such a Lease; the
+  approver creates a new one.
+- A join token whose binding was guessed wrong five times stops the
+  window; someone who holds the token can use that to delay enrollment
+  until a new window opens, as they already could by presenting a
+  replaced token.
 
 **`GET /ztp` when no token can be issued.** Once the window will issue no
 further token (it closed, its token was redeemed, or it ran out of
@@ -460,8 +500,10 @@ It holds:
   ClusterRoleBindings, Roles, RoleBindings and Leases only in the shape of
   the per-switch objects (see "Per-switch RBAC" below; needs Kubernetes
   1.30 or later);
-- the switch group's `create` on CSRs for renewal, and the flow schema and
-  priority level for switches.
+- the switch group's `create` on CSRs for renewal, the admission policies
+  that confine what a switch may write (only its own renewal request, and on
+  its Lease only what the switchlet writes; see "Per-switch RBAC" below),
+  and the flow schema and priority level for switches.
 
 The manager's ServiceAccount keeps only `create` and `get` on CSRs and writes
 no RBAC. `internal/enrollment`'s `TestManagerCannotApproveCertificates` reads
@@ -521,10 +563,37 @@ restricted by `resourceNames` to the switch's name:
 `list` and `watch` work only with the field selector `metadata.name=<name>`.
 The approver creates the Lease, because `create` cannot be restricted by name.
 A Lease left by an earlier Switch of the same name is handed over to the new
-Switch: the approver replaces its owner and clears its holder record and its
-annotations, among them the `sonic.k8c.io/client-certificate-not-after` the
-earlier switchlet wrote. The switch's own Lease updates are not subject to
-the admission policy below, which matches only the approver.
+Switch: the approver replaces its owner and clears its holder record and
+all metadata the earlier switch or anyone else could have added: its
+annotations (among them the `sonic.k8c.io/client-certificate-not-after` the
+earlier switchlet wrote), finalizers and labels other than the per-switch
+ones. A Lease that garbage collection had already deleted, and that only a
+finalizer kept, is released and created anew. Nothing written to the Lease
+can stop the hand-over. Every other write of the approver resets the
+metadata the same way, so an annotation (`kubectl annotate`, the
+last-applied-configuration of `kubectl apply`), a label or a finalizer on a
+per-switch object is removed with the next drift repair (every 10 minutes)
+instead of blocking it, and revocation removes finalizers before it
+deletes, so a finalizer cannot keep a binding alive.
+
+The switch's own writes are confined by two more ValidatingAdmissionPolicies
+in `config/switch-access/switch_policy.yaml`, for the group
+`sonic-operator:switches`, failing closed:
+
+- `sonic-operator-switch-lease`: on its Lease a switch may change only what
+  the switchlet writes: `spec.holderIdentity` (its own user name only),
+  `spec.acquireTime`, `spec.leaseDurationSeconds`, `spec.renewTime` and the
+  annotation `sonic.k8c.io/client-certificate-not-after`. Labels,
+  finalizers, owner references, other annotations and the other spec fields
+  stay as they are.
+- `sonic-operator-switch-csr`: a switch may create only its own renewal
+  request, `sonic-switch-renewal-<name>` for the user
+  `switch:<name>:<tag>:<generation>`, and only for the
+  `kubernetes.io/kube-apiserver-client` signer. RBAC grants the whole group
+  `create` on any name; without the policy a compromised switch could
+  create another switch's renewal request again and again, and although
+  the approver deletes it, the other switch's renewal fails with
+  `AlreadyExists` meanwhile.
 
 CSRs are cluster-scoped, so the switch's renewal request is read through a
 ClusterRole and ClusterRoleBinding per switch, both named
@@ -593,7 +662,10 @@ starting with `sonic-operator:`), is denied and deleted at once, with a
 would grant a switch's access with one mistaken `kubectl certificate
 approve`. Renewal names (`sonic-switch-renewal-*`) are reserved for
 switches: a request under one from anyone else is deleted whatever its
-signer, so it cannot block a switch's renewal.
+signer, so it cannot block a switch's renewal. Enrollment requests are
+named `sonic-enrollment-*`, outside the renewal names, so no Switch name
+(also not `renewal-<x>`) makes the provisioning server's request look like
+a renewal.
 
 **Revocation.** Bumping `spec.provisioningGeneration` or deleting the Switch
 deletes the RoleBinding. Every new request of the old identity, and every
