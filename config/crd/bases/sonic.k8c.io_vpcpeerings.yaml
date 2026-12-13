@@ -141,6 +141,44 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              creating:
+                description: |-
+                  Creating lists the device objects the intent compiler started to create
+                  and has not recorded in deviceObjects yet (write-ahead records, see
+                  IntentCreation).
+                items:
+                  description: |-
+                    IntentCreation is the write-ahead record of a device object the intent
+                    compiler is about to create: it is written into the intent object's status
+                    before the object is created, so that the compiler recognizes its own
+                    object when the status write that records its UID fails (a crash, a
+                    conflict). An object it matches is taken as the product only when it
+                    carries no member the intent object did not ask for (see the
+                    documentation); its UID is then recorded and the record dropped.
+                  properties:
+                    generateName:
+                      description: |-
+                        GenerateName is the generateName the object is created under, when it
+                        is created under a generated name (the API server appends five
+                        characters).
+                      type: string
+                    kind:
+                      description: Kind is the device kind, for example SwitchVLAN.
+                      type: string
+                    name:
+                      description: |-
+                        Name is the name the object is created under, when it is created under
+                        a fixed name.
+                      type: string
+                    switch:
+                      description: Switch is the switch the device object configures.
+                      type: string
+                  required:
+                  - kind
+                  - switch
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
               deviceObjects:
                 description: |-
                   DeviceObjects lists the device objects produced for this intent object,

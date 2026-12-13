@@ -57,6 +57,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &apiv1alpha1.HostResourceStatusApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("HostSecretKeyReference"):
 		return &apiv1alpha1.HostSecretKeyReferenceApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("IntentCreation"):
+		return &apiv1alpha1.IntentCreationApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("IntentDeviceObject"):
 		return &apiv1alpha1.IntentDeviceObjectApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("IntentStatus"):

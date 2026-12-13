@@ -27,6 +27,19 @@ func VPCStatus() *VPCStatusApplyConfiguration {
 	return &VPCStatusApplyConfiguration{}
 }
 
+// WithCreating adds the given value to the Creating field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the Creating field.
+func (b *VPCStatusApplyConfiguration) WithCreating(values ...*IntentCreationApplyConfiguration) *VPCStatusApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithCreating")
+		}
+		b.IntentStatusApplyConfiguration.Creating = append(b.IntentStatusApplyConfiguration.Creating, *values[i])
+	}
+	return b
+}
+
 // WithObservedGeneration sets the ObservedGeneration field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the ObservedGeneration field is set to the value of the last call.
