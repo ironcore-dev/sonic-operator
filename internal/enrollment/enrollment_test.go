@@ -1093,3 +1093,67 @@ func TestIssueTokenRemovesASecretWrittenForAReplacedWindow(t *testing.T) {
 		t.Fatalf("the join token Secret of the replaced window was left behind: %v", err)
 	}
 }
+
+// A presentation with a wrong binding writes the mismatch counter to the
+// token Secret. A correct redemption that read the Secret just before must
+// not lose to that write: it is checked again and redeems.
+func TestCorrectRedemptionSurvivesAConcurrentMismatchCount(t *testing.T) {
+	for _, mismatches := range []int{1, maxBindingMismatches - 1} {
+		f := newFixture(t)
+		token := f.issue(t)
+		before := conflictCount()
+		counted := 0
+		// The server's writes go through c; the wrong presentations are made
+		// with a second server on the raw client, so they are not intercepted.
+		other := NewServer(f.raw, f.raw, Options{Requester: fixtureRequester, Now: func() time.Time { return f.now }})
+		c := interceptor.NewClient(f.c.(client.WithWatch), interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, ok := obj.(*corev1.Secret); ok && counted < mismatches {
+					for counted < mismatches {
+						counted++
+						req := f.request(t, token)
+						req.SerialNumber = "SN-guess"
+						if _, _, err := other.Redeem(ctx, req); status(err) != http.StatusForbidden {
+							t.Errorf("binding mismatch: %v", err)
+						}
+					}
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		})
+		f.server = NewServer(c, c, Options{Requester: fixtureRequester, Now: func() time.Time { return f.now }})
+		_, code, err := f.server.Redeem(context.Background(), f.request(t, token))
+		if err != nil || code != http.StatusCreated {
+			t.Fatalf("%d mismatches counted during a correct redemption: %d %v", mismatches, code, err)
+		}
+		if counted != mismatches {
+			t.Fatalf("counted %d mismatches, want %d", counted, mismatches)
+		}
+		if f.conflictSet(t) || conflictCount() != before {
+			t.Errorf("%d mismatches counted during a correct redemption were reported as a conflict", mismatches)
+		}
+	}
+
+	// Reaching the limit in between still stops the redemption.
+	f := newFixture(t)
+	token := f.issue(t)
+	other := NewServer(f.raw, f.raw, Options{Requester: fixtureRequester, Now: func() time.Time { return f.now }})
+	done := false
+	c := interceptor.NewClient(f.c.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if _, ok := obj.(*corev1.Secret); ok && !done {
+				done = true
+				for range maxBindingMismatches {
+					req := f.request(t, token)
+					req.SerialNumber = "SN-guess"
+					_, _, _ = other.Redeem(ctx, req)
+				}
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+	})
+	f.server = NewServer(c, c, Options{Requester: fixtureRequester, Now: func() time.Time { return f.now }})
+	if _, _, err := f.server.Redeem(context.Background(), f.request(t, token)); status(err) != http.StatusConflict {
+		t.Fatalf("redemption while the mismatch limit was reached: %v", err)
+	}
+}
