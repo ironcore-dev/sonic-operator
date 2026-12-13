@@ -745,10 +745,36 @@ func (in *rolloutInput) groupConflicts(st *api.FabricRolloutStatus, names, list 
 	return conflicts
 }
 
+// peerInBatch reports whether another member of the switch's MLAG pairs or
+// of the spines is in the batch.
+func (in *rolloutInput) peerInBatch(st *api.FabricRolloutStatus, names []string, name string) bool {
+	_, spines, err := rolloutSelectors(in.spec)
+	if err != nil {
+		spines = labels.Nothing()
+	}
+	isSpine := func(n string) bool { return spines.Matches(labels.Set(in.members[n].Labels)) }
+	var spineNames []string
+	for _, n := range names {
+		if in.members[n] != nil && isSpine(n) {
+			spineNames = append(spineNames, n)
+		}
+	}
+	for _, g := range in.groupsOf(name, spineNames, isSpine) {
+		for _, m := range g.members {
+			if m != name && inBatch(st, m) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // joinOutOfOrderApplies adds to the batch each member a switchlet applies
 // (see switchletApplies) whose written generation has not converged, while
 // a newer revision is held for it and the rollout tracks it nowhere else:
-// neither in the batch nor as stalled. A switchlet applies whatever its
+// neither in the batch nor as stalled (or stalled with a generation
+// nobody sent while another member of its group is in the batch, see
+// below). A switchlet applies whatever its
 // SwitchConfig carries, so such a switch is changing outside the order of
 // the rollout. The state arises when spec.configDelivery changes to
 // Switchlet while the SwitchConfig carries a generation the manager's push
@@ -777,9 +803,20 @@ func (in *rolloutInput) joinOutOfOrderApplies(st *api.FabricRolloutStatus, names
 	var joined, overflow []string
 	for _, name := range names {
 		sw, sc := in.members[name], in.configs[name]
-		if sc == nil || sc.Generation <= 1 || !in.switchletApplies(sw, sc) || inBatch(st, name) || slices.Contains(st.Stalled, name) ||
+		if sc == nil || sc.Generation <= 1 || !in.switchletApplies(sw, sc) || inBatch(st, name) ||
 			pendingRevision(sw, in.fabric) == "" || !in.unconverged(name) {
 			continue
+		}
+		if slices.Contains(st.Stalled, name) {
+			// A stalled switch is tracked already. It joins only when its
+			// switchlet may have started on a generation nobody sent (its
+			// delivery changed while it was stalled) while another member
+			// of its group is in the batch: they change at the same time,
+			// and in the batch it is reported once.
+			if switchConfigSent(sc) || !in.peerInBatch(st, names, name) || len(st.Batch) >= maxBatchListed {
+				continue
+			}
+			st.Stalled = slices.DeleteFunc(st.Stalled, func(n string) bool { return n == name })
 		}
 		if len(st.Batch) >= maxBatchListed {
 			// The status must stay valid against the CRD: a status write
@@ -848,10 +885,13 @@ func (in *rolloutInput) joinOutOfOrderApplies(st *api.FabricRolloutStatus, names
 // fabric before it applied what it was sent.
 //
 // A stalled switch's written generation that was never sent is sent by the
-// compiler (see rolloutDecision), outside any batch. So a push switch whose
-// generation nothing sent (see idleUnsent) is not listed, and is taken off
-// the list, while another member of its MLAG pair or of the spines is
-// unsettled: they would change at the same time. The compiler then holds
+// compiler (see rolloutDecision), outside any batch, unless a newer
+// revision is held for it. So a push switch whose generation nothing sent
+// (see idleUnsent) and that waits for no newer revision is not listed, and
+// is taken off the list, while another member of its MLAG pair or of the
+// spines is unsettled: they would change at the same time. One with a newer
+// revision held stays listed: nothing sends its generation, and its
+// switchlet may have applied it before its delivery changed to Push. The compiler then holds
 // that generation like a change, and the rollout releases it in a batch,
 // after the other member, by the rule of MLAG pairs and spines (gate).
 // Meanwhile it is unsettled itself, as its SwitchConfig has not converged,
@@ -865,7 +905,7 @@ func (in *rolloutInput) trackUnconverged(st *api.FabricRolloutStatus, names []st
 		if sc == nil || sc.Generation <= 1 || inBatch(st, name) || !in.unconverged(name) {
 			continue
 		}
-		if in.idleUnsent(name) && len(in.groupConflicts(st, names, []string{name})) > 0 {
+		if in.idleUnsent(name) && pendingRevision(sw, in.fabric) == "" && len(in.groupConflicts(st, names, []string{name})) > 0 {
 			st.Stalled = slices.DeleteFunc(st.Stalled, func(n string) bool { return n == name })
 			continue
 		}
