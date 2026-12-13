@@ -24,7 +24,11 @@ import (
 // revision while the batch lists it, the manager's push delivery sends a
 // written generation (sometimes later, so that a newer revision can
 // supersede it unsent), and a switchlet applies whatever its SwitchConfig
-// carries.
+// carries. A send is not atomic: the delivery records attemptedGeneration
+// before it sends, and the send reaches the agent, or is lost, later. The
+// agent of a switch may run as switchlet while spec.configDelivery says
+// Push: it refuses every push (SwitchletRefusesPush) and applies whatever
+// its SwitchConfig carries all the same.
 type randomRollout struct {
 	*stepFixture
 	rnd   *rand.Rand
@@ -48,6 +52,17 @@ type randomRollout struct {
 	overReported map[int64]bool
 	vrf          int
 	resume       int
+	// agentSwitchlet is set while the switch's agent runs as switchlet,
+	// whatever spec.configDelivery says.
+	agentSwitchlet map[string]bool
+	// sending holds the generation a push send is outstanding for: recorded
+	// as attempted, not yet known to have reached the agent. lost holds the
+	// generation whose send did not reach it.
+	sending, lost map[string]int64
+	// applying holds a generation the agent received and may still apply
+	// although nothing delivers it any more (a switchlet that was replaced
+	// by a push agent while it applied it).
+	applying map[string]int64
 }
 
 func (r *randomRollout) fail(format string, args ...any) {
@@ -77,11 +92,26 @@ func (r *randomRollout) freshVRF() string {
 }
 
 // changing reports whether the switch may be applying a generation right
-// now: its written generation has not converged, and either the manager
-// sent it or a switchlet watches its SwitchConfig.
+// now: its written generation has not converged, and either a send of it
+// reached the agent or is outstanding, or a switchlet watches its
+// SwitchConfig.
 func (r *randomRollout) changing(name string) bool {
 	sw, sc := r.in.members[name], r.in.configs[name]
-	return sw != nil && r.in.unconverged(name) && (sc.Status.AttemptedGeneration >= sc.Generation || sw.UsesSwitchlet())
+	if sw == nil || !r.in.unconverged(name) {
+		return false
+	}
+	g := sc.Generation
+	return r.agentSwitchlet[name] || r.applying[name] == g || r.sending[name] == g ||
+		(sc.Status.AttemptedGeneration >= g && r.lost[name] != g)
+}
+
+// unseen reports whether the switch is changing in a way the rollout cannot
+// see: its agent runs as switchlet while the spec says Push, and nothing on
+// its SwitchConfig says so (no refusal recorded, or the switchlet's own
+// report replaced it). The docs state this limit.
+func (r *randomRollout) unseen(name string) bool {
+	sw := r.in.members[name]
+	return sw != nil && r.changing(name) && r.agentSwitchlet[name] && !sw.UsesSwitchlet() && !refusesPush(r.in.configs[name])
 }
 
 // compile holds a new revision for the switch, as the compiler does for a
@@ -91,7 +121,8 @@ func (r *randomRollout) compile(name string) {
 }
 
 // compilerActs writes each released revision the compiler holds, and sends
-// it at once unless delay is set (push delivery only).
+// it at once unless delay is set (push delivery only). With delay, a send
+// may stay outstanding.
 func (r *randomRollout) compilerActs(delay bool) {
 	for _, rel := range r.st.Batch {
 		sw := r.in.members[rel.Switch]
@@ -100,8 +131,39 @@ func (r *randomRollout) compilerActs(delay bool) {
 		}
 		vrf := r.vrfOf(rel.Revision)
 		send := !sw.UsesSwitchlet() && !(delay && r.rnd.IntN(3) == 0)
-		r.written(rel.Switch, vrf, send)
+		r.written(rel.Switch, vrf, false)
+		if send {
+			r.send(rel.Switch, !(delay && r.rnd.IntN(2) == 0))
+		}
 		r.trace = append(r.trace, fmt.Sprintf("compiler writes %s %s (sent %t)", rel.Switch, vrf, send))
+	}
+}
+
+// send plays the push delivery of the switch's written generation: it
+// records attemptedGeneration, then sends. An agent running as switchlet
+// refuses at once. Otherwise the send reaches the agent now if done is set,
+// or stays outstanding until outcome.
+func (r *randomRollout) send(name string, done bool) {
+	sc := r.in.configs[name]
+	delete(r.lost, name)
+	if r.agentSwitchlet[name] {
+		r.refused(name)
+		return
+	}
+	sc.Status.AttemptedGeneration = max(sc.Status.AttemptedGeneration, sc.Generation)
+	r.sending[name] = sc.Generation
+	if done {
+		r.outcome(name, true)
+	}
+}
+
+// outcome ends an outstanding send: it reached the agent, or not (the
+// delivery reports the round as failed and keeps attemptedGeneration).
+func (r *randomRollout) outcome(name string, reached bool) {
+	g := r.sending[name]
+	delete(r.sending, name)
+	if !reached {
+		r.lost[name] = g
 	}
 }
 
@@ -115,18 +177,27 @@ func (r *randomRollout) vrfOf(revision string) string {
 	return ""
 }
 
-// deliver sends a written generation that the push delivery has not sent:
-// it does so while no newer revision is held and the batch lists the
-// revision, or the rollout lists the switch as stalled and is not aborted.
-func (r *randomRollout) deliver(name string) bool {
+// canDeliver reports whether the push delivery would send the switch's
+// written generation now: it was not sent, or its send was lost, no newer
+// revision is held, and the batch lists the revision, or the rollout lists
+// the switch as stalled and is not aborted. It changes nothing.
+func (r *randomRollout) canDeliver(name string) bool {
 	sw, sc := r.in.members[name], r.in.configs[name]
-	if sw == nil || sw.UsesSwitchlet() || !r.in.unconverged(name) || sc.Status.AttemptedGeneration >= sc.Generation || pendingRevision(sw, stepFabric) != "" {
+	if sw == nil || sw.UsesSwitchlet() || !r.in.unconverged(name) || pendingRevision(sw, stepFabric) != "" || r.sending[name] == sc.Generation {
 		return false
 	}
-	if !containsRelease(r.st.Batch, name, sw.Status.SwitchConfigRevision) && (r.st.Aborted || !slices.Contains(r.st.Stalled, name)) {
+	if sc.Status.AttemptedGeneration >= sc.Generation && r.lost[name] != sc.Generation {
 		return false
 	}
-	sc.Status.AttemptedGeneration = sc.Generation
+	return containsRelease(r.st.Batch, name, sw.Status.SwitchConfigRevision) || (!r.st.Aborted && slices.Contains(r.st.Stalled, name))
+}
+
+// deliver sends the switch's written generation if canDeliver allows it.
+func (r *randomRollout) deliver(name string, done bool) bool {
+	if !r.canDeliver(name) {
+		return false
+	}
+	r.send(name, done)
 	return true
 }
 
@@ -166,8 +237,10 @@ func (r *randomRollout) event() string {
 			return "rollback " + n
 		}
 	case k < 60:
-		if n := r.pick(func(n string) bool { return r.deliver(n) }); n != "" {
-			return "deliver " + n
+		if n := r.pick(r.canDeliver); n != "" {
+			done := r.rnd.IntN(2) == 0
+			r.deliver(n, done)
+			return fmt.Sprintf("deliver %s (reached %t)", n, done)
 		}
 	case k < 65:
 		if n := r.pick(r.member); n != "" {
@@ -176,6 +249,7 @@ func (r *randomRollout) event() string {
 				d = api.ConfigDeliveryPush
 			}
 			r.flipDelivery(n, d)
+			r.setAgent(n, d == api.ConfigDeliverySwitchlet)
 			return fmt.Sprintf("flip %s to %s", n, d)
 		}
 	case k < 69:
@@ -210,8 +284,31 @@ func (r *randomRollout) event() string {
 	case k < 95:
 		r.in.now = r.in.now.Add(r.in.deadline() + time.Second)
 		return "the progress deadline passes"
+	case k < 97:
+		if n := r.pick(func(n string) bool { _, ok := r.sending[n]; return ok && r.member(n) }); n != "" {
+			reached := r.rnd.IntN(2) == 0
+			r.outcome(n, reached)
+			return fmt.Sprintf("the send to %s ends (reached %t)", n, reached)
+		}
+	case k < 99:
+		// The agent of a push switch is restarted as switchlet, or back. The
+		// manager learns it at its next push (SwitchletRefusesPush).
+		if n := r.pick(func(n string) bool { return r.member(n) && !r.in.members[n].UsesSwitchlet() }); n != "" {
+			r.setAgent(n, !r.agentSwitchlet[n])
+			return fmt.Sprintf("the agent of %s runs as switchlet: %t", n, r.agentSwitchlet[n])
+		}
 	}
 	return "nothing"
+}
+
+// setAgent sets whether the switch's agent runs as switchlet. A switchlet
+// replaced by a push agent while it applied a generation may still apply
+// it.
+func (r *randomRollout) setAgent(name string, switchlet bool) {
+	if r.agentSwitchlet[name] && !switchlet && r.changing(name) {
+		r.applying[name] = r.in.configs[name].Generation
+	}
+	r.agentSwitchlet[name] = switchlet
 }
 
 // resumeNow sets spec.rollout.resume to a new value, after checking that
@@ -257,6 +354,21 @@ func pairKey(a, b string) [2]string {
 	return [2]string{a, b}
 }
 
+// excuse marks the pairs of n's groups as unchecked until neither member
+// changes.
+func (r *randomRollout) excuse(n string) {
+	for _, g := range r.groups {
+		if !slices.Contains(g, n) {
+			continue
+		}
+		for _, m := range g {
+			if m != n {
+				r.unchecked[pairKey(n, m)] = true
+			}
+		}
+	}
+}
+
 // step runs one rollout step and checks the properties.
 func (r *randomRollout) step() {
 	r.t.Helper()
@@ -282,10 +394,31 @@ func (r *randomRollout) step() {
 		r.overReported[r.st.BatchNumber] = true
 	}
 
+	// A switch whose agent runs as switchlet unseen changes outside the
+	// rollout's view: its pairs are not checked until it converged.
+	var inFlight []string
+	unseen := false
+	for _, n := range r.names {
+		if r.unseen(n) {
+			r.excuse(n)
+			unseen = true
+		}
+		// Stalled switches are not waited for: the rollout reported them,
+		// and a resume continued without them.
+		if r.changing(n) && !slices.Contains(r.st.Stalled, n) {
+			inFlight = append(inFlight, n)
+		}
+	}
 	// At most batchSize switches in flight, except joined ones the rollout
-	// reported.
-	if len(r.st.Batch) > r.in.batchSize() && !r.overReported[r.st.BatchNumber] {
-		r.fail("%d switches in the batch, more than batchSize %d, and no message said so", len(r.st.Batch), r.in.batchSize())
+	// reported. The batch may list more than batchSize only with that
+	// report as well.
+	if !r.overReported[r.st.BatchNumber] && !unseen {
+		if len(inFlight) > r.in.batchSize() {
+			r.fail("%d switches in flight (%v), more than batchSize %d, and no message said so", len(inFlight), inFlight, r.in.batchSize())
+		}
+		if len(r.st.Batch) > r.in.batchSize() {
+			r.fail("%d switches in the batch, more than batchSize %d, and no message said so", len(r.st.Batch), r.in.batchSize())
+		}
 	}
 	// Never two members of an MLAG pair, nor two spines, changing at once
 	// unless a message named them.
@@ -314,6 +447,12 @@ func (r *randomRollout) drain() {
 	for n := range r.gone {
 		r.rejoin(n)
 	}
+	for _, n := range r.names {
+		r.setAgent(n, r.in.members[n].UsesSwitchlet())
+		if _, ok := r.sending[n]; ok {
+			r.outcome(n, true)
+		}
+	}
 	limit := 8*len(r.names) + 40
 	for i := 0; i < limit; i++ {
 		for _, n := range r.names {
@@ -324,7 +463,7 @@ func (r *randomRollout) drain() {
 		}
 		r.compilerActs(false)
 		for _, n := range r.names {
-			r.deliver(n)
+			r.deliver(n, true)
 			if r.changing(n) {
 				r.applied(n)
 			}
@@ -350,7 +489,8 @@ func newRandomRollout(t *testing.T, seed uint64) *randomRollout {
 		SpineSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "spine"}}}
 	r := &randomRollout{stepFixture: newStepFixture(t, spec), rnd: rnd, st: &api.FabricRolloutStatus{}, gone: map[string][2]any{},
 		reported: map[[2]string]bool{}, unchecked: map[[2]string]bool{}, failedAt: map[api.FabricRolloutRelease]bool{},
-		named: map[api.FabricRolloutRelease]bool{}, overReported: map[int64]bool{}}
+		named: map[api.FabricRolloutRelease]bool{}, overReported: map[int64]bool{},
+		agentSwitchlet: map[string]bool{}, sending: map[string]int64{}, lost: map[string]int64{}, applying: map[string]int64{}}
 	n := 3 + rnd.IntN(6)
 	var spines []string
 	for i := range n {
@@ -366,6 +506,7 @@ func newRandomRollout(t *testing.T, seed uint64) *randomRollout {
 		r.converged(name, labels)
 		if rnd.IntN(4) == 0 {
 			r.in.members[name].Spec.ConfigDelivery = api.ConfigDeliverySwitchlet
+			r.agentSwitchlet[name] = true
 		}
 		r.names = append(r.names, name)
 	}
@@ -392,15 +533,17 @@ func newRandomRollout(t *testing.T, seed uint64) *randomRollout {
 }
 
 // Random fabrics (MLAG pairs, spines, a canary stage, batch sizes 1 to 3,
-// push and switchlet switches) and random events: compiles, deliveries,
-// convergence, rollbacks, delivery changes either way, unrelated spec
-// edits, switches leaving and rejoining, input changes, passing deadlines,
-// pauses, resumes and aborts. After every step: the status is valid
-// against the Fabric CRD (see stepFixture.step), no more than batchSize
-// switches are in the batch unless a message said so, no two members of an
-// MLAG pair nor two spines change at once unless a message named them, and
-// every failure a resume acknowledges was named in a message. Finally the
-// rollout must complete once the events stop.
+// push and switchlet switches) and random events: compiles, deliveries
+// whose outcome may come later or be lost, convergence, rollbacks, delivery
+// changes either way, agents that run as switchlet while the spec says
+// Push, unrelated spec edits, switches leaving and rejoining, input
+// changes, passing deadlines, pauses, resumes and aborts. After every step:
+// the status is valid against the Fabric CRD (see stepFixture.step), no
+// more than batchSize switches are in flight (changing and not listed as
+// stalled) unless a message said so, no two members of an MLAG pair nor two
+// spines change at once unless a message named them, and every failure a
+// resume acknowledges was named in a message. Finally the rollout must
+// complete once the events stop.
 func TestRolloutRandomSteps(t *testing.T) {
 	enableSwitchletDelivery(t, true)
 	// ROLLOUT_RANDOM_SEEDS runs more seeds locally.

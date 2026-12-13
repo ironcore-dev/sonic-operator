@@ -265,3 +265,91 @@ func TestRolloutReportsFailuresCountedWithoutADigestOnce(t *testing.T) {
 		t.Fatalf("want no pause in the next step, got %s/%s: %s", st.Phase, st.Reason, st.Message)
 	}
 }
+
+// A status written before failedNotListedDigest existed, with failures
+// counted and nothing new: the rollout cannot tell that the counted failure
+// is the one reported before (a counted failure that ended and a new one in
+// the same step keep the number unchanged, see above), so the first step
+// pauses once, naming it and saying why, as the docs (Upgrading) state; after
+// the resume the digest knows it.
+func TestRolloutUpgradeWithCountedFailuresPausesOnceWithoutANewFailure(t *testing.T) {
+	f := failedFabric(t, maxFailedListed+1)
+	prev := &api.FabricRolloutStatus{Phase: api.FabricRolloutDegraded, Reason: api.FabricRolloutReasonUnconverged, FailedNotListed: 1}
+	for i := range maxFailedListed {
+		prev.Failed = append(prev.Failed, api.FabricRolloutRelease{Switch: fmt.Sprintf("leaf-%04d", i), Revision: unitRevision("R1")})
+	}
+	counted := fmt.Sprintf("leaf-%04d", maxFailedListed)
+	st := f.step(prev)
+	if st.Phase != api.FabricRolloutPaused || !strings.Contains(st.Message, "1 switches not listed") || !strings.Contains(st.Message, "without failedNotListedDigest") {
+		t.Fatalf("want one pause counting the failure not listed (%s) and saying why: %s/%s: %s", counted, st.Phase, st.Reason, st.Message)
+	}
+	f.in.spec.Resume = "1"
+	for range 2 {
+		if st = f.step(st); st.Phase == api.FabricRolloutPaused {
+			t.Fatalf("want no pause after the resume, got %s/%s: %s", st.Phase, st.Reason, st.Message)
+		}
+	}
+}
+
+// A resume acknowledges only failures a message named, or counted as not
+// listed in status.rollout.failed: a pause for more than five failures in
+// one step names each of them, and so does a sticky pause whose message
+// has grown past its bound.
+func TestRolloutNamesEveryFailureAResumeAcknowledges(t *testing.T) {
+	t.Run("more than five in one step", func(t *testing.T) {
+		f := newStepFixture(t, api.FabricRollout{})
+		for i := range 7 {
+			n := fmt.Sprintf("leaf-%d", i)
+			f.converged(n, nil)
+			f.written(n, "R1", true)
+			f.failed(n)
+		}
+		st := f.step(&api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing})
+		for i := range 7 {
+			if n := fmt.Sprintf("leaf-%d", i); !strings.Contains(st.Message, n) {
+				t.Errorf("the pause does not name %s, and the resume acknowledges it: %s", n, st.Message)
+			}
+		}
+	})
+	t.Run("more than the list holds", func(t *testing.T) {
+		f := failedFabric(t, maxFailedListed+7)
+		st := f.step(&api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing})
+		for i := range maxFailedListed {
+			if n := fmt.Sprintf("leaf-%04d", i); !strings.Contains(st.Message, n) {
+				t.Fatalf("the pause does not name %s: %s", n, st.Message)
+			}
+		}
+		if !strings.Contains(st.Message, "and 7 more not listed") {
+			t.Fatalf("the pause counts the failures that do not fit into the list: %s", st.Message)
+		}
+	})
+	t.Run("past the bound of a sticky pause's message", func(t *testing.T) {
+		f := newStepFixture(t, api.FabricRollout{})
+		f.converged("a", nil)
+		f.pending("a", "R1")
+		st := f.step(&api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing})
+		f.written("a", "R1", true)
+		f.in.now = f.in.now.Add(f.in.deadline() + 1)
+		if st = f.step(st); st.Reason != api.FabricRolloutReasonDeadlineExceeded {
+			t.Fatalf("setup: %s/%s", st.Phase, st.Reason)
+		}
+		for i := 0; len(st.Message) <= maxStickyMessage; i++ {
+			n := fmt.Sprintf("late-%03d", i)
+			f.converged(n, nil)
+			f.written(n, "R1", true)
+			f.failed(n)
+			if st = f.step(st); !strings.Contains(st.Message, n) {
+				t.Fatalf("%s is not named: %s", n, st.Message)
+			}
+		}
+		if !strings.Contains(st.Message, stickyMessageFull) {
+			t.Fatalf("a message past its bound says so: %s", st.Message)
+		}
+		f.converged("late-999", nil)
+		f.written("late-999", "R1", true)
+		f.failed("late-999")
+		if st = f.step(st); !strings.Contains(st.Message, "late-999") || st.Reason != api.FabricRolloutReasonDeadlineExceeded {
+			t.Fatalf("late-999 rolled back after the message reached %d bytes; it is not named and the resume would acknowledge it: %s/%s", len(st.Message), st.Phase, st.Reason)
+		}
+	})
+}

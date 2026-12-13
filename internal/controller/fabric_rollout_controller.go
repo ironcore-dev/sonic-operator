@@ -231,6 +231,43 @@ func (in *rolloutInput) pushedSinceRelease(sw *api.Switch, r api.FabricRolloutRe
 	return in.pushes(sw) && !sw.UsesSwitchlet() && !r.Switchlet
 }
 
+// refusesPush reports whether the last delivery round the manager recorded
+// on the SwitchConfig, of any generation, found the switch's agent running
+// as switchlet (reason SwitchletRefusesPush). Such an agent watches its
+// SwitchConfig and applies whatever it carries, whatever spec.configDelivery
+// says, so a generation the manager never sent may be applying. An older
+// generation's refusal counts as well: the conditions keep it until the next
+// round, and a generation written since may not have been tried yet.
+func refusesPush(sc *api.SwitchConfig) bool {
+	if sc == nil {
+		return false
+	}
+	for _, t := range []string{api.SwitchConfigConditionConfigured, api.SwitchConfigConditionRunning, api.SwitchConfigConditionPersisted} {
+		if c := meta.FindStatusCondition(sc.Status.Conditions, t); c != nil && c.Reason == networkReasonSwitchletRefusesPush {
+			return true
+		}
+	}
+	return false
+}
+
+// switchletApplies reports whether a switchlet may apply whatever the
+// switch's SwitchConfig carries: the manager delivers it by switchlet, or
+// its agent runs as switchlet although spec.configDelivery says Push (see
+// refusesPush).
+func (in *rolloutInput) switchletApplies(sw *api.Switch, sc *api.SwitchConfig) bool {
+	return switchutil.DeliveredBySwitchlet(sw) || refusesPush(sc)
+}
+
+// idleUnsent reports whether nothing applies the switch's written generation:
+// the manager delivers it by push and never sent it, spec.configDelivery has
+// always said Push as far as the SwitchConfig shows, and no round found a
+// switchlet. The compiler holds such a generation as long as the rollout
+// neither releases it nor lists the switch as stalled.
+func (in *rolloutInput) idleUnsent(name string) bool {
+	sw, sc := in.members[name], in.configs[name]
+	return sw != nil && sc != nil && sc.Generation > 1 && in.pushes(sw) && !sw.UsesSwitchlet() && !refusesPush(sc) && !switchConfigSent(sc)
+}
+
 func releaseNames(list []api.FabricRolloutRelease) []string {
 	names := make([]string, 0, len(list))
 	for _, r := range list {
@@ -239,9 +276,10 @@ func releaseNames(list []api.FabricRolloutRelease) []string {
 	return names
 }
 
-// reasonDeliveryChanged is the earlier name of
-// FabricRolloutReasonOutOfOrderApply. A status a previous manager paused
-// with it stays paused until an operator resumes.
+// reasonDeliveryChanged is api.FabricRolloutReasonDeliveryChanged, the
+// earlier name of FabricRolloutReasonOutOfOrderApply (deprecated there). A
+// status a previous manager paused with it stays paused until an operator
+// resumes.
 const reasonDeliveryChanged = "DeliveryChanged"
 
 func stickyPause(st *api.FabricRolloutStatus) bool {
@@ -589,14 +627,17 @@ func (in *rolloutInput) recordFailures(st *api.FabricRolloutStatus, names []stri
 // pauseForFailures pauses the rollout, with pauseOnFailure, for the
 // failures recordFailures returned as not reported before. While the
 // rollout is already in a sticky pause (see stickyPause) it adds them to
-// that pause's message instead: they count as reported from this step on,
-// and the resume that ends the pause acknowledges them, so the message
-// must have named them.
+// that pause's message instead. Either way the message names every one of
+// them listed in status.rollout.failed, and counts the others (those that
+// do not fit into the list; naming them could take the message, and the
+// object, past any size): they count as reported from this step on, and
+// the resume that ends the pause acknowledges them, so a resume
+// acknowledges only failures a message named or counted.
 func (in *rolloutInput) pauseForFailures(st *api.FabricRolloutStatus, failedNow []string, unlisted int, unknown string) {
 	if (len(failedNow) == 0 && unlisted == 0) || !in.pauseOnFailure() || st.Aborted {
 		return
 	}
-	failed := summarizeIDs(failedNow)
+	failed := strings.Join(failedNow, ", ")
 	switch {
 	case unlisted > 0 && len(failedNow) > 0:
 		failed = fmt.Sprintf("%s and %d more not listed in status.rollout.failed", failed, unlisted)
@@ -608,7 +649,7 @@ func (in *rolloutInput) pauseForFailures(st *api.FabricRolloutStatus, failedNow 
 		why = fmt.Sprintf(". %s, and reports all %d", unknown, len(failedNow)+unlisted)
 	}
 	if stickyPause(st) {
-		noteWhilePaused(st, fmt.Sprintf("While paused, %s rolled back the revision written for them%s; the resume acknowledges this as well", failed, why))
+		noteFailureWhilePaused(st, fmt.Sprintf("While paused, %s rolled back the revision written for them%s; the resume acknowledges this as well", failed, why))
 		return
 	}
 	st.Phase, st.Reason = api.FabricRolloutPaused, api.FabricRolloutReasonFailed
@@ -617,6 +658,7 @@ func (in *rolloutInput) pauseForFailures(st *api.FabricRolloutStatus, failedNow 
 
 // maxStickyMessage bounds the message of a sticky pause, which grows by
 // what noteWhilePaused adds while the rollout waits for an operator.
+// Failures are named past it (see noteFailureWhilePaused).
 const maxStickyMessage = 16 << 10
 
 // stickyMessageFull ends a sticky pause's message that has no room for
@@ -628,12 +670,26 @@ const stickyMessageFull = "; more happened while paused than this message holds:
 // a resume acknowledges what it reports.
 func noteWhilePaused(st *api.FabricRolloutStatus, note string) {
 	switch {
-	case strings.HasSuffix(st.Message, stickyMessageFull):
+	case strings.Contains(st.Message, stickyMessageFull):
 	case len(st.Message)+2+len(note)+len(stickyMessageFull) > maxStickyMessage:
 		st.Message += stickyMessageFull
 	default:
 		st.Message += ". " + note
 	}
+}
+
+// noteFailureWhilePaused adds failures to the message of a sticky pause
+// like noteWhilePaused, but also once the message reached
+// maxStickyMessage: the resume acknowledges every failure recorded until
+// then, so each must be named. Each note names only failures new in its
+// step that fit into status.rollout.failed, and a failure is a switch and
+// a revision written for it, so while the rollout is paused the notes are
+// bounded by the members of the fabric.
+func noteFailureWhilePaused(st *api.FabricRolloutStatus, note string) {
+	if !strings.Contains(st.Message, stickyMessageFull) && len(st.Message)+2+len(note)+len(stickyMessageFull) > maxStickyMessage {
+		st.Message += stickyMessageFull
+	}
+	st.Message += ". " + note
 }
 
 // countFailures lists the failures of switches in the batch, making room
@@ -661,56 +717,10 @@ func (in *rolloutInput) countFailures(st *api.FabricRolloutStatus, names []strin
 	st.FailedNotListed, st.FailedNotListedDigest = int32(len(notListed)), failedDigest(notListed)
 }
 
-// joinOutOfOrderApplies adds to the batch each member delivered by its
-// switchlet whose written generation has not converged, while a newer
-// revision is held for it and the rollout tracks it nowhere else: neither
-// in the batch nor as stalled. A switchlet applies whatever its
-// SwitchConfig carries, so such a switch is changing outside the order of
-// the rollout. The state arises when spec.configDelivery changes to
-// Switchlet while the SwitchConfig carries a generation the manager's push
-// delivery never sent (it left its batch as superseded), but also when the
-// generation was written before the Fabric had spec.rollout, when the
-// switch rejoins the fabric before it applied it, or when it was dropped
-// from a full stalled list; the report says what the rollout sees, not
-// which of these it was. In the batch it keeps further batches back until
-// it converged, holds back its MLAG peer and the other spines, and passes
-// the progress deadline like any release; it cannot be kept out of
-// flight, so when it takes the batch past batchSize the rollout pauses
-// with reason OutOfOrderApply and says so. When another member of its MLAG
-// pair or of the spines has not converged, both may now change at the
-// same time: the rollout pauses the same way and names them. While the
-// rollout is already in a sticky pause, the report is added to its message
-// instead. While the rollout is aborted, or when the batch already lists
-// maxBatchListed switches, the switch is listed as stalled instead (see
-// trackUnconverged), which holds back its MLAG peer and the other spines as
-// well. It returns the switches added.
-func (in *rolloutInput) joinOutOfOrderApplies(st *api.FabricRolloutStatus, names []string) []string {
-	if st.Aborted {
-		return nil
-	}
-	var joined []string
-	for _, name := range names {
-		sw, sc := in.members[name], in.configs[name]
-		if sc == nil || sc.Generation <= 1 || !switchutil.DeliveredBySwitchlet(sw) || inBatch(st, name) || slices.Contains(st.Stalled, name) ||
-			pendingRevision(sw, in.fabric) == "" || !in.unconverged(name) {
-			continue
-		}
-		if len(st.Batch) >= maxBatchListed {
-			// The status must stay valid against the CRD: a status write
-			// it rejects would fail on every step. trackUnconverged lists
-			// the switch as stalled, or counts it.
-			continue
-		}
-		st.Batch = append(st.Batch, api.FabricRolloutRelease{Switch: name, Revision: sw.Status.SwitchConfigRevision, Switchlet: true})
-		joined = append(joined, name)
-	}
-	if len(joined) == 0 {
-		return nil
-	}
-	if st.BatchStartedAt == nil {
-		st.BatchNumber++
-		st.BatchStartedAt = &metav1.Time{Time: in.now}
-	}
+// groupConflicts names, for each switch of list, the other members of its
+// MLAG pairs and of the spines that are unsettled (see unsettled), with
+// why: if the switch changes now, they may change at the same time.
+func (in *rolloutInput) groupConflicts(st *api.FabricRolloutStatus, names, list []string) []string {
 	_, spines, err := rolloutSelectors(in.spec)
 	if err != nil {
 		spines = labels.Nothing()
@@ -718,12 +728,12 @@ func (in *rolloutInput) joinOutOfOrderApplies(st *api.FabricRolloutStatus, names
 	isSpine := func(name string) bool { return spines.Matches(labels.Set(in.members[name].Labels)) }
 	var spineNames []string
 	for _, name := range names {
-		if isSpine(name) {
+		if in.members[name] != nil && isSpine(name) {
 			spineNames = append(spineNames, name)
 		}
 	}
 	var conflicts []string
-	for _, name := range joined {
+	for _, name := range list {
 		for _, g := range in.groupsOf(name, spineNames, isSpine) {
 			for _, m := range g.members {
 				if why := in.unsettled(st, m); m != name && why != "" {
@@ -732,7 +742,69 @@ func (in *rolloutInput) joinOutOfOrderApplies(st *api.FabricRolloutStatus, names
 			}
 		}
 	}
-	if n := len(st.Batch); n > in.batchSize() {
+	return conflicts
+}
+
+// joinOutOfOrderApplies adds to the batch each member a switchlet applies
+// (see switchletApplies) whose written generation has not converged, while
+// a newer revision is held for it and the rollout tracks it nowhere else:
+// neither in the batch nor as stalled. A switchlet applies whatever its
+// SwitchConfig carries, so such a switch is changing outside the order of
+// the rollout. The state arises when spec.configDelivery changes to
+// Switchlet while the SwitchConfig carries a generation the manager's push
+// delivery never sent (it left its batch as superseded), or when the
+// switch's agent runs as switchlet while the spec says Push, but also when
+// the generation was written before the Fabric had spec.rollout, when the
+// switch rejoins the fabric before it applied it, or when it was dropped
+// from a full stalled list; the report says what the rollout sees, not
+// which of these it was. In the batch it keeps further batches back until
+// it converged, holds back its MLAG peer and the other spines, and passes
+// the progress deadline like any release; it cannot be kept out of
+// flight, so when it takes the switches in flight past batchSize the
+// rollout pauses with reason OutOfOrderApply and says so. When another
+// member of its MLAG pair or of the spines has not converged, both may now
+// change at the same time: the rollout pauses the same way and names them.
+// While the rollout is already in a sticky pause, the report is added to
+// its message instead. When the batch already lists maxBatchListed
+// switches, the switch is listed as stalled instead, which holds back its
+// MLAG peer and the other spines as well, and is reported the same way (it
+// is in flight all the same). While the rollout is aborted it is listed as
+// stalled by trackUnconverged. It returns the switches added to the batch.
+func (in *rolloutInput) joinOutOfOrderApplies(st *api.FabricRolloutStatus, names []string) []string {
+	if st.Aborted {
+		return nil
+	}
+	var joined, overflow []string
+	for _, name := range names {
+		sw, sc := in.members[name], in.configs[name]
+		if sc == nil || sc.Generation <= 1 || !in.switchletApplies(sw, sc) || inBatch(st, name) || slices.Contains(st.Stalled, name) ||
+			pendingRevision(sw, in.fabric) == "" || !in.unconverged(name) {
+			continue
+		}
+		if len(st.Batch) >= maxBatchListed {
+			// The status must stay valid against the CRD: a status write
+			// it rejects would fail on every step. Listed as stalled, the
+			// switch is reported once; without room there it is counted by
+			// trackUnconverged and not reported, since nothing would tell
+			// the next step that it was.
+			if addStalled(st, name) {
+				overflow = append(overflow, name)
+			}
+			continue
+		}
+		st.Batch = append(st.Batch, api.FabricRolloutRelease{Switch: name, Revision: sw.Status.SwitchConfigRevision, Switchlet: true})
+		joined = append(joined, name)
+	}
+	if len(joined) == 0 && len(overflow) == 0 {
+		return nil
+	}
+	if len(joined) > 0 && st.BatchStartedAt == nil {
+		st.BatchNumber++
+		st.BatchStartedAt = &metav1.Time{Time: in.now}
+	}
+	applying := append(slices.Clone(joined), overflow...)
+	conflicts := in.groupConflicts(st, names, applying)
+	if n := len(st.Batch) + len(overflow); n > in.batchSize() {
 		// The switchlet applies the generation on its own: the rollout
 		// cannot keep the switch out of flight, only say so.
 		conflicts = append(conflicts, fmt.Sprintf("batch %d now has %d switches in flight, more than batchSize %d", st.BatchNumber, n, in.batchSize()))
@@ -740,12 +812,20 @@ func (in *rolloutInput) joinOutOfOrderApplies(st *api.FabricRolloutStatus, names
 	if len(conflicts) == 0 {
 		return joined
 	}
+	var tracked []string
+	if len(joined) > 0 {
+		tracked = append(tracked, fmt.Sprintf("tracks %s in batch %d", summarizeIDs(joined), st.BatchNumber))
+	}
+	if len(overflow) > 0 {
+		tracked = append(tracked, fmt.Sprintf("lists %s in status.rollout.stalled, as the batch already lists %d switches, the most it holds", summarizeIDs(overflow), maxBatchListed))
+	}
 	report := fmt.Sprintf("the switchlet of %s applies a written generation the rollout did not release, outside the order of the rollout, while %s. "+
 		"Its SwitchConfig carries a generation that has not converged while a newer revision is held for it, and the rollout tracked the switch nowhere else; "+
 		"this happens when spec.configDelivery changes to Switchlet while the SwitchConfig carries a generation the manager's push delivery never sent, "+
+		"when the switch's agent runs as switchlet while spec.configDelivery says Push (reason %s), "+
 		"when the generation was written before the Fabric had spec.rollout, or when the switch rejoins the fabric before it applied it. "+
-		"The rollout tracks %s in batch %d and releases nothing else meanwhile; check these switches",
-		summarizeIDs(joined), strings.Join(conflicts, "; "), summarizeIDs(joined), st.BatchNumber)
+		"The rollout %s and releases nothing else meanwhile; check these switches",
+		summarizeIDs(applying), strings.Join(conflicts, "; "), networkReasonSwitchletRefusesPush, strings.Join(tracked, ", and "))
 	if stickyPause(st) {
 		// Already paused until a resume: the resume acknowledges this as
 		// well, so the pause's message reports it.
@@ -759,17 +839,37 @@ func (in *rolloutInput) joinOutOfOrderApplies(st *api.FabricRolloutStatus, names
 
 // trackUnconverged lists as stalled every member outside the batch whose
 // written revision (other than its first SwitchConfig) has not converged
-// and that waits for no newer revision, or is delivered by its switchlet
-// (which applies it whatever is held), and counts those the list has no
-// room for. Such a switch was sent its revision while the rollout no longer
-// tracked it: a release withdrawn by an abort or superseded while the
-// compiler acted on it.
+// and that waits for no newer revision, was sent (it may be applying, and
+// the compiler sends nothing more while it holds the newer one), or that a
+// switchlet applies (which applies it whatever is held), and counts those
+// the list has no room for. Such a switch was sent its revision while the
+// rollout no longer tracked it: a release withdrawn by an abort or
+// superseded while the compiler acted on it, or a switch that rejoins the
+// fabric before it applied what it was sent.
+//
+// A stalled switch's written generation that was never sent is sent by the
+// compiler (see rolloutDecision), outside any batch. So a push switch whose
+// generation nothing sent (see idleUnsent) is not listed, and is taken off
+// the list, while another member of its MLAG pair or of the spines is
+// unsettled: they would change at the same time. The compiler then holds
+// that generation like a change, and the rollout releases it in a batch,
+// after the other member, by the rule of MLAG pairs and spines (gate).
+// Meanwhile it is unsettled itself, as its SwitchConfig has not converged,
+// so it holds back the other members as a stalled switch would. This
+// happens when the switch rejoins the fabric with such a generation while
+// another member changes.
 func (in *rolloutInput) trackUnconverged(st *api.FabricRolloutStatus, names []string) {
 	st.StalledNotListed = 0
 	for _, name := range names {
-		sc := in.configs[name]
-		if sc == nil || sc.Generation <= 1 || inBatch(st, name) || !in.unconverged(name) ||
-			(pendingRevision(in.members[name], in.fabric) != "" && !switchutil.DeliveredBySwitchlet(in.members[name])) {
+		sw, sc := in.members[name], in.configs[name]
+		if sc == nil || sc.Generation <= 1 || inBatch(st, name) || !in.unconverged(name) {
+			continue
+		}
+		if in.idleUnsent(name) && len(in.groupConflicts(st, names, []string{name})) > 0 {
+			st.Stalled = slices.DeleteFunc(st.Stalled, func(n string) bool { return n == name })
+			continue
+		}
+		if pendingRevision(sw, in.fabric) != "" && !in.switchletApplies(sw, sc) && !switchConfigSent(sc) {
 			continue
 		}
 		if !addStalled(st, name) {
@@ -830,9 +930,17 @@ func (in *rolloutInput) evaluateBatch(st *api.FabricRolloutStatus) ([]string, []
 		if sw == nil {
 			continue // deleted or left the fabric
 		}
+		// A release stored by an earlier build records the Switch's
+		// generation instead; that build kept a release whose Switch changed
+		// since in its batch. Converted once, then cleared.
+		if r.SwitchGeneration != 0 {
+			r.Switchlet = r.Switchlet || r.SwitchGeneration != sw.Generation
+			r.SwitchGeneration = 0
+		}
 		// Remembered until the switch leaves the batch: its switchlet may
-		// apply the released generation from now on.
-		r.Switchlet = r.Switchlet || sw.UsesSwitchlet()
+		// apply the released generation from now on. An agent that refused
+		// a push as switchlet does the same, whatever the spec says.
+		r.Switchlet = r.Switchlet || sw.UsesSwitchlet() || refusesPush(in.configs[r.Switch])
 		state := releaseState(sw, in.configs[r.Switch], r.Revision, in.fabric)
 		if state == memberWaiting && in.pushes(sw) && supersededWritten(sw, in.configs[r.Switch], r.Revision, in.fabric) {
 			switch {
@@ -1095,7 +1203,7 @@ func selectBatch(in rolloutInput, st *api.FabricRolloutStatus, candidates []stri
 		}
 		picked[c] = true
 		sw := in.members[c]
-		batch = append(batch, api.FabricRolloutRelease{Switch: c, Revision: pendingRevision(sw, in.fabric), Switchlet: sw.UsesSwitchlet()})
+		batch = append(batch, api.FabricRolloutRelease{Switch: c, Revision: pendingRevision(sw, in.fabric), Switchlet: sw.UsesSwitchlet() || refusesPush(in.configs[c])})
 	}
 	waited := map[string]bool{}
 	for _, w := range waits {
