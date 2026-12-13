@@ -170,12 +170,13 @@ var _ = Describe("Switch API access", Ordered, func() {
 			case "ValidatingAdmissionPolicy":
 				policy := &admissionregistrationv1.ValidatingAdmissionPolicy{}
 				Expect(yaml.UnmarshalStrict([]byte(part), policy)).To(Succeed())
-				Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+				// Other specs load the same file; the policy may be there already.
+				Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, policy))).To(Succeed())
 				policies++
 			case "ValidatingAdmissionPolicyBinding":
 				policyBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}
 				Expect(yaml.UnmarshalStrict([]byte(part), policyBinding)).To(Succeed())
-				Expect(k8sClient.Create(ctx, policyBinding)).To(Succeed())
+				Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, policyBinding))).To(Succeed())
 				bindings++
 			default:
 				Fail("unexpected object in approver_rbac_policy.yaml: " + kind.Kind)
@@ -259,9 +260,35 @@ var _ = Describe("Switch API access", Ordered, func() {
 		}
 		return out
 	}
+	// binding returns the switch's one RoleBinding, of whatever identity,
+	// found by its per-switch label; NotFound if there is none.
 	binding := func(name string) (*rbacv1.RoleBinding, error) {
-		rb := &rbacv1.RoleBinding{}
-		return rb, k8sClient.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: name}, rb)
+		list := &rbacv1.RoleBindingList{}
+		if err := k8sClient.List(ctx, list, client.InNamespace(api.SwitchConfigNamespace), client.MatchingLabels{switchAccessLabelSwitch: name}); err != nil {
+			return nil, err
+		}
+		switch len(list.Items) {
+		case 0:
+			return nil, apierrors.NewNotFound(rbacv1.Resource("rolebindings"), name)
+		case 1:
+			return &list.Items[0], nil
+		}
+		return nil, fmt.Errorf("switch %s has %d RoleBindings", name, len(list.Items))
+	}
+	// accessLeft lists the Roles, RoleBindings, ClusterRoles and
+	// ClusterRoleBindings that carry the switch's label.
+	accessLeft := func(name string) []string {
+		GinkgoHelper()
+		var out []string
+		sel := client.MatchingLabels{switchAccessLabelSwitch: name}
+		for _, k := range []accessKind{kindRoleBinding, kindClusterRoleBinding, kindRole, kindClusterRole} {
+			objs, err := k.list(ctx, k8sClient, sel)
+			Expect(err).NotTo(HaveOccurred())
+			for _, o := range objs {
+				out = append(out, k.kind+" "+o.GetName())
+			}
+		}
+		return out
 	}
 
 	// newSwitch creates an enrolling Switch together with the objects the
@@ -356,7 +383,8 @@ var _ = Describe("Switch API access", Ordered, func() {
 		}
 		// Every rule is restricted to the switch's own objects.
 		role := &rbacv1.Role{}
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: a.name}, role)).To(Succeed())
+		aIdentity := api.SwitchIdentityUsername(a.name, getSwitch(a.name).UID, 1)
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: SwitchRoleName(aIdentity)}, role)).To(Succeed())
 		Expect(role.Rules).NotTo(BeEmpty())
 		for _, r := range role.Rules {
 			Expect(r.ResourceNames).To(Equal([]string{a.name}), "rule %v", r)
@@ -492,7 +520,7 @@ var _ = Describe("Switch API access", Ordered, func() {
 			{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: managerUser},
 			{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: a1},
 		} {
-			for _, name := range []string{"approver-escape", enrollment.RenewalCSRName("access-a")} {
+			for _, name := range []string{"approver-escape", enrollment.RenewalCSRName("access-a"), SwitchRenewalRoleName(a1)} {
 				err := approverClient.Create(ctx, &rbacv1.ClusterRoleBinding{
 					ObjectMeta: metav1.ObjectMeta{Name: name},
 					RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: approverRole},
@@ -507,16 +535,28 @@ var _ = Describe("Switch API access", Ordered, func() {
 			APIGroups: []string{certificatesv1.GroupName}, Resources: []string{"certificatesigningrequests"},
 			ResourceNames: []string{enrollment.RenewalCSRName("access-x")}, Verbs: []string{"get"},
 		}
+		x1 := SwitchRenewalRoleName("switch:access-x:000000000000:1")
 		for _, cr := range []*rbacv1.ClusterRole{
 			{ObjectMeta: metav1.ObjectMeta{Name: "approver-escape"}, Rules: []rbacv1.PolicyRule{renewalRule}},
-			{ObjectMeta: metav1.ObjectMeta{Name: enrollment.RenewalCSRName("access-x")}, Rules: []rbacv1.PolicyRule{{
+			// The name of an earlier release, with the right rule: never
+			// written again.
+			{ObjectMeta: metav1.ObjectMeta{Name: enrollment.RenewalCSRName("access-x")}, Rules: []rbacv1.PolicyRule{renewalRule}},
+			// Another switch's renewal request.
+			{ObjectMeta: metav1.ObjectMeta{Name: x1}, Rules: []rbacv1.PolicyRule{{
+				APIGroups: []string{certificatesv1.GroupName}, Resources: []string{"certificatesigningrequests"},
+				ResourceNames: []string{enrollment.RenewalCSRName("access-a")}, Verbs: []string{"get"},
+			}}},
+			// A malformed tag or generation.
+			{ObjectMeta: metav1.ObjectMeta{Name: SwitchRenewalRoleName("switch:access-x:00000000000g:1")}, Rules: []rbacv1.PolicyRule{renewalRule}},
+			{ObjectMeta: metav1.ObjectMeta{Name: SwitchRenewalRoleName("switch:access-x:000000000000:01")}, Rules: []rbacv1.PolicyRule{renewalRule}},
+			{ObjectMeta: metav1.ObjectMeta{Name: x1}, Rules: []rbacv1.PolicyRule{{
 				APIGroups: []string{certificatesv1.GroupName}, Resources: []string{"signers"},
 				ResourceNames: []string{certificatesv1.KubeAPIServerClientSignerName}, Verbs: []string{"approve"},
 			}}},
-			{ObjectMeta: metav1.ObjectMeta{Name: enrollment.RenewalCSRName("access-x")}, Rules: []rbacv1.PolicyRule{{
+			{ObjectMeta: metav1.ObjectMeta{Name: x1}, Rules: []rbacv1.PolicyRule{{
 				APIGroups: []string{certificatesv1.GroupName}, Resources: []string{"certificatesigningrequests"}, Verbs: []string{"get"},
 			}}},
-			{ObjectMeta: metav1.ObjectMeta{Name: enrollment.RenewalCSRName("access-x"),
+			{ObjectMeta: metav1.ObjectMeta{Name: x1,
 				Labels: map[string]string{"rbac.authorization.k8s.io/aggregate-to-admin": "true"}}, Rules: []rbacv1.PolicyRule{renewalRule}},
 		} {
 			Expect(approverClient.Create(ctx, cr)).To(Satisfy(refusedByPolicy), "%s %+v", cr.Name, cr)
@@ -532,16 +572,16 @@ var _ = Describe("Switch API access", Ordered, func() {
 		Expect(approverClient.Delete(ctx, &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: approverRole}})).To(Satisfy(refusedByPolicy))
 		Expect(k8sClient.Delete(ctx, unrelated)).To(Succeed())
 		// A per-switch grant may not be bound to another switch.
-		grantX := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: enrollment.RenewalCSRName("access-x")}, Rules: []rbacv1.PolicyRule{renewalRule}}
+		grantX := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: x1}, Rules: []rbacv1.PolicyRule{renewalRule}}
 		Expect(k8sClient.Create(ctx, grantX)).To(Succeed())
 		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, grantX)).To(Succeed()) })
 		Expect(approverClient.Create(ctx, &rbacv1.ClusterRoleBinding{
-			ObjectMeta: metav1.ObjectMeta{Name: enrollment.RenewalCSRName("access-x")},
-			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: enrollment.RenewalCSRName("access-x")},
+			ObjectMeta: metav1.ObjectMeta{Name: x1},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: x1},
 			Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: a1}},
 		})).To(Satisfy(refusedByPolicy))
 		// What the controller writes passes: the switch's grant exists.
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: switchRenewalRBACName("access-a")}, &rbacv1.ClusterRoleBinding{})).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: SwitchRenewalRoleName(a1)}, &rbacv1.ClusterRoleBinding{})).To(Succeed())
 	})
 
 	It("admits the approver's Role, RoleBinding and Lease writes in sonic-switches only as per-switch objects", func() {
@@ -558,12 +598,15 @@ var _ = Describe("Switch API access", Ordered, func() {
 			return []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Switch", Name: name,
 				UID: types.UID("00000000-0000-0000-0000-0000000000aa"), Controller: ptr.To(true)}}
 		}
-		objMeta := func(name string) metav1.ObjectMeta {
-			return metav1.ObjectMeta{Name: name, Namespace: ns, Labels: labels(name), OwnerReferences: owner(name)}
+		// objMeta is the metadata of a per-switch object of switch sw.
+		objMeta := func(objName, sw string) metav1.ObjectMeta {
+			return metav1.ObjectMeta{Name: objName, Namespace: ns, Labels: labels(sw), OwnerReferences: owner(sw)}
 		}
 		xUser := rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "switch:access-x:000000000000:1"}
+		xName := SwitchRoleName(xUser.Name)
 		binding := func(name string, ref rbacv1.RoleRef, subjects ...rbacv1.Subject) *rbacv1.RoleBinding {
-			return &rbacv1.RoleBinding{ObjectMeta: objMeta(name), RoleRef: ref, Subjects: subjects}
+			sw := parseAccessName(name, true)
+			return &rbacv1.RoleBinding{ObjectMeta: objMeta(name, sw), RoleRef: ref, Subjects: subjects}
 		}
 		roleRef := func(name string) rbacv1.RoleRef {
 			return rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name}
@@ -572,20 +615,34 @@ var _ = Describe("Switch API access", Ordered, func() {
 		// It cannot bind its own Role, which reads every Secret, to the switch
 		// group, to another subject, or under a per-switch name; nor a
 		// per-switch Role to anyone but that switch.
-		xRole := &rbacv1.Role{ObjectMeta: objMeta("access-x"), Rules: switchRules("access-x")}
+		xRole := &rbacv1.Role{ObjectMeta: objMeta(xName, "access-x"), Rules: switchRules("access-x")}
 		Expect(k8sClient.Create(ctx, xRole)).To(Succeed())
+		x2Name := SwitchRoleName("switch:access-x:000000000000:2")
+		x2Role := &rbacv1.Role{ObjectMeta: objMeta(x2Name, "access-x"), Rules: switchRules("access-x")}
+		Expect(k8sClient.Create(ctx, x2Role)).To(Succeed())
+		legacyRole := &rbacv1.Role{ObjectMeta: objMeta("access-x", "access-x"), Rules: switchRules("access-x")}
+		Expect(k8sClient.Create(ctx, legacyRole)).To(Succeed())
 		for _, rb := range []*rbacv1.RoleBinding{
-			binding("access-x", roleRef(approverRole), rbacv1.Subject{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: api.SwitchIdentityGroup}),
-			binding("access-x", roleRef(approverRole), xUser),
-			binding("access-x", rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: approverUser + "-sonic-operator-csr-approver"}, xUser),
-			binding("access-x", roleRef("access-x"), rbacv1.Subject{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: api.SwitchIdentityGroup}),
-			binding("access-x", roleRef("access-x"), rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: "default", Namespace: ns}),
-			binding("access-x", roleRef("access-x"), rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "switch:access-a:000000000000:1"}),
-			binding("access-x", roleRef("access-x"), xUser, rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: managerUser}),
+			binding(xName, roleRef(approverRole), rbacv1.Subject{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: api.SwitchIdentityGroup}),
+			binding(xName, roleRef(approverRole), xUser),
+			binding(xName, rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: approverUser + "-sonic-operator-csr-approver"}, xUser),
+			binding(xName, roleRef(xName), rbacv1.Subject{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: api.SwitchIdentityGroup}),
+			binding(xName, roleRef(xName), rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: "default", Namespace: ns}),
+			binding(xName, roleRef(xName), rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "switch:access-a:000000000000:1"}),
+			binding(xName, roleRef(xName), xUser, rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: managerUser}),
+			// Another identity of the same switch than the one in its name,
+			// or the role of another identity.
+			binding(xName, roleRef(xName), rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "switch:access-x:000000000000:2"}),
+			binding(xName, roleRef(x2Name), xUser),
+			// The names of an earlier release, which the approver no longer
+			// writes, in the old shape.
+			binding("access-x", roleRef("access-x"), xUser),
 		} {
 			Expect(approverClient.Create(ctx, rb)).To(Satisfy(refusedByPolicy), "%+v", rb)
 		}
 		Expect(k8sClient.Delete(ctx, xRole)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, x2Role)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, legacyRole)).To(Succeed())
 		// It cannot write a Role with other rules than the per-switch ones,
 		// even ones it holds.
 		broader := switchRules("access-x")
@@ -595,9 +652,24 @@ var _ = Describe("Switch API access", Ordered, func() {
 		for _, rules := range [][]rbacv1.PolicyRule{
 			broader, otherSwitch, switchRules("access-x")[:5],
 			{{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get", "list", "watch"}}},
+			// The rules of the Role's own name instead of the switch's.
+			switchRules(xName),
 		} {
-			Expect(approverClient.Create(ctx, &rbacv1.Role{ObjectMeta: objMeta("access-x"), Rules: rules})).To(Satisfy(refusedByPolicy), "%+v", rules)
+			Expect(approverClient.Create(ctx, &rbacv1.Role{ObjectMeta: objMeta(xName, "access-x"), Rules: rules})).To(Satisfy(refusedByPolicy), "%+v", rules)
 		}
+		// Nor a Role under the name of an earlier release, or a malformed
+		// per-identity name.
+		for _, n := range []string{"access-x", "sonic-switch:access-x:000000000000:0", "sonic-switch:access-x:000000000000", "sonic-switch:access-x:00000000000:1", "sonic-switch:access-x:x:000000000000:1"} {
+			sw := parseAccessName(n, true)
+			if sw == "" {
+				sw = "access-x"
+			}
+			Expect(approverClient.Create(ctx, &rbacv1.Role{ObjectMeta: objMeta(n, sw), Rules: switchRules(sw)})).To(Satisfy(refusedByPolicy), n)
+		}
+		// Exactly the per-switch Role passes.
+		good := &rbacv1.Role{ObjectMeta: objMeta(xName, "access-x"), Rules: switchRules("access-x")}
+		Expect(approverClient.Create(ctx, good)).To(Succeed())
+		Expect(approverClient.Delete(ctx, good)).To(Succeed())
 		// It cannot delete or rewrite its own Role and RoleBinding, or any
 		// other object that is not a per-switch one.
 		own := &rbacv1.Role{}
@@ -618,9 +690,14 @@ var _ = Describe("Switch API access", Ordered, func() {
 
 		// Revoking another switch's access is the approver's job: it may
 		// delete a per-switch RoleBinding of any switch.
-		other := binding("access-y", roleRef("access-y"), rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "switch:access-y:000000000000:1"})
+		yName := SwitchRoleName("switch:access-y:000000000000:1")
+		other := binding(yName, roleRef(yName), rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "switch:access-y:000000000000:1"})
 		Expect(k8sClient.Create(ctx, other)).To(Succeed())
 		Expect(approverClient.Delete(ctx, other)).To(Succeed())
+		// And one under the name of an earlier release.
+		legacy := binding("access-y", roleRef("access-y"), rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "switch:access-y:000000000000:1"})
+		Expect(k8sClient.Create(ctx, legacy)).To(Succeed())
+		Expect(approverClient.Delete(ctx, legacy)).To(Succeed())
 	})
 
 	It("lets the approver set only the labels, owner and no annotations or finalizers on the objects it writes", func() {
@@ -629,8 +706,8 @@ var _ = Describe("Switch API access", Ordered, func() {
 		}
 		const name = "access-x"
 		ns := api.SwitchConfigNamespace
-		renewal := enrollment.RenewalCSRName(name)
 		user := "switch:" + name + ":000000000000:1"
+		renewal, roleName := SwitchRenewalRoleName(user), SwitchRoleName(user)
 		goodMeta := func(objName, namespace string) metav1.ObjectMeta {
 			return metav1.ObjectMeta{
 				Name: objName, Namespace: namespace,
@@ -652,9 +729,9 @@ var _ = Describe("Switch API access", Ordered, func() {
 				&rbacv1.ClusterRoleBinding{ObjectMeta: meta(renewal, ""),
 					RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: renewal},
 					Subjects: []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: user}}},
-				&rbacv1.Role{ObjectMeta: meta(name, ns), Rules: switchRules(name)},
-				&rbacv1.RoleBinding{ObjectMeta: meta(name, ns),
-					RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name},
+				&rbacv1.Role{ObjectMeta: meta(roleName, ns), Rules: switchRules(name)},
+				&rbacv1.RoleBinding{ObjectMeta: meta(roleName, ns),
+					RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: roleName},
 					Subjects: []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: user}}},
 				&coordinationv1.Lease{ObjectMeta: meta(name, ns)},
 			}
@@ -738,7 +815,7 @@ var _ = Describe("Switch API access", Ordered, func() {
 		// The grant is a ClusterRole and ClusterRoleBinding per switch,
 		// restricted to that one name.
 		cr := &rbacv1.ClusterRole{}
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: switchRenewalRBACName("access-a")}, cr)).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: SwitchRenewalRoleName(a1)}, cr)).To(Succeed())
 		Expect(cr.Rules).To(HaveLen(1))
 		Expect(cr.Rules[0].ResourceNames).To(Equal([]string{enrollment.RenewalCSRName("access-a")}))
 
@@ -997,7 +1074,7 @@ var _ = Describe("Switch API access", Ordered, func() {
 		Expect(err).To(HaveOccurred())
 		Expect(getCSR(name).Status.Conditions).To(BeEmpty())
 		Expect(getSwitch(f.name).Status.EnrolledProvisioningGeneration).To(BeZero())
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: f.name}, &rbacv1.Role{})).To(Satisfy(apierrors.IsNotFound))
+		Expect(accessLeft(f.name)).To(BeEmpty())
 		// The failure is reported on the Switch with its cause, once per
 		// interval however often the request is retried.
 		Expect(recorder.has(f.name, "EnrollmentAccessFailed")).To(BeTrue())
@@ -1058,7 +1135,7 @@ var _ = Describe("Switch API access", Ordered, func() {
 		reconcileAccess("access-b")
 		_, err := binding("access-b")
 		Expect(apierrors.IsNotFound(err)).To(BeTrue())
-		Expect(k8sClient.Get(ctx, own, &rbacv1.Role{})).To(Satisfy(apierrors.IsNotFound))
+		Expect(accessLeft("access-b")).To(BeEmpty())
 		Expect(cb.Get(ctx, own, &api.SwitchConfig{})).To(Satisfy(forbidden))
 	})
 
@@ -1145,8 +1222,8 @@ var _ = Describe("Switch API access", Ordered, func() {
 		// writes nothing while it is there, and reports it.
 		Expect(k8sClient.Delete(ctx, rb)).To(Succeed())
 		foreign := &rbacv1.RoleBinding{
-			ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: sw.Name},
-			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: sw.Name},
+			ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: SwitchRoleName(current)},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: SwitchRoleName(current)},
 			Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "alice"}},
 		}
 		Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
@@ -1160,17 +1237,20 @@ var _ = Describe("Switch API access", Ordered, func() {
 		Expect(err).To(MatchError(ContainSubstring("not the switch's")))
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(role), role)).To(Succeed())
 		Expect(role.Rules).To(HaveLen(5), "the Role is not written while someone else's binding refers to it")
-		Expect(meta.FindStatusCondition(getSwitch(sw.Name).Status.Conditions, api.SwitchConditionAccessRevocationIncomplete)).
-			To(HaveField("Status", metav1.ConditionTrue))
+		cond := meta.FindStatusCondition(getSwitch(sw.Name).Status.Conditions, api.SwitchConditionAccessRevocationIncomplete)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+		Expect(cond.Reason).To(Equal(ReasonAccessGrantBlocked))
+		Expect(recorder.has(sw.Name, ReasonAccessGrantBlocked)).To(BeTrue())
 
 		// Revocation leaves a foreign binding alone: it binds none of the
-		// switch's identities, and the switch's Role it refers to is deleted.
+		// switch's identities, and the switch's Role it refers to is deleted,
+		// and never written again under that name.
 		sw = getSwitch(sw.Name)
 		sw.Spec.ProvisioningGeneration = 2
 		Expect(k8sClient.Update(ctx, sw)).To(Succeed())
 		reconcileAccess(sw.Name)
-		_, err = binding(sw.Name)
-		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(foreign), &rbacv1.RoleBinding{})).To(Succeed())
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(role), role)).To(Satisfy(apierrors.IsNotFound))
 		Expect(meta.FindStatusCondition(getSwitch(sw.Name).Status.Conditions, api.SwitchConditionAccessRevocationIncomplete)).To(BeNil())
 		Expect(k8sClient.Delete(ctx, foreign)).To(Succeed())
@@ -1211,7 +1291,7 @@ var _ = Describe("Switch API access", Ordered, func() {
 		// the request was not approved.
 		_, err = binding(r.name)
 		Expect(apierrors.IsNotFound(err)).To(BeTrue())
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: r.name}, &rbacv1.Role{})).To(Satisfy(apierrors.IsNotFound))
+		Expect(accessLeft(r.name)).To(BeEmpty())
 		Expect(getCSR(name).Status.Conditions).To(BeEmpty())
 		c1, _ := switchClient(r.name, getSwitch(r.name).UID, 1)
 		Expect(c1.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: r.name}, &api.SwitchConfig{})).To(Satisfy(forbidden))
@@ -1339,7 +1419,8 @@ var _ = Describe("Switch API access", Ordered, func() {
 		sw := enrolledSwitch(name, "AA:BB:CC:00:09:03")
 		Expect(access.Grant(ctx, sw)).To(Succeed())
 		ns := api.SwitchConfigNamespace
-		renewal := switchRenewalRBACName(name)
+		identity := api.SwitchIdentityUsername(name, sw.UID, 1)
+		renewal, roleName := SwitchRenewalRoleName(identity), SwitchRoleName(identity)
 		// An administrator annotates the objects (kubectl annotate, or
 		// kubectl apply's last-applied-configuration), adds a label and a
 		// finalizer, and changes what they grant.
@@ -1354,9 +1435,9 @@ var _ = Describe("Switch API access", Ordered, func() {
 			mutate()
 			Expect(k8sClient.Update(ctx, obj)).To(Succeed())
 		}
-		role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}}
+		role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: roleName}}
 		tamper(role, func() { role.Rules = role.Rules[:5] })
-		rb := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}}
+		rb := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: roleName}}
 		tamper(rb, func() {
 			rb.Subjects = append(rb.Subjects, rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "switch:" + name + ":x:2"})
 		})
@@ -1417,14 +1498,15 @@ var _ = Describe("Switch API access", Ordered, func() {
 		}
 		return out
 	}
-	// perSwitchObjects are the keys of a switch's Role, RoleBinding,
-	// ClusterRole and ClusterRoleBinding.
-	perSwitchObjects := func(name string) []client.Object {
-		ns, renewal := api.SwitchConfigNamespace, switchRenewalRBACName(name)
+	// perSwitchObjects are the keys of the Role, RoleBinding, ClusterRole
+	// and ClusterRoleBinding of a switch identity.
+	perSwitchObjects := func(name string, uid types.UID, gen int64) []client.Object {
+		identity := api.SwitchIdentityUsername(name, uid, gen)
+		ns, renewal, roleName := api.SwitchConfigNamespace, SwitchRenewalRoleName(identity), SwitchRoleName(identity)
 		return []client.Object{
-			&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}},
+			&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: roleName}},
 			&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: renewal}},
-			&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}},
+			&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: roleName}},
 			&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: renewal}},
 		}
 	}
@@ -1504,6 +1586,13 @@ var _ = Describe("Switch API access", Ordered, func() {
 		changedRules(obj)
 		noOwner(obj)
 	}
+	// unlabel removes one of the per-switch labels, as a GitOps tool that
+	// re-labels what it adopts would.
+	unlabel := func(o client.Object) {
+		l := o.GetLabels()
+		delete(l, labelManagedBy)
+		o.SetLabels(l)
+	}
 	type tampering map[int]func(client.Object) // by index in perSwitchObjects
 
 	DescribeTable("revokes, and leaves no identity any access, when someone else's finalizer holds a per-switch object that also drifted",
@@ -1512,7 +1601,7 @@ var _ = Describe("Switch API access", Ordered, func() {
 			Expect(access.Grant(ctx, sw)).To(Succeed())
 			old := api.SwitchIdentityUsername(name, sw.UID, 1)
 			Expect(grantedTo(old, name)).To(HaveLen(4), "the enrolled identity before revocation")
-			objs := perSwitchObjects(name)
+			objs := perSwitchObjects(name, sw.UID, 1)
 			for _, o := range objs {
 				DeferCleanup(release, o)
 			}
@@ -1570,55 +1659,40 @@ var _ = Describe("Switch API access", Ordered, func() {
 			tampering{0: hold(everything), 1: hold(everything), 2: hold(everything), 3: hold(everything)}),
 	)
 
-	It("still cuts the old identity off, and reports the object, when a binding it may not rewrite is held", func() {
+	It("still cuts the old identity off, and reports the object, when a held binding it may not release is left", func() {
 		const name = "access-hold-stuck"
 		sw := enrolledSwitch(name, "AA:BB:CC:00:0A:09")
 		Expect(access.Grant(ctx, sw)).To(Succeed())
 		old := api.SwitchIdentityUsername(name, sw.UID, 1)
-		// An administrator replaces the RoleBinding with one that binds
-		// another Role (roleRef is immutable) and holds it with a finalizer.
-		// No update the approver's policy admits can remove that finalizer.
-		rb, err := binding(name)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(k8sClient.Delete(ctx, rb)).To(Succeed())
-		stuck := &rbacv1.RoleBinding{
-			ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: name, Labels: switchAccessLabels(name),
-				OwnerReferences: rb.OwnerReferences, Finalizers: []string{auditFinalizer}},
-			RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name + "-audit"},
-			Subjects: rb.Subjects,
-		}
-		Expect(k8sClient.Create(ctx, stuck)).To(Succeed())
+		objs := perSwitchObjects(name, sw.UID, 1)
+		// An administrator, or a GitOps tool that adopts it, removes one of
+		// the per-switch labels of the RoleBinding and holds it with a
+		// finalizer. The approver may delete it (it binds only the switch's
+		// identity), but the policy admits no update of it, so the finalizer
+		// stays.
+		stuck := objs[0]
+		hold(unlabel)(stuck)
 		DeferCleanup(release, stuck)
-		// The renewal grant is still in place.
-		Expect(grantedTo(old, name)).To(ConsistOf("get certificatesigningrequests"))
 
 		sw = getSwitch(name)
 		sw.Spec.ProvisioningGeneration = 2
 		Expect(k8sClient.Update(ctx, sw)).To(Succeed())
-		_, err = access.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
+		_, err := access.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
 		Expect(err).To(MatchError(ContainSubstring("RoleBinding")))
 		// Every other step ran: the Role and the renewal grant are gone, so
 		// the binding that is left grants the old identity nothing.
 		Expect(grantedTo(old, name)).To(BeEmpty())
-		objs := perSwitchObjects(name)
 		for _, o := range objs[1:] {
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(o), o)).To(Satisfy(apierrors.IsNotFound), "%T", o)
 		}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(stuck), stuck)).To(Succeed())
-		Expect(stuck.DeletionTimestamp).NotTo(BeNil())
+		Expect(stuck.GetDeletionTimestamp()).NotTo(BeNil())
 		cond := meta.FindStatusCondition(getSwitch(name).Status.Conditions, api.SwitchConditionAccessRevocationIncomplete)
 		Expect(cond).NotTo(BeNil())
 		Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+		Expect(cond.Reason).To(Equal(ReasonAccessRevocationIncomplete))
 		Expect(cond.Message).To(ContainSubstring("RoleBinding"))
 		Expect(recorder.has(name, ReasonAccessRevocationIncomplete)).To(BeTrue())
-		// RBAC reports the missing Role as NotFound; with the Role there,
-		// the approver's policy refuses the update. Either way it is stuck.
-		audit := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: name + "-audit"}}
-		Expect(k8sClient.Create(ctx, audit)).To(Succeed())
-		_, err = access.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
-		Expect(err).To(MatchError(ContainSubstring("sonic-operator-csr-approver-rbac")))
-		Expect(grantedTo(old, name)).To(BeEmpty())
-		Expect(k8sClient.Delete(ctx, audit)).To(Succeed())
 
 		// Once the administrator releases it, revocation completes and the
 		// condition goes.
@@ -1628,7 +1702,7 @@ var _ = Describe("Switch API access", Ordered, func() {
 		Expect(k8sClient.Delete(ctx, &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: name}})).To(Succeed())
 	})
 
-	It("grants over objects of an earlier Switch of the same name that a finalizer holds and that grant something else", func() {
+	It("grants over objects of an earlier Switch of the same name, and of an earlier release, that a finalizer holds and that grant something else", func() {
 		const name = "access-hold-leftover"
 		earlier := metav1.OwnerReference{APIVersion: api.GroupVersion.String(), Kind: "Switch", Name: name,
 			UID: types.UID("00000000-0000-0000-0000-0000000000ee"), Controller: ptr.To(true)}
@@ -1637,18 +1711,27 @@ var _ = Describe("Switch API access", Ordered, func() {
 			return metav1.ObjectMeta{Name: objName, Namespace: ns, Labels: switchAccessLabels(name),
 				OwnerReferences: []metav1.OwnerReference{earlier}, Finalizers: []string{auditFinalizer}}
 		}
-		renewal := switchRenewalRBACName(name)
 		subjects := []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: earlierUser}, alice}
-		leftovers := []client.Object{
-			&rbacv1.RoleBinding{ObjectMeta: leftoverMeta(name, api.SwitchConfigNamespace),
-				RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name}, Subjects: subjects},
-			&rbacv1.ClusterRoleBinding{ObjectMeta: leftoverMeta(renewal, ""),
-				RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: renewal}, Subjects: subjects},
-			&rbacv1.Role{ObjectMeta: leftoverMeta(name, api.SwitchConfigNamespace), Rules: switchRules(name)},
-			&rbacv1.ClusterRole{ObjectMeta: leftoverMeta(renewal, ""), Rules: renewalRules(name)},
+		var leftovers []client.Object
+		// Under the earlier identity's names, and under the names an
+		// earlier release gave every identity of the switch.
+		for _, names := range [][2]string{
+			{SwitchRoleName(earlierUser), SwitchRenewalRoleName(earlierUser)},
+			{legacyAccessName(name, true), legacyAccessName(name, false)},
+		} {
+			roleName, renewal := names[0], names[1]
+			objs := []client.Object{
+				&rbacv1.RoleBinding{ObjectMeta: leftoverMeta(roleName, api.SwitchConfigNamespace),
+					RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: roleName}, Subjects: subjects},
+				&rbacv1.ClusterRoleBinding{ObjectMeta: leftoverMeta(renewal, ""),
+					RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: renewal}, Subjects: subjects},
+				&rbacv1.Role{ObjectMeta: leftoverMeta(roleName, api.SwitchConfigNamespace), Rules: switchRules(name)},
+				&rbacv1.ClusterRole{ObjectMeta: leftoverMeta(renewal, ""), Rules: renewalRules(name)},
+			}
+			changedRules(objs[2])
+			changedRules(objs[3])
+			leftovers = append(leftovers, objs...)
 		}
-		changedRules(leftovers[2])
-		changedRules(leftovers[3])
 		for _, o := range leftovers {
 			Expect(k8sClient.Create(ctx, o)).To(Succeed(), "%T", o)
 			DeferCleanup(release, o)
@@ -1657,11 +1740,14 @@ var _ = Describe("Switch API access", Ordered, func() {
 
 		sw := enrolledSwitch(name, "AA:BB:CC:00:0A:0A")
 		Expect(access.Grant(ctx, sw)).To(Succeed())
-		for _, o := range perSwitchObjects(name) {
+		for _, o := range perSwitchObjects(name, sw.UID, 1) {
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(o), o)).To(Succeed(), "%T", o)
 			Expect(o.GetDeletionTimestamp()).To(BeNil(), "%T", o)
 			Expect(o.GetFinalizers()).To(BeEmpty(), "%T", o)
 			Expect(metav1.GetControllerOf(o)).To(HaveField("UID", sw.UID), "%T", o)
+		}
+		for _, o := range leftovers {
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(o), o)).To(Satisfy(apierrors.IsNotFound), "%T %s", o, o.GetName())
 		}
 		Expect(grantedTo(api.SwitchIdentityUsername(name, sw.UID, 1), name)).To(HaveLen(4))
 		Expect(grantedTo(earlierUser, name)).To(BeEmpty())
@@ -1722,10 +1808,11 @@ var _ = Describe("Switch API access", Ordered, func() {
 				UID: types.UID("00000000-0000-0000-0000-0000000000dd"), Controller: ptr.To(true)}},
 		}})).To(Satisfy(refusedByPolicy), "creating a Lease with it")
 		role := &rbacv1.Role{}
-		Expect(k8sClient.Get(ctx, key, role)).To(Succeed())
+		roleKey := client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: SwitchRoleName(api.SwitchIdentityUsername(name, sw.UID, 1))}
+		Expect(k8sClient.Get(ctx, roleKey, role)).To(Succeed())
 		role.Annotations = map[string]string{api.LeaseAnnotationClientCertificateNotAfter: notAfter}
 		Expect(k8sClient.Update(ctx, role)).To(Succeed())
-		Expect(approverClient.Get(ctx, key, role)).To(Succeed())
+		Expect(approverClient.Get(ctx, roleKey, role)).To(Succeed())
 		role.Labels = switchAccessLabels(name)
 		Expect(approverClient.Update(ctx, role)).To(Satisfy(refusedByPolicy), "keeping it on a Role")
 
@@ -1772,9 +1859,13 @@ var _ = Describe("Switch API access", Ordered, func() {
 	// cleanupSwitch removes, as an administrator, what a spec left of a
 	// switch.
 	cleanupSwitch := func(name string) {
-		for _, o := range perSwitchObjects(name) {
-			release(o)
-			_ = k8sClient.Delete(ctx, o)
+		sel := client.MatchingLabels{switchAccessLabelSwitch: name}
+		for _, k := range []accessKind{kindRoleBinding, kindClusterRoleBinding, kindRole, kindClusterRole} {
+			objs, _ := k.list(ctx, k8sClient, sel)
+			for _, o := range objs {
+				release(o)
+				_ = k8sClient.Delete(ctx, o)
+			}
 		}
 		_ = k8sClient.Delete(ctx, &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: name}})
 		_ = k8sClient.Delete(ctx, &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: name}})
@@ -1823,9 +1914,9 @@ var _ = Describe("Switch API access", Ordered, func() {
 	// driftAndHold is the drift of the revocation specs below: an
 	// administrator adds alice to both bindings and holds them with a
 	// finalizer, and adds a rule the approver does not hold to both roles.
-	driftAndHold := func(name string) {
+	driftAndHold := func(sw *api.Switch) {
 		GinkgoHelper()
-		objs := perSwitchObjects(name)
+		objs := perSwitchObjects(sw.Name, sw.UID, sw.Spec.ProvisioningGeneration)
 		hold(extraSubject)(objs[0])
 		hold(extraSubject)(objs[1])
 		edit(unheldRules)(objs[2])
@@ -1838,15 +1929,15 @@ var _ = Describe("Switch API access", Ordered, func() {
 		DeferCleanup(cleanupSwitch, name)
 		Expect(access.Grant(ctx, sw)).To(Succeed())
 		old := api.SwitchIdentityUsername(name, sw.UID, 1)
-		rb := perSwitchObjects(name)[0]
-		hold(nil)(rb)
-		edit(unheldRules)(perSwitchObjects(name)[2])
+		objs := perSwitchObjects(name, sw.UID, 1)
+		hold(nil)(objs[0])
+		edit(unheldRules)(objs[2])
 		Expect(accessOf(old, name)).To(ContainElement("get configmaps"))
 		sw = bumpSwitch(name)
 
 		Expect(access.Revoke(ctx, name, string(sw.UID))).To(Succeed())
 		Expect(accessOf(old, name)).To(BeEmpty())
-		for _, o := range perSwitchObjects(name) {
+		for _, o := range objs {
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(o), o)).To(Satisfy(apierrors.IsNotFound), "%T", o)
 		}
 		Expect(access.Revoke(ctx, name, string(sw.UID))).To(Succeed(), "converged")
@@ -1858,14 +1949,14 @@ var _ = Describe("Switch API access", Ordered, func() {
 		DeferCleanup(cleanupSwitch, name)
 		Expect(access.Grant(ctx, sw)).To(Succeed())
 		old := api.SwitchIdentityUsername(name, sw.UID, 1)
-		hold(nil)(perSwitchObjects(name)[0])
-		edit(unheldRules)(perSwitchObjects(name)[2])
+		hold(nil)(perSwitchObjects(name, sw.UID, 1)[0])
+		edit(unheldRules)(perSwitchObjects(name, sw.UID, 1)[2])
 		sw = bumpSwitch(name)
 		_ = access.Revoke(ctx, name, string(sw.UID))
 		Expect(accessOf(old, name)).To(BeEmpty(), "after revocation")
 		sw = enrollAt(sw)
 		Expect(access.ensureLease(ctx, sw)).To(Succeed())
-		Expect(access.ensureRole(ctx, sw, access.accessPairs(name)[0])).To(Succeed())
+		Expect(access.ensureRole(ctx, sw, access.accessPairs(sw)[0])).To(Succeed())
 		Expect(accessOf(old, name)).To(BeEmpty(), "between the Role and the RoleBinding step of the next grant")
 		Expect(access.Grant(ctx, sw)).To(Succeed())
 		Expect(accessOf(old, name)).To(BeEmpty())
@@ -1878,7 +1969,7 @@ var _ = Describe("Switch API access", Ordered, func() {
 		DeferCleanup(cleanupSwitch, name)
 		Expect(access.Grant(ctx, sw)).To(Succeed())
 		old := api.SwitchIdentityUsername(name, sw.UID, 1)
-		objs := perSwitchObjects(name)
+		objs := perSwitchObjects(name, sw.UID, 1)
 		hold(nil)(objs[0])
 		hold(nil)(objs[1])
 		// What the previous version of Revoke left when RBAC refused to
@@ -1904,7 +1995,7 @@ var _ = Describe("Switch API access", Ordered, func() {
 			sw := enrolledSwitch(name, fmt.Sprintf("AA:BB:CC:00:0C:%02X", n))
 			Expect(access.Grant(ctx, sw)).To(Succeed())
 			old := api.SwitchIdentityUsername(name, sw.UID, 1)
-			driftAndHold(name)
+			driftAndHold(sw)
 			beforeOld, beforeAlice := accessOf(old, name), accessOf(alice.Name, name)
 			Expect(beforeAlice).NotTo(BeEmpty())
 			sw = bumpSwitch(name)
@@ -1945,19 +2036,17 @@ var _ = Describe("Switch API access", Ordered, func() {
 		}
 	})
 
-	It("refuses to grant, and writes nothing, while a binding of an earlier identity cannot be made safe", func() {
+	It("refuses to grant, and writes nothing, while a binding of an earlier identity is left that the approver may not remove", func() {
 		const name = "access-unsafe-binding"
 		sw := enrolledSwitch(name, "AA:BB:CC:00:0B:03")
 		DeferCleanup(cleanupSwitch, name)
 		Expect(access.Grant(ctx, sw)).To(Succeed())
 		old := api.SwitchIdentityUsername(name, sw.UID, 1)
-		objs := perSwitchObjects(name)
-		// alice on the held RoleBinding, and a Role that both lacks a
-		// per-switch rule and carries one the approver does not hold: it
-		// can neither rewrite the binding against that Role nor reduce the
-		// Role without adding to what alice and the old identity get.
-		hold(extraSubject)(objs[0])
-		edit(func(o client.Object) { changedRules(o); unheldRules(o) })(objs[2])
+		objs := perSwitchObjects(name, sw.UID, 1)
+		// Someone takes the RoleBinding over (removes a per-switch label),
+		// adds alice and holds it with a finalizer: the approver may neither
+		// update it nor delete it (it binds someone else too).
+		hold(func(o client.Object) { unlabel(o); extraSubject(o) })(objs[0])
 		sw = bumpSwitch(name)
 		_, err := access.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
 		var incomplete *RevocationIncompleteError
@@ -1967,18 +2056,19 @@ var _ = Describe("Switch API access", Ordered, func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(objs[2]), objs[2])).To(Satisfy(apierrors.IsNotFound), "the Role is deleted")
 
 		// Generation 2 enrolls, through the switch access controller and
-		// through the CSR approver: neither writes the Role while the old
-		// binding refers to it.
+		// through the CSR approver: neither writes anything while the old
+		// binding is left.
 		sw = enrollAt(sw)
 		current := api.SwitchIdentityUsername(name, sw.UID, 2)
 		_, err = access.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
 		Expect(errors.As(err, &incomplete)).To(BeTrue(), "%v", err)
 		Expect(err).To(MatchError(ContainSubstring("RoleBinding")))
-		for _, o := range objs[1:] {
+		for _, o := range perSwitchObjects(name, sw.UID, 2) {
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(o), o)).To(Satisfy(apierrors.IsNotFound), "%T is not written", o)
 		}
 		cond := meta.FindStatusCondition(getSwitch(name).Status.Conditions, api.SwitchConditionAccessRevocationIncomplete)
 		Expect(cond).NotTo(BeNil())
+		Expect(cond.Reason).To(Equal(ReasonAccessRevocationIncomplete))
 		Expect(cond.Message).To(ContainSubstring("RoleBinding"))
 		for _, u := range []string{old, alice.Name, current} {
 			Expect(accessOf(u, name)).To(BeEmpty(), u)
@@ -1988,12 +2078,15 @@ var _ = Describe("Switch API access", Ordered, func() {
 		Expect(k8sClient.Status().Update(ctx, sw)).To(Succeed())
 		Expect(approver.grant(ctx, getSwitch(name))).NotTo(Succeed())
 		Expect(getSwitch(name).Status.EnrolledProvisioningGeneration).To(Equal(int64(1)), "the approver takes the enrolled generation back")
-		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(objs[2]), objs[2])).To(Satisfy(apierrors.IsNotFound), "the Role is not written")
+		for _, o := range perSwitchObjects(name, sw.UID, 2) {
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(o), o)).To(Satisfy(apierrors.IsNotFound), "%T is not written", o)
+		}
 		for _, u := range []string{old, alice.Name, current} {
 			Expect(accessOf(u, name)).To(BeEmpty(), u)
 		}
 
-		// Once the administrator releases the binding, the grant goes ahead.
+		// Once the administrator removes the binding, the grant goes ahead.
+		Expect(k8sClient.Delete(ctx, objs[0])).To(Succeed())
 		release(objs[0])
 		enrollAt(sw)
 		reconcileAccess(name)
@@ -2009,12 +2102,7 @@ var _ = Describe("Switch API access", Ordered, func() {
 		DeferCleanup(cleanupSwitch, name)
 		Expect(access.Grant(ctx, sw)).To(Succeed())
 		old := api.SwitchIdentityUsername(name, sw.UID, 1)
-		objs := perSwitchObjects(name)
-		unlabel := func(o client.Object) {
-			l := o.GetLabels()
-			delete(l, labelManagedBy)
-			o.SetLabels(l)
-		}
+		objs := perSwitchObjects(name, sw.UID, 1)
 		for _, o := range objs {
 			edit(unlabel)(o)
 		}
@@ -2031,7 +2119,7 @@ var _ = Describe("Switch API access", Ordered, func() {
 		sw = enrollAt(sw)
 		Expect(access.Grant(ctx, sw)).To(Succeed())
 		current := api.SwitchIdentityUsername(name, sw.UID, 2)
-		objs = perSwitchObjects(name)
+		objs = perSwitchObjects(name, sw.UID, 2)
 		edit(func(o client.Object) { unlabel(o); extraSubject(o); noOwner(o) })(objs[0])
 		bumpSwitch(name)
 		_, err := access.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
@@ -2065,7 +2153,7 @@ var _ = Describe("Switch API access", Ordered, func() {
 		roleRef := func(kind, n string) rbacv1.RoleRef {
 			return rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: kind, Name: n}
 		}
-		renewal := switchRenewalRBACName("access-del")
+		renewal := legacyAccessName("access-del", false)
 		deletable := []client.Object{
 			&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "access-del"}, RoleRef: roleRef("Role", "access-del"),
 				Subjects: []rbacv1.Subject{user("switch:access-del:x:1"), user("switch:access-del:y:2")}},
@@ -2099,9 +2187,9 @@ var _ = Describe("Switch API access", Ordered, func() {
 			// cluster-wide: outside the renewal names, or not the switch's
 			&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "access-nodel-10"}, RoleRef: roleRef("ClusterRole", "access-nodel-10"),
 				Subjects: []rbacv1.Subject{user("switch:access-nodel-10:x:1")}},
-			&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: switchRenewalRBACName("access-nodel-11")}, RoleRef: roleRef("ClusterRole", "x"),
+			&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: legacyAccessName("access-nodel-11", false)}, RoleRef: roleRef("ClusterRole", "x"),
 				Subjects: []rbacv1.Subject{user("switch:access-nodel-11:x:1"), alice}},
-			&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: switchRenewalRBACName("access-nodel-12")}},
+			&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: legacyAccessName("access-nodel-12", false)}},
 			&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "access-nodel-13", OwnerReferences: switchOwner("access-nodel-13")}},
 		}
 		for _, o := range append(slices.Clone(deletable), notDeletable...) {
@@ -2137,32 +2225,30 @@ var _ = Describe("Switch API access", Ordered, func() {
 		Expect(k8sClient.Delete(ctx, lease)).To(Succeed())
 	})
 
-	It("never reports a stuck revocation as NotFound", func() {
+	It("releases a held binding of the switch whatever role it refers to and whoever else it binds, also when that role does not exist", func() {
 		const name = "access-stuck-notfound"
 		sw := enrolledSwitch(name, "AA:BB:CC:00:0B:05")
 		DeferCleanup(cleanupSwitch, name)
 		Expect(access.Grant(ctx, sw)).To(Succeed())
-		// A binding to a Role that does not exist, with a second subject and
-		// a finalizer: RBAC answers every rewrite with NotFound for that Role.
+		// A binding to a Role that does not exist, with a second subject, an
+		// annotation and a finalizer. RBAC would answer a rewrite of its
+		// subjects with NotFound for that Role; the release changes only the
+		// finalizers, which RBAC does not check.
 		rb, err := binding(name)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Delete(ctx, rb)).To(Succeed())
-		stuck := &rbacv1.RoleBinding{
-			ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: name, Labels: switchAccessLabels(name),
-				OwnerReferences: rb.OwnerReferences, Finalizers: []string{auditFinalizer}},
+		held := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: rb.Name, Labels: switchAccessLabels(name),
+				Annotations: map[string]string{"example.com/note": "x"}, OwnerReferences: rb.OwnerReferences, Finalizers: []string{auditFinalizer}},
 			RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name + "-missing"},
 			Subjects: append(rb.Subjects, alice),
 		}
-		Expect(k8sClient.Create(ctx, stuck)).To(Succeed())
-		DeferCleanup(release, stuck)
+		Expect(k8sClient.Create(ctx, held)).To(Succeed())
+		DeferCleanup(release, held)
 		sw = bumpSwitch(name)
-		Expect(access.Revoke(ctx, name, string(sw.UID))).NotTo(Succeed())
-		err = access.Revoke(ctx, name, string(sw.UID))
-		Expect(err).To(MatchError(ContainSubstring("not found")))
-		Expect(apierrors.IsNotFound(err)).To(BeFalse())
-		Expect(client.IgnoreNotFound(err)).To(HaveOccurred())
-		var incomplete *RevocationIncompleteError
-		Expect(errors.As(err, &incomplete)).To(BeTrue())
+		Expect(access.Revoke(ctx, name, string(sw.UID))).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(held), held)).To(Satisfy(apierrors.IsNotFound))
+		Expect(accessLeft(name)).To(BeEmpty())
 	})
 
 	It("reports a stuck revocation once, not on every retry, and a transient error not at all", func() {
@@ -2188,24 +2274,17 @@ var _ = Describe("Switch API access", Ordered, func() {
 
 		// A binding that needs an operator: one event on the Switch and
 		// one on the object, however often it is retried.
-		rb, err := binding(name)
+		stuck, err := binding(name)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(k8sClient.Delete(ctx, rb)).To(Succeed())
-		stuck := &rbacv1.RoleBinding{
-			ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: name, Labels: switchAccessLabels(name),
-				OwnerReferences: rb.OwnerReferences, Finalizers: []string{auditFinalizer}},
-			RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name + "-audit"},
-			Subjects: rb.Subjects,
-		}
-		Expect(k8sClient.Create(ctx, stuck)).To(Succeed())
+		hold(unlabel)(stuck)
 		DeferCleanup(release, stuck)
 		reporting := &SwitchAccessReconciler{Client: approverClient, APIReader: approverClient, Recorder: recorder}
 		for range 3 {
 			_, err = reporting.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
 			Expect(err).To(HaveOccurred())
 		}
-		// The RoleBinding is named like the Switch, so notes() sees both.
-		Expect(recorder.notes(name, ReasonAccessRevocationIncomplete)).To(HaveLen(2))
+		Expect(recorder.notes(name, ReasonAccessRevocationIncomplete)).To(HaveLen(1))
+		Expect(recorder.notes(stuck.Name, ReasonAccessRevocationIncomplete)).To(HaveLen(1))
 		release(stuck)
 		_, err = reporting.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
 		Expect(err).NotTo(HaveOccurred())
@@ -2217,16 +2296,9 @@ var _ = Describe("Switch API access", Ordered, func() {
 		sw := enrolledSwitch(name, "AA:BB:CC:00:0B:07")
 		DeferCleanup(cleanupSwitch, name)
 		Expect(access.Grant(ctx, sw)).To(Succeed())
-		rb, err := binding(name)
+		stuck, err := binding(name)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(k8sClient.Delete(ctx, rb)).To(Succeed())
-		stuck := &rbacv1.RoleBinding{
-			ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: name, Labels: switchAccessLabels(name),
-				OwnerReferences: rb.OwnerReferences, Finalizers: []string{auditFinalizer}},
-			RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name + "-audit"},
-			Subjects: rb.Subjects,
-		}
-		Expect(k8sClient.Create(ctx, stuck)).To(Succeed())
+		hold(unlabel)(stuck)
 		DeferCleanup(release, stuck)
 		bumpSwitch(name)
 		// The manager's cache: the Switch as it was before the condition was

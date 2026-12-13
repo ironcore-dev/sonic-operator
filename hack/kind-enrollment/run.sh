@@ -187,7 +187,7 @@ out=$(printf 'apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetad
   && ko "approver created a ClusterRole managed by helm" || { policy "$out" && ok "approver cannot set foreign label values" || ko "unexpected: $out"; }
 out=$(printf 'apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: sonic-switch-renewal-x\n  finalizers: [example.com/hold]\n  labels: {sonic.k8c.io/switch: x, app.kubernetes.io/component: switch-access, app.kubernetes.io/managed-by: sonic-operator}\n  ownerReferences: [{apiVersion: sonic.k8c.io/v1alpha1, kind: Switch, name: x, uid: 00000000-0000-0000-0000-000000000001, controller: true}]\nrules:\n- apiGroups: [certificates.k8s.io]\n  resources: [certificatesigningrequests]\n  resourceNames: [sonic-switch-renewal-x]\n  verbs: [get]\n' | kubectl create --dry-run=server $AS -f - 2>&1) \
   && ko "approver created a ClusterRole with a finalizer" || { policy "$out" && ok "approver cannot set finalizers" || ko "unexpected: $out"; }
-kubectl -n sonic-switches get rolebinding $SW -o name >/dev/null 2>&1 && ok "per-switch RoleBinding written through the policy" || ko "no per-switch RoleBinding"
+[ -n "$(kubectl -n sonic-switches get rolebinding -l sonic.k8c.io/switch=$SW -o name 2>/dev/null)" ] && ok "per-switch RoleBinding written through the policy" || ko "no per-switch RoleBinding"
 
 # Review round 2: a status wipe is restored at once, without a spec change.
 kubectl patch switch $SW --subresource=status --type=json -p '[{"op":"remove","path":"/status/enrollment"}]' >/dev/null 2>&1 || ko "status wipe failed"
@@ -207,7 +207,7 @@ done
 kubectl delete switch $SW --wait=true >/dev/null
 for i in $(seq 20); do kubectl get clusterrolebinding "$RENEW" >/dev/null 2>&1 || break; sleep 1; done
 kubectl get clusterrolebinding "$RENEW" >/dev/null 2>&1 && ko "renewal binding left after deleting the Switch" || ok "renewal binding removed with the Switch"
-kubectl -n sonic-switches get rolebinding $SW >/dev/null 2>&1 && ko "RoleBinding left after deleting the Switch" || ok "RoleBinding removed with the Switch"
+[ -n "$(kubectl -n sonic-switches get rolebinding -l sonic.k8c.io/switch=$SW -o name 2>/dev/null)" ] && ko "RoleBinding left after deleting the Switch" || ok "RoleBinding removed with the Switch"
 KUBECONFIG=kc-sw2 kubectl -n sonic-switches get lease $SW 2>&1 | grep -qi forbidden && ok "certificate of the deleted Switch is refused" || ko "deleted Switch's certificate still works"
 
 echo "passed=$pass failed=$fail"

@@ -137,10 +137,10 @@ var _ = Describe("Switch identity admission policies", Ordered, func() {
 		for _, sw := range []struct {
 			name, user string
 		}{{"policy-a", userA}, {"policy-b", userB}} {
-			create(&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: sw.name, Namespace: api.SwitchConfigNamespace}, Rules: switchRules(sw.name)})
+			create(&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: SwitchRoleName(sw.user), Namespace: api.SwitchConfigNamespace}, Rules: switchRules(sw.name)})
 			create(&rbacv1.RoleBinding{
-				ObjectMeta: metav1.ObjectMeta{Name: sw.name, Namespace: api.SwitchConfigNamespace},
-				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: sw.name},
+				ObjectMeta: metav1.ObjectMeta{Name: SwitchRoleName(sw.user), Namespace: api.SwitchConfigNamespace},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: SwitchRoleName(sw.user)},
 				Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: sw.user}},
 			})
 		}

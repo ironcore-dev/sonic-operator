@@ -118,7 +118,7 @@ func newSwitchletEnv(t *testing.T, name string, opts ...switchletEnvOptions) *sw
 	if err := admin.Status().Update(ctx, sw); err != nil {
 		t.Fatal(err)
 	}
-	// The approver's grant: Lease, Role and RoleBinding by name.
+	// The approver's grant: Lease, Role and RoleBinding of the identity.
 	if err := (&controller.SwitchAccessReconciler{Client: admin, APIReader: admin}).Grant(ctx, sw); err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +314,8 @@ func TestSwitchletConvergesThroughTheTransactionEngine(t *testing.T) {
 	// 5. API refuses the switch (RoleBinding gone): a new generation is not
 	// applied and the last applied one stays.
 	rb := &rbacv1.RoleBinding{}
-	if err := e.admin.Get(ctx, client.ObjectKey{Namespace: switchletTestNamespace, Name: e.sw.Name}, rb); err != nil {
+	rbName := controller.SwitchRoleName(api.SwitchIdentityUsername(e.sw.Name, e.sw.UID, e.sw.Spec.ProvisioningGeneration))
+	if err := e.admin.Get(ctx, client.ObjectKey{Namespace: switchletTestNamespace, Name: rbName}, rb); err != nil {
 		t.Fatal(err)
 	}
 	saved := rb.DeepCopy()
