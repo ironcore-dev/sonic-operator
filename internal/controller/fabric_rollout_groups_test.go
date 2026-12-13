@@ -3,6 +3,7 @@
 package controller
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -239,5 +240,88 @@ func TestRolloutKeepsStageOrderForUnrelatedRepairs(t *testing.T) {
 	f.pending("z-leaf", "Fix")
 	if st := f.step(prev); !slices.Equal(releaseNames(st.Batch), []string{"a-canary"}) {
 		t.Fatalf("want batch [a-canary], got %v (%s/%s: %s)", releaseNames(st.Batch), st.Phase, st.Reason, st.Message)
+	}
+}
+
+// status.rollout.failed is bounded like stalled: the failures that do not
+// fit are counted, and a growing count pauses the rollout like a new
+// failure; a resume continues past them.
+func TestRolloutBoundsTheFailedList(t *testing.T) {
+	// A listed failure is up to a 253-character switch name and a
+	// 16-character revision: the list must stay far below the 1.5 MiB
+	// object limit of etcd, next to stalled and batch.
+	if size := maxFailedListed * (253 + 16 + 32); size > 256<<10 {
+		t.Fatalf("status.rollout.failed may take %d bytes", size)
+	}
+	f := newStepFixture(t, api.FabricRollout{})
+	prev := &api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing, BatchNumber: 1, ObservedResume: "r0"}
+	for i := range maxFailedListed + 10 {
+		name := fmt.Sprintf("s-%04d", i)
+		f.converged(name, nil)
+		f.written(name, "New", true)
+		f.failed(name)
+	}
+	st := f.step(prev)
+	if len(st.Failed) != maxFailedListed || st.FailedNotListed != 10 {
+		t.Fatalf("want %d failures listed and 10 counted, got %d and %d", maxFailedListed, len(st.Failed), st.FailedNotListed)
+	}
+	if st.Phase != api.FabricRolloutPaused || st.Reason != api.FabricRolloutReasonFailed || !strings.Contains(st.Message, "and 10 more not listed") {
+		t.Fatalf("want Paused/Failed counting the failures not listed, got %s/%s: %s", st.Phase, st.Reason, st.Message)
+	}
+
+	f.in.spec.Resume = "r1"
+	if st = f.step(st); st.Phase == api.FabricRolloutPaused {
+		t.Fatalf("a resume continues past failures that are only counted: %s/%s: %s", st.Phase, st.Reason, st.Message)
+	}
+	if st = f.step(st); st.Phase == api.FabricRolloutPaused {
+		t.Fatalf("failures resumed past do not pause again: %s/%s: %s", st.Phase, st.Reason, st.Message)
+	}
+
+	// One more switch rolls back: the count grows, and the rollout pauses.
+	f.converged("t-new", nil)
+	f.written("t-new", "New", true)
+	f.failed("t-new")
+	if st = f.step(st); st.Reason != api.FabricRolloutReasonFailed || st.FailedNotListed != 11 {
+		t.Fatalf("want Paused/Failed with 11 failures not listed after a new failure, got %s/%s (%d): %s", st.Phase, st.Reason, st.FailedNotListed, st.Message)
+	}
+
+	// A status written with more entries than the list holds is cut down.
+	g := newStepFixture(t, api.FabricRollout{})
+	over := &api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing}
+	for i := range maxFailedListed + 3 {
+		name := fmt.Sprintf("s-%04d", i)
+		g.converged(name, nil)
+		g.written(name, "New", true)
+		g.failed(name)
+		over.Failed = append(over.Failed, api.FabricRolloutRelease{Switch: name, Revision: unitRevision("New")})
+	}
+	if st = g.step(over); len(st.Failed) != maxFailedListed || st.FailedNotListed != 3 {
+		t.Fatalf("want %d listed and 3 counted, got %d and %d", maxFailedListed, len(st.Failed), st.FailedNotListed)
+	}
+}
+
+// A failure is forgotten when its switch leaves the fabric. A switch that
+// rejoins still carrying the rolled-back revision is reported again, as any
+// member with a new failure: the rollout pauses once more.
+func TestRolloutReportsAFailedSwitchAgainWhenItRejoins(t *testing.T) {
+	f := newStepFixture(t, api.FabricRollout{})
+	f.converged("a", nil)
+	f.written("a", "New", true)
+	f.failed("a")
+	prev := &api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing, ObservedResume: "r0",
+		Failed: []api.FabricRolloutRelease{{Switch: "a", Revision: unitRevision("New")}}}
+	st := f.step(prev)
+	if st.Phase == api.FabricRolloutPaused {
+		t.Fatalf("a failure already recorded does not pause: %s", st.Message)
+	}
+	sw, sc := f.in.members["a"], f.in.configs["a"]
+	delete(f.in.members, "a")
+	delete(f.in.configs, "a")
+	if st = f.step(st); len(st.Failed) != 0 {
+		t.Fatalf("want the failure of a departed switch forgotten, got %v", st.Failed)
+	}
+	f.in.members["a"], f.in.configs["a"] = sw, sc
+	if st = f.step(st); st.Phase != api.FabricRolloutPaused || st.Reason != api.FabricRolloutReasonFailed {
+		t.Fatalf("want Paused/Failed when a switch rejoins with a rolled-back revision, got %s/%s: %s", st.Phase, st.Reason, st.Message)
 	}
 }

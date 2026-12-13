@@ -360,6 +360,9 @@ var schemaYAML = typed.YAMLObject(`types:
           elementType:
             namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.FabricRolloutRelease
           elementRelationship: atomic
+    - name: failedNotListed
+      type:
+        scalar: numeric
     - name: message
       type:
         scalar: string

@@ -319,7 +319,11 @@ spec:
                   failed:
                     description: |-
                       Failed lists switches that rolled back the revision they were
-                      released with, until the switch's revision changes.
+                      released with, until the switch's revision changes or the switch
+                      leaves the fabric. It is also the record of failures already
+                      reported: a failure not listed here pauses the rollout (with
+                      pauseOnFailure). It lists at most 500 failures; failedNotListed counts
+                      the others.
                     items:
                       description: FabricRolloutRelease names one switch and one revision
                         of its SwitchConfig.
@@ -338,9 +342,16 @@ spec:
                       - revision
                       - switch
                       type: object
-                    maxItems: 5000
+                    maxItems: 500
                     type: array
                     x-kubernetes-list-type: atomic
+                  failedNotListed:
+                    description: |-
+                      FailedNotListed counts the switches that rolled back the revision
+                      they were released with and do not fit into failed. The rollout
+                      pauses (with pauseOnFailure) when this count grows.
+                    format: int32
+                    type: integer
                   message:
                     description: Message describes the phase for humans.
                     type: string
