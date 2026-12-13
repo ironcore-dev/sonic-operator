@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -318,12 +319,13 @@ func main() {
 	// The intent CRDs are optional while the intent compiler is off: a
 	// manager updated without them must still start, so nothing watches
 	// Subnets unless the API server serves them.
-	subnetCRD, err := controller.SubnetCRDInstalled(mgr.GetRESTMapper())
+	missingIntentCRDs, err := controller.MissingIntentCRDs(mgr.GetRESTMapper())
 	if err != nil {
-		setupLog.Error(err, "unable to check whether the Subnet CRD is installed")
+		setupLog.Error(err, "unable to check whether the intent CRDs are installed")
 		os.Exit(1)
 	}
-	if err := checkIntentCRDs(enableIntentCompiler, subnetCRD); err != nil {
+	subnetCRD := !slices.Contains(missingIntentCRDs, "Subnet")
+	if err := checkIntentCRDs(enableIntentCompiler, missingIntentCRDs); err != nil {
 		setupLog.Error(err, "the intent compiler cannot start")
 		os.Exit(1)
 	}
@@ -431,6 +433,7 @@ func main() {
 				os.Exit(1)
 			}
 			intent.RouteTargetASN = uint32(intentRouteTargetASN)
+			intent.ProductPolicyProblem = checkIntentProductPolicy(mgr)
 			if err := intent.SetupWithManager(mgr); err != nil {
 				setupLog.Error(err, "unable to create controller", "controller", "Intent")
 				os.Exit(1)
@@ -621,12 +624,38 @@ func parseUintRange(s string) (uint32, uint32, error) {
 	return uint32(a), uint32(b), nil
 }
 
-// checkIntentCRDs refuses to start the intent compiler without the intent
-// CRDs: its watches on them would keep the manager from starting, with an
-// error that does not name the cause.
-func checkIntentCRDs(enabled, subnetCRDInstalled bool) error {
-	if enabled && !subnetCRDInstalled {
-		return fmt.Errorf("--enable-intent-compiler is set, but the API server does not serve the Subnet kind (sonic.k8c.io/v1alpha1): install the intent CRDs (VPC, Subnet, VPCPeering, External) or unset the flag")
+// checkIntentCRDs refuses to start the intent compiler without all four
+// intent CRDs: its watches on them would keep the manager from starting, with
+// an error that does not name the cause.
+func checkIntentCRDs(enabled bool, missing []string) error {
+	if enabled && len(missing) > 0 {
+		return fmt.Errorf("--enable-intent-compiler is set, but the API server does not serve the intent kinds %s (sonic.k8c.io/v1alpha1): install the intent CRDs (VPC, Subnet, VPCPeering, External) or unset the flag",
+			strings.Join(missing, ", "))
 	}
 	return nil
+}
+
+// checkIntentProductPolicy returns why the admission policy that reserves
+// the intent compiler's device objects for the manager
+// (config/intent-products) is not in force, or "". The manager starts
+// without it, but logs a warning, and every intent object reports
+// ProductPolicy=False: without it, whoever may write device objects may
+// change which ports are in a tenant's Subnet.
+func checkIntentProductPolicy(mgr ctrl.Manager) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	problem := ""
+	user, err := controller.ManagerUserName(ctx, mgr.GetClient())
+	if err == nil {
+		problem, err = controller.CheckIntentProductPolicy(ctx, mgr.GetAPIReader(), user)
+	}
+	if err != nil {
+		problem = fmt.Sprintf("the admission policy of the intent layer could not be checked: %v", err)
+	}
+	if problem != "" {
+		setupLog.Error(nil, "WARNING: the intent compiler runs without the admission policy that reserves its device objects (config/intent-products); "+
+			"whoever may write device objects (SwitchVLAN, SwitchVLANVNI, ...) may change which ports are in a tenant's Subnet. Every intent object reports ProductPolicy=False until the policy is installed and the manager restarted",
+			"problem", problem)
+	}
+	return problem
 }

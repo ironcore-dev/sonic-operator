@@ -132,9 +132,28 @@ func (r *IntentDisabledSubnetReconciler) SetupWithManager(mgr ctrl.Manager) erro
 // so that a manager that runs without the intent CRDs does not register
 // watches on it, which would keep it from starting.
 func SubnetCRDInstalled(mapper meta.RESTMapper) (bool, error) {
-	_, err := mapper.RESTMapping(schema.GroupKind{Group: api.GroupVersion.Group, Kind: intentKindSubnet}, api.GroupVersion.Version)
-	if meta.IsNoMatchError(err) {
-		return false, nil
+	missing, err := missingKinds(mapper, intentKindSubnet)
+	return err == nil && len(missing) == 0, err
+}
+
+// MissingIntentCRDs returns the intent kinds (VPC, Subnet, VPCPeering,
+// External) that the API server does not serve. The intent compiler watches
+// all four; a missing one would keep the manager from starting with an error
+// that does not name the cause.
+func MissingIntentCRDs(mapper meta.RESTMapper) ([]string, error) {
+	return missingKinds(mapper, intentKindVPC, intentKindSubnet, intentKindVPCPeering, intentKindExternal)
+}
+
+func missingKinds(mapper meta.RESTMapper, kinds ...string) ([]string, error) {
+	var missing []string
+	for _, kind := range kinds {
+		_, err := mapper.RESTMapping(schema.GroupKind{Group: api.GroupVersion.Group, Kind: kind}, api.GroupVersion.Version)
+		switch {
+		case meta.IsNoMatchError(err):
+			missing = append(missing, kind)
+		case err != nil:
+			return nil, err
+		}
 	}
-	return err == nil, err
+	return missing, nil
 }
