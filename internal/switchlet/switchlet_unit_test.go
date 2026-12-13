@@ -580,9 +580,118 @@ func TestParseRetryAfter(t *testing.T) {
 		"86400":                         maxRetryAfter,
 		"Tue, 01 Dec 2026 10:00:30 GMT": 30 * time.Second,
 		"Tue, 01 Dec 2026 09:00:00 GMT": 0,
+		// Out of range, fractional, padded and far-future values.
+		"0":                             0,
+		"99999999999999999999":          0,
+		"9223372036854775807":           maxRetryAfter,
+		"1.5":                           0,
+		" 30 ":                          30 * time.Second,
+		"Wed, 21 Oct 2015 07:28:00 GMT": 0,
+		"Fri, 01 Jan 2027 00:00:00 GMT": maxRetryAfter,
 	} {
 		if got := parseRetryAfter(h, now); got != want {
 			t.Errorf("Retry-After %q: %s, want %s", h, got, want)
 		}
+	}
+}
+
+// The approver denies and deletes a renewal it refuses right after it was
+// created. The switchlet reports the disappearance instead of creating the
+// request again on every attempt.
+func TestRenewalDeletedByTheApproverIsNotCreatedOnEveryAttempt(t *testing.T) {
+	creds, err := OpenCredentials(credentialDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := fake.NewClientset()
+	creates := 0
+	cs.PrependReactor("create", "certificatesigningrequests", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		creates++
+		obj := a.(k8stesting.CreateAction).GetObject().(*certificatesv1.CertificateSigningRequest).DeepCopy()
+		obj.ObjectMeta = metav1.ObjectMeta{Name: obj.Name, UID: "uid"}
+		return true, obj, nil // not stored: deleted at once
+	})
+	r := &renewer{cs: cs, creds: creds, switchName: "leaf1"}
+	for range 20 {
+		_, _ = r.renew(t.Context(), testUser, time.Hour)
+	}
+	if creates > 10 {
+		t.Fatalf("%d creates in 20 attempts", creates)
+	}
+}
+
+// The agent can stop after InstallRenewal wrote client.pem and before it
+// removed renewal.pem. The renewal key is then the key of the current
+// certificate, and the issued request is still under the renewal name: the
+// next renewal must not collect that request's certificate, the current
+// one, again, and must not request a renewal for the current key.
+func TestRenewalAfterACrashDuringInstallRenewal(t *testing.T) {
+	ca := newTestCA(t)
+	dir := credentialDir(t)
+	creds, err := OpenCredentials(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := creds.Key()
+	now := time.Now()
+	if err := creds.Install(ca.signRequest(t, mustCSR(t, key, testUser), now.Add(-20*time.Hour), now.Add(10*time.Hour)), testUser); err != nil {
+		t.Fatal(err)
+	}
+	cs, _ := renewalAPI(testUser)
+	r := &renewer{cs: cs, creds: creds, switchName: "leaf1"}
+	if _, err := r.renew(t.Context(), testUser, 30*time.Hour); !errors.Is(err, errRenewalPending) {
+		t.Fatal(err)
+	}
+	csrs := cs.CertificatesV1().CertificateSigningRequests()
+	issued, err := csrs.Get(t.Context(), RenewalCSRName("leaf1"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued.Status.Certificate = ca.signRequest(t, issued.Spec.Request, now, now.Add(30*time.Hour))
+	if _, err := csrs.UpdateStatus(t.Context(), issued, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	renewalKey, err := creds.RenewalKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// InstallRenewal up to the crash: client.pem written, renewal.pem kept.
+	creds.mu.Lock()
+	err = creds.install(renewalKey, issued.Status.Certificate, testUser)
+	creds.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, renewalFile)); err != nil {
+		t.Fatal(err)
+	}
+
+	// The agent restarts.
+	creds, err = OpenCredentials(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, current := creds.Current()
+	next, err := creds.RenewalKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.Public().(interface{ Equal(crypto.PublicKey) bool }).Equal(current.PublicKey) {
+		t.Fatal("the renewal key is the current certificate's key")
+	}
+	r = &renewer{cs: cs, creds: creds, switchName: "leaf1"}
+	pemCert, err := r.renew(t.Context(), testUser, 30*time.Hour)
+	if err == nil {
+		t.Fatalf("collected the already installed certificate again: %s", pemCert)
+	}
+	if !errors.Is(err, errRenewalPending) {
+		t.Fatalf("renewal after the crash: %v", err)
+	}
+	pending, err := csrs.Get(t.Context(), RenewalCSRName("leaf1"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending.Status.Certificate) != 0 || !requestOf(pending.Spec.Request, next.Public(), testUser) {
+		t.Fatal("the renewal request is not a new request for the new renewal key")
 	}
 }

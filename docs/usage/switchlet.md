@@ -362,19 +362,45 @@ ran again and wrote the new identity's bootstrap, the switchlet re-enrolls
 as the new identity with its existing key, without an agent restart. It
 reads the bootstrap (with the same `0600` checks as at start) every minute
 and at once when kube-apiserver refuses a request with `401` or `403`, and
-re-enrolls only if the bootstrap names another identity of the same
-switch; a bootstrap for another switch name is logged and needs an agent
-restart. A failed enrollment is retried every minute. Re-enrolling changes
-only the certificate: the transaction engine keeps its applied generation,
-so nothing is applied again or reverted. From then on the switchlet renews
-its Lease and requests renewals as the new identity. This needs
-`--switchlet-renew-certificate` (default `true`), like re-enrollment after
-expiry.
+re-enrolls only if the bootstrap names a newer identity of the same
+switch. Identities are `switch:<name>:<tag>:<generation>`, the tag taken
+from the Switch object's UID:
+
+- a newer generation of the same object re-enrolls;
+- the same or an earlier generation is a stale bootstrap (an earlier ZTP
+  run, a restored file). It is logged and ignored, also at agent start, so
+  that it can neither replace a newer identity nor block the start on a
+  spent join token;
+- another object of the same name (the Switch was deleted and created
+  again) cannot be ordered against the certificate's identity. The
+  switchlet keeps its certificate while kube-apiserver accepts it and
+  re-enrolls once kube-apiserver refuses it with `401` or `403`;
+- a bootstrap for another switch name is logged and needs an agent restart.
+
+One re-enrollment attempt while the certificate is still valid is bounded
+(2 minutes). If it fails, for example because the join token is spent or
+refused, the switchlet keeps its certificate, renews it when it is due, and
+tries again after a minute: it never gives up a working certificate before
+the new one is installed. An issued certificate is checked before it is
+written, so an expired one never replaces a valid `client.pem`.
+Re-enrolling changes only the certificate: the transaction engine keeps its
+applied generation, so nothing is applied again or reverted. From then on
+the switchlet renews its Lease and requests renewals as the new identity.
+This needs `--switchlet-renew-certificate` (default `true`), like
+re-enrollment after expiry.
 
 ## Known gaps
 
 - **Re-enrollment needs a ZTP run.** After expiry the switchlet uses the
   join token of its bootstrap and does not fetch a new one. An operator has
   to reopen the window and run ZTP on the switch again.
+- **`HostService.Get` can run host recovery.** The switchlet serves
+  `HostService.Get` as a read RPC. With the fleet host recovery
+  installation, the agent binds its host recovery engine at start; if the
+  installation was not ready then, the next `HostService.Get` binds it, and
+  binding rolls back an expired pending host transaction from the host
+  journal (`RecoverExpired`). That is local recovery of a transaction the
+  agent recorded earlier, not a write the caller requests, and it predates
+  switchlet mode.
 - The key is a file. A TPM-backed key is not implemented.
 - OpenTelemetry tracing is not implemented.

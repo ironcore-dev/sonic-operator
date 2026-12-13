@@ -239,7 +239,7 @@ func startSwitchlet(ctx context.Context, server *proxyServer, writes ceiling.Cei
 		return err
 	}
 	enroll := func(ctx context.Context) error { return enrollSwitch(ctx, creds, o) }
-	if _, leaf := creds.Current(); switchlet.Expired(leaf, o.now()) || leaf.Subject.CommonName != b.Username {
+	if _, leaf := creds.Current(); switchlet.Expired(leaf, o.now()) || enrollAtStart(leaf.Subject.CommonName, b, o) {
 		if err := retryUntil(ctx, enroll, o.Logf); err != nil {
 			return err
 		}
@@ -277,6 +277,33 @@ func startSwitchlet(ctx context.Context, server *proxyServer, writes ceiling.Cei
 	o.Logf("switchlet: watching SwitchConfig %s as %s at %s", b.Switch, b.Username, b.APIServer)
 	s.Run(ctx)
 	return ctx.Err()
+}
+
+// enrollAtStart reports whether the switchlet enrolls as the bootstrap's
+// identity before it starts although it holds a valid certificate for
+// current. It does for a newer provisioning generation of the same Switch
+// object. A bootstrap that is not newer is stale and must not replace a
+// newer identity. One of another Switch object of the same name cannot be
+// ordered against current: with rotation, the switchlet starts with current
+// and re-enrolls once kube-apiserver refuses it; without rotation nothing
+// would, so it enrolls now, as before.
+func enrollAtStart(current string, b *enrollment.Bootstrap, o switchletOptions) bool {
+	if current == b.Username {
+		return false
+	}
+	switch switchlet.CompareIdentity(b.Username, current, b.Switch) {
+	case switchlet.IdentityNewer:
+		return true
+	case switchlet.IdentityOtherObject:
+		if o.Renewal {
+			o.Logf("switchlet: the bootstrap names %s of another Switch object than the client certificate's %s; starting with the certificate, re-enrolling once kube-apiserver refuses it", b.Username, current)
+			return false
+		}
+		return true
+	default:
+		o.Logf("switchlet: the bootstrap names %s, which is not newer than the client certificate's %s; starting with the certificate. Run ZTP again to write the current bootstrap", b.Username, current)
+		return false
+	}
 }
 
 // waitForBootstrap waits until the bootstrap of the ZTP script is readable.
@@ -326,17 +353,21 @@ func enrollSwitch(ctx context.Context, creds *switchlet.Credentials, o switchlet
 	if err != nil {
 		return err
 	}
-	if err := creds.Install(certPEM, b.Username); err != nil {
-		return fmt.Errorf("install the enrolled certificate: %w", err)
-	}
 	// A certificate that is not valid yet by the switch's clock is kept:
 	// the clock is behind the signer's, and enrolling again would fetch the
 	// same certificate. Only an expired one means the token was spent on an
-	// earlier certificate.
+	// earlier certificate. It is checked before anything is installed, so
+	// that an expired certificate never replaces a valid one in client.pem.
+	leaf, err := creds.Check(certPEM, b.Username)
+	if err != nil {
+		return fmt.Errorf("install the enrolled certificate: %w", err)
+	}
 	now := o.now()
-	_, leaf := creds.Current()
 	if switchlet.Expired(leaf, now) {
 		return fmt.Errorf("%w: the join token of this bootstrap was already redeemed for a certificate that has expired; set spec.enrollment.reopenWindow on the Switch and run ZTP again", switchlet.ErrEnrollmentRefused)
+	}
+	if err := creds.Install(certPEM, b.Username); err != nil {
+		return fmt.Errorf("install the enrolled certificate: %w", err)
 	}
 	o.Logf("switchlet: enrolled as %s", b.Username)
 	if switchlet.NotYetValid(leaf, now) {

@@ -137,6 +137,25 @@ func (c *Credentials) Install(certPEM []byte, username string) error {
 	return c.install(c.key, certPEM, username)
 }
 
+// Check returns the leaf of certPEM when Install would install it: issued
+// for the current key and for username. It installs nothing.
+func (c *Credentials) Check(certPEM []byte, username string) (*x509.Certificate, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.key == nil {
+		return nil, errors.New("no key")
+	}
+	certs, err := decodeCerts(certPEM)
+	if err != nil {
+		return nil, err
+	}
+	_, leaf, err := pairOf(c.key, certs)
+	if err != nil {
+		return nil, err
+	}
+	return leaf, checkIdentity(leaf, username)
+}
+
 func (c *Credentials) install(key crypto.Signer, certPEM []byte, username string) error {
 	certs, err := decodeCerts(certPEM)
 	if err != nil {
@@ -161,13 +180,17 @@ func (c *Credentials) install(key crypto.Signer, certPEM []byte, username string
 }
 
 // RenewalKey returns the key of the pending renewal, generating and storing
-// it when there is none.
+// it when there is none. A renewal key that is already the key of
+// client.pem is left over from an InstallRenewal that stopped before it
+// removed renewal.pem: its renewal is complete, and a new key is generated,
+// so that the issued request still under the renewal name is found stale
+// instead of being collected again.
 func (c *Credentials) RenewalKey() (crypto.Signer, error) {
 	path := filepath.Join(c.dir, renewalFile)
 	data, err := readPrivate(path)
 	if err == nil {
 		key, _, err := decodeBundle(data)
-		if err == nil {
+		if err == nil && !c.isCurrentKey(key) {
 			return key, nil
 		}
 	}
@@ -186,6 +209,14 @@ func (c *Credentials) RenewalKey() (crypto.Signer, error) {
 		return nil, err
 	}
 	return key, nil
+}
+
+// isCurrentKey reports whether key is the key of client.pem.
+func (c *Credentials) isCurrentKey(key crypto.Signer) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	pub, ok := key.Public().(interface{ Equal(crypto.PublicKey) bool })
+	return ok && c.key != nil && pub.Equal(c.key.Public())
 }
 
 // InstallRenewal makes the renewal key and certPEM, issued for it, the
