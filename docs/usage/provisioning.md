@@ -115,6 +115,13 @@ This renders a Docker mount before the image, for example
 `-v /var/run/dbus:/var/run/dbus:rw`. The volume and mount names must match;
 host paths and mount paths must be absolute.
 
+An agent in switchlet mode keeps state that must survive a reboot and a
+replacement of its container: its credentials and the record of the
+`Reboot` requests it started (see [Switchlet mode](switchlet.md)). Mount
+`/var/lib/sonic-operator` from the host for it, as a `hostPath` volume at
+the same path; without it a new container loses the record, and a `Reboot`
+id could run again within its validity.
+
 ### ONIE boot discovery
 
 Generated ZTP can persistently configure the next SONiC reboot to enter ONIE
