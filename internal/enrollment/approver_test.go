@@ -319,3 +319,53 @@ func TestCheckEnrollment(t *testing.T) {
 		}
 	}
 }
+
+// The enrollment request of a Switch named renewal-<x> must not fall into
+// the names reserved for renewals: the approver would take the provisioning
+// server's request for a squat, deny it and delete it, and the switch could
+// never enroll.
+func TestEnrollmentOfASwitchNamedRenewalIsAnEnrollment(t *testing.T) {
+	const prov = "system:serviceaccount:sonic-operator-system:sonic-operator-controller-manager"
+	name := csrName("renewal-leaf1", 1, "w", "h")
+	csr := &certificatesv1.CertificateSigningRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{CSRLabelEnrollment: "true"}},
+		Spec:       certificatesv1.CertificateSigningRequestSpec{SignerName: certificatesv1.KubeAPIServerClientSignerName, Username: prov},
+	}
+	if got := ClassifyCSR(csr, prov); got != CSREnrollment {
+		t.Fatalf("enrollment request %s of Switch renewal-leaf1 classified %v, want enrollment", name, got)
+	}
+}
+
+// Enrollment and renewal request names come from disjoint name spaces for
+// every valid Switch name, also names built to look like the other kind's.
+func TestEnrollmentAndRenewalNamesNeverOverlap(t *testing.T) {
+	longest := strings.Repeat("a", 42) // metadata.name plus generation digits fit 43 characters
+	switches := []string{
+		"leaf1", "renewal", "renewal-leaf1", "renewal-x-g1-0123456789ab", "x", "x-g1-0123456789ab",
+		"enrollment-x", "sonic-switch-renewal-x", "sonic-enrollment-x", longest, "renewal-" + longest[8:],
+	}
+	renewals := map[string]string{}
+	for _, sw := range switches {
+		renewals[RenewalCSRName(sw)] = sw
+	}
+	for _, sw := range switches {
+		for _, gen := range []int64{1, 9, 10, 1 << 40} {
+			name := csrName(sw, gen, "window", "hash")
+			if IsRenewalCSRName(name) {
+				t.Errorf("enrollment request %s of Switch %q is a reserved renewal name", name, sw)
+			}
+			if other, ok := renewals[name]; ok {
+				t.Errorf("enrollment request %s of Switch %q is the renewal name of Switch %q", name, sw, other)
+			}
+			if !strings.HasPrefix(name, EnrollmentCSRPrefix) || len(name) > 253 {
+				t.Errorf("enrollment request name %q", name)
+			}
+		}
+		if r := RenewalCSRName(sw); strings.HasPrefix(r, EnrollmentCSRPrefix) || len(r) > 253 {
+			t.Errorf("renewal request name %q", r)
+		}
+	}
+	if strings.HasPrefix(EnrollmentCSRPrefix, RenewalCSRPrefix) || strings.HasPrefix(RenewalCSRPrefix, EnrollmentCSRPrefix) {
+		t.Fatalf("prefixes %q and %q overlap", EnrollmentCSRPrefix, RenewalCSRPrefix)
+	}
+}
