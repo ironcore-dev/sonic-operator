@@ -128,10 +128,14 @@ func issue(ctx context.Context, c client.Client, namespace string, sw *api.Switc
 // pendingHint says what can be done about the unfinished request of cmd:
 // remove it if the switch has not started it, or wait for a started one,
 // and abandon it once it is overdue (see Abandon).
+//
+// A request status does not show is not claimed to have never run: the
+// switch may have started it and its result been dropped because someone
+// wrote the status of another request in between.
 func pendingHint(cmd *api.SwitchCommand, switchName string, now time.Time) string {
 	p := cmd.Spec.Request
 	if cmd.Status.RequestID != p.ID {
-		hint := fmt.Sprintf("the switch has not started it: kubectl sonic cancel %s removes it, and it never runs then", switchName)
+		hint := fmt.Sprintf("the switch has not reported starting it: kubectl sonic cancel %s removes it, and the switch does not start it after that", switchName)
 		if p.NotAfter != nil {
 			hint += fmt.Sprintf(", or wait until %s, after which the switch refuses it as Expired", p.NotAfter.UTC().Format(time.RFC3339))
 		}
@@ -141,27 +145,47 @@ func pendingHint(cmd *api.SwitchCommand, switchName string, now time.Time) strin
 }
 
 // abandonHint says when kubectl sonic cancel --abandon removes the started
-// request of cmd.
+// request of cmd. now is only for the wording.
 func abandonHint(cmd *api.SwitchCommand, switchName string, now time.Time) string {
 	what := fmt.Sprintf("kubectl sonic cancel %s --abandon deletes it from the SwitchCommand without stopping it", switchName)
 	due, ok := abandonDue(cmd)
 	switch {
 	case !ok:
-		return "If the switch never reports it, " + what
+		return fmt.Sprintf("kube-apiserver recorded no time for the status write that started it, so kubectl sonic cancel %s --abandon cannot tell when it is overdue and refuses it", switchName)
 	case now.Before(due):
-		return fmt.Sprintf("If the switch has not reported it by %s, %s", due.UTC().Format(time.RFC3339), what)
+		return fmt.Sprintf("If the switch has not reported it by %s (kube-apiserver's clock), %s", due.UTC().Format(time.RFC3339), what)
 	}
-	return fmt.Sprintf("The switch should have reported it by %s: %s", due.UTC().Format(time.RFC3339), what)
+	return fmt.Sprintf("The switch should have reported it by %s (kube-apiserver's clock): %s", due.UTC().Format(time.RFC3339), what)
 }
 
 // abandonDue is when the started request of cmd may be abandoned: when its
-// switch should have reported it (switchcommand.ReportDue). ok is false
-// without a start time in status.
+// switch should have reported it (switchcommand.ReportDue), counted from
+// statusWrittenAt, a time kube-apiserver set. status.startTime is the
+// switch's clock, which may be hours off (often right after a boot), and is
+// never used for it. ok is false when kube-apiserver recorded no time.
 func abandonDue(cmd *api.SwitchCommand) (time.Time, bool) {
-	if cmd.Status.StartTime == nil {
+	written, ok := statusWrittenAt(cmd)
+	if !ok {
 		return time.Time{}, false
 	}
-	return switchcommand.ReportDue(cmd.Spec.Request, cmd.Status.StartTime.Time), true
+	return switchcommand.ReportDue(cmd.Spec.Request, written), true
+}
+
+// statusWrittenAt is the latest time kube-apiserver recorded for a write of
+// cmd's status, on its own clock: the latest time of the managedFields
+// entries of the status subresource. It is no earlier than the write that
+// started the request status shows, so an abandon is never early. ok is
+// false without such an entry. It is advisory like the whole check:
+// whoever may update the SwitchCommand can rewrite managedFields, and can
+// remove spec.request anyway.
+func statusWrittenAt(cmd *api.SwitchCommand) (time.Time, bool) {
+	var latest time.Time
+	for _, f := range cmd.ManagedFields {
+		if f.Subresource == "status" && f.Time != nil && f.Time.After(latest) {
+			latest = f.Time.Time
+		}
+	}
+	return latest, !latest.IsZero()
 }
 
 // Cancellation is what Cancel found and did.
@@ -178,8 +202,13 @@ type Cancellation struct {
 	// Phase is the request's phase as the switch reported it; empty when
 	// the switch had not started it.
 	Phase api.SwitchCommandPhase
-	// StartTime is when the switch started it, if it did.
+	// StartTime is when the switch started it, if it did, on the switch's
+	// clock.
 	StartTime *metav1.Time
+	// StartedAt is, for an abandoned request, the latest time
+	// kube-apiserver recorded for a write of status (see statusWrittenAt):
+	// the switch started the request by then.
+	StartedAt *time.Time
 	// hint says what can be done about a request that was not removed.
 	hint string
 }
@@ -208,18 +237,22 @@ func Cancel(ctx context.Context, c client.Client, namespace, switchName string) 
 }
 
 // Abandon is Cancel that also removes a request the switch started and has
-// not reported by switchcommand.ReportDue (or that has no start time in
-// status): for a switch that does not come back after a Reboot, a result
-// the switch gave up, a Switch that is gone, or a switch that does not
-// serve the SwitchCommand. It does not stop the request: the switch may
-// still be running it, or may have run it. It records the request in the
-// annotation AnnotationAbandoned, in the same update, which carries the
-// resourceVersion that was read. A request that is not overdue yet is left
-// in place, and Abandon returns ErrNotOverdue.
+// not reported by switchcommand.ReportDue counted from the time
+// kube-apiserver recorded for the status write that started it (see
+// abandonDue): for a switch that does not come back after a Reboot, a
+// result the switch gave up, a Switch that is gone, or a switch that does
+// not serve the SwitchCommand. now must be kube-apiserver's clock. It does
+// not stop the request: the switch may still be running it, or may have run
+// it. It records the request in the annotation AnnotationAbandoned, in the
+// same update, which carries the resourceVersion that was read. A request
+// that is not overdue yet, or for which kube-apiserver recorded no time, is
+// left in place, and Abandon returns ErrNotOverdue.
 //
-// At most once still holds: the switch's record refuses the id of a Reboot
-// it started, kube-apiserver refuses a new request with the id status
-// reports, and a new command gets a new id.
+// The check is advisory: whoever may update the SwitchCommand can remove
+// spec.request without it. At most once per id still holds: the switch's
+// record refuses the id of a Reboot it started, kube-apiserver refuses a new
+// request with the id status reports. A new command gets a new id, and a
+// new Reboot reboots the switch again once it is back.
 func Abandon(ctx context.Context, c client.Client, namespace, switchName string, now time.Time) (Cancellation, error) {
 	return cancel(ctx, c, namespace, switchName, now, true)
 }
@@ -243,10 +276,18 @@ func cancel(ctx context.Context, c client.Client, namespace, switchName string, 
 					res.hint = abandonHint(cmd, switchName, time.Now())
 					return nil
 				}
-				if due, ok := abandonDue(cmd); ok && now.Before(due) {
-					res.hint = fmt.Sprintf("it can be abandoned from %s, when the switch should have reported it", due.UTC().Format(time.RFC3339))
+				due, ok := abandonDue(cmd)
+				switch {
+				case !ok:
+					res.hint = "kube-apiserver recorded no time for the status write that started it, so the plugin cannot tell when it is overdue"
+					return nil
+				case !now.After(due):
+					res.hint = fmt.Sprintf("it can be abandoned after %s (kube-apiserver's clock, now %s), when the switch should have reported it",
+						due.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339))
 					return nil
 				}
+				written, _ := statusWrittenAt(cmd)
+				res.StartedAt = &written
 				if cmd.Annotations == nil {
 					cmd.Annotations = map[string]string{}
 				}
@@ -339,7 +380,7 @@ func finished(cmd *api.SwitchCommand, id string) bool {
 
 func phaseOf(cmd *api.SwitchCommand, id string) string {
 	if cmd.Status.RequestID != id || cmd.Status.Phase == "" {
-		return "not started by the switch yet"
+		return "not reported as started by the switch"
 	}
 	return string(cmd.Status.Phase)
 }

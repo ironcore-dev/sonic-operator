@@ -29,14 +29,15 @@ func PrintDiff(w io.Writer, rep *switchcommand.DiffReport) {
 	// Everything in the report comes from the switch.
 	out := escaping(w)
 	p := func(format string, args ...any) { _, _ = fmt.Fprintf(out, format, args...) }
-	p("SwitchConfig %s generation %d (applied %d)\n", rep.SwitchConfig, rep.Generation, rep.AppliedGeneration)
+	// Every value from the report is escaped to one line (see EscapeLine).
+	p("SwitchConfig %s generation %d (applied %d)\n", EscapeLine(rep.SwitchConfig), rep.Generation, rep.AppliedGeneration)
 	if rep.NotTranslated != "" {
 		p("! the switch cannot translate this generation, nothing compared: %s\n", oneLine(rep.NotTranslated, 2048))
 	}
 	counts := map[switchcommand.DiffState]int{}
 	for _, e := range rep.Entries {
 		counts[e.State]++
-		p("%-8s %s", e.State, e.Source)
+		p("%-8s %s", EscapeLine(string(e.State)), EscapeLine(e.Source))
 		if e.Message != "" {
 			p("  (%s)", oneLine(e.Message, 160))
 		}
@@ -49,24 +50,24 @@ func PrintDiff(w io.Writer, rep *switchcommand.DiffReport) {
 			observed = map[string]string{}
 		}
 		for _, path := range slices.Sorted(maps.Keys(union(desired, observed))) {
-			shown := path
+			shown := EscapeLine(path)
 			d, inD := desired[path]
 			o, inO := observed[path]
 			switch {
 			case inD && inO && d == o:
 				continue
 			case inO:
-				p("    - %s: %s\n", shown, o)
+				p("    - %s: %s\n", shown, EscapeLine(o))
 				if inD {
-					p("    + %s: %s\n", shown, d)
+					p("    + %s: %s\n", shown, EscapeLine(d))
 				}
 			default:
-				p("    + %s: %s\n", shown, d)
+				p("    + %s: %s\n", shown, EscapeLine(d))
 			}
 		}
 	}
 	for _, c := range rep.ExtraClaims {
-		p("%-8s %s  (owned on the switch, not in the desired generation)\n", "Extra", c)
+		p("%-8s %s  (owned on the switch, not in the desired generation)\n", "Extra", EscapeLine(c))
 	}
 	if rep.Truncated {
 		p("! partial diff: the report was cut at the switch's output limit; %d more differing entries and %d more extra claims are not shown (raise the switch's --switchlet-command-output-bytes to see them)\n",

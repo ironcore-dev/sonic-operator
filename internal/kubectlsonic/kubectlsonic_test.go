@@ -30,7 +30,18 @@ func fakeClient(t *testing.T, objs ...client.Object) client.Client {
 	if err := api.AddToScheme(s); err != nil {
 		t.Fatal(err)
 	}
-	return fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).WithStatusSubresource(&api.SwitchCommand{}, &api.SwitchConfig{}, &api.Switch{}).Build()
+	// managedFields are returned: the plugin reads the time kube-apiserver
+	// recorded for a status write from them (see statusWrittenAt).
+	return fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).WithStatusSubresource(&api.SwitchCommand{}, &api.SwitchConfig{}, &api.Switch{}).
+		WithReturnManagedFields().Build()
+}
+
+// statusWrite is the managedFields entry kube-apiserver records for a write
+// of a SwitchCommand's status at t, on its clock.
+func statusWrite(t time.Time) []metav1.ManagedFieldsEntry {
+	at := metav1.NewTime(t)
+	return []metav1.ManagedFieldsEntry{{Manager: "sonic-switchlet", Operation: metav1.ManagedFieldsOperationUpdate, Subresource: "status",
+		APIVersion: api.GroupVersion.String(), Time: &at, FieldsType: "FieldsV1", FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:status":{"f:requestID":{}}}`)}}}
 }
 
 func leaf() *api.Switch {
@@ -239,7 +250,7 @@ func TestRequestValidity(t *testing.T) {
 func TestGivenUpRequestIsWithdrawn(t *testing.T) {
 	c := fakeClient(t, leaf())
 	_, err := plugin(t.Context(), c, time.Now(), false, "reboot", "leaf", "--yes", "--wait", "100ms")
-	if !errors.Is(err, ErrWaitTimeout) || !strings.Contains(err.Error(), "giving up") || !strings.Contains(err.Error(), "was removed before the switch started it") {
+	if !errors.Is(err, ErrWaitTimeout) || !strings.Contains(err.Error(), "giving up") || !strings.Contains(err.Error(), "was removed before the switch reported starting it") {
 		t.Fatalf("timeout: %v", err)
 	}
 	if r := pending(t, c); r != nil {
@@ -357,7 +368,7 @@ func TestStatusCellsCannotShiftColumns(t *testing.T) {
 func TestStuckRunningRequestHasAWayOut(t *testing.T) {
 	started := time.Now().Add(-time.Minute).Truncate(time.Second)
 	start := metav1.NewTime(started)
-	cmd := &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "leaf",
+	cmd := &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "leaf", ManagedFields: statusWrite(started),
 		OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Switch", Name: "leaf", UID: "uid-leaf", Controller: ptr(true)}}},
 		Spec:   api.SwitchCommandSpec{Request: &api.SwitchCommandRequest{ID: "r1", Command: api.SwitchCommandReboot, TimeoutSeconds: 30}},
 		Status: api.SwitchCommandStatus{RequestID: "r1", Command: api.SwitchCommandReboot, Phase: api.SwitchCommandRunning, StartTime: &start}}
@@ -400,11 +411,11 @@ func TestStuckRunningRequestHasAWayOut(t *testing.T) {
 		t.Fatalf("abandon wrote status: %+v", got.Status)
 	}
 	out, err = plugin(t.Context(), c, time.Now(), true, "status")
-	if err != nil || !strings.Contains(out, "Reboot Running (abandoned)") {
+	if err != nil || !strings.Contains(out, "Reboot Running (marked abandoned by annotation)") {
 		t.Fatalf("status after abandon: %q %v", out, err)
 	}
 	out, err = plugin(t.Context(), c, time.Now(), true, "status", "leaf")
-	if err != nil || !strings.Contains(out, "Abandoned request:") {
+	if err != nil || !strings.Contains(out, "Abandoned request (annotation, a claim):") {
 		t.Fatalf("status leaf after abandon: %q %v", out, err)
 	}
 	// A new request with a new id can be issued now.
@@ -413,12 +424,12 @@ func TestStuckRunningRequestHasAWayOut(t *testing.T) {
 	}
 	// A request the switch has not started: issue points to plain cancel.
 	_, ierr = Issue(t.Context(), c, ns, "leaf", api.SwitchCommandRequest{ID: "r3", Command: api.SwitchCommandShowVersion})
-	if !errors.Is(ierr, ErrPending) || !strings.Contains(ierr.Error(), "has not started it: kubectl sonic cancel leaf removes it") {
+	if !errors.Is(ierr, ErrPending) || !strings.Contains(ierr.Error(), "has not reported starting it: kubectl sonic cancel leaf removes it") || strings.Contains(ierr.Error(), "never runs") {
 		t.Fatalf("not started: %v", ierr)
 	}
 	// Abandon of a request the switch has not started is a plain cancel.
 	out, err = plugin(t.Context(), c, time.Now(), true, "cancel", "leaf", "--abandon")
-	if err != nil || !strings.Contains(out, "before the switch started it; it never runs") {
+	if err != nil || !strings.Contains(out, "before the switch reported starting it; the switch does not start it now") {
 		t.Fatalf("abandon of a request not started: %q %v", out, err)
 	}
 }
@@ -440,5 +451,63 @@ func TestDiffResult(t *testing.T) {
 		if err := DiffResult(rep); !errors.Is(err, ErrDiffIncomplete) || errors.Is(err, ErrDifferences) {
 			t.Fatalf("%+v: %v", rep, err)
 		}
+	}
+}
+
+// --abandon counts from a time kube-apiserver set (the managedFields time of
+// the status write that started the request), against kube-apiserver's
+// clock, never from status.startTime, which is the switch's clock. A switch
+// whose clock is hours behind (common right after a boot) does not make a
+// request that started a second ago look overdue; one whose clock is ahead
+// does not hold it up. A status without such a time is not abandoned.
+//
+// Before, status.startTime was compared with the plugin's own clock.
+func TestAbandonDoesNotUseSwitchClock(t *testing.T) {
+	realStart := time.Now().Truncate(time.Second)
+	owner := []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Switch", Name: "leaf", UID: "uid-leaf", Controller: ptr(true)}}
+	req := &api.SwitchCommandRequest{ID: "r1", Command: api.SwitchCommandShowBGPSummary, TimeoutSeconds: 300}
+	due := switchcommand.ReportDue(req, realStart)
+	for _, skew := range []time.Duration{-6 * time.Hour, 6 * time.Hour} {
+		switchClock := metav1.NewTime(realStart.Add(skew))
+		cmd := &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "leaf", OwnerReferences: owner, ManagedFields: statusWrite(realStart)},
+			Spec:   api.SwitchCommandSpec{Request: req.DeepCopy()},
+			Status: api.SwitchCommandStatus{RequestID: "r1", Command: req.Command, Phase: api.SwitchCommandRunning, StartTime: &switchClock}}
+		c := fakeClient(t, leaf(), cmd)
+		res, err := Abandon(t.Context(), c, ns, "leaf", realStart.Add(time.Second))
+		if !errors.Is(err, ErrNotOverdue) || res.Abandoned || pending(t, c) == nil {
+			t.Fatalf("skew %s: a request started a second ago was abandoned: %+v %v", skew, res, err)
+		}
+		res, err = Abandon(t.Context(), c, ns, "leaf", due.Add(time.Second))
+		if err != nil || !res.Abandoned || res.StartedAt == nil || !res.StartedAt.Equal(realStart) {
+			t.Fatalf("skew %s: an overdue request was not abandoned: %+v %v", skew, res, err)
+		}
+	}
+	// No time recorded by kube-apiserver: refused, whatever startTime says.
+	old := metav1.NewTime(realStart.Add(-48 * time.Hour))
+	cmd := &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "leaf", OwnerReferences: owner},
+		Spec:   api.SwitchCommandSpec{Request: req.DeepCopy()},
+		Status: api.SwitchCommandStatus{RequestID: "r1", Command: req.Command, Phase: api.SwitchCommandRunning, StartTime: &old}}
+	c := fakeClient(t, leaf(), cmd)
+	if res, err := Abandon(t.Context(), c, ns, "leaf", realStart.Add(48*time.Hour)); !errors.Is(err, ErrNotOverdue) || res.Abandoned || !strings.Contains(err.Error(), "recorded no time") {
+		t.Fatalf("without a time from kube-apiserver: %+v %v", res, err)
+	}
+}
+
+// A request status does not show as started is not claimed to never run:
+// the switch may have started it and dropped its late result because
+// someone wrote another request's status in between.
+func TestPendingHintDoesNotClaimNeverRun(t *testing.T) {
+	cmd := &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "leaf",
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Switch", Name: "leaf", UID: "uid-leaf", Controller: ptr(true)}}},
+		Spec:   api.SwitchCommandSpec{Request: &api.SwitchCommandRequest{ID: "ran-late", Command: api.SwitchCommandShowInterfaces}},
+		Status: api.SwitchCommandStatus{RequestID: "other", Command: api.SwitchCommandShowVersion, Phase: api.SwitchCommandSucceeded}}
+	c := fakeClient(t, leaf(), cmd)
+	_, err := Issue(t.Context(), c, ns, "leaf", api.SwitchCommandRequest{ID: "next", Command: api.SwitchCommandShowVersion})
+	if !errors.Is(err, ErrPending) || strings.Contains(err.Error(), "never") || strings.Contains(err.Error(), "has not started it") {
+		t.Fatalf("issue: %v", err)
+	}
+	out, err := plugin(t.Context(), c, time.Now(), true, "status", "leaf")
+	if err != nil || strings.Contains(out, "not started by the switch") || !strings.Contains(out, "not reported as started by the switch") {
+		t.Fatalf("status: %q %v", out, err)
 	}
 }

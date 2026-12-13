@@ -25,8 +25,9 @@ func main() {
 	case errors.Is(err, kubectlsonic.ErrDifferences):
 		os.Exit(1)
 	default:
-		// The error may embed what the plugin read from the cluster.
-		fmt.Fprintln(os.Stderr, "error:", kubectlsonic.EscapeControl(err.Error()))
+		// The error may embed what the plugin read from the cluster: it is
+		// escaped to one line, so that it can forge no line of output.
+		fmt.Fprintln(os.Stderr, "error:", kubectlsonic.EscapeLine(err.Error()))
 		os.Exit(2)
 	}
 }
