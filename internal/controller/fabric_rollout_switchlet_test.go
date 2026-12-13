@@ -212,8 +212,8 @@ func TestRolloutTracksASwitchWhoseDeliveryChangesToSwitchlet(t *testing.T) {
 	st.Stalled = []string{"p"}
 	g.flipDelivery("s", api.ConfigDeliverySwitchlet)
 	st = g.step(st)
-	if st.Phase != api.FabricRolloutPaused || st.Reason != api.FabricRolloutReasonDeliveryChanged {
-		t.Fatalf("want Paused/%s, got %s/%s: %s", api.FabricRolloutReasonDeliveryChanged, st.Phase, st.Reason, st.Message)
+	if st.Phase != api.FabricRolloutPaused || st.Reason != api.FabricRolloutReasonOutOfOrderApply {
+		t.Fatalf("want Paused/%s, got %s/%s: %s", api.FabricRolloutReasonOutOfOrderApply, st.Phase, st.Reason, st.Message)
 	}
 	for _, want := range []string{"s", "MLAG peer p of s is stalled", "resume"} {
 		if !strings.Contains(st.Message, want) {
@@ -371,9 +371,9 @@ func TestRolloutLetsAnUnsentSupersededReleaseLeaveAfterAnUnrelatedSpecEdit(t *te
 }
 
 // A failure that happens while the rollout is in another sticky pause
-// (here DeliveryChanged) is named in that pause's message: the resume that
+// (here OutOfOrderApply) is named in that pause's message: the resume that
 // ends the pause acknowledges it, so it must have been reported.
-func TestRolloutReportsAFailureDuringADeliveryChangedPause(t *testing.T) {
+func TestRolloutReportsAFailureDuringAnOutOfOrderApplyPause(t *testing.T) {
 	enableSwitchletDelivery(t, true)
 	f := newStepFixture(t, api.FabricRollout{})
 	f.converged("p", nil)
@@ -385,8 +385,8 @@ func TestRolloutReportsAFailureDuringADeliveryChangedPause(t *testing.T) {
 	st.Stalled = []string{"p"}
 	f.flipDelivery("s", api.ConfigDeliverySwitchlet)
 	st = f.step(st)
-	if st.Reason != api.FabricRolloutReasonDeliveryChanged {
-		t.Fatalf("setup: want DeliveryChanged, got %s/%s: %s", st.Phase, st.Reason, st.Message)
+	if st.Reason != api.FabricRolloutReasonOutOfOrderApply {
+		t.Fatalf("setup: want OutOfOrderApply, got %s/%s: %s", st.Phase, st.Reason, st.Message)
 	}
 	// z rolls back a written revision while paused.
 	f.written("z", "R9", true)
@@ -397,7 +397,7 @@ func TestRolloutReportsAFailureDuringADeliveryChangedPause(t *testing.T) {
 	st = f.step(st)
 	reported = reported || (st.Reason == api.FabricRolloutReasonFailed && strings.Contains(st.Message, "z"))
 	if !reported {
-		t.Fatalf("z's rollback was never reported as a failure, yet the resume for DeliveryChanged acknowledged it: %s/%s: %s", st.Phase, st.Reason, st.Message)
+		t.Fatalf("z's rollback was never reported as a failure, yet the resume for OutOfOrderApply acknowledged it: %s/%s: %s", st.Phase, st.Reason, st.Message)
 	}
 }
 
@@ -430,7 +430,7 @@ func TestRolloutReportsADeliveryChangeConflictDuringAnotherPause(t *testing.T) {
 	seen := strings.Contains(st.Message, "configDelivery")
 	f.in.spec.Paused, f.in.spec.Resume = false, "1"
 	st = f.step(st)
-	seen = seen || st.Reason == api.FabricRolloutReasonDeliveryChanged || strings.Contains(st.Message, "configDelivery")
+	seen = seen || st.Reason == api.FabricRolloutReasonOutOfOrderApply || strings.Contains(st.Message, "configDelivery")
 	if !seen {
 		t.Fatalf("s's switchlet applies R1 while its MLAG peer p is rolled back, but the rollout never reported it (DeliveryChanged suppressed by the Failed pause, and the resume for p continued): %s/%s: %s", st.Phase, st.Reason, st.Message)
 	}
@@ -463,5 +463,29 @@ func TestRolloutPausesWhenAJoinTakesTheBatchPastBatchSize(t *testing.T) {
 	}
 	if !strings.Contains(st.Message, "2 switches in flight, more than batchSize 1") {
 		t.Fatalf("want the message to say that the batch exceeds batchSize: %s", st.Message)
+	}
+}
+
+// The pause for a switchlet that applies a generation the rollout did not
+// release does not claim that the switch's delivery changed: here the
+// switch was a switchlet switch from the start, and its generation was
+// written before the rollout tracked it.
+func TestRolloutOutOfOrderApplyDoesNotClaimADeliveryChange(t *testing.T) {
+	enableSwitchletDelivery(t, true)
+	f := newStepFixture(t, api.FabricRollout{})
+	f.converged("p", nil)
+	f.converged("s", nil)
+	f.mlag("p", "s")
+	f.in.members["s"].Spec.ConfigDelivery = api.ConfigDeliverySwitchlet // from the start
+	f.written("s", "R1", false)                                         // written before the rollout tracked it, switchlet applying
+	f.pending("s", "R2")
+	f.written("p", "R0", true) // p sent, not applied
+	st := f.step(&api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing, Stalled: []string{"p"}})
+	if st.Reason == api.FabricRolloutReasonOutOfOrderApply && strings.Contains(st.Message, "configDelivery of s changed") {
+		t.Fatalf("s never changed its delivery, but the message says it did: %s", st.Message)
+	}
+	if st.Reason != api.FabricRolloutReasonOutOfOrderApply || !strings.Contains(st.Message, "the switchlet of s applies a written generation the rollout did not release") ||
+		!strings.Contains(st.Message, "MLAG peer p of s is stalled") {
+		t.Fatalf("want a pause that says what the rollout sees, got %s/%s: %s", st.Phase, st.Reason, st.Message)
 	}
 }
