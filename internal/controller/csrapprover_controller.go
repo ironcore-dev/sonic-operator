@@ -458,7 +458,7 @@ func (r *CSRApproverReconciler) reconcileRenewal(ctx context.Context, csr *certi
 
 // checkRenewalAccess checks that the identity still has access: the Switch
 // object it was issued for still exists (same UID), is at that generation
-// and enrolled, and its RoleBinding binds exactly this identity. It returns
+// and enrolled, and the RoleBinding of this identity binds exactly it. It returns
 // the reason to deny, or "".
 func (r *CSRApproverReconciler) checkRenewalAccess(ctx context.Context, sw *api.Switch, id enrollment.SwitchIdentity) (string, error) {
 	username := id.Username()
@@ -474,19 +474,24 @@ func (r *CSRApproverReconciler) checkRenewalAccess(ctx context.Context, sw *api.
 	case !switchEnrolled(sw) || !id.Of(sw, sw.Spec.ProvisioningGeneration):
 		return fmt.Sprintf("switch %q is not enrolled at provisioning generation %d", id.Name, id.Generation), nil
 	}
-	binding := &rbacv1.RoleBinding{}
-	err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: r.Access.namespace(), Name: id.Name}, binding)
-	if apierrors.IsNotFound(err) {
-		return fmt.Sprintf("the RoleBinding of switch %q does not exist; its access was revoked", id.Name), nil
+	// The RoleBinding of the identity; until the switch access controller
+	// moved a switch to the per-identity names after an upgrade, the one an
+	// earlier release named after the switch.
+	for _, name := range []string{SwitchRoleName(username), legacyAccessName(id.Name, true)} {
+		binding := &rbacv1.RoleBinding{}
+		err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: r.Access.namespace(), Name: name}, binding)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if ownedBy(binding, id.Name, string(sw.UID)) && binding.DeletionTimestamp.IsZero() && len(binding.Subjects) == 1 &&
+			binding.Subjects[0].Kind == rbacv1.UserKind && binding.Subjects[0].Name == username {
+			return "", nil
+		}
 	}
-	if err != nil {
-		return "", err
-	}
-	if !ownedBy(binding, id.Name, string(sw.UID)) || len(binding.Subjects) != 1 ||
-		binding.Subjects[0].Kind != rbacv1.UserKind || binding.Subjects[0].Name != username {
-		return fmt.Sprintf("the RoleBinding of switch %q does not bind %s", id.Name, username), nil
-	}
-	return "", nil
+	return fmt.Sprintf("no RoleBinding of switch %q binds %s; its access was revoked", id.Name, username), nil
 }
 
 func (r *CSRApproverReconciler) setCondition(ctx context.Context, csr *certificatesv1.CertificateSigningRequest, t certificatesv1.RequestConditionType, msg string) error {

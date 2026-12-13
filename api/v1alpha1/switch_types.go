@@ -180,12 +180,15 @@ const (
 	// Either the switch retried or lost its key, or someone else tried to
 	// enroll in its place. It is cleared when a new window opens.
 	SwitchConditionEnrollmentConflict = "EnrollmentConflict"
-	// SwitchConditionAccessRevocationIncomplete is True while revoking the
-	// access of an earlier identity of the switch (after a bump of
-	// spec.provisioningGeneration) left a per-switch RBAC object behind,
-	// typically one that someone else's finalizer keeps and that the CSR
-	// approver may not rewrite. The message names the objects. It is
-	// removed once they are gone.
+	// SwitchConditionAccessRevocationIncomplete is True while a per-switch
+	// RBAC object needs an operator. With the reason
+	// AccessRevocationIncomplete, revoking the access of an identity of the
+	// switch (after a bump of spec.provisioningGeneration, or the Switch's
+	// deletion) left it behind, typically one that someone else's finalizer
+	// keeps and whose per-switch labels were removed. With the reason
+	// AccessGrantBlocked, an object that is not the switch's occupies a name
+	// of the current identity's access, which is therefore not written. The
+	// message names the objects. It is removed once they are gone.
 	SwitchConditionAccessRevocationIncomplete = "AccessRevocationIncomplete"
 
 	// SwitchIdentityGroup is the group of every switch client certificate.

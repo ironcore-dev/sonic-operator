@@ -3,7 +3,9 @@
 # not in the manager, so this Role is bound to the approver's ServiceAccount.
 # RBAC lets the approver grant only permissions it holds, so this Role
 # holds every verb the per-switch Role grants (without resourceNames), plus
-# the writes of the per-switch Role, RoleBinding and Lease. The switch can
+# the writes of the per-switch Roles, RoleBindings and Lease, and list on
+# Roles and RoleBindings to find those of every identity of a switch by
+# their label. The switch can
 # never create its Lease, because create cannot be restricted by
 # resourceNames; the approver creates it before the RoleBinding. RBAC alone
 # would let the approver bind this Role, which reads every Secret here, to
@@ -27,6 +29,7 @@ rules:
   - rolebindings
   verbs:
   - get
+  - list
   - create
   - update
   - delete

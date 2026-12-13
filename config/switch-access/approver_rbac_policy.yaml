@@ -2,8 +2,8 @@
 # get, create, update and delete on ClusterRoles and ClusterRoleBindings, to
 # write per switch the grant to read and delete the switch's own renewal
 # request (docs/design/target-architecture-revised.md, "The switchlet"),
-# and on Roles and RoleBindings in sonic-switches, to write per switch the
-# Role and RoleBinding of the switch's own objects; it creates and updates
+# and on Roles and RoleBindings in sonic-switches, to write per switch
+# identity the Role and RoleBinding of the switch's own objects; it creates and updates
 # the switch's Lease there. RBAC cannot restrict create by name, and the
 # names are per switch, so RBAC alone would let a compromised approver
 #   - bind its own ClusterRole, which approves for the kube-apiserver-client
@@ -28,36 +28,55 @@
 #     sonic.k8c.io/client-certificate-not-after that the switchlet wrote,
 #     with exactly the value it has; the approver can neither add nor change
 #     it, only keep or remove it;
-#   - ClusterRoles and ClusterRoleBindings are named
-#     sonic-switch-renewal-<switch>; Roles, RoleBindings and Leases <switch>;
+#   - every RBAC object is named after the switch identity it grants,
+#     switch:<switch>:<tag>:<generation>: Roles and RoleBindings
+#     sonic-switch:<switch>:<tag>:<generation>, ClusterRoles and
+#     ClusterRoleBindings sonic-switch-renewal:<switch>:<tag>:<generation>
+#     (<tag> twelve lowercase hex digits, <generation> a positive decimal
+#     number). A switch name has no colon, so the name parses back to one
+#     switch and one identity. Leases are named <switch>;
 #   - a ClusterRole has no aggregation rule and one rule: get, list, watch
 #     or delete on certificatesigningrequests with resourceNames exactly
-#     [its own name];
+#     [sonic-switch-renewal-<switch>], the switch's renewal request;
 #   - a Role has exactly the six per-switch rules, each with resourceNames
-#     exactly [its own name];
+#     exactly [<switch>];
 #   - a (Cluster)RoleBinding binds the (Cluster)Role of the same name to
-#     exactly one subject, a User switch:<switch>:...;
+#     exactly one subject, the User of the identity in its name;
 #   - an update or delete is allowed only of an object that already carries
 #     the per-switch labels of its name, so the approver cannot rewrite or
-#     delete its own grants or anyone else's objects. One exception, so that
-#     revocation is not stopped by someone (a GitOps tool that re-labels
-#     what it adopts, for example) removing a label: a ClusterRole,
-#     ClusterRoleBinding, Role or RoleBinding named after a switch may be
-#     deleted without the labels if it has an owner reference to the Switch
-#     <switch>, or is a binding whose every subject is a User
-#     switch:<switch>:.... A delete confers nothing; this admits deleting
-#     only what grants that switch's identities, or what the Switch owns,
-#     not the approver's own grants, other bindings in sonic-switches or
-#     any cluster-wide object outside the sonic-switch-renewal-<switch>
-#     names. Such an object is never updated without the labels.
+#     delete its own grants or anyone else's objects. Two exceptions:
+#     - so that revocation is not stopped by someone (a GitOps tool that
+#       re-labels what it adopts, for example) removing a label: a
+#       ClusterRole, ClusterRoleBinding, Role or RoleBinding named after a
+#       switch may be deleted without the labels if it has an owner
+#       reference to the Switch <switch>, or is a binding whose every
+#       subject is a User switch:<switch>:.... A delete confers nothing;
+#       this admits deleting only what grants that switch's identities, or
+#       what the Switch owns, not the approver's own grants, other bindings
+#       in sonic-switches or any cluster-wide object outside the per-switch
+#       names. Such an object is never updated without the labels;
+#     - so that someone else's finalizer cannot keep a revoked grant: an
+#       update of an object that carries the per-switch labels and is being
+#       deleted (deletionTimestamp set) that leaves it without finalizers is
+#       admitted whatever else it carries. kube-apiserver deletes the
+#       object with that write, so all it can do is finish a deletion the
+#       approver may make anyway. The controller changes nothing but the
+#       finalizers in it, which RBAC does not check against the role a
+#       binding refers to.
+#   - Earlier releases named the RBAC objects after the switch alone,
+#     <switch> and sonic-switch-renewal-<switch>. Under those names the
+#     approver may only delete and release, never create or rewrite: a
+#     role under a name that does not change with the identity would give
+#     a revoked identity its access back through any binding to it that is
+#     left.
 # What it does not and cannot enforce:
 #   - The approver may delete the per-switch objects of every switch. That
 #     is its job: revoking a switch's access deletes them.
-#   - The UID in the owner reference is not checked against the Switch, and
-#     a RoleBinding is checked to bind the Role of its own name, not what
-#     that Role grants. A Role named like a switch that someone else created
-#     in sonic-switches could be bound to that name's switch identity;
-#     keep no other Roles in sonic-switches.
+#   - The UID in the owner reference is not checked against the Switch, nor
+#     the tag in a name against the Switch's UID. A RoleBinding is checked
+#     to bind the Role of its own name, not what that Role grants: a Role of
+#     a per-switch name that someone else created in sonic-switches could be
+#     bound to that name's identity; keep no other Roles in sonic-switches.
 #   - A Lease's spec is not checked.
 # It matches the approver by its ServiceAccount name in any namespace;
 # Leases only in sonic-switches, so that the approver's leader election
@@ -114,18 +133,44 @@ spec:
     expression: "request.operation != 'DELETE'"
   - name: kind
     expression: "request.kind.kind"
+  - name: name
+    expression: "variables.obj.metadata.name"
+  - name: namespaced
+    expression: "variables.kind in ['Role', 'RoleBinding']"
   - name: prefix
-    expression: "'sonic-switch-renewal-'"
+    expression: "variables.namespaced ? 'sonic-switch:' : 'sonic-switch-renewal:'"
+  # A name of the current scheme: <prefix><switch>:<tag>:<generation>.
+  - name: perIdentity
+    expression: >-
+      variables.kind != 'Lease' && (variables.namespaced ?
+        variables.name.matches('^sonic-switch:[a-z0-9]([-a-z0-9.]*[a-z0-9])?:[0-9a-f]{12}:[1-9][0-9]{0,18}$') :
+        variables.name.matches('^sonic-switch-renewal:[a-z0-9]([-a-z0-9.]*[a-z0-9])?:[0-9a-f]{12}:[1-9][0-9]{0,18}$'))
+  # A name of an earlier release: <switch>, or sonic-switch-renewal-<switch>.
+  - name: legacy
+    expression: >-
+      variables.kind != 'Lease' && !variables.name.contains(':') &&
+      (variables.namespaced || (variables.name.startsWith('sonic-switch-renewal-') && size(variables.name) > size('sonic-switch-renewal-')))
   - name: switchName
     expression: >-
-      variables.kind == 'ClusterRole' || variables.kind == 'ClusterRoleBinding' ?
-        (variables.obj.metadata.name.startsWith(variables.prefix) ? variables.obj.metadata.name.substring(size(variables.prefix)) : '') :
-        variables.obj.metadata.name
+      variables.kind == 'Lease' ? (variables.name.contains(':') ? '' : variables.name) :
+      variables.perIdentity ? variables.name.split(':')[1] :
+      variables.legacy ? (variables.namespaced ? variables.name : variables.name.substring(size('sonic-switch-renewal-'))) :
+      ''
+  # The switch identity a per-identity name stands for.
+  - name: identity
+    expression: >-
+      variables.perIdentity ? 'switch:' + variables.name.substring(size(variables.prefix)) : ''
   - name: labels
     expression: >-
       {'sonic.k8c.io/switch': string(variables.switchName),
        'app.kubernetes.io/component': 'switch-access',
        'app.kubernetes.io/managed-by': 'sonic-operator'}
+  # An update that releases an object being deleted: it leaves no
+  # finalizers, so kube-apiserver deletes the object with it.
+  - name: release
+    expression: >-
+      request.operation == 'UPDATE' && has(oldObject.metadata.deletionTimestamp) &&
+      (!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0)
   - name: unlabelledDelete
     # A delete of an RBAC object named after a switch that lost the
     # per-switch labels, and that is still the switch's: owned by the Switch
@@ -139,7 +184,14 @@ spec:
        oldObject.subjects.all(s, s.kind == 'User' && s.name.startsWith('switch:' + variables.switchName + ':')))
   validations:
   - expression: "variables.switchName != ''"
-    message: the CSR approver may write and delete only the per-switch objects, ClusterRoles and ClusterRoleBindings named sonic-switch-renewal-<switch>
+    message: >-
+      the CSR approver may write and delete only the per-switch objects: Roles and RoleBindings named
+      sonic-switch:<switch>:<tag>:<generation>, ClusterRoles and ClusterRoleBindings named
+      sonic-switch-renewal:<switch>:<tag>:<generation>, and Leases named <switch>
+  - expression: "!variables.legacy || request.operation == 'DELETE' || variables.release"
+    message: >-
+      the CSR approver may only delete RBAC objects under the names of earlier releases (<switch>,
+      sonic-switch-renewal-<switch>), never create or rewrite them
   - expression: >-
       (has(variables.obj.metadata.labels) &&
        variables.labels.all(k, k in variables.obj.metadata.labels && variables.obj.metadata.labels[k] == variables.labels[k]) &&
@@ -149,10 +201,10 @@ spec:
     message: >-
       the CSR approver may update and delete only objects that carry the per-switch labels of their name, and delete,
       without them, only an RBAC object owned by the Switch of its name or a binding of only that switch's identities
-  - expression: "!variables.write || object.metadata.labels == variables.labels"
+  - expression: "!variables.write || variables.release || object.metadata.labels == variables.labels"
     message: the CSR approver may set exactly the per-switch labels sonic.k8c.io/switch=<switch>, app.kubernetes.io/component=switch-access and app.kubernetes.io/managed-by=sonic-operator
   - expression: >-
-      !variables.write ||
+      !variables.write || variables.release ||
       ((!has(object.metadata.annotations) || size(object.metadata.annotations) == 0 ||
         (variables.kind == 'Lease' && request.operation == 'UPDATE' &&
          has(oldObject.metadata.annotations) &&
@@ -161,7 +213,7 @@ spec:
        (!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0))
     message: the CSR approver may set no annotations and no finalizers; it may only keep, unchanged, the switchlet's annotation sonic.k8c.io/client-certificate-not-after on a Lease
   - expression: >-
-      !variables.write || (
+      !variables.write || variables.release || (
         has(object.metadata.ownerReferences) && size(object.metadata.ownerReferences) == 1 &&
         object.metadata.ownerReferences[0].apiVersion == 'sonic.k8c.io/v1alpha1' &&
         object.metadata.ownerReferences[0].kind == 'Switch' &&
@@ -170,21 +222,21 @@ spec:
         (!has(object.metadata.ownerReferences[0].blockOwnerDeletion) || !object.metadata.ownerReferences[0].blockOwnerDeletion))
     message: an object written by the CSR approver must be owned and controlled by the Switch it is named after, and by nothing else
   - expression: >-
-      !variables.write || variables.kind != 'ClusterRole' || (
+      !variables.write || variables.release || variables.kind != 'ClusterRole' || (
         !has(object.aggregationRule) &&
         has(object.rules) && size(object.rules) == 1 &&
         !has(object.rules[0].nonResourceURLs) &&
         has(object.rules[0].apiGroups) && object.rules[0].apiGroups == ['certificates.k8s.io'] &&
         has(object.rules[0].resources) && object.rules[0].resources == ['certificatesigningrequests'] &&
-        has(object.rules[0].resourceNames) && object.rules[0].resourceNames == [object.metadata.name] &&
+        has(object.rules[0].resourceNames) && object.rules[0].resourceNames == ['sonic-switch-renewal-' + variables.switchName] &&
         object.rules[0].verbs.all(v, v in ['get', 'list', 'watch', 'delete']))
-    message: a ClusterRole written by the CSR approver may only grant get, list, watch and delete on the one renewal request of its name
+    message: a ClusterRole written by the CSR approver may only grant get, list, watch and delete on the renewal request of its switch
   - expression: >-
-      !variables.write || variables.kind != 'Role' || (
+      !variables.write || variables.release || variables.kind != 'Role' || (
         has(object.rules) && size(object.rules) == 6 &&
         object.rules.all(r,
           !has(r.nonResourceURLs) &&
-          has(r.resourceNames) && r.resourceNames == [object.metadata.name] &&
+          has(r.resourceNames) && r.resourceNames == [variables.switchName] &&
           has(r.apiGroups) && has(r.resources) && has(r.verbs) && (
             (r.apiGroups == ['sonic.k8c.io'] && r.resources == ['switchconfigs'] && r.verbs == ['get', 'list', 'watch']) ||
             (r.apiGroups == ['sonic.k8c.io'] && r.resources == ['switchconfigs/status'] && r.verbs == ['get', 'update', 'patch']) ||
@@ -192,9 +244,9 @@ spec:
             (r.apiGroups == ['sonic.k8c.io'] && r.resources == ['switchcommands'] && r.verbs == ['get', 'list', 'watch']) ||
             (r.apiGroups == ['sonic.k8c.io'] && r.resources == ['switchcommands/status'] && r.verbs == ['get', 'update', 'patch']) ||
             (r.apiGroups == ['coordination.k8s.io'] && r.resources == ['leases'] && r.verbs == ['get', 'update']))))
-    message: a Role written by the CSR approver may only grant the per-switch rules, on the objects of its own name
+    message: a Role written by the CSR approver may only grant the per-switch rules, on the objects of its switch
   - expression: >-
-      !variables.write || !(variables.kind in ['ClusterRoleBinding', 'RoleBinding']) || (
+      !variables.write || variables.release || !(variables.kind in ['ClusterRoleBinding', 'RoleBinding']) || (
         object.roleRef.apiGroup == 'rbac.authorization.k8s.io' &&
         object.roleRef.kind == (variables.kind == 'RoleBinding' ? 'Role' : 'ClusterRole') &&
         object.roleRef.name == object.metadata.name &&
@@ -202,8 +254,8 @@ spec:
         object.subjects[0].kind == 'User' &&
         has(object.subjects[0].apiGroup) && object.subjects[0].apiGroup == 'rbac.authorization.k8s.io' &&
         (!has(object.subjects[0].namespace) || object.subjects[0].namespace == '') &&
-        object.subjects[0].name.startsWith('switch:' + variables.switchName + ':'))
-    message: a binding written by the CSR approver may only bind the role of its own name to that switch's identity
+        object.subjects[0].name == variables.identity)
+    message: a binding written by the CSR approver may only bind the role of its own name to the switch identity that name stands for
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

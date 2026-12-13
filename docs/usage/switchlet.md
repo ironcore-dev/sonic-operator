@@ -310,8 +310,9 @@ Set `spec.configDelivery: Switchlet` and run the manager with
      `sonic-switch-renewal-<switch>` (the bootstrap carries the name as
      `renewalCertificateSigningRequest`). Together with the switch's Role
      and RoleBinding, the approver writes a ClusterRole and
-     ClusterRoleBinding `sonic-switch-renewal-<switch>` that let the
-     switch's identity get, watch and delete this one request. The switch
+     ClusterRoleBinding `sonic-switch-renewal:<switch>:<tag>:<generation>`
+     that let the switch's identity get, watch and delete this one
+     request. The switch
      group may create requests (`config/switch-access/switch_role.yaml`).
    - If there is none, it creates it: signer
      `kubernetes.io/kube-apiserver-client`, usages `digital signature` and

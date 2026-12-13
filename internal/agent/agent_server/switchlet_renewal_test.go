@@ -396,11 +396,12 @@ func (e *accessEnv) enrolledSwitch(name string) *api.Switch {
 	if err := e.admin.Status().Update(ctx, sw); err != nil {
 		e.t.Fatal(err)
 	}
+	username := api.SwitchIdentityUsername(name, sw.UID, 1)
 	eventually(e.t, "the switch's RoleBinding and renewal ClusterRoleBinding", func() bool {
 		rb, crb := &rbacv1.RoleBinding{}, &rbacv1.ClusterRoleBinding{}
-		return e.admin.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: name}, rb) == nil &&
+		return e.admin.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: controller.SwitchRoleName(username)}, rb) == nil &&
 			metav1.IsControlledBy(rb, sw) &&
-			e.admin.Get(ctx, client.ObjectKey{Name: enrollment.RenewalCSRName(name)}, crb) == nil && metav1.IsControlledBy(crb, sw)
+			e.admin.Get(ctx, client.ObjectKey{Name: controller.SwitchRenewalRoleName(username)}, crb) == nil && metav1.IsControlledBy(crb, sw)
 	})
 	return sw
 }
@@ -633,8 +634,9 @@ func TestApproverHandsOverAnAnnotatedLease(t *testing.T) {
 	if err := e.admin.Delete(ctx, first); err != nil {
 		t.Fatal(err)
 	}
+	firstUser := api.SwitchIdentityUsername(name, first.UID, 1)
 	eventually(t, "the earlier switch's access is revoked", func() bool {
-		return apierrors.IsNotFound(e.admin.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: name}, &rbacv1.RoleBinding{}))
+		return apierrors.IsNotFound(e.admin.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: controller.SwitchRoleName(firstUser)}, &rbacv1.RoleBinding{}))
 	})
 	second := e.enrolledSwitch(name)
 	handed := e.lease(name)
