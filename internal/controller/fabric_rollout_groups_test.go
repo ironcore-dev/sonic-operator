@@ -355,7 +355,7 @@ func TestRolloutReleasesARepairAheadOfItsStageOnlyOnceCompiled(t *testing.T) {
 
 	// Compiled against the current inputs, the repair goes first.
 	f.pending("leaf-1b", "Fix")
-	if st = f.step(st); !slices.Equal(st.Batch, []api.FabricRolloutRelease{{Switch: "leaf-1b", Revision: unitRevision("Fix"), SwitchGeneration: 1}}) {
+	if st = f.step(st); !slices.Equal(st.Batch, []api.FabricRolloutRelease{{Switch: "leaf-1b", Revision: unitRevision("Fix")}}) {
 		t.Fatalf("want batch [leaf-1b] with its current revision once compiled, got %v (%s/%s: %s)", st.Batch, st.Phase, st.Reason, st.Message)
 	}
 }
@@ -430,5 +430,38 @@ func TestRolloutRepairsSpinesAcrossThreeStagesOneAtATime(t *testing.T) {
 	want := [][]string{{"spine-2", "leaf-1"}, {"spine-3"}, {"spine-1"}, {"leaf-9"}, {string(api.FabricRolloutComplete)}, {string(api.FabricRolloutComplete)}}
 	if !slices.EqualFunc(order, want, slices.Equal) {
 		t.Fatalf("want order %v, got %v", want, order)
+	}
+}
+
+// A later-stage repair that the compiler refuses to compile (Compiled=False,
+// so its inputs digest never matches) holds back only itself and the
+// switches that wait for it (its MLAG peer leaf-1a): the unrelated canary
+// leaf-2a is released, and the message names the held switches.
+func TestRolloutReleasesTheRestWhenARepairCannotCompile(t *testing.T) {
+	f := newStepFixture(t, api.FabricRollout{BatchSize: 2, Stages: []api.FabricRolloutStage{canaryStage}})
+	f.converged("leaf-1a", map[string]string{"canary": "true"})
+	f.converged("leaf-2a", map[string]string{"canary": "true"})
+	f.converged("leaf-1b", nil)
+	f.mlag("leaf-1a", "leaf-1b")
+	f.written("leaf-1b", "R1", true)
+	f.failed("leaf-1b")
+	prev := &api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing,
+		Failed: []api.FabricRolloutRelease{{Switch: "leaf-1b", Revision: unitRevision("R1")}}}
+	f.pending("leaf-1a", "Fix")
+	f.pending("leaf-2a", "Fix")
+	f.pending("leaf-1b", "Fix")
+	f.changedInputs("leaf-1b")
+	f.in.members["leaf-1b"].Status.Conditions = []metav1.Condition{{Type: ConditionCompiled, Status: metav1.ConditionFalse, Reason: compiledReasonTooLarge}}
+	st := f.step(prev)
+	if !inBatch(st, "leaf-2a") {
+		t.Fatalf("canary leaf-2a (no relation to leaf-1b) is not released while later-stage leaf-1b cannot compile: %v %s/%s: %s", releaseNames(st.Batch), st.Phase, st.Reason, st.Message)
+	}
+	if inBatch(st, "leaf-1a") || inBatch(st, "leaf-1b") {
+		t.Fatalf("released %v: leaf-1b's held revision is stale, and leaf-1a must wait for its peer's repair", releaseNames(st.Batch))
+	}
+	for _, want := range []string{"held back:", "leaf-1b (Compiled=False: " + compiledReasonTooLarge + ") (not compiled against its current inputs)", "leaf-1a (MLAG peer leaf-1b rolled back its revision"} {
+		if !strings.Contains(st.Message, want) {
+			t.Fatalf("the message must contain %q: %s", want, st.Message)
+		}
 	}
 }

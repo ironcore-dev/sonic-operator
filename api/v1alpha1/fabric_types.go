@@ -72,12 +72,14 @@ const (
 	// a newer revision is compiled for it (that switch is then released
 	// first), or when it leaves the fabric or the SwitchMLAG is removed.
 	FabricRolloutReasonBlocked = "Blocked"
-	// FabricRolloutReasonDeliveryChanged pauses a rollout when a switch's
-	// spec.configDelivery changed to Switchlet while its SwitchConfig carried
-	// a generation that was never sent, and its switchlet now applies it
-	// while another member of its MLAG pair or another spine has not
-	// converged. Resume continues.
-	FabricRolloutReasonDeliveryChanged = "DeliveryChanged"
+	// FabricRolloutReasonOutOfOrderApply pauses a rollout when the switchlet
+	// of a switch applies a written generation the rollout did not release
+	// (for example after the switch's spec.configDelivery changed to
+	// Switchlet while its SwitchConfig carried a generation that was never
+	// sent), while another member of its MLAG pair or another spine has not
+	// converged, or while it takes the batch past batchSize. Resume
+	// continues.
+	FabricRolloutReasonOutOfOrderApply = "OutOfOrderApply"
 	// FabricRolloutReasonDisabled is the reason of phase Inactive.
 	FabricRolloutReasonDisabled = "StagedRolloutDisabled"
 )
@@ -204,16 +206,11 @@ type FabricRolloutRelease struct {
 	// +required
 	// +kubebuilder:validation:MaxLength=64
 	Revision string `json:"revision"`
-	// SwitchGeneration is, in the batch, the Switch's metadata.generation
-	// when the revision was released; 0 when it is not known. A change of
-	// the Switch's spec, such as spec.configDelivery, while it is released
-	// is seen by it.
-	// +optional
-	SwitchGeneration int64 `json:"switchGeneration,omitempty"`
-	// Switchlet is set, in the batch, when the switch was delivered by its
-	// switchlet when the revision was released. The manager can tell that a
-	// revision was never sent only for a switch it delivered by push since
-	// the release.
+	// Switchlet is set, in the batch, when the Switch's spec.configDelivery
+	// was Switchlet when the revision was released, or at any rollout step
+	// since. A switchlet applies whatever its SwitchConfig carries, so the
+	// manager can tell that a revision was never applied only for a switch
+	// whose spec.configDelivery was Push throughout.
 	// +optional
 	Switchlet bool `json:"switchlet,omitempty"`
 }
