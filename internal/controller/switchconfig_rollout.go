@@ -14,6 +14,7 @@ import (
 	"sort"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	switchutil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -136,7 +137,7 @@ func (r *SwitchConfigReconciler) rolloutDecision(ctx context.Context, sw *api.Sw
 		return "", "", nil
 	}
 	changed := exists && !specEqual(&current.Spec, &desired.Spec)
-	unsent := exists && r.unsentGeneration(current)
+	unsent := exists && r.unsentGeneration(sw, current)
 	var reader client.Reader = r.Client
 	if changed || unsent {
 		reader = r.reader()
@@ -165,7 +166,7 @@ func (r *SwitchConfigReconciler) rolloutDecision(ctx context.Context, sw *api.Sw
 	}
 	*current = *fresh
 	changed = !specEqual(&current.Spec, &desired.Spec)
-	unsent = r.unsentGeneration(current)
+	unsent = r.unsentGeneration(sw, current)
 	if !changed && !unsent {
 		return name, "", nil
 	}
@@ -180,9 +181,10 @@ func (r *SwitchConfigReconciler) rolloutDecision(ctx context.Context, sw *api.Sw
 }
 
 // unsentGeneration reports whether the delivery never sent a changed
-// SwitchConfig generation, nor reported it applied.
-func (r *SwitchConfigReconciler) unsentGeneration(sc *api.SwitchConfig) bool {
-	return r.Delivery != nil && sc.Generation > 1 && !switchConfigSent(sc)
+// SwitchConfig generation, nor reported it applied. A switchlet switch
+// watches its SwitchConfig, so for it writing a generation is sending it.
+func (r *SwitchConfigReconciler) unsentGeneration(sw *api.Switch, sc *api.SwitchConfig) bool {
+	return r.Delivery != nil && !switchutil.DeliveredBySwitchlet(sw) && sc.Generation > 1 && !switchConfigSent(sc)
 }
 
 // holdBack keeps the switch's current SwitchConfig and Secret, sends nothing

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	switchutil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -142,8 +143,18 @@ type rolloutInput struct {
 	inputs map[string]string
 	now    time.Time
 	// push is set when the manager's compiler delivers each SwitchConfig
-	// itself, so only that delivery reports a generation as applied.
+	// itself, so only that delivery reports a generation as applied. See
+	// pushes for a switchlet switch.
 	push bool
+}
+
+// pushes reports whether the manager delivers the switch's SwitchConfig
+// itself. A switchlet switch watches its SwitchConfig: writing a generation
+// delivers it, and the switchlet applies it whatever the compiler holds, so
+// it is never "written but not sent", and a superseded revision still
+// converges.
+func (in *rolloutInput) pushes(sw *api.Switch) bool {
+	return in.push && !switchutil.DeliveredBySwitchlet(sw)
 }
 
 func (in *rolloutInput) batchSize() int {
@@ -528,7 +539,7 @@ func (in *rolloutInput) evaluateBatch(st *api.FabricRolloutStatus) ([]string, []
 			continue // deleted or left the fabric
 		}
 		state := releaseState(sw, in.configs[r.Switch], r.Revision, in.fabric)
-		if state == memberWaiting && in.push && supersededWritten(sw, in.configs[r.Switch], r.Revision, in.fabric) {
+		if state == memberWaiting && in.pushes(sw) && supersededWritten(sw, in.configs[r.Switch], r.Revision, in.fabric) {
 			if !switchConfigSent(in.configs[r.Switch]) {
 				// Nothing of the released revision reached the switch, so
 				// it is superseded as if it had never been written. The
@@ -779,7 +790,9 @@ type FabricRolloutReconciler struct {
 	// nothing to a switch whose newer revision is held, so a released
 	// revision that a newer one supersedes after it was written cannot
 	// converge: if it was never sent, the switch leaves its batch; if it was
-	// sent, the rollout pauses with reason Superseded at once.
+	// sent, the rollout pauses with reason Superseded at once. A switchlet
+	// switch is waited for as without it: writing its SwitchConfig delivers
+	// it.
 	DeliversSwitchConfig bool
 	// Namespace holds the SwitchConfigs. Defaults to sonic-switches.
 	Namespace string
@@ -900,7 +913,7 @@ func (r *FabricRolloutReconciler) confirmUnsent(ctx context.Context, in *rollout
 	}
 	for _, rel := range st.Batch {
 		sw, sc := in.members[rel.Switch], in.configs[rel.Switch]
-		if sw == nil || !supersededWritten(sw, sc, rel.Revision, in.fabric) || switchConfigSent(sc) {
+		if sw == nil || !in.pushes(sw) || !supersededWritten(sw, sc, rel.Revision, in.fabric) || switchConfigSent(sc) {
 			continue
 		}
 		freshSC, freshSW := &api.SwitchConfig{}, &api.Switch{}
