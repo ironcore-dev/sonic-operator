@@ -28,11 +28,14 @@ const intentReasonCompilerDisabled = "IntentCompilerDisabled"
 // IntentDisabledSubnetReconciler runs when the intent compiler is disabled.
 // It lets a deleted Subnet that still carries the finalizer
 // sonic.k8c.io/intent-subnet go, but only when the Subnet no longer controls a
-// SwitchVLAN with members: that is the only thing the finalizer protects (see
-// releaseVLAN), and garbage collection deletes the Subnet's other products.
-// Otherwise it keeps the finalizer and reports the SwitchVLANs that are left.
-// It never writes a device object and never releases a VLAN itself: with the
-// intent compiler disabled, the intent layer changes nothing on the switches.
+// SwitchVLAN with members and its status records no members
+// (SubnetStatus.VLANMembers): that is the only thing the finalizer protects
+// (see finalizeSubnet), and garbage collection deletes the Subnet's other
+// products. Otherwise it keeps the finalizer and reports what is left. It
+// never changes the spec of a device object and never releases a VLAN
+// itself: with the intent compiler disabled, the intent layer changes nothing
+// on the switches. It only removes the finalizer sonic.k8c.io/intent-vlan
+// from the Subnet's SwitchVLANs without members when it lets the Subnet go.
 //
 // It looks only at Subnets that are being deleted and carry the finalizer,
 // which only the intent compiler adds, so it writes nothing in a cluster that
@@ -61,13 +64,34 @@ func (r *IntentDisabledSubnetReconciler) Reconcile(ctx context.Context, req ctrl
 		return ctrl.Result{}, err
 	}
 	var left []string
+	var memberless []*api.SwitchVLAN
 	for i := range vlans.Items {
 		v := &vlans.Items[i]
-		if _, uid := intentControllerOf(v); uid == subnet.UID && len(v.Spec.Members) > 0 {
+		if _, uid := intentControllerOf(v); uid != subnet.UID {
+			continue
+		}
+		if len(v.Spec.Members) > 0 {
 			left = append(left, fmt.Sprintf("%s (VLAN %d on switch %s)", v.Name, v.Spec.VLANID, v.Spec.SwitchRef.Name))
+		} else {
+			memberless = append(memberless, v)
+		}
+	}
+	for _, e := range subnet.Status.VLANMembers {
+		if len(e.Members) > 0 {
+			left = append(left, fmt.Sprintf("the recorded members of VLAN %d on switch %s", subnet.Status.VLANID, e.Switch))
 		}
 	}
 	if len(left) == 0 {
+		// Nothing to hold: the finalizer sonic.k8c.io/intent-vlan of the
+		// Subnet's SwitchVLANs without members would only keep the garbage
+		// collector from deleting them.
+		for _, v := range memberless {
+			if controllerutil.RemoveFinalizer(v, intentVLANFinalizer) {
+				if err := r.Update(ctx, v); client.IgnoreNotFound(err) != nil {
+					return ctrl.Result{}, err
+				}
+			}
+		}
 		controllerutil.RemoveFinalizer(subnet, intentSubnetFinalizer)
 		return ctrl.Result{}, client.IgnoreNotFound(r.Update(ctx, subnet))
 	}
@@ -76,8 +100,8 @@ func (r *IntentDisabledSubnetReconciler) Reconcile(ctx context.Context, req ctrl
 	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 		Type: api.IntentConditionCompiled, Status: metav1.ConditionFalse, ObservedGeneration: subnet.Generation, Reason: intentReasonCompilerDisabled,
 		Message: truncateMessage(fmt.Sprintf("The Subnet is being deleted, but the intent compiler is disabled, so its SwitchVLANs with members are not released: %s. "+
-			"Enable --enable-intent-compiler to release them, or remove each VLAN from its switch and delete the SwitchVLAN; the finalizer %s is removed once none is left",
-			strings.Join(left, ", "), intentSubnetFinalizer)),
+			"Enable --enable-intent-compiler to release them, or remove each VLAN from its switch, then delete the SwitchVLAN (removing its finalizer %s) or the record in the Subnet's status; the finalizer %s is removed once none is left",
+			strings.Join(left, ", "), intentVLANFinalizer, intentSubnetFinalizer)),
 	})
 	if !equality.Semantic.DeepEqual(status, &subnet.Status) {
 		subnet.Status = *status

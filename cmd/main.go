@@ -323,8 +323,12 @@ func main() {
 		setupLog.Error(err, "unable to check whether the Subnet CRD is installed")
 		os.Exit(1)
 	}
+	if err := checkIntentCRDs(enableIntentCompiler, subnetCRD); err != nil {
+		setupLog.Error(err, "the intent compiler cannot start")
+		os.Exit(1)
+	}
 	if !subnetCRD {
-		setupLog.Info("the Subnet CRD is not installed; Subnets are not watched and the intent compiler cannot be enabled")
+		setupLog.Info("the Subnet CRD is not installed; Subnets are not watched")
 	}
 
 	if err := (&controller.SwitchReconciler{
@@ -615,4 +619,14 @@ func parseUintRange(s string) (uint32, uint32, error) {
 		return 0, 0, fmt.Errorf("%q is not a min-max range: %w", s, err)
 	}
 	return uint32(a), uint32(b), nil
+}
+
+// checkIntentCRDs refuses to start the intent compiler without the intent
+// CRDs: its watches on them would keep the manager from starting, with an
+// error that does not name the cause.
+func checkIntentCRDs(enabled, subnetCRDInstalled bool) error {
+	if enabled && !subnetCRDInstalled {
+		return fmt.Errorf("--enable-intent-compiler is set, but the API server does not serve the Subnet kind (sonic.k8c.io/v1alpha1): install the intent CRDs (VPC, Subnet, VPCPeering, External) or unset the flag")
+	}
+	return nil
 }

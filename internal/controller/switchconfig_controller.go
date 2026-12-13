@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"time"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
@@ -708,7 +709,7 @@ var subnetAllocationChanged = predicate.Funcs{
 		o, ok1 := e.ObjectOld.(*api.Subnet)
 		n, ok2 := e.ObjectNew.(*api.Subnet)
 		return !ok1 || !ok2 || o.Status.VLANID != n.Status.VLANID || o.Status.VNI != n.Status.VNI || o.Status.RouteTarget != n.Status.RouteTarget ||
-			!o.DeletionTimestamp.Equal(n.DeletionTimestamp)
+			!slices.Equal(o.Status.Switches, n.Status.Switches) || !o.DeletionTimestamp.Equal(n.DeletionTimestamp)
 	},
 }
 

@@ -322,6 +322,57 @@ spec:
                   manager restarts.
                 format: int32
                 type: integer
+              vlanMembers:
+                description: |-
+                  VLANMembers records, per switch, every port the intent compiler has
+                  decided to put into the Subnet's SwitchVLAN on that switch. A port is
+                  recorded before the SwitchVLAN carries it, and stays recorded while it
+                  may be in the VLAN on the switch (the VLAN write path never removes a
+                  member), until the SwitchVLAN is released. Only the intent compiler
+                  writes the Subnet's status, so a member of the Subnet's SwitchVLAN that
+                  is not recorded here was not put there by the intent compiler; a
+                  recorded port is held by the Subnet even while its SwitchVLAN does not
+                  exist.
+                items:
+                  description: |-
+                    SubnetVLANMembers are the ports the intent compiler put into the Subnet's
+                    SwitchVLAN on one switch.
+                  properties:
+                    members:
+                      description: Members of the Subnet's SwitchVLAN on the switch.
+                      items:
+                        description: SwitchVLANMember declares a Layer-2 membership.
+                        properties:
+                          interfaceName:
+                            description: InterfaceName is the canonical SONiC Ethernet
+                              or PortChannel name, not an alias.
+                            pattern: ^(Ethernet(0|[1-9][0-9]*)|PortChannel(0|[1-9][0-9]{0,3}))$
+                            type: string
+                          taggingMode:
+                            description: TaggingMode can replace an existing mode
+                              only under Authoritative policy.
+                            enum:
+                            - tagged
+                            - untagged
+                            type: string
+                        required:
+                        - interfaceName
+                        - taggingMode
+                        type: object
+                      maxItems: 512
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    switch:
+                      description: Switch is the name of the switch.
+                      type: string
+                  required:
+                  - switch
+                  type: object
+                maxItems: 1024
+                type: array
+                x-kubernetes-list-map-keys:
+                - switch
+                x-kubernetes-list-type: map
               vni:
                 description: VNI is the L2VNI allocated to the Subnet. Allocated like
                   VLANID.

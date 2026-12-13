@@ -712,9 +712,29 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: vlanID
       type:
         scalar: numeric
+    - name: vlanMembers
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SubnetVLANMembers
+          elementRelationship: associative
+          keys:
+          - switch
     - name: vni
       type:
         scalar: numeric
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SubnetVLANMembers
+  map:
+    fields:
+    - name: members
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchVLANMember
+          elementRelationship: atomic
+    - name: switch
+      type:
+        scalar: string
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchACLBinding
   map:
     fields:
