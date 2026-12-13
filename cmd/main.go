@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/releaseinfo"
@@ -28,6 +29,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -79,6 +81,7 @@ func main() {
 	var enableIntentCompiler bool
 	var intentVLANRange, intentVNIRange string
 	var intentRouteTargetASN uint
+	var intentReleaseGroup string
 	var allowHostConfig bool
 	var allowFRRMigration bool
 	var allowTrafficPolicy bool
@@ -132,6 +135,8 @@ func main() {
 	flag.StringVar(&intentVLANRange, "intent-vlan-range", "1000-2999", "VLAN IDs the intent compiler allocates to Subnets, as min-max.")
 	flag.StringVar(&intentVNIRange, "intent-vni-range", "100000-199999", "VNIs the intent compiler allocates to Subnets, as min-max.")
 	flag.UintVar(&intentRouteTargetASN, "intent-route-target-asn", 65000, "Two-octet ASN of the route targets (<asn>:<vni>) the intent compiler allocates to Subnets.")
+	flag.StringVar(&intentReleaseGroup, "intent-release-group", controller.DefaultIntentReleaseGroup,
+		"Group whose members the admission policy config/intent-products lets delete a released SwitchVLAN or a placeholder of the intent layer (which frees its VLAN ID and ports for other tenants). Must equal the policy's variable releaseGroup; the manager checks it and names the group in its messages.")
 	flag.BoolVar(&allowHostConfig, "allow-host-config", false, "Allow typed management and system configuration with switch-local management rollback; requires observe-only=false and per-resource Manage policy.")
 	flag.IntVar(&artifactConcurrency, "artifact-concurrency", 4, "Number of SwitchArtifacts (switches) reconciled in parallel.")
 	flag.BoolVar(&allowArtifacts, "allow-artifacts", false, "Allow immutable declared artifact lifecycle with an independently installed switch-local recovery supervisor.")
@@ -394,6 +399,11 @@ func main() {
 			os.Exit(1)
 		}
 	}
+	// The result of the last check of the intent layer's admission policy,
+	// shared by the intent compiler, the orphan sweeper and the monitor.
+	productPolicy := &controller.ProductPolicyState{}
+	var intentLock sync.Locker
+	var policyChanged func(context.Context)
 	if enableSwitchConfigCompiler {
 		var delivery *controller.SwitchConfigDelivery
 		if deliverSwitchConfig {
@@ -433,11 +443,28 @@ func main() {
 				os.Exit(1)
 			}
 			intent.RouteTargetASN = uint32(intentRouteTargetASN)
-			intent.ProductPolicyProblem = checkIntentProductPolicy(mgr)
+			intent.ReleaseGroup = intentReleaseGroup
+			intent.ProductPolicy = productPolicy
+			intentLock = intent.PortLock()
 			if err := intent.SetupWithManager(mgr); err != nil {
 				setupLog.Error(err, "unable to create controller", "controller", "Intent")
 				os.Exit(1)
 			}
+			policyChanged = intent.NotifyPolicyChanged
+		}
+	}
+	if len(missingIntentCRDs) == 0 {
+		// The orphan sweeper and the policy monitor run whether or not the
+		// intent compiler is enabled: products whose intent object is gone
+		// must not stay with marks that only the manager may remove.
+		monitor := newIntentPolicyMonitor(mgr, intentReleaseGroup, productPolicy, policyChanged)
+		if err := mgr.Add(monitor); err != nil {
+			setupLog.Error(err, "unable to add the intent policy monitor")
+			os.Exit(1)
+		}
+		if err := controller.SetupIntentOrphanSweeper(mgr, productPolicy, intentReleaseGroup, intentLock); err != nil {
+			setupLog.Error(err, "unable to create controller", "controller", "IntentOrphans")
+			os.Exit(1)
 		}
 	}
 	switch {
@@ -450,8 +477,10 @@ func main() {
 		// A Subnet that the intent compiler finalized must still be
 		// deletable after the intent compiler was disabled. This controller
 		// only reconciles Subnets that are being deleted and carry the
-		// intent finalizer, and never writes a device object.
-		if err := (&controller.IntentDisabledSubnetReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+		// intent finalizer, and finalizes them as the intent compiler does
+		// (releases and holds their SwitchVLANs, deletes their other
+		// products).
+		if err := (&controller.IntentDisabledSubnetReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), ReleaseGroup: intentReleaseGroup}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "IntentDisabledSubnet")
 			os.Exit(1)
 		}
@@ -635,27 +664,30 @@ func checkIntentCRDs(enabled bool, missing []string) error {
 	return nil
 }
 
-// checkIntentProductPolicy returns why the admission policy that reserves
-// the intent compiler's device objects for the manager
-// (config/intent-products) is not in force, or "". The manager starts
-// without it, but logs a warning, and every intent object reports
-// ProductPolicy=False: without it, whoever may write device objects may
-// change which ports are in a tenant's Subnet.
-func checkIntentProductPolicy(mgr ctrl.Manager) string {
+// newIntentPolicyMonitor checks the admission policy that reserves the
+// intent compiler's device objects for the manager (config/intent-products)
+// once now, records the result in state and returns the monitor that checks
+// it again every minute. The manager starts without the policy, but logs a
+// warning, and every intent object reports ProductPolicy=False: without it,
+// whoever may write device objects may change which ports are in a tenant's
+// Subnet. It also lists the device objects with reserved names that the
+// policy makes read-only.
+func newIntentPolicyMonitor(mgr ctrl.Manager, group string, state *controller.ProductPolicyState, changed func(context.Context)) *controller.IntentPolicyMonitor {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	problem := ""
 	user, err := controller.ManagerUserName(ctx, mgr.GetClient())
-	if err == nil {
-		problem, err = controller.CheckIntentProductPolicy(ctx, mgr.GetAPIReader(), user)
-	}
 	if err != nil {
-		problem = fmt.Sprintf("the admission policy of the intent layer could not be checked: %v", err)
+		setupLog.Error(err, "WARNING: the manager's user name could not be determined; the admission policy of the intent layer is reported as not in force")
 	}
-	if problem != "" {
-		setupLog.Error(nil, "WARNING: the intent compiler runs without the admission policy that reserves its device objects (config/intent-products); "+
-			"whoever may write device objects (SwitchVLAN, SwitchVLANVNI, ...) may change which ports are in a tenant's Subnet. Every intent object reports ProductPolicy=False until the policy is installed and the manager restarted",
-			"problem", problem)
+	monitor := &controller.IntentPolicyMonitor{Reader: mgr.GetAPIReader(), User: user, ReleaseGroup: group, State: state, OnChange: changed}
+	ctx = logf.IntoContext(ctx, setupLog)
+	monitor.Check(ctx)
+	if reserved, err := controller.ReservedNameObjects(ctx, mgr.GetAPIReader()); err != nil {
+		setupLog.Error(err, "unable to list device objects with names reserved for the intent layer")
+	} else if len(reserved) > 0 {
+		setupLog.Info("WARNING: these device objects have names reserved for the intent layer (vpc-, subnet-, external-) but are not its products; "+
+			"with the admission policy config/intent-products they are read-only to everybody but the manager, and only the release group may delete them: "+
+			"recreate them under other names (see docs/usage/intent.md, Upgrading)", "objects", reserved)
 	}
-	return problem
+	return monitor
 }

@@ -20,7 +20,10 @@ type IntentStatusApplyConfiguration struct {
 	// order.
 	Switches []string `json:"switches,omitempty"`
 	// DeviceObjects lists the device objects produced for this intent object,
-	// in kind and name order.
+	// in kind and name order, with their UIDs. It is the intent compiler's
+	// only record of which device objects are its products: an object that is
+	// not listed here (by UID) is never treated as one, whatever its name,
+	// labels or owner references.
 	DeviceObjects []IntentDeviceObjectApplyConfiguration `json:"deviceObjects,omitempty"`
 	// Conditions are Compiled and Applied. Each aggregates the condition of
 	// the same type of every produced device object; the message names the

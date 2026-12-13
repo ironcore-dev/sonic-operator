@@ -47,8 +47,9 @@ type SubnetStatusApplyConfiguration struct {
 	// in VLANMembers, at its first write of the Subnet's status. A status
 	// that lists device objects but does not have it was written by a
 	// version without member records: only then are the members of the
-	// Subnet's SwitchVLANs that an attachment asks for recorded from the
-	// SwitchVLANs. A new Subnet never adopts a member from a SwitchVLAN.
+	// Subnet's SwitchVLANs that the status lists and an attachment asks for
+	// recorded from the SwitchVLANs. A Subnet whose status was lost never
+	// re-learns members or values from device objects.
 	VLANMembersRecorded *bool `json:"vlanMembersRecorded,omitempty"`
 }
 

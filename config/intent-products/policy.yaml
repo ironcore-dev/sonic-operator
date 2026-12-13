@@ -32,14 +32,24 @@
 #     nobody can add a mark (forge a product), remove one (take a product, or
 #     a released SwitchVLAN, out of the intent layer's sight) or change a
 #     product's spec;
-#   - with one exception: deleting an object that has no owner reference to
-#     an intent object, no intent label and not the finalizer
-#     sonic.k8c.io/intent-vlan is allowed, whatever its name and
-#     annotations. That is a released SwitchVLAN or a placeholder, and
-#     deleting one is the administrator's statement that the VLAN and its
-#     ports are removed from the switch: its VLAN ID and ports can then be
-#     given to another Subnet. Grant delete on switchvlans only to those who
-#     may make that statement;
+#   - deleting such an object, with one exception: an object that has no
+#     owner reference to an intent object, no intent label and not the
+#     finalizer sonic.k8c.io/intent-vlan, but a release annotation or a
+#     reserved name, may also be deleted by a member of the release group
+#     sonic.k8c.io:intent-release (variable releaseGroup below). That is a
+#     released SwitchVLAN or a placeholder, and deleting one is the
+#     statement that the VLAN and its ports are removed from the switch: its
+#     VLAN ID and ports can then be given to another tenant. Releasing is a
+#     privilege of its own: RBAC delete on switchvlans is not enough, and
+#     everybody else is refused with a message that names the group. Add the
+#     people or the automation that clean switches to the group (for example
+#     through your identity provider, or a ServiceAccount impersonation
+#     rule); a client certificate's O field also sets a group. If you change
+#     the group name, change the manager flag --intent-release-group too: the
+#     manager checks that both name the same group. Products of a live
+#     intent object (owner reference, intent label or the finalizer) are
+#     deleted only by the manager and the garbage collector: delete the
+#     intent object instead;
 #   - writing the status of a VPC, Subnet, VPCPeering or External. The
 #     status records which ports and values the intent compiler gave a
 #     tenant; it is the compiler's evidence and nobody else's to write.
@@ -58,6 +68,17 @@
 # checks at startup that the policy names its own user name, and every
 # intent object reports ProductPolicy=False otherwise. Being exact, it cannot
 # be met by a ServiceAccount of the same name in another namespace.
+#
+# The policy reserves the intent layer's products only. Any other device
+# object can still be written by whoever RBAC allows, and device write access
+# is switch access: such a user can, for example, map a port into a tenant's
+# VNI with a SwitchVLAN and SwitchVLANVNI of their own, under a name outside
+# the reserved name space. Grant write access to device objects only to
+# those who may change any switch.
+#
+# The manager checks the policy at startup and every minute. It cannot
+# verify that the API server enforces ValidatingAdmissionPolicies, that the
+# rest of this text is unchanged, or who is in the release group.
 #
 # Break glass: an administrator who must change a product by hand deletes
 # the binding first and recreates it afterwards; while it is gone, the
@@ -122,6 +143,12 @@ spec:
     expression: "['sonic.k8c.io/intent-released', 'sonic.k8c.io/intent-released-by']"
   - name: finalizer
     expression: "'sonic.k8c.io/intent-vlan'"
+  # The group whose members may delete a released SwitchVLAN or a
+  # placeholder. Keep it in step with the manager flag --intent-release-group.
+  - name: releaseGroup
+    expression: "'sonic.k8c.io:intent-release'"
+  - name: releaser
+    expression: "has(request.userInfo.groups) && variables.releaseGroup in request.userInfo.groups"
   # live: an owner reference to an intent object, an intent label or the
   # finalizer: the object is a product (or claims to be one).
   - name: newLive
@@ -170,8 +197,13 @@ spec:
   - expression: "request.operation != 'DELETE' || !variables.oldLive"
     message: >-
       only the intent compiler and the garbage collector delete a product of an intent object (an owner reference to an intent
-      object, an intent label or the finalizer sonic.k8c.io/intent-vlan); delete the intent object instead. A released
-      SwitchVLAN or placeholder may be deleted once its VLAN is removed from the switch (config/intent-products)
+      object, an intent label or the finalizer sonic.k8c.io/intent-vlan); delete the intent object instead (config/intent-products)
+    reason: Forbidden
+  - expression: "request.operation != 'DELETE' || variables.oldLive || !variables.oldMarked || variables.releaser"
+    messageExpression: >-
+      'only members of the group ' + variables.releaseGroup + ' delete a released SwitchVLAN or a placeholder of the intent
+      layer (an intent release annotation or a name starting with vpc-, subnet- or external-): deleting one frees its VLAN ID
+      and ports for other tenants, so remove the VLAN from the switch first (config/intent-products)'
     reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

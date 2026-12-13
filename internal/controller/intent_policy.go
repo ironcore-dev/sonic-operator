@@ -7,10 +7,16 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 // The admission policy that reserves the intent compiler's device objects
@@ -22,6 +28,17 @@ const (
 	// intentProductPolicyManagerCondition is the match condition that exempts
 	// the manager by its user name.
 	intentProductPolicyManagerCondition = "not-the-intent-manager"
+	// intentProductPolicyReleaseGroupVariable is the policy variable that
+	// names the release group.
+	intentProductPolicyReleaseGroupVariable = "releaseGroup"
+	// DefaultIntentReleaseGroup is the group whose members the shipped policy
+	// lets delete a released SwitchVLAN or a placeholder: deleting one states
+	// that its VLAN and ports are removed from the switch, and frees its VLAN
+	// ID and ports for other tenants. Change it in the policy's variable
+	// releaseGroup and in the manager flag --intent-release-group together.
+	DefaultIntentReleaseGroup = "sonic.k8c.io:intent-release"
+	// intentPolicyRecheck is how often the manager checks the policy again.
+	intentPolicyRecheck = time.Minute
 )
 
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,verbs=list
@@ -31,13 +48,19 @@ const (
 // "" when it is: a ValidatingAdmissionPolicy labelled
 // sonic.k8c.io/policy=intent-products with failurePolicy Fail, whose match
 // condition not-the-intent-manager exempts exactly user (the manager's own
-// user name), and a binding of it with validation action Deny. It cannot tell
-// whether the policy text was changed otherwise; it catches a policy that is
-// not installed, not bound, or names another user than the manager. Without
-// the policy, whoever may write device objects may change which ports are in
-// a tenant's Subnet; the manager still starts, logs a warning and every intent
-// object reports ProductPolicy=False (IntentCompiler.ProductPolicyProblem).
-func CheckIntentProductPolicy(ctx context.Context, reader client.Reader, user string) (string, error) {
+// user name), whose variable releaseGroup names group, and a binding of it
+// with validation action Deny.
+//
+// What it cannot verify: that the rest of the policy text is the shipped one
+// (a policy with these properties but edited validations passes), that the
+// API server enforces ValidatingAdmissionPolicies at all (the API is served
+// but the admission plugin could be disabled), and who is in the release
+// group. Without the policy, whoever may write device objects may change
+// which ports are in a tenant's Subnet; the manager still starts, logs a
+// warning and every intent object reports ProductPolicy=False
+// (IntentCompiler.ProductPolicy). IntentPolicyMonitor repeats the check every
+// minute.
+func CheckIntentProductPolicy(ctx context.Context, reader client.Reader, user, group string) (string, error) {
 	sel := client.MatchingLabels{intentProductPolicyLabel: intentProductPolicyLabelName}
 	policies := &admissionregistrationv1.ValidatingAdmissionPolicyList{}
 	if err := reader.List(ctx, policies, sel); err != nil {
@@ -53,7 +76,7 @@ func CheckIntentProductPolicy(ctx context.Context, reader client.Reader, user st
 	var problems []string
 	for i := range policies.Items {
 		p := &policies.Items[i]
-		switch problem := intentProductPolicyProblem(p, bindings.Items, user); problem {
+		switch problem := intentProductPolicyProblem(p, bindings.Items, user, group); problem {
 		case "":
 			return "", nil
 		default:
@@ -65,8 +88,8 @@ func CheckIntentProductPolicy(ctx context.Context, reader client.Reader, user st
 }
 
 // intentProductPolicyProblem says why the policy p is not in force for the
-// manager user, or "".
-func intentProductPolicyProblem(p *admissionregistrationv1.ValidatingAdmissionPolicy, bindings []admissionregistrationv1.ValidatingAdmissionPolicyBinding, user string) string {
+// manager user and the release group, or "".
+func intentProductPolicyProblem(p *admissionregistrationv1.ValidatingAdmissionPolicy, bindings []admissionregistrationv1.ValidatingAdmissionPolicyBinding, user, group string) string {
 	if p.Spec.FailurePolicy == nil || *p.Spec.FailurePolicy != admissionregistrationv1.Fail {
 		return fmt.Sprintf("ValidatingAdmissionPolicy %s does not fail closed (failurePolicy Fail)", p.Name)
 	}
@@ -78,6 +101,15 @@ func intentProductPolicyProblem(p *admissionregistrationv1.ValidatingAdmissionPo
 	}
 	if !exempts {
 		return fmt.Sprintf("ValidatingAdmissionPolicy %s does not exempt the manager's user name %s in its match condition %s, so it would refuse the manager's own writes", p.Name, user, intentProductPolicyManagerCondition)
+	}
+	names := false
+	for _, v := range p.Spec.Variables {
+		if v.Name == intentProductPolicyReleaseGroupVariable {
+			names = strings.TrimSpace(v.Expression) == "'"+group+"'"
+		}
+	}
+	if !names {
+		return fmt.Sprintf("ValidatingAdmissionPolicy %s does not name the release group %s (--intent-release-group) in its variable %s", p.Name, group, intentProductPolicyReleaseGroupVariable)
 	}
 	for i := range bindings {
 		b := &bindings[i]
@@ -96,4 +128,156 @@ func ManagerUserName(ctx context.Context, c client.Client) (string, error) {
 		return "", fmt.Errorf("review the manager's own user name: %w", err)
 	}
 	return review.Status.UserInfo.Username, nil
+}
+
+// ProductPolicyState is the result of the last check of the admission policy
+// (CheckIntentProductPolicy), shared by the intent controllers. It is safe
+// for concurrent use; a nil state reports no problem and is not in force.
+type ProductPolicyState struct {
+	mu      sync.RWMutex
+	checked bool
+	problem string
+}
+
+// NewProductPolicyState returns a state with the result of a check.
+func NewProductPolicyState(problem string) *ProductPolicyState {
+	return &ProductPolicyState{checked: true, problem: problem}
+}
+
+// Set records the result of a check and reports whether it changed.
+func (s *ProductPolicyState) Set(problem string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := !s.checked || s.problem != problem
+	s.checked, s.problem = true, problem
+	return changed
+}
+
+// Problem is why the policy is not in force, or "".
+func (s *ProductPolicyState) Problem() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.problem
+}
+
+// InForce reports whether the last check found the policy in force. Only
+// then may the intent layer's marks on a device object (owner references to
+// intent objects, intent labels, the finalizer sonic.k8c.io/intent-vlan) be
+// taken as written by the manager.
+func (s *ProductPolicyState) InForce() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.checked && s.problem == ""
+}
+
+// IntentPolicyMonitor checks the admission policy every Interval and
+// records the result in State, so that the ProductPolicy condition and the
+// orphan sweeper follow a policy that is installed, changed or removed while
+// the manager runs. OnChange is called when the result changes.
+type IntentPolicyMonitor struct {
+	Reader       client.Reader
+	User         string
+	ReleaseGroup string
+	State        *ProductPolicyState
+	Interval     time.Duration
+	OnChange     func(context.Context)
+}
+
+// Check runs the check once and records the result.
+func (m *IntentPolicyMonitor) Check(ctx context.Context) string {
+	problem, err := CheckIntentProductPolicy(ctx, m.Reader, m.User, m.ReleaseGroup)
+	if err != nil {
+		problem = fmt.Sprintf("the admission policy of the intent layer could not be checked: %v", err)
+	}
+	if m.State.Set(problem) {
+		log := logf.FromContext(ctx).WithName("intent-policy")
+		if problem != "" {
+			log.Info("WARNING: the admission policy that reserves the intent layer's device objects (config/intent-products) is not in force; "+
+				"whoever may write device objects may change which ports are in a tenant's Subnet", "problem", problem)
+		} else {
+			log.Info("the admission policy that reserves the intent layer's device objects is in force")
+		}
+		if m.OnChange != nil {
+			m.OnChange(ctx)
+		}
+	}
+	return problem
+}
+
+// Start checks the policy every Interval until ctx is done.
+func (m *IntentPolicyMonitor) Start(ctx context.Context) error {
+	interval := m.Interval
+	if interval <= 0 {
+		interval = intentPolicyRecheck
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			m.Check(ctx)
+		}
+	}
+}
+
+// NeedLeaderElection is false: every replica keeps its view of the policy.
+func (m *IntentPolicyMonitor) NeedLeaderElection() bool { return false }
+
+// ReservedNameObjects lists the device objects (as Kind/name) whose names
+// are in the intent layer's reserved name space (intentProductNamePrefixes)
+// but that carry none of its marks: objects a user created before the policy
+// was installed. The policy makes them read-only to everybody but the
+// manager; the manager lists them at startup so that they can be renamed.
+func ReservedNameObjects(ctx context.Context, reader client.Reader) ([]string, error) {
+	var out []string
+	for _, kind := range []string{"VRF", compileKindVLAN, "VLANVNI", "L3Interface", "BGP", "BGPPeer"} {
+		_, list := compileObjects(kind)
+		if err := reader.List(ctx, list); err != nil {
+			if meta.IsNoMatchError(err) {
+				continue
+			}
+			return nil, err
+		}
+		if err := meta.EachListItem(list, func(item runtime.Object) error {
+			obj := item.(client.Object)
+			a := obj.GetAnnotations()
+			reserved := slices.ContainsFunc(intentProductNamePrefixes, func(p string) bool { return strings.HasPrefix(obj.GetName(), p) })
+			if reserved && !hasIntentMarks(obj) && a[IntentReleasedAnnotation] == "" && a[IntentReleasedByAnnotation] == "" {
+				out = append(out, productDeviceKind(kind)+"/"+obj.GetName())
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// hasIntentMarks reports whether obj carries one of the marks of a live
+// product: an owner reference to an intent object, an intent label or the
+// finalizer sonic.k8c.io/intent-vlan. With the policy in force only the
+// manager can set them; without it, anybody who may write device objects.
+func hasIntentMarks(obj client.Object) bool {
+	for _, ref := range obj.GetOwnerReferences() {
+		if strings.HasPrefix(ref.APIVersion, api.GroupVersion.Group+"/") && slices.Contains([]string{intentKindVPC, intentKindSubnet, intentKindVPCPeering, intentKindExternal}, ref.Kind) {
+			return true
+		}
+	}
+	l := obj.GetLabels()
+	if _, ok := l[api.IntentKindLabel]; ok {
+		return true
+	}
+	if _, ok := l[api.IntentNameLabel]; ok {
+		return true
+	}
+	return slices.Contains(obj.GetFinalizers(), intentVLANFinalizer)
 }

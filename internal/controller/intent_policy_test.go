@@ -104,6 +104,12 @@ func TestIntentProductNamesAreReserved(t *testing.T) {
 		externalProductName("e"), externalProductName(long),
 		heldVLANName(subnet, "leaf1"), heldVLANName(longSubnet, long),
 		heldVLANGenerateName(subnet, "leaf1") + "abcde", heldVLANGenerateName(longSubnet, long) + "abcde",
+		heldVLANNameFor(subnet, "leaf1", 3001), heldVLANNameFor(longSubnet, long, 3001),
+		productGenerateName(vpcProductName(long, long)) + "abcde", productGenerateName(subnetProductName("s", "leaf1")) + "abcde",
+		productGenerateName(externalProductName("e")) + "abcde",
+	}
+	if g := productGenerateName(subnetProductName(long, long)); len(g) > 58 {
+		t.Errorf("generateName %q is longer than the 58 characters the API server keeps", g)
 	}
 	for _, name := range names {
 		if !isReserved(name) || len(name) > 253 {
@@ -197,7 +203,7 @@ func TestIntentProductPolicyExemptsTheShippedManager(t *testing.T) {
 	if !slices.Contains(kustomization.Resources, "../intent-products") {
 		t.Fatalf("config/default does not include the policy")
 	}
-	if problem := intentProductPolicyProblem(policy, []admissionregistrationv1.ValidatingAdmissionPolicyBinding{*binding}, user); problem != "" {
+	if problem := intentProductPolicyProblem(policy, []admissionregistrationv1.ValidatingAdmissionPolicyBinding{*binding}, user, DefaultIntentReleaseGroup); problem != "" {
 		t.Fatalf("the shipped policy does not exempt the shipped manager: %s", problem)
 	}
 	conditions := map[string]string{}
@@ -218,18 +224,18 @@ func TestIntentProductPolicyExemptsTheShippedManager(t *testing.T) {
 // manager's own writes fails here.
 var _ = Describe("Intent product admission policy", Ordered, func() {
 	var (
-		manager, gc client.Client
-		cleanup     []client.Object
-		policyObjs  []client.Object
+		manager, gc, releaser client.Client
+		cleanup               []client.Object
+		policyObjs            []client.Object
 	)
 	// refused is a denial by one of the policy's validations, not an
 	// evaluation error (which failurePolicy Fail turns into a denial too).
 	refused := func(err error) bool {
 		return err != nil && strings.Contains(err.Error(), "(config/intent-products)") && !strings.Contains(err.Error(), "resulted in error")
 	}
-	newClient := func(user string) client.Client {
+	newClient := func(user string, groups ...string) client.Client {
 		GinkgoHelper()
-		u, err := testEnv.AddUser(envtest.User{Name: user, Groups: []string{"system:masters"}}, cfg)
+		u, err := testEnv.AddUser(envtest.User{Name: user, Groups: append([]string{"system:masters"}, groups...)}, cfg)
 		Expect(err).NotTo(HaveOccurred())
 		c, err := client.New(u.Config(), client.Options{Scheme: scheme.Scheme})
 		Expect(err).NotTo(HaveOccurred())
@@ -271,6 +277,7 @@ var _ = Describe("Intent product admission policy", Ordered, func() {
 	BeforeAll(func() {
 		ensureSwitchConfigNamespace()
 		manager, gc = newClient(intentManagerUser), newClient(garbageCollector)
+		releaser = newClient("pol-switch-cleaner", DefaultIntentReleaseGroup)
 		policy, binding := intentProductPolicy(GinkgoT())
 		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
 		Expect(k8sClient.Create(ctx, binding)).To(Succeed())
@@ -281,7 +288,9 @@ var _ = Describe("Intent product admission policy", Ordered, func() {
 		Eventually(func() error {
 			err := k8sClient.Create(ctx, probe())
 			if err == nil {
-				Expect(k8sClient.Delete(ctx, probe())).To(Succeed())
+				// The garbage collector is exempt whether or not the policy
+				// is in force by now.
+				Expect(gc.Delete(ctx, probe())).To(Succeed())
 				return errNotYet
 			}
 			if !refused(err) {
@@ -312,8 +321,9 @@ var _ = Describe("Intent product admission policy", Ordered, func() {
 		user, err := ManagerUserName(ctx, manager)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(user).To(Equal(intentManagerUser))
-		Expect(CheckIntentProductPolicy(ctx, k8sClient, user)).To(BeEmpty())
-		Expect(CheckIntentProductPolicy(ctx, k8sClient, "system:serviceaccount:other:sonic-operator-controller-manager")).To(ContainSubstring("does not exempt the manager's user name"))
+		Expect(CheckIntentProductPolicy(ctx, k8sClient, user, DefaultIntentReleaseGroup)).To(BeEmpty())
+		Expect(CheckIntentProductPolicy(ctx, k8sClient, "system:serviceaccount:other:sonic-operator-controller-manager", DefaultIntentReleaseGroup)).To(ContainSubstring("does not exempt the manager's user name"))
+		Expect(CheckIntentProductPolicy(ctx, k8sClient, user, "example.com:network-admins")).To(ContainSubstring("does not name the release group example.com:network-admins"))
 	})
 
 	It("refuses every forged product a user who may write device objects can create, and admits the same writes of the manager", func() {
@@ -394,7 +404,7 @@ var _ = Describe("Intent product admission policy", Ordered, func() {
 		Expect(k8sClient.Delete(ctx, own)).To(Succeed())
 	})
 
-	It("admits every write of the manager through the intent lifecycle, refuses everybody else's changes to it, and lets an administrator delete a released VLAN", func() {
+	It("admits every write of the manager through the intent lifecycle, refuses everybody else's changes to it, and lets only the release group delete a released VLAN", func() {
 		const sw = "pol-leaf1"
 		labels := map[string]string{"pol-a": "y", "pol-b": "y"}
 		for _, obj := range []client.Object{
@@ -518,8 +528,11 @@ var _ = Describe("Intent product admission policy", Ordered, func() {
 			return gc.Update(ctx, s)
 		}).Should(Succeed())
 
-		By("an administrator deletes the placeholder once the switch is clean")
-		Expect(k8sClient.Delete(ctx, held)).To(Succeed())
+		By("an administrator who is not in the release group may not delete the placeholder; a member of the release group may, once the switch is clean")
+		err := k8sClient.Delete(ctx, held)
+		Expect(err).To(Satisfy(refused))
+		Expect(err.Error()).To(ContainSubstring(DefaultIntentReleaseGroup))
+		Expect(releaser.Delete(ctx, held)).To(Succeed())
 
 		By("a Subnet that went without its finalizer: its SwitchVLAN is held, not stuck")
 		a2 := get(&api.Subnet{}, "pol-a2").(*api.Subnet)
@@ -528,11 +541,12 @@ var _ = Describe("Intent product admission policy", Ordered, func() {
 		Expect(k8sClient.Update(ctx, a2)).To(Succeed())
 		Expect(k8sClient.Delete(ctx, a2)).To(Succeed())
 		Expect(gc.Delete(ctx, &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: a2Name}})).To(Succeed())
-		reconcile(&SubnetReconciler{c}, "pol-a2")
+		reconcile(&IntentOrphanReconciler{Client: manager, APIReader: manager, Kind: compileKindVLAN, Policy: NewProductPolicyState("")}, a2Name)
 		Expect(gone(&api.SwitchVLAN{}, a2Name)).To(BeTrue())
 		held = get(&api.SwitchVLAN{}, heldVLANName(a2, sw)).(*api.SwitchVLAN)
 		Expect(held.Spec.Members).To(ContainElement(api.SwitchVLANMember{InterfaceName: "Ethernet2", TaggingMode: "untagged"}))
-		Expect(k8sClient.Delete(ctx, held)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, held)).To(Satisfy(refused))
+		Expect(releaser.Delete(ctx, held)).To(Succeed())
 
 		By("with the intent compiler disabled, the manager lets a deleted Subnet go")
 		Expect(k8sClient.Create(ctx, &api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "pol-b1"}, Spec: api.SubnetSpec{VPC: "pol-b", Prefix: "10.79.1.0/24"}})).To(Succeed())

@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	crcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+)
+
+// IntentOrphanReconciler takes care of device objects of one kind that carry
+// the intent layer's marks (an owner reference to an intent object, an
+// intent label, the finalizer sonic.k8c.io/intent-vlan; see hasIntentMarks)
+// but whose intent object is gone, so that no status records them any more:
+// for example after kubectl delete --cascade=orphan, which makes the garbage
+// collector strip the owner references, or after somebody removed a Subnet's
+// finalizer. With config/intent-products installed, only the manager and the
+// garbage collector may delete or change an object with these marks, so
+// without this sweeper such an object could only be removed by breaking the
+// glass.
+//
+// An object is left to its intent object when a live intent object's status
+// records it (intentIndex) or its controller reference names a live intent
+// object (that object's reconcile freezes the switch for it, or holds it when
+// it is deleted). Otherwise it is an orphan:
+//
+//   - a SwitchVLAN with members is released in place (releaseVLAN: no owner
+//     reference, no intent labels, Observe, annotated), or, when it is being
+//     deleted, held by a placeholder with its VLAN ID and members before its
+//     finalizer is removed. Its VLAN may be on the switch with these
+//     members; holding them only keeps them from other tenants. A SwitchVLAN
+//     without members loses the finalizer and is deleted;
+//   - any other orphan is deleted.
+//
+// What the marks prove depends on the policy (ProductPolicyState.InForce, the
+// result of the manager's last check): with the policy in force, only the
+// manager can have set them, so the sweeper acts on any marked orphan as
+// above. Without it, anybody who may write device objects can have set them,
+// and anybody who may delete device objects can delete such an object, so
+// nothing is wedged: the sweeper then only releases or holds a SwitchVLAN
+// that carries the finalizer sonic.k8c.io/intent-vlan (which would otherwise
+// stay Terminating, or free its VLAN ID while its ports may still be in it),
+// and never deletes an object it cannot know it created.
+type IntentOrphanReconciler struct {
+	client.Client
+	// APIReader reads without the cache before anything is changed.
+	APIReader client.Reader
+	// Kind is the compile kind, for example VLAN.
+	Kind string
+	// Policy is the result of the last policy check.
+	Policy *ProductPolicyState
+	// ReleaseGroup is named in the annotations of a hold.
+	ReleaseGroup string
+	// Lock is the intent compiler's port lock, or nil while it is disabled.
+	Lock sync.Locker
+}
+
+func (r *IntentOrphanReconciler) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+// claimedOwner is the intent object that the marks of obj name: from its
+// controller reference, or from its labels when it has none (the garbage
+// collector strips owner references, not labels). uid is "" when only the
+// labels name it.
+func claimedOwner(obj client.Object) (kind, name string, uid types.UID) {
+	if ref := metav1.GetControllerOf(obj); ref != nil {
+		if k, u := intentControllerOf(obj); k != "" {
+			return k, ref.Name, u
+		}
+	}
+	l := obj.GetLabels()
+	return l[api.IntentKindLabel], l[api.IntentNameLabel], ""
+}
+
+func (r *IntentOrphanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if r.Lock != nil {
+		r.Lock.Lock()
+		defer r.Lock.Unlock()
+	}
+	obj, _ := compileObjects(r.Kind)
+	if err := r.reader().Get(ctx, req.NamespacedName, obj); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !hasIntentMarks(obj) {
+		return ctrl.Result{}, nil
+	}
+	compiler := &IntentCompiler{Client: r.Client, APIReader: r.reader(), ReleaseGroup: r.ReleaseGroup}
+	index, err := compiler.intentIndex(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if _, ok := index.owner(obj); ok {
+		return ctrl.Result{}, nil
+	}
+	kind, name, uid := claimedOwner(obj)
+	if uid != "" {
+		live, err := r.liveOwner(ctx, kind, name, uid)
+		if err != nil || live {
+			return ctrl.Result{}, err
+		}
+	}
+	inForce := r.Policy.InForce()
+	log := logf.FromContext(ctx).WithValues("kind", productDeviceKind(r.Kind), "name", obj.GetName())
+	v, isVLAN := obj.(*api.SwitchVLAN)
+	if !isVLAN {
+		if !inForce {
+			log.Info("device object with the intent layer's marks has no intent object; it is left as it is, because without the admission policy the marks prove nothing (delete it if it is not needed)")
+			return ctrl.Result{}, nil
+		}
+		log.Info("deleting the product of an intent object that is gone")
+		return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, obj, client.Preconditions{UID: ptrTo(obj.GetUID())}))
+	}
+	if !inForce && !controllerutil.ContainsFinalizer(v, intentVLANFinalizer) {
+		return ctrl.Result{}, nil
+	}
+	if kind == "" {
+		kind = intentKindSubnet
+	}
+	dead := &api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: name, UID: uid}}
+	owner := intentOwner{kind: kind, obj: dead}
+	subnets := &SubnetReconciler{compiler}
+	switch {
+	case !v.DeletionTimestamp.IsZero():
+		if len(v.Spec.Members) > 0 {
+			vlans := &api.SwitchVLANList{}
+			if err := r.reader().List(ctx, vlans); err != nil {
+				return ctrl.Result{}, err
+			}
+			if _, err := subnets.holdVLAN(ctx, owner, v.Spec.SwitchRef.Name, v.Spec.VLANID, v.Spec.Members, vlans.Items); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		log.Info("orphaned SwitchVLAN is being deleted; its VLAN and members are held", "vlan", v.Spec.VLANID, "members", memberNames(v.Spec.Members))
+		return ctrl.Result{}, compiler.dropVLANFinalizer(ctx, v)
+	case len(v.Spec.Members) > 0:
+		log.Info("releasing an orphaned SwitchVLAN", "vlan", v.Spec.VLANID, "members", memberNames(v.Spec.Members))
+		return ctrl.Result{}, compiler.releaseVLAN(ctx, owner, v)
+	default:
+		if err := compiler.dropVLANFinalizer(ctx, v); err != nil {
+			return ctrl.Result{}, err
+		}
+		if !inForce {
+			return ctrl.Result{}, nil
+		}
+		log.Info("deleting an orphaned SwitchVLAN without members")
+		return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, v, client.Preconditions{UID: ptrTo(v.UID)}))
+	}
+}
+
+// liveOwner reports whether the intent object kind/name exists with the UID.
+func (r *IntentOrphanReconciler) liveOwner(ctx context.Context, kind, name string, uid types.UID) (bool, error) {
+	var obj client.Object
+	switch kind {
+	case intentKindVPC:
+		obj = &api.VPC{}
+	case intentKindSubnet:
+		obj = &api.Subnet{}
+	case intentKindExternal:
+		obj = &api.External{}
+	default:
+		return false, nil
+	}
+	if err := r.reader().Get(ctx, client.ObjectKey{Name: name}, obj); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return obj.GetUID() == uid, nil
+}
+
+// SetupIntentOrphanSweeper registers one IntentOrphanReconciler per product
+// kind. It runs whether or not the intent compiler is enabled; lock is the
+// compiler's port lock (IntentCompiler.PortLock), or nil.
+func SetupIntentOrphanSweeper(mgr ctrl.Manager, policy *ProductPolicyState, group string, lock sync.Locker) error {
+	marked := builder.WithPredicates(predicate.NewPredicateFuncs(hasIntentMarks))
+	for _, kind := range []string{"VRF", compileKindVLAN, "VLANVNI", "L3Interface", "BGP", "BGPPeer"} {
+		obj, _ := compileObjects(kind)
+		r := &IntentOrphanReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Kind: kind, Policy: policy, ReleaseGroup: group, Lock: lock}
+		if err := ctrl.NewControllerManagedBy(mgr).Named("intent-orphans-"+strings.ToLower(productDeviceKind(kind))).
+			WithOptions(crcontroller.Options{MaxConcurrentReconciles: 1}).
+			For(obj, marked).
+			Complete(r); err != nil {
+			return fmt.Errorf("intent orphan sweeper for %s: %w", productDeviceKind(kind), err)
+		}
+	}
+	return nil
+}
+
+// PortLock is the lock that serializes the port checks of the intent
+// compiler; the orphan sweeper takes it before it releases a SwitchVLAN.
+func (c *IntentCompiler) PortLock() sync.Locker { return &c.ports }

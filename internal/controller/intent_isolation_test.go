@@ -180,12 +180,30 @@ var _ = Describe("Intent tenant isolation", func() {
 		Expect(k8sClient.Create(ctx, forged)).To(Succeed())
 
 		reconcileSubnet(c, "iso1-b1")
-		got := getVLAN(forged.Name)
-		Expect(got.Spec.Members).NotTo(ContainElement(HaveField("InterfaceName", "Ethernet1")),
-			"Ethernet1 is iso1-a's untagged port; iso1-b1 (another VPC) must not get it")
-		Expect(recorded("iso1-b1", sw)).To(BeEmpty())
-		Expect(compiled("iso1-b1").Message).To(ContainSubstring("was not put there by the intent compiler"))
+		reconcileSubnet(c, "iso1-b1")
+		// The forged object is not iso1-b1's product: its status does not
+		// record it. It is neither recorded, nor mapped into iso1-b1's VNI,
+		// nor changed; the switch is frozen for iso1-b1 until it is gone.
+		Expect(recordedVLANMembers(getSubnet("iso1-b1"))[sw]).To(BeEmpty(), "Ethernet1 is iso1-a's untagged port; iso1-b1 (another VPC) must not get it")
+		Expect(gone(&api.SwitchVLANVNI{}, forged.Name)).To(BeTrue(), "the VLAN with iso1-a's port is mapped into iso1-b's VNI")
+		Expect(getSubnet("iso1-b1").Status.DeviceObjects).NotTo(ContainElement(HaveField("Name", forged.Name)))
+		Expect(getVLAN(forged.Name).Spec).To(Equal(forged.Spec), "the compiler changed an object it does not own")
+		Expect(compiled("iso1-b1").Message).To(ContainSubstring("does not record it as its product"))
 		Expect(getVLAN(a1.Name).Spec.Members).To(Equal(a1.Spec.Members), "iso1-a1 keeps its port")
+
+		By("once the forged object is gone, iso1-b1 compiles on leaf1 without the port")
+		Expect(k8sClient.Delete(ctx, getVLAN(forged.Name))).To(Succeed())
+		reconcileSubnet(c, "iso1-b1")
+		reconcileSubnet(c, "iso1-b1")
+		var vlans []string
+		for _, d := range getSubnet("iso1-b1").Status.DeviceObjects {
+			if d.Kind == "SwitchVLAN" && d.Switch == sw {
+				vlans = append(vlans, d.Name)
+				Expect(getVLAN(d.Name).Spec.Members).To(BeEmpty())
+			}
+		}
+		Expect(vlans).To(HaveLen(1))
+		Expect(recorded("iso1-b1", sw)).To(BeEmpty())
 	})
 
 	It("keeps a switch unchanged when a forged product meets a Subnet whose status records nothing", func() {
@@ -228,7 +246,7 @@ var _ = Describe("Intent tenant isolation", func() {
 		Expect(compiled("iso2-b1").Message).To(ContainSubstring("does not record"))
 	})
 
-	It("re-learns the members of a running Subnet whose status was lost, and keeps a removed attachment's port", func() {
+	It("never re-learns the members of a Subnet whose status was lost, freezes its switch, and holds its old ports when it is deleted", func() {
 		const sw = "iso3-leaf"
 		fabric(map[string]map[string]string{sw: {"iso3-a": "y"}},
 			vpc("iso3-a"), vpc("iso3-b"),
@@ -240,6 +258,7 @@ var _ = Describe("Intent tenant isolation", func() {
 		name := intentObjectName("subnet", "iso3-a1", sw)
 		want := []api.SwitchVLANMember{{InterfaceName: "Ethernet3", TaggingMode: "untagged"}, {InterfaceName: "Ethernet4", TaggingMode: "tagged"}}
 		Expect(getVLAN(name).Spec.Members).To(Equal(want))
+		oldVLAN := getSubnet("iso3-a1").Status.VLANID
 
 		By("removing the attachment of Ethernet4: the port stays in the VLAN on the switch")
 		a1 := getSubnet("iso3-a1")
@@ -248,14 +267,19 @@ var _ = Describe("Intent tenant isolation", func() {
 		reconcileSubnet(c, "iso3-a1")
 		Expect(getVLAN(name).Spec.Members).To(Equal(want))
 
-		By("losing the Subnet's status: the members are re-learned, not removed")
+		By("losing the Subnet's status: nothing is re-learned; the switch is frozen and its products run unchanged")
 		a1 = getSubnet("iso3-a1")
 		a1.Status = api.SubnetStatus{}
 		Expect(k8sClient.Status().Update(ctx, a1)).To(Succeed())
 		reconcileSubnet(c, "iso3-a1")
 		reconcileSubnet(c, "iso3-a1")
+		a1 = getSubnet("iso3-a1")
+		Expect(a1.Status.VLANID).NotTo(Equal(oldVLAN), "the old products' VLAN ID counts as used")
 		Expect(getVLAN(name).Spec.Members).To(Equal(want))
-		Expect(recorded("iso3-a1", sw)).To(Equal(want))
+		Expect(recordedVLANMembers(a1)).NotTo(HaveKey(sw))
+		Expect(a1.Status.DeviceObjects).To(BeEmpty())
+		Expect(compiled("iso3-a1").Reason).To(Equal(intentReasonConflict))
+		Expect(compiled("iso3-a1").Message).To(ContainSubstring("or the status was lost"))
 
 		By("never giving the removed attachment's port to another VPC")
 		s := &api.Switch{}
@@ -268,6 +292,16 @@ var _ = Describe("Intent tenant isolation", func() {
 		reconcileSubnet(c, "iso3-b1")
 		Expect(getVLAN(intentObjectName("subnet", "iso3-b1", sw)).Spec.Members).To(BeEmpty())
 		Expect(compiled("iso3-b1").Message).To(ContainSubstring("Ethernet4 is left out"))
+
+		By("the documented procedure: deleting the Subnet holds the old VLAN ID and ports before it goes")
+		Expect(k8sClient.Delete(ctx, a1)).To(Succeed())
+		reconcileSubnet(c, "iso3-a1")
+		Expect(gone(&api.Subnet{}, "iso3-a1")).To(BeTrue())
+		held := getVLAN(heldVLANNameFor(a1, sw, oldVLAN))
+		Expect(held.Spec.VLANID).To(Equal(oldVLAN))
+		Expect(held.Spec.Members).To(Equal(want))
+		Expect(held.Spec.ManagementPolicy).To(Equal(api.VLANManagementPolicyObserve))
+		Expect(getVLAN(name).Finalizers).NotTo(ContainElement(intentVLANFinalizer), "the garbage collector can delete the old product")
 	})
 
 	It("holds the VLAN ID and ports of a Subnet deleted in the foreground, also across a crash at each step", func() {
@@ -499,7 +533,7 @@ var _ = Describe("Intent tenant isolation", func() {
 		Expect(compiled("iso8-old").Reason).To(Equal(intentReasonConflict))
 	})
 
-	It("offers a safe way out when a lost status cannot be re-learned after the allocator flags changed", func() {
+	It("offers a safe way out for a Subnet whose status was lost, also after the allocator flags changed", func() {
 		const sw = "iso9-leaf"
 		fabric(map[string]map[string]string{sw: {"iso9-a": "y", "iso9-b": "y"}},
 			vpc("iso9-a"), vpc("iso9-b"),
@@ -519,7 +553,10 @@ var _ = Describe("Intent tenant isolation", func() {
 		moved := compiler(k8sClient, 3680)
 		reconcileSubnet(moved, "iso9-a1")
 		Expect(compiled("iso9-a1").Reason).To(Equal(intentReasonConflict))
-		Expect(compiled("iso9-a1").Message).To(ContainSubstring("restore the previous flags, or delete the Subnet"))
+		Expect(compiled("iso9-a1").Message).To(ContainSubstring("A lost status"))
+		lost := getSubnet("iso9-a1")
+		Expect(lost.Status.VLANID).NotTo(Equal(vlan), "nothing is re-learned from the old products")
+		Expect(getVLAN(name).Spec.VLANID).To(Equal(vlan), "the old products run unchanged")
 
 		By("deleting the Subnet's own SwitchVLAN does not free it")
 		Expect(k8sClient.Delete(ctx, getVLAN(name))).To(Succeed())
@@ -531,7 +568,7 @@ var _ = Describe("Intent tenant isolation", func() {
 		reconcileSubnet(moved, "iso9-a1")
 		gcFinish("iso9-a1")
 		Expect(gone(&api.SwitchVLAN{}, name)).To(BeTrue())
-		held := getVLAN(heldVLANName(a1, sw))
+		held := getVLAN(heldVLANNameFor(lost, sw, vlan))
 		Expect(held.Spec.VLANID).To(Equal(vlan))
 		Expect(held.Spec.Members).To(Equal([]api.SwitchVLANMember{{InterfaceName: "Ethernet20", TaggingMode: "untagged"}}))
 
