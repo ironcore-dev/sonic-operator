@@ -119,11 +119,16 @@ var _ = Describe("Intent port ownership", func() {
 		})
 	}
 
-	// A Subnet that went without its finalizer (an administrator removed it,
-	// or it was deleted while the manager ran a version without one): its
-	// product SwitchVLAN would stay Terminating forever on the intent-vlan
-	// finalizer, or be deleted with the ports still in the VLAN. The sweeper
-	// releases it to Observe, or holds it with a placeholder.
+	// A Subnet that went without its finalizer (an administrator or the
+	// tenant removed it): its product SwitchVLAN would stay Terminating
+	// forever on the intent-vlan finalizer, or be deleted with the ports
+	// still in the VLAN. The orphan sweeper releases it to Observe, or holds
+	// it with a placeholder.
+	sweep := func(name string) {
+		GinkgoHelper()
+		_, err := (&IntentOrphanReconciler{Client: k8sClient, APIReader: k8sClient, Kind: compileKindVLAN}).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: name}})
+		Expect(err).NotTo(HaveOccurred())
+	}
 	It("releases the SwitchVLAN of a Subnet that is gone without its finalizer, and holds one that is being deleted, also after a crash at each step", func() {
 		const sw = "own2-leaf"
 		fabric(sw, "10.255.111.1", "own2-a")
@@ -149,18 +154,32 @@ var _ = Describe("Intent port ownership", func() {
 
 		By("own2-a1 is gone, its SwitchVLAN is not being deleted: it is released")
 		a1 := gone("own2-a1")
-		reconcileSubnet(c, "own2-a1")
+		sweep(subnetProductName("own2-a1", sw))
 		released := getVLAN(subnetProductName("own2-a1", sw))
 		Expect(metav1.GetControllerOf(released)).To(BeNil())
 		Expect(released.Finalizers).NotTo(ContainElement(intentVLANFinalizer))
 		Expect(released.Spec.ManagementPolicy).To(Equal(api.VLANManagementPolicyObserve))
 		Expect(released.Spec.Members).To(ContainElement(api.SwitchVLANMember{InterfaceName: "Ethernet1", TaggingMode: "untagged"}))
 		Expect(released.Annotations[IntentReleasedByAnnotation]).To(Equal(releasedBy(intentKindSubnet, a1)))
-		By("a new Subnet of the same name does not take it over")
+		By("a new Subnet of the same name does not take it over, and compiles on the switch all the same")
+		// What the garbage collector does with the predecessor's SwitchVLANVNI
+		// (there is no garbage collector in envtest).
+		Expect(k8sClient.Delete(ctx, &api.SwitchVLANVNI{ObjectMeta: metav1.ObjectMeta{Name: subnetProductName("own2-a1", sw)}})).To(Succeed())
 		Expect(k8sClient.Create(ctx, subnet("own2-a1", "own2-a", "10.111.1.0/24"))).To(Succeed())
 		reconcileSubnet(c, "own2-a1")
 		reconcileSubnet(c, "own2-a1")
 		Expect(metav1.GetControllerOf(getVLAN(subnetProductName("own2-a1", sw)))).To(BeNil())
+		renewed := getSubnet("own2-a1")
+		Expect(renewed.Status.VLANID).NotTo(Equal(released.Spec.VLANID), "the held VLAN ID is handed out again")
+		kinds := map[string]string{}
+		for _, d := range renewed.Status.DeviceObjects {
+			kinds[d.Kind] = d.Name
+		}
+		Expect(kinds).To(HaveKey("SwitchVLAN"))
+		Expect(kinds).To(HaveKey("SwitchVLANVNI"))
+		Expect(kinds["SwitchVLAN"]).To(HavePrefix(productGenerateName(subnetProductName("own2-a1", sw))))
+		Expect(getVLAN(kinds["SwitchVLAN"]).Spec.VLANID).To(Equal(renewed.Status.VLANID))
+		Expect(compiled("own2-a1").Message).NotTo(ContainSubstring("released"))
 
 		By("own2-a2 is gone while the garbage collector deletes its SwitchVLAN: it is held")
 		a2Name := subnetProductName("own2-a2", sw)
@@ -172,8 +191,8 @@ var _ = Describe("Intent port ownership", func() {
 		_, err := (&SubnetReconciler{c}).holdVLAN(ctx, intentOwner{kind: intentKindSubnet, obj: a2}, sw, product.Spec.VLANID, product.Spec.Members, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(getVLAN(a2Name).Finalizers).To(ContainElement(intentVLANFinalizer))
-		reconcileSubnet(c, "own2-a2")
-		reconcileSubnet(c, "own2-a2")
+		sweep(a2Name)
+		sweep(a2Name)
 		Eventually(func() bool {
 			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: a2Name}, &api.SwitchVLAN{}))
 		}).Should(BeTrue())
@@ -187,7 +206,13 @@ var _ = Describe("Intent port ownership", func() {
 		Expect(getVLAN(heldVLANName(a2, sw)).Spec.Members).To(ContainElement(api.SwitchVLANMember{InterfaceName: "Ethernet2", TaggingMode: "untagged"}))
 	})
 
-	It("ignores, rather than holds, a forged dependent of a gone Subnet that has another name or no members", func() {
+	// A forged object with the intent finalizer and a controller reference to
+	// a gone Subnet: nothing proves it was the Subnet's, so nothing of it is
+	// recorded. But its VLAN may be on the switch with its members (whoever
+	// created it may write device objects), so its VLAN ID and members are
+	// held before its finalizer goes; holding only keeps them from other
+	// tenants. One without members just loses the finalizer.
+	It("holds, never records, a forged dependent of a gone Subnet, and lets one without members go", func() {
 		const sw = "own3-leaf"
 		fabric(sw, "10.255.112.1", "own3-a")
 		Expect(k8sClient.Create(ctx, subnet("own3-a1", "own3-a", "10.112.1.0/24", api.SubnetAttachment{Switch: sw, InterfaceName: "Ethernet1"}))).To(Succeed())
@@ -196,23 +221,41 @@ var _ = Describe("Intent port ownership", func() {
 		reconcileSubnet(c, "own3-a1")
 		reconcileSubnet(c, "own3-a1")
 		a1 := getSubnet("own3-a1")
-		forged := &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: "zz-own3-forged", Finalizers: []string{intentVLANFinalizer},
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: intentKindSubnet, Name: a1.Name, UID: a1.UID, Controller: ptrTo(true)}}},
-			Spec: api.SwitchVLANSpec{SwitchRef: api.SwitchVLANReference{Name: sw}, VLANID: 4000, ManagementPolicy: api.VLANManagementPolicyManage,
-				ReconcilePolicy: api.VLANReconcilePolicyAdditive, DeletionPolicy: api.VLANDeletionPolicyOrphan,
-				Members: []api.SwitchVLANMember{{InterfaceName: "Ethernet9", TaggingMode: "untagged"}}}}
-		Expect(k8sClient.Create(ctx, forged)).To(Succeed())
+		forge := func(name string, members ...api.SwitchVLANMember) *api.SwitchVLAN {
+			GinkgoHelper()
+			f := &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: name, Finalizers: []string{intentVLANFinalizer},
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: intentKindSubnet, Name: a1.Name, UID: a1.UID, Controller: ptrTo(true)}}},
+				Spec: api.SwitchVLANSpec{SwitchRef: api.SwitchVLANReference{Name: sw}, VLANID: 4000, ManagementPolicy: api.VLANManagementPolicyManage,
+					ReconcilePolicy: api.VLANReconcilePolicyAdditive, DeletionPolicy: api.VLANDeletionPolicyOrphan, Members: members}}
+			Expect(k8sClient.Create(ctx, f)).To(Succeed())
+			return f
+		}
+		forged := forge("zz-own3-forged", api.SwitchVLANMember{InterfaceName: "Ethernet9", TaggingMode: "untagged"})
+		empty := forge("zz-own3-empty")
 		a1.Finalizers = nil
 		Expect(k8sClient.Update(ctx, a1)).To(Succeed())
 		Expect(k8sClient.Delete(ctx, a1)).To(Succeed())
 		Expect(k8sClient.Delete(ctx, forged)).To(Succeed())
-		reconcileSubnet(c, "own3-a1")
-		Eventually(func() bool {
-			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: forged.Name}, &api.SwitchVLAN{}))
-		}).Should(BeTrue())
-		for _, v := range vlansOn(sw) {
-			Expect(v.Spec.VLANID).NotTo(Equal(uint32(4000)), "the forged VLAN ID is held by %s", v.Name)
+		Expect(k8sClient.Delete(ctx, empty)).To(Succeed())
+		sweep(forged.Name)
+		sweep(empty.Name)
+		for _, name := range []string{forged.Name, empty.Name} {
+			Eventually(func() bool {
+				return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: name}, &api.SwitchVLAN{}))
+			}).Should(BeTrue(), "%s stays Terminating", name)
 		}
+		var holds []api.SwitchVLAN
+		for _, v := range vlansOn(sw) {
+			if v.Spec.VLANID == 4000 {
+				holds = append(holds, v)
+			}
+		}
+		Expect(holds).To(HaveLen(1), "exactly one placeholder holds the forged VLAN ID")
+		Expect(holds[0].Spec.Members).To(Equal([]api.SwitchVLANMember{{InterfaceName: "Ethernet9", TaggingMode: "untagged"}}))
+		Expect(holds[0].Spec.ManagementPolicy).To(Equal(api.VLANManagementPolicyObserve))
+		Expect(metav1.GetControllerOf(&holds[0])).To(BeNil())
+		Expect(holds[0].Finalizers).To(BeEmpty())
+		Expect(holds[0].Annotations[IntentReleasedByAnnotation]).To(Equal(releasedBy(intentKindSubnet, a1)))
 	})
 
 	It("leaves out and reports an attachment beyond the bound of the member record, and keeps the recorded ones", func() {
@@ -243,7 +286,7 @@ var _ = Describe("Intent port ownership", func() {
 		Expect(k8sClient.Create(ctx, &api.External{ObjectMeta: metav1.ObjectMeta{Name: "own5-e"}, Spec: api.ExternalSpec{VPC: "own5-a", Switch: sw, InterfaceName: "Ethernet48",
 			Address: "192.0.2.51/31", Peer: api.ExternalPeer{Address: "192.0.2.50", ASN: 64999}}})).To(Succeed())
 		c := compiler(3840)
-		c.ProductPolicyProblem = "no ValidatingAdmissionPolicy labelled sonic.k8c.io/policy=intent-products is installed"
+		c.ProductPolicy = NewProductPolicyState("no ValidatingAdmissionPolicy labelled sonic.k8c.io/policy=intent-products is installed")
 		reconcileVPC(c, "own5-a")
 		reconcileSubnet(c, "own5-a1")
 		_, err := (&ExternalReconciler{c}).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: "own5-e"}})
@@ -258,7 +301,7 @@ var _ = Describe("Intent port ownership", func() {
 			Expect(cond.Message).To(ContainSubstring("intent-products"))
 		}
 		By("and drops the condition once it is")
-		c.ProductPolicyProblem = ""
+		c.ProductPolicy.Set("")
 		reconcileSubnet(c, "own5-a1")
 		Expect(meta.FindStatusCondition(getSubnet("own5-a1").Status.Conditions, api.IntentConditionProductPolicy)).To(BeNil())
 		Expect(controllerutil.ContainsFinalizer(getSubnet("own5-a1"), intentSubnetFinalizer)).To(BeTrue())

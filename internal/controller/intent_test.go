@@ -267,6 +267,10 @@ var _ = Describe("Intent compiler", func() {
 		}, Spec: api.SwitchL3InterfaceSpec{NetworkResourceSpec: manage(leaf1), Name: fmt.Sprintf("Vlan%d", web.Status.VLANID), VRF: api.NetworkVRFName(vpcA.Status.VRF),
 			Addresses: []api.NetworkInterfaceAddress{"10.10.1.1/24"}}}
 		Expect(k8sClient.Create(ctx, stale)).To(Succeed())
+		// The earlier version recorded it in the Subnet's status, without UID.
+		withSVI := get(&api.Subnet{}, "a-web").(*api.Subnet)
+		withSVI.Status.DeviceObjects = append(withSVI.Status.DeviceObjects, api.IntentDeviceObject{Kind: "SwitchL3Interface", Name: webName, Switch: leaf1})
+		Expect(k8sClient.Status().Update(ctx, withSVI)).To(Succeed())
 		_, err := (&SubnetReconciler{c}).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: "a-web"}})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: webName}, &api.SwitchL3Interface{})).NotTo(Succeed())
@@ -369,13 +373,25 @@ var _ = Describe("Intent compiler", func() {
 		fresh := get(&api.Subnet{}, "a-new").(*api.Subnet)
 		Expect(fresh.Status.VLANID).NotTo(Equal(next))
 		Expect(vlans).NotTo(HaveKey(fresh.Status.VLANID))
+		// The foreign object squats the product's name: it is left as it
+		// is, and the product is created under a generated name instead, so
+		// a squatter never wedges a Subnet.
 		compiled := condition(fresh.Status.Conditions, api.IntentConditionCompiled)
-		Expect(compiled.Status).To(Equal(metav1.ConditionFalse))
-		Expect(compiled.Reason).To(Equal(intentReasonConflict))
-		Expect(compiled.Message).To(ContainSubstring("never adopted"))
+		Expect(compiled.Reason).NotTo(Equal(intentReasonConflict), compiled.Message)
 		unchanged := get(&api.SwitchVLAN{}, foreign.Name).(*api.SwitchVLAN)
 		Expect(unchanged.ResourceVersion).To(Equal(foreign.ResourceVersion))
 		Expect(unchanged.OwnerReferences).To(BeEmpty())
+		var onLeaf1 []api.IntentDeviceObject
+		for _, d := range fresh.Status.DeviceObjects {
+			if d.Kind == "SwitchVLAN" && d.Switch == leaf1 {
+				onLeaf1 = append(onLeaf1, d)
+			}
+		}
+		Expect(onLeaf1).To(HaveLen(1))
+		Expect(onLeaf1[0].Name).NotTo(Equal(foreign.Name))
+		Expect(onLeaf1[0].Name).To(HavePrefix(productGenerateName(foreign.Name)))
+		Expect(onLeaf1[0].UID).NotTo(Equal(unchanged.UID))
+		Expect(get(&api.SwitchVLAN{}, onLeaf1[0].Name).(*api.SwitchVLAN).Spec.VLANID).To(Equal(fresh.Status.VLANID))
 		Expect(get(&api.SwitchVLAN{}, intentObjectName("subnet", "a-new", leaf2)).(*api.SwitchVLAN).Spec.VLANID).To(Equal(fresh.Status.VLANID), "the other switch is not blocked")
 
 		By("not claiming a target that a foreign device object holds on the same switch")
@@ -643,7 +659,7 @@ var _ = Describe("Intent compiler", func() {
 		expectCompiles()
 	})
 
-	It("re-learns a lost allocation from the Subnet's own products and never hands out another Subnet's", func() {
+	It("never re-learns a lost allocation from the Subnet's products, and never hands out values a device object uses", func() {
 		const sw = "restore-leaf"
 		labels := map[string]string{"intent-test": "restore"}
 		Expect(k8sClient.Create(ctx, &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: sw, Labels: labels}})).To(Succeed())
@@ -689,42 +705,37 @@ var _ = Describe("Intent compiler", func() {
 		Expect(third.VNI).NotTo(Equal(first.VNI), "restore-1's SwitchVLANVNI still uses it")
 		Expect(third.RouteTarget).NotTo(Equal(first.RouteTarget))
 
-		By("re-learning each Subnet's own values from its products, whatever order they are reconciled in")
-		loseStatus("restore-2")
-		reconcileSubnet("restore-2")
+		By("never re-learning a lost status from the Subnet's products: new values, the switch frozen, the products unchanged")
+		vlanName := intentObjectName("subnet", "restore-1", sw)
+		vlanBefore := get(&api.SwitchVLAN{}, vlanName).GetResourceVersion()
+		vniBefore := get(&api.SwitchVLANVNI{}, vlanName).GetResourceVersion()
 		reconcileSubnet("restore-1")
-		reconcileSubnet("restore-2")
-		for name, want := range map[string]api.SubnetStatus{"restore-1": first, "restore-2": second} {
-			got := get(&api.Subnet{}, name).(*api.Subnet)
-			Expect(got.Status.VLANID).To(Equal(want.VLANID), name)
-			Expect(got.Status.VNI).To(Equal(want.VNI), name)
-			Expect(got.Status.RouteTarget).To(Equal(want.RouteTarget), name)
-			compiled := condition(got.Status.Conditions, api.IntentConditionCompiled)
-			Expect(compiled).NotTo(BeNil(), name)
-			Expect(compiled.Reason).NotTo(Equal(intentReasonConflict), "%s: %s", name, compiled.Message)
-			Expect(get(&api.SwitchVLAN{}, intentObjectName("subnet", name, sw)).(*api.SwitchVLAN).Spec.VLANID).To(Equal(want.VLANID), name)
+		reconcileSubnet("restore-1")
+		got := get(&api.Subnet{}, "restore-1").(*api.Subnet)
+		for _, used := range []api.SubnetStatus{first, second, third} {
+			Expect(got.Status.VLANID).NotTo(Equal(used.VLANID))
+			Expect(got.Status.VNI).NotTo(Equal(used.VNI))
 		}
-
-		By("refusing to guess when the Subnet's own products disagree")
-		loseStatus("restore-2")
-		odd := &api.SwitchVLANVNI{ObjectMeta: metav1.ObjectMeta{Name: intentObjectName("subnet", "restore-2", "restore-other-leaf"),
-			Labels:          map[string]string{api.IntentKindLabel: "Subnet", api.IntentNameLabel: "restore-2"},
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Subnet", Name: "restore-2", UID: get(&api.Subnet{}, "restore-2").GetUID(), Controller: ptrTo(true)}},
-		}, Spec: api.SwitchVLANVNISpec{NetworkResourceSpec: manage("restore-other-leaf"), Tunnel: "vtep", VLANID: second.VLANID, VNI: second.VNI + 1, RouteDistinguisher: "10.255.6.2:1",
-			ImportRouteTargets: []api.RouteIdentifier{second.RouteTarget}, ExportRouteTargets: []api.RouteIdentifier{second.RouteTarget}}}
-		Expect(k8sClient.Create(ctx, odd)).To(Succeed())
-		vlanBefore := get(&api.SwitchVLAN{}, intentObjectName("subnet", "restore-2", sw)).GetResourceVersion()
-		reconcileSubnet("restore-2")
-		got := get(&api.Subnet{}, "restore-2").(*api.Subnet)
-		Expect(got.Status.VLANID).To(BeZero())
-		Expect(got.Status.VNI).To(BeZero())
+		Expect(got.Status.DeviceObjects).To(BeEmpty())
 		compiled := condition(got.Status.Conditions, api.IntentConditionCompiled)
 		Expect(compiled.Reason).To(Equal(intentReasonConflict))
-		Expect(compiled.Message).To(ContainSubstring("disagree"))
-		Expect(get(&api.SwitchVLAN{}, intentObjectName("subnet", "restore-2", sw)).GetResourceVersion()).To(Equal(vlanBefore), "the products are kept as they are")
-		Expect(k8sClient.Delete(ctx, odd)).To(Succeed())
+		Expect(compiled.Message).To(ContainSubstring("or the status was lost"))
+		Expect(get(&api.SwitchVLAN{}, vlanName).GetResourceVersion()).To(Equal(vlanBefore), "the products are kept as they are")
+		Expect(get(&api.SwitchVLANVNI{}, vlanName).GetResourceVersion()).To(Equal(vniBefore), "the products are kept as they are")
+		By("restore-2 keeps its values")
 		reconcileSubnet("restore-2")
-		Expect(get(&api.Subnet{}, "restore-2").(*api.Subnet).Status.VNI).To(Equal(second.VNI))
+		Expect(get(&api.Subnet{}, "restore-2").(*api.Subnet).Status.VLANID).To(Equal(second.VLANID))
+
+		By("once the old products are gone, the switch is compiled with the new values")
+		old := get(&api.SwitchVLAN{}, vlanName).(*api.SwitchVLAN)
+		old.Finalizers = nil
+		Expect(k8sClient.Update(ctx, old)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, old)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, get(&api.SwitchVLANVNI{}, vlanName))).To(Succeed())
+		reconcileSubnet("restore-1")
+		got = get(&api.Subnet{}, "restore-1").(*api.Subnet)
+		Expect(get(&api.SwitchVLANVNI{}, vlanName).(*api.SwitchVLANVNI).Spec.VNI).To(Equal(got.Status.VNI))
+		Expect(got.Status.DeviceObjects).To(HaveLen(2))
 	})
 
 	It("advertises only the prefixes of Subnets that the intent layer does not refuse", func() {
@@ -774,21 +785,41 @@ var _ = Describe("Intent compiler", func() {
 		reconcileAll(c)
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "prefix-1"}, &api.Subnet{})).NotTo(Succeed())
 		reconcileAll(c)
-		Expect(advertised()).To(ConsistOf(api.NetworkPrefix("10.90.0.0/16")), "the overlap is gone; the exhausted Subnet still has no allocation")
+		// prefix-1's finalizer deleted its SwitchVLAN without members and its
+		// SwitchVLANVNI, which frees its VLAN ID for the exhausted Subnet.
+		Expect(advertised()).To(ConsistOf(api.NetworkPrefix("10.90.0.0/16"), api.NetworkPrefix("10.91.0.0/24")), "the overlap is gone, and the exhausted Subnet got prefix-1's VLAN ID")
 	})
 
-	It("lets a Subnet go with the intent compiler disabled only once it controls no SwitchVLAN with members", func() {
-		By("a Subnet that the intent compiler finalized and produced a VLAN with members for")
+	It("finalizes a Subnet with the intent compiler disabled as the compiler does: releases its SwitchVLANs with members, deletes the rest", func() {
+		By("a Subnet that the intent compiler finalized and produced a VLAN with members for, as its status records")
 		subnet := &api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "disabled-1", Finalizers: []string{intentSubnetFinalizer}}, Spec: api.SubnetSpec{VPC: "disabled-a", Prefix: "10.95.1.0/24"}}
 		Expect(k8sClient.Create(ctx, subnet)).To(Succeed())
 		ref := metav1.OwnerReference{APIVersion: api.GroupVersion.String(), Kind: "Subnet", Name: subnet.Name, UID: subnet.UID, Controller: ptrTo(true)}
-		withMembers := &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: intentObjectName("subnet", subnet.Name, "disabled-leaf"), OwnerReferences: []metav1.OwnerReference{ref}},
+		withMembers := &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: intentObjectName("subnet", subnet.Name, "disabled-leaf"), OwnerReferences: []metav1.OwnerReference{ref}, Finalizers: []string{intentVLANFinalizer}},
 			Spec: api.SwitchVLANSpec{SwitchRef: api.SwitchVLANReference{Name: "disabled-leaf"}, VLANID: 3650, Members: []api.SwitchVLANMember{{InterfaceName: "Ethernet0", TaggingMode: "untagged"}}}}
-		empty := &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: intentObjectName("subnet", subnet.Name, "disabled-leaf2"), OwnerReferences: []metav1.OwnerReference{ref}},
+		empty := &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: intentObjectName("subnet", subnet.Name, "disabled-leaf2"), OwnerReferences: []metav1.OwnerReference{ref}, Finalizers: []string{intentVLANFinalizer}},
 			Spec: api.SwitchVLANSpec{SwitchRef: api.SwitchVLANReference{Name: "disabled-leaf2"}, VLANID: 3650}}
-		Expect(k8sClient.Create(ctx, withMembers)).To(Succeed())
-		Expect(k8sClient.Create(ctx, empty)).To(Succeed())
-		withMembers = get(&api.SwitchVLAN{}, withMembers.Name).(*api.SwitchVLAN)
+		vni := &api.SwitchVLANVNI{ObjectMeta: metav1.ObjectMeta{Name: withMembers.Name, OwnerReferences: []metav1.OwnerReference{ref}},
+			Spec: api.SwitchVLANVNISpec{NetworkResourceSpec: manage("disabled-leaf"), Tunnel: "vtep", VLANID: 3650, VNI: 7650000, RouteDistinguisher: "10.255.9.1:3650",
+				ImportRouteTargets: []api.RouteIdentifier{"65000:7650000"}, ExportRouteTargets: []api.RouteIdentifier{"65000:7650000"}}}
+		// Names the Subnet, but its status does not record it: not the
+		// Subnet's, left alone (it has no intent finalizer).
+		foreign := &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: "zz-disabled-foreign", OwnerReferences: []metav1.OwnerReference{ref}},
+			Spec: api.SwitchVLANSpec{SwitchRef: api.SwitchVLANReference{Name: "disabled-leaf"}, VLANID: 3651, Members: []api.SwitchVLANMember{{InterfaceName: "Ethernet1", TaggingMode: "untagged"}}}}
+		for _, obj := range []client.Object{withMembers, empty, vni, foreign} {
+			Expect(k8sClient.Create(ctx, obj)).To(Succeed())
+		}
+		subnet = get(&api.Subnet{}, subnet.Name).(*api.Subnet)
+		subnet.Status.VLANID, subnet.Status.VNI, subnet.Status.RouteTarget = 3650, 7650000, "65000:7650000"
+		subnet.Status.VLANMembersRecorded = true
+		subnet.Status.VLANMembers = []api.SubnetVLANMembers{{Switch: "disabled-leaf", Members: withMembers.Spec.Members}, {Switch: "disabled-leaf2"}}
+		subnet.Status.DeviceObjects = []api.IntentDeviceObject{
+			{Kind: "SwitchVLAN", Name: withMembers.Name, Switch: "disabled-leaf", UID: withMembers.UID},
+			{Kind: "SwitchVLAN", Name: empty.Name, Switch: "disabled-leaf2", UID: empty.UID},
+			{Kind: "SwitchVLANVNI", Name: vni.Name, Switch: "disabled-leaf", UID: vni.UID},
+		}
+		Expect(k8sClient.Status().Update(ctx, subnet)).To(Succeed())
+		foreignBefore := get(&api.SwitchVLAN{}, foreign.Name).GetResourceVersion()
 		r := &IntentDisabledSubnetReconciler{Client: k8sClient, APIReader: k8sClient}
 		reconcile := func() ctrl.Result {
 			GinkgoHelper()
@@ -800,23 +831,21 @@ var _ = Describe("Intent compiler", func() {
 		By("doing nothing for a Subnet that is not being deleted")
 		reconcile()
 		Expect(get(&api.Subnet{}, subnet.Name).GetFinalizers()).To(ContainElement(intentSubnetFinalizer))
+		Expect(metav1.GetControllerOf(get(&api.SwitchVLAN{}, withMembers.Name))).NotTo(BeNil())
 
-		By("keeping the finalizer and reporting what is left while a SwitchVLAN with members remains")
+		By("releasing, deleting and letting the Subnet go once it is deleted")
 		Expect(k8sClient.Delete(ctx, get(&api.Subnet{}, subnet.Name))).To(Succeed())
-		Expect(reconcile().RequeueAfter).NotTo(BeZero())
-		held := get(&api.Subnet{}, subnet.Name).(*api.Subnet)
-		Expect(held.Finalizers).To(ContainElement(intentSubnetFinalizer))
-		compiled := condition(held.Status.Conditions, api.IntentConditionCompiled)
-		Expect(compiled).NotTo(BeNil())
-		Expect(compiled.Reason).To(Equal(intentReasonCompilerDisabled))
-		Expect(compiled.Message).To(ContainSubstring(withMembers.Name))
-		Expect(compiled.Message).NotTo(ContainSubstring(empty.Name))
-		Expect(get(&api.SwitchVLAN{}, withMembers.Name).GetResourceVersion()).To(Equal(withMembers.ResourceVersion), "the SwitchVLAN is not touched")
-
-		By("letting the Subnet go once the administrator has cleaned up the switch and deleted the SwitchVLAN")
-		Expect(k8sClient.Delete(ctx, withMembers)).To(Succeed())
-		reconcile()
+		Expect(reconcile().RequeueAfter).To(BeZero())
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: subnet.Name}, &api.Subnet{})).NotTo(Succeed())
+		released := get(&api.SwitchVLAN{}, withMembers.Name).(*api.SwitchVLAN)
+		Expect(metav1.GetControllerOf(released)).To(BeNil())
+		Expect(released.Finalizers).To(BeEmpty())
+		Expect(released.Spec.ManagementPolicy).To(Equal(api.VLANManagementPolicyObserve))
+		Expect(released.Spec.Members).To(Equal(withMembers.Spec.Members))
+		Expect(released.Annotations[IntentReleasedAnnotation]).To(ContainSubstring(DefaultIntentReleaseGroup))
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: empty.Name}, &api.SwitchVLAN{})).NotTo(Succeed(), "a SwitchVLAN without members is deleted")
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: vni.Name}, &api.SwitchVLANVNI{})).NotTo(Succeed(), "the SwitchVLANVNI is deleted")
+		Expect(get(&api.SwitchVLAN{}, foreign.Name).GetResourceVersion()).To(Equal(foreignBefore), "an object the status does not record is not touched")
 	})
 
 	It("takes back a SwitchVLAN that the Subnet itself released, and nothing else", func() {
@@ -871,7 +900,8 @@ var _ = Describe("Intent compiler", func() {
 			Expect(metav1.GetControllerOf(v)).To(BeNil(), why)
 			compiled := condition(get(&api.Subnet{}, "reclaim-1").(*api.Subnet).Status.Conditions, api.IntentConditionCompiled)
 			Expect(compiled.Reason).To(Equal(intentReasonConflict), why)
-			Expect(compiled.Message).To(ContainSubstring("never adopted"), why)
+			Expect(compiled.Message).To(ContainSubstring("is not taken back"), why)
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name}, &api.SwitchVLANVNI{})).NotTo(Succeed(), "%s: the VLAN is mapped into the VNI", why)
 		}
 
 		By("releasing the SwitchVLAN when the switch leaves the VPC, and taking it back when it returns")
@@ -888,7 +918,7 @@ var _ = Describe("Intent compiler", func() {
 		Expect(back.Spec.Members).To(Equal(members))
 		got := get(&api.Subnet{}, "reclaim-1").(*api.Subnet)
 		Expect(got.Status.ReleasedVLANs).To(BeEmpty())
-		Expect(condition(got.Status.Conditions, api.IntentConditionCompiled).Message).NotTo(ContainSubstring("never adopted"))
+		Expect(condition(got.Status.Conditions, api.IntentConditionCompiled).Message).NotTo(ContainSubstring("not taken back"))
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name}, &api.SwitchVLANVNI{})).To(Succeed())
 
 		By("refusing a released SwitchVLAN whose annotation names another UID")

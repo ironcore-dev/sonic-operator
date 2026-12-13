@@ -181,7 +181,10 @@ spec:
               deviceObjects:
                 description: |-
                   DeviceObjects lists the device objects produced for this intent object,
-                  in kind and name order.
+                  in kind and name order, with their UIDs. It is the intent compiler's
+                  only record of which device objects are its products: an object that is
+                  not listed here (by UID) is never treated as one, whatever its name,
+                  labels or owner references.
                 items:
                   description: IntentDeviceObject names one device object an intent
                     object produced.
@@ -194,6 +197,16 @@ spec:
                       type: string
                     switch:
                       description: Switch is the switch the device object configures.
+                      type: string
+                    uid:
+                      description: |-
+                        UID is the UID of the device object the intent compiler created. Only
+                        the manager writes an intent object's status, so the UID recorded here
+                        is the evidence that the intent compiler created (or took, see the
+                        documentation) exactly that object; its name, labels and owner
+                        references are no such evidence. A status written by an earlier version
+                        lists objects without UID; the object of that name is then taken as the
+                        product once and its UID recorded.
                       type: string
                   required:
                   - kind

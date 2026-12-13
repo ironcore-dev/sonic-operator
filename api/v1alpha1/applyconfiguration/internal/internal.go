@@ -461,6 +461,9 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: switch
       type:
         scalar: string
+    - name: uid
+      type:
+        namedType: io.k8s.apimachinery.pkg.types.UID
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.IntentStatus
   map:
     fields:

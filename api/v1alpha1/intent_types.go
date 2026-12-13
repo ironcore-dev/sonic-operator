@@ -36,11 +36,12 @@ const (
 	// configured on the switches. It is False (reason IRBNotSupported) while
 	// the switch agent refuses a VLAN interface on a VLAN with an L2VNI.
 	SubnetConditionGateway = "Gateway"
-	// IntentConditionProductPolicy is False while the manager did not find
+	// IntentConditionProductPolicy is False while the manager does not find
 	// the admission policy that reserves the intent layer's device objects
-	// for it (config/intent-products) at startup. Without it, whoever may
-	// write device objects may also change which ports are in a tenant's
-	// Subnet. It is absent while the policy is in place.
+	// for it (config/intent-products) in force. The manager checks this at
+	// startup and every minute. Without it, whoever may write device objects
+	// may also change which ports are in a tenant's Subnet. It is absent
+	// while the policy is in place.
 	IntentConditionProductPolicy = "ProductPolicy"
 )
 
@@ -55,6 +56,15 @@ type IntentDeviceObject struct {
 	// Switch is the switch the device object configures.
 	// +required
 	Switch string `json:"switch"`
+	// UID is the UID of the device object the intent compiler created. Only
+	// the manager writes an intent object's status, so the UID recorded here
+	// is the evidence that the intent compiler created (or took, see the
+	// documentation) exactly that object; its name, labels and owner
+	// references are no such evidence. A status written by an earlier version
+	// lists objects without UID; the object of that name is then taken as the
+	// product once and its UID recorded.
+	// +optional
+	UID types.UID `json:"uid,omitempty"`
 }
 
 // IntentStatus is shared by the intent kinds.
@@ -68,7 +78,10 @@ type IntentStatus struct {
 	// +listType=set
 	Switches []string `json:"switches,omitempty"`
 	// DeviceObjects lists the device objects produced for this intent object,
-	// in kind and name order.
+	// in kind and name order, with their UIDs. It is the intent compiler's
+	// only record of which device objects are its products: an object that is
+	// not listed here (by UID) is never treated as one, whatever its name,
+	// labels or owner references.
 	// +optional
 	// +listType=atomic
 	DeviceObjects []IntentDeviceObject `json:"deviceObjects,omitempty"`
@@ -222,8 +235,9 @@ type SubnetStatus struct {
 	// in VLANMembers, at its first write of the Subnet's status. A status
 	// that lists device objects but does not have it was written by a
 	// version without member records: only then are the members of the
-	// Subnet's SwitchVLANs that an attachment asks for recorded from the
-	// SwitchVLANs. A new Subnet never adopts a member from a SwitchVLAN.
+	// Subnet's SwitchVLANs that the status lists and an attachment asks for
+	// recorded from the SwitchVLANs. A Subnet whose status was lost never
+	// re-learns members or values from device objects.
 	// +optional
 	VLANMembersRecorded bool `json:"vlanMembersRecorded,omitempty"`
 }

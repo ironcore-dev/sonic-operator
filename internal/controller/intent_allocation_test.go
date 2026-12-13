@@ -42,7 +42,7 @@ var _ = Describe("Intent allocation evidence", func() {
 		return map[string]string{api.IntentKindLabel: kind, api.IntentNameLabel: name}
 	}
 
-	It("re-learns a lost VRF from the VPC's own SwitchVRFs, never hands it to another VPC, and refuses forged ones", func() {
+	It("never re-learns a lost VRF from SwitchVRFs, never hands one a device object uses to another VPC, and freezes the switches of forged ones", func() {
 		const sw, swE = "vrf-leaf", "vrf-leaf-e"
 		labels := map[string]string{"intent-test": "vrf"}
 		labelsE := map[string]string{"intent-test": "vrf-e"}
@@ -63,70 +63,61 @@ var _ = Describe("Intent allocation evidence", func() {
 			GinkgoHelper()
 			return get(&api.VPC{}, name).(*api.VPC)
 		}
-		loseStatus := func(name string) {
-			GinkgoHelper()
-			v := vpc(name)
-			v.Status = api.VPCStatus{}
-			Expect(k8sClient.Status().Update(ctx, v)).To(Succeed())
-		}
 		newVPC("vrf-a", labels)
 		reconcile("vrf-a")
 		vrfA := vpc("vrf-a").Status.VRF
 		Expect(vrfA).NotTo(BeEmpty())
+		productA := get(&api.SwitchVRF{}, intentObjectName("vpc", "vrf-a", sw)).(*api.SwitchVRF)
 
 		By("not handing another VPC the VRF of a VPC whose status was lost")
-		loseStatus("vrf-a")
+		v := vpc("vrf-a")
+		v.Status = api.VPCStatus{}
+		Expect(k8sClient.Status().Update(ctx, v)).To(Succeed())
 		newVPC("vrf-b", labels)
 		reconcile("vrf-b")
 		vrfB := vpc("vrf-b").Status.VRF
 		Expect(vrfB).NotTo(BeEmpty())
 		Expect(vrfB).NotTo(Equal(vrfA), "vrf-a's SwitchVRF still uses it")
 
-		By("re-learning the VPC's own VRF from its SwitchVRF")
+		By("not re-learning the VPC's VRF from the SwitchVRF that claims to be its product: a new name, and the switch frozen")
 		reconcile("vrf-a")
-		Expect(vpc("vrf-a").Status.VRF).To(Equal(vrfA))
-		Expect(compiledOf(vpc("vrf-a").Status.Conditions).Reason).NotTo(Equal(intentReasonConflict))
+		got := vpc("vrf-a")
+		Expect(got.Status.VRF).NotTo(BeElementOf(vrfA, vrfB, ""))
+		Expect(compiledOf(got.Status.Conditions).Reason).To(Equal(intentReasonConflict))
+		Expect(compiledOf(got.Status.Conditions).Message).To(ContainSubstring("or the status was lost"))
+		Expect(get(&api.SwitchVRF{}, productA.Name).GetResourceVersion()).To(Equal(productA.ResourceVersion), "the old product runs unchanged")
 
-		By("re-learning a VRF that is not the lowest free name")
-		newVPC("vrf-c", labels)
-		reconcile("vrf-c")
-		newVPC("vrf-d", labels)
-		reconcile("vrf-d")
-		vrfD := vpc("vrf-d").Status.VRF
-		// envtest has no garbage collector: delete vrf-c and its SwitchVRF.
-		Expect(k8sClient.Delete(ctx, get(&api.SwitchVRF{}, intentObjectName("vpc", "vrf-c", sw)))).To(Succeed())
-		Expect(k8sClient.Delete(ctx, vpc("vrf-c"))).To(Succeed())
-		loseStatus("vrf-d")
-		reconcile("vrf-d")
-		Expect(vpc("vrf-d").Status.VRF).To(Equal(vrfD))
-		Expect(get(&api.SwitchVRF{}, intentObjectName("vpc", "vrf-d", sw)).(*api.SwitchVRF).Spec.Name).To(Equal(vrfD))
-
-		By("refusing forged SwitchVRFs of a VPC without status, and recording nothing")
+		By("forged SwitchVRFs of a VPC without status: never its values, left as they are, and their switch frozen")
 		newVPC("vrf-e", labelsE)
 		e := vpc("vrf-e")
 		Expect(k8sClient.Create(ctx, &api.SwitchVRF{ObjectMeta: metav1.ObjectMeta{Name: "vrf-foreign"}, Spec: api.SwitchVRFSpec{NetworkResourceSpec: manage("vrf-foreign-leaf"), Name: "VrfVpc999990"}})).To(Succeed())
-		for what, forged := range map[string]struct{ sw, name string }{
-			"another VPC's VRF":           {swE, vrfA},
-			"a VRF a foreign object uses": {swE, "VrfVpc999990"},
-			"a name outside the range":    {swE, "VrfTenant1"},
-			"a switch outside the VPC":    {sw, "VrfVpc999991"},
+		for _, forged := range []struct{ what, sw, name string }{
+			{"another VPC's VRF", swE, vrfB},
+			{"a VRF a foreign object uses", swE, "VrfVpc999990"},
+			{"a name outside the range", swE, "VrfTenant1"},
+			{"a switch outside the VPC", sw, "VrfVpc999991"},
 		} {
 			obj := &api.SwitchVRF{ObjectMeta: metav1.ObjectMeta{Name: intentObjectName("vpc", "vrf-e", forged.sw), Labels: forgedLabels("VPC", "vrf-e"), OwnerReferences: forgedRef("VPC", "vrf-e", e.UID)},
 				Spec: api.SwitchVRFSpec{NetworkResourceSpec: manage(forged.sw), Name: forged.name}}
 			Expect(k8sClient.Create(ctx, obj)).To(Succeed())
 			reconcile("vrf-e")
 			got := vpc("vrf-e")
-			Expect(got.Status.VRF).To(BeEmpty(), what)
-			Expect(compiledOf(got.Status.Conditions)).To(HaveField("Reason", intentReasonConflict), what)
-			Expect(get(&api.SwitchVRF{}, obj.Name).GetResourceVersion()).To(Equal(obj.ResourceVersion), "%s: left as it is", what)
+			Expect(got.Status.VRF).NotTo(BeElementOf(vrfA, vrfB, "VrfVpc999990", forged.name), forged.what)
+			Expect(got.Status.DeviceObjects).NotTo(ContainElement(HaveField("Name", obj.Name)), forged.what)
+			if forged.sw == swE {
+				Expect(compiledOf(got.Status.Conditions)).To(HaveField("Reason", intentReasonConflict), forged.what)
+			}
+			Expect(get(&api.SwitchVRF{}, obj.Name).GetResourceVersion()).To(Equal(obj.ResourceVersion), "%s: left as it is", forged.what)
 			Expect(k8sClient.Delete(ctx, obj)).To(Succeed())
 		}
 		reconcile("vrf-e")
-		Expect(vpc("vrf-e").Status.VRF).NotTo(BeEmpty())
-		Expect(vpc("vrf-e").Status.VRF).NotTo(BeElementOf(vrfA, vrfB, vrfD, "VrfVpc999990"))
+		got = vpc("vrf-e")
+		Expect(got.Status.VRF).NotTo(BeElementOf(vrfA, vrfB, "VrfVpc999990", ""))
+		Expect(compiledOf(got.Status.Conditions).Reason).NotTo(Equal(intentReasonConflict))
+		Expect(get(&api.SwitchVRF{}, intentObjectName("vpc", "vrf-e", swE)).(*api.SwitchVRF).Spec.Name).To(Equal(got.Status.VRF))
 	})
 
-	It("never moves a Subnet onto another tenant's or a foreign object's values through forged products", func() {
+	It("never moves a Subnet onto another tenant's or a foreign object's values, or a port nobody asked for, through forged products", func() {
 		const sw, other = "forge-leaf", "forge-other-leaf"
 		labels := map[string]string{"intent-test": "forge"}
 		Expect(k8sClient.Create(ctx, &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: sw, Labels: labels}})).To(Succeed())
@@ -177,30 +168,45 @@ var _ = Describe("Intent allocation evidence", func() {
 		forgedVLAN := func(on string, vlan uint32) *api.SwitchVLAN {
 			return &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: intentObjectName("subnet", "forge-x", on), Labels: forgedLabels("Subnet", "forge-x"), OwnerReferences: forgedRef("Subnet", "forge-x", x.UID)},
 				Spec: api.SwitchVLANSpec{SwitchRef: api.SwitchVLANReference{Name: on}, VLANID: vlan, ManagementPolicy: api.VLANManagementPolicyManage,
-					ReconcilePolicy: api.VLANReconcilePolicyAdditive, DeletionPolicy: api.VLANDeletionPolicyOrphan}}
+					ReconcilePolicy: api.VLANReconcilePolicyAdditive, DeletionPolicy: api.VLANDeletionPolicyOrphan,
+					// A port nobody asked for.
+					Members: []api.SwitchVLANMember{{InterfaceName: "Ethernet9", TaggingMode: "untagged"}}}}
 		}
-		for what, forged := range map[string][]client.Object{
-			"another tenant's values":           {forgedVLAN(sw, y.VLANID), forgedMapping(sw, y.VLANID, y.VNI, y.RouteTarget)},
-			"another tenant's VNI alone":        {forgedMapping(sw, y.VLANID, y.VNI, y.RouteTarget)},
-			"a foreign object's values":         {forgedVLAN(sw, 3541), forgedMapping(sw, 3541, 7340001, "65000:7340001")},
-			"values outside the ranges":         {forgedVLAN(sw, 3600), forgedMapping(sw, 3600, 7340005, "65000:7340005")},
-			"a route target of another ASN":     {forgedVLAN(sw, 3542), forgedMapping(sw, 3542, 7340002, "65001:7340002")},
-			"a switch outside the Subnet's VPC": {forgedVLAN(other, 3542), forgedMapping(other, 3542, 7340002, "65000:7340002")},
-			"a mapping without its SwitchVLAN":  {forgedMapping(sw, 3542, 7340002, "65000:7340002")},
+		var xValues *api.SubnetStatus
+		for _, tc := range []struct {
+			what   string
+			forged []client.Object
+		}{
+			{"another tenant's values", []client.Object{forgedVLAN(sw, y.VLANID), forgedMapping(sw, y.VLANID, y.VNI, y.RouteTarget)}},
+			{"another tenant's VNI alone", []client.Object{forgedMapping(sw, y.VLANID, y.VNI, y.RouteTarget)}},
+			{"a foreign object's values", []client.Object{forgedVLAN(sw, 3541), forgedMapping(sw, 3541, 7340001, "65000:7340001")}},
+			{"values outside the ranges", []client.Object{forgedVLAN(sw, 3600), forgedMapping(sw, 3600, 7340005, "65000:7340005")}},
+			{"a route target of another ASN", []client.Object{forgedVLAN(sw, 3542), forgedMapping(sw, 3542, 7340002, "65001:7340002")}},
+			{"a switch outside the Subnet's VPC", []client.Object{forgedVLAN(other, 3542), forgedMapping(other, 3542, 7340002, "65000:7340002")}},
 		} {
+			what, forged := tc.what, tc.forged
 			for _, obj := range forged {
 				Expect(k8sClient.Create(ctx, obj)).To(Succeed(), what)
 			}
 			reconcile("forge-x")
 			got := subnet("forge-x")
-			Expect(got.Status.VLANID).To(BeZero(), what)
-			Expect(got.Status.VNI).To(BeZero(), what)
-			Expect(got.Status.RouteTarget).To(BeEmpty(), what)
-			Expect(compiledOf(got.Status.Conditions)).To(HaveField("Reason", intentReasonConflict), what)
+			Expect(got.Status.VLANID).NotTo(BeElementOf(y.VLANID, uint32(3541)), what)
+			Expect(got.Status.VNI).NotTo(BeElementOf(y.VNI, uint32(7340001)), what)
+			Expect(got.Status.RouteTarget).NotTo(Equal(y.RouteTarget), what)
+			if xValues == nil {
+				xValues = got.Status.DeepCopy()
+			}
+			Expect(got.Status.VLANID).To(Equal(xValues.VLANID), "%s: the allocation never changes", what)
+			Expect(got.Status.VNI).To(Equal(xValues.VNI), "%s: the allocation never changes", what)
+			Expect(recordedVLANMembers(got)[sw]).NotTo(ContainElement(HaveField("InterfaceName", "Ethernet9")), what)
+			if compileSourceSwitch(forged[0]) == sw {
+				Expect(compiledOf(got.Status.Conditions)).To(HaveField("Reason", intentReasonConflict), what)
+			}
 			for _, obj := range forged {
 				current := obj.DeepCopyObject().(client.Object)
 				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), current)).To(Succeed())
 				Expect(current.GetResourceVersion()).To(Equal(obj.GetResourceVersion()), "%s: %s is left as it is", what, obj.GetName())
+				Expect(got.Status.DeviceObjects).NotTo(ContainElement(HaveField("UID", current.GetUID())), what)
 				Expect(k8sClient.Delete(ctx, obj)).To(Succeed())
 			}
 
@@ -213,12 +219,13 @@ var _ = Describe("Intent allocation evidence", func() {
 			Expect(get(&api.SwitchVLANVNI{}, intentObjectName("subnet", "forge-y", sw)).(*api.SwitchVLANVNI).Spec.VNI).To(Equal(y.VNI))
 		}
 
-		By("allocating the Subnet afresh once nothing claims to be its product")
+		By("compiling the Subnet with its own values once nothing claims to be its product")
 		reconcile("forge-x")
 		got := subnet("forge-x").Status
-		Expect(got.VLANID).To(Equal(uint32(3542)))
-		Expect(got.VNI).NotTo(BeElementOf(y.VNI, uint32(7340001)))
-		Expect(get(&api.SwitchVLAN{}, name).(*api.SwitchVLAN).Spec.VLANID).To(Equal(uint32(3542)))
+		Expect(got.VLANID).To(Equal(xValues.VLANID))
+		Expect(get(&api.SwitchVLAN{}, name).(*api.SwitchVLAN).Spec.VLANID).To(Equal(got.VLANID))
+		Expect(get(&api.SwitchVLAN{}, name).(*api.SwitchVLAN).Spec.Members).To(Equal([]api.SwitchVLANMember{{InterfaceName: "Ethernet0", TaggingMode: "untagged"}}))
+		Expect(get(&api.SwitchVLANVNI{}, name).(*api.SwitchVLANVNI).Spec.VNI).To(Equal(got.VNI))
 	})
 })
 

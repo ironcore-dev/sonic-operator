@@ -4,9 +4,8 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"sort"
-	"strings"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -26,16 +25,18 @@ import (
 const intentReasonCompilerDisabled = "IntentCompilerDisabled"
 
 // IntentDisabledSubnetReconciler runs when the intent compiler is disabled.
-// It lets a deleted Subnet that still carries the finalizer
-// sonic.k8c.io/intent-subnet go, but only when the Subnet no longer controls a
-// SwitchVLAN with members and its status records no members
-// (SubnetStatus.VLANMembers): that is the only thing the finalizer protects
-// (see finalizeSubnet), and garbage collection deletes the Subnet's other
-// products. Otherwise it keeps the finalizer and reports what is left. It
-// never changes the spec of a device object and never releases a VLAN
-// itself: with the intent compiler disabled, the intent layer changes nothing
-// on the switches. It only removes the finalizer sonic.k8c.io/intent-vlan
-// from the Subnet's SwitchVLANs without members when it lets the Subnet go.
+// It finalizes a deleted Subnet that still carries the finalizer
+// sonic.k8c.io/intent-subnet exactly as the intent compiler does
+// (finalizeSubnet): it releases the Subnet's SwitchVLANs with members (by the
+// Subnet's status) to Observe, holds the recorded members of a SwitchVLAN
+// that is gone with a placeholder, deletes the Subnet's other products and
+// then removes the finalizer. Releasing changes nothing on the switch: a
+// released SwitchVLAN is in Observe policy, and the VLAN write path never
+// removes a VLAN or a member. A member of the release group (see
+// config/intent-products) deletes the released SwitchVLANs and placeholders
+// once the VLANs are removed from the switches. When a step fails, it keeps
+// the finalizer and reports why in the Subnet's Compiled condition (reason
+// IntentCompilerDisabled), and tries again every minute.
 //
 // It looks only at Subnets that are being deleted and carry the finalizer,
 // which only the intent compiler adds, so it writes nothing in a cluster that
@@ -45,6 +46,9 @@ type IntentDisabledSubnetReconciler struct {
 	// APIReader lists SwitchVLANs without the cache, so that a SwitchVLAN
 	// with members is never missed because the cache lags.
 	APIReader client.Reader
+	// ReleaseGroup is the group named in messages (DefaultIntentReleaseGroup
+	// when empty).
+	ReleaseGroup string
 }
 
 func (r *IntentDisabledSubnetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -59,57 +63,30 @@ func (r *IntentDisabledSubnetReconciler) Reconcile(ctx context.Context, req ctrl
 	if reader == nil {
 		reader = r.Client
 	}
-	vlans := &api.SwitchVLANList{}
-	if err := reader.List(ctx, vlans); err != nil {
-		return ctrl.Result{}, err
+	compiler := &SubnetReconciler{&IntentCompiler{Client: r.Client, APIReader: reader, ReleaseGroup: r.ReleaseGroup}}
+	owner := intentOwner{kind: intentKindSubnet, obj: subnet, status: subnet.Status.IntentStatus.DeepCopy(),
+		recordRelease: compiler.recordRelease(subnet), recorded: recordedVLANMembers(subnet)}
+	err := compiler.finalizeSubnet(ctx, owner, subnet)
+	if err == nil {
+		return ctrl.Result{}, nil
 	}
-	var left []string
-	var memberless []*api.SwitchVLAN
-	for i := range vlans.Items {
-		v := &vlans.Items[i]
-		if _, uid := intentControllerOf(v); uid != subnet.UID {
-			continue
-		}
-		if len(v.Spec.Members) > 0 {
-			left = append(left, fmt.Sprintf("%s (VLAN %d on switch %s)", v.Name, v.Spec.VLANID, v.Spec.SwitchRef.Name))
-		} else {
-			memberless = append(memberless, v)
-		}
+	current := &api.Subnet{}
+	if getErr := r.Get(ctx, req.NamespacedName, current); getErr != nil {
+		return ctrl.Result{}, errors.Join(err, client.IgnoreNotFound(getErr))
 	}
-	for _, e := range subnet.Status.VLANMembers {
-		if len(e.Members) > 0 {
-			left = append(left, fmt.Sprintf("the recorded members of VLAN %d on switch %s", subnet.Status.VLANID, e.Switch))
-		}
-	}
-	if len(left) == 0 {
-		// Nothing to hold: the finalizer sonic.k8c.io/intent-vlan of the
-		// Subnet's SwitchVLANs without members would only keep the garbage
-		// collector from deleting them.
-		for _, v := range memberless {
-			if controllerutil.RemoveFinalizer(v, intentVLANFinalizer) {
-				if err := r.Update(ctx, v); client.IgnoreNotFound(err) != nil {
-					return ctrl.Result{}, err
-				}
-			}
-		}
-		controllerutil.RemoveFinalizer(subnet, intentSubnetFinalizer)
-		return ctrl.Result{}, client.IgnoreNotFound(r.Update(ctx, subnet))
-	}
-	sort.Strings(left)
-	status := subnet.Status.DeepCopy()
+	status := current.Status.DeepCopy()
 	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-		Type: api.IntentConditionCompiled, Status: metav1.ConditionFalse, ObservedGeneration: subnet.Generation, Reason: intentReasonCompilerDisabled,
-		Message: truncateMessage(fmt.Sprintf("The Subnet is being deleted, but the intent compiler is disabled, so its SwitchVLANs with members are not released: %s. "+
-			"Enable --enable-intent-compiler to release them, or remove each VLAN from its switch, then delete the SwitchVLAN (removing its finalizer %s) or the record in the Subnet's status; the finalizer %s is removed once none is left",
-			strings.Join(left, ", "), intentVLANFinalizer, intentSubnetFinalizer)),
+		Type: api.IntentConditionCompiled, Status: metav1.ConditionFalse, ObservedGeneration: current.Generation, Reason: intentReasonCompilerDisabled,
+		Message: truncateMessage(fmt.Sprintf("The Subnet is being deleted and the intent compiler is disabled; the manager releases its SwitchVLANs itself, but this failed: %v. "+
+			"It tries again every minute; enabling --enable-intent-compiler does the same. Released SwitchVLANs and placeholders are deleted by a member of the group %s once the VLAN is removed from the switch",
+			err, compiler.releaseGroup())),
 	})
-	if !equality.Semantic.DeepEqual(status, &subnet.Status) {
-		subnet.Status = *status
-		if err := r.Status().Update(ctx, subnet); err != nil {
-			return ctrl.Result{}, client.IgnoreNotFound(err)
+	if !equality.Semantic.DeepEqual(status, &current.Status) {
+		current.Status = *status
+		if updateErr := r.Status().Update(ctx, current); updateErr != nil {
+			return ctrl.Result{}, errors.Join(err, client.IgnoreNotFound(updateErr))
 		}
 	}
-	// SwitchVLANs are not watched here: check again later.
 	return ctrl.Result{RequeueAfter: intentRetry}, nil
 }
 

@@ -22,6 +22,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -35,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 // Kinds of the intent layer, as they appear in owner references and in the
@@ -76,6 +78,51 @@ const (
 	intentRetry = time.Minute
 )
 
+// The intent compiler's trust rule. The only evidence it has of its own past
+// is what the manager wrote into the status of the intent objects, which
+// nobody else may write (subnets/status etc.; config/intent-products refuses
+// it to everybody else): the allocation (status.vlanID, vni, routeTarget,
+// vrf), the device objects it created, by UID (status.deviceObjects), the
+// ports it decided to put into a Subnet's VLAN on each switch
+// (status.vlanMembers, recorded before the SwitchVLAN of that switch is
+// written) and the SwitchVLANs it released (status.releasedVLANs, by UID).
+//
+//   - It never treats anything else as evidence: not the intent object's
+//     metadata (a tenant may set finalizers, labels and annotations on its own
+//     Subnet), and nothing on a device object (name, labels, owner
+//     references, finalizers, spec, members), which whoever may write device
+//     objects can forge.
+//   - It never learns membership or values from a device object. The members
+//     of a Subnet's SwitchVLAN on a switch are the attachments its spec asks
+//     for that pass the port checks, plus the members its status records
+//     (which must stay held, see below). An object at a product name is made
+//     equal to that or left alone; nothing in it is adopted.
+//   - An object is its product only when its UID is listed in the intent
+//     object's status.deviceObjects. One that is not listed is taken only
+//     when its spec is a part of what the compiler writes anyway (harmless,
+//     see takeable): this is how a crash between creating an object and
+//     recording its UID is survived. An unlisted object that names the
+//     intent object as its controller but is not harmless (a forged product,
+//     or the product of an intent object whose status was lost) freezes that
+//     switch for the intent object: nothing is written there, and the
+//     condition says so. Any other unlisted object at the product name is
+//     left as it is, and the product is created under a generated name.
+//   - Every port check that skips an object because it is the claimant's own
+//     product, or that attributes a SwitchVLAN to a Subnet and its VPC, does
+//     so by the UIDs that the intent objects' statuses record (intentIndex),
+//     never by an owner reference.
+//   - Denying is allowed on weaker evidence than granting: a VLAN ID or port
+//     that a device object uses is never allocated or attached, and a
+//     SwitchVLAN that carries the intent layer's finalizer is held (its VLAN
+//     ID and members kept from other tenants) rather than freed. Holding
+//     never puts a port anywhere.
+//
+// A status written by an earlier manager is evidence as well (the upgrade
+// path): a device object listed there without UID is taken by its name once,
+// and its UID recorded. A status that was lost (restored without status,
+// edited) is not reconstructed from device objects: see the documentation for
+// what happens and what to do.
+//
 // SwitchVLAN members are still written by the per-kind VLAN reconciler,
 // which only adds members (reconcile policy Additive) and never deletes a
 // VLAN (deletion policy Orphan). A member the intent layer wrote therefore
@@ -84,28 +131,27 @@ const (
 //
 //   - a member the intent compiler put into a produced SwitchVLAN is never
 //     taken out, so that the port cannot be attached to another tenant's
-//     Subnet while it is still in this one on the switch. Which members it
-//     put there is recorded in the Subnet's status before the SwitchVLAN
-//     carries them (SubnetStatus.VLANMembers); a member it did not put there
-//     is never kept on trust (see checkMembers). A recorded port is held also
-//     while the SwitchVLAN does not exist, and a produced SwitchVLAN carries
-//     the finalizer intentVLANFinalizer, so that it cannot disappear before
-//     its members are recorded or held by a released SwitchVLAN;
+//     Subnet while it is still in this one on the switch (see
+//     SubnetStatus.VLANMembers). A recorded port is held also while the
+//     SwitchVLAN does not exist, and a produced SwitchVLAN carries the
+//     finalizer intentVLANFinalizer, so that it cannot disappear before its
+//     members are recorded or held by a released SwitchVLAN;
 //   - a produced SwitchVLAN with members that is no longer needed (Subnet
 //     deleted, switch left the VPC) is released instead of deleted: it loses
 //     its owner reference and intent labels, is set to Observe and is
 //     annotated. As a device object outside the intent layer it keeps its
 //     VLAN ID from being allocated again and its ports from being attached to
-//     another Subnet, until an administrator has cleaned up the switch and
-//     deletes it.
+//     another Subnet, until an administrator who may release holds (the
+//     release group, see config/intent-products) has cleaned up the switch
+//     and deletes it.
 //   - a released SwitchVLAN is never adopted. The one exception is the
 //     Subnet that released it, while it still exists: when the switch is in
 //     its VPC again, it takes the SwitchVLAN back, but only when the Subnet's
-//     own status (which only the intent compiler writes) records the release
-//     of exactly that object (UID), the released-by annotation names the
-//     Subnet (name and UID), the VLAN ID, switch, members and Observe policy
-//     are unchanged since the release, and no other object has claimed one
-//     of its ports in the meantime (see reclaimRefusal and checkMembers).
+//     own status records the release of exactly that object (UID), the
+//     released-by annotation names the Subnet (name and UID), the VLAN ID,
+//     switch, members and Observe policy are unchanged since the release, and
+//     no other object has claimed one of its ports in the meantime (see
+//     reclaimRefusal and checkMembers).
 const (
 	// intentSubnetFinalizer holds a Subnet's deletion until its SwitchVLANs
 	// with members are released.
@@ -123,18 +169,18 @@ const (
 // SwitchL3Interface, SwitchBGP, SwitchBGPPeer), which the SwitchConfig
 // compiler then compiles per switch. Produced objects are always in Manage
 // policy and carry a controller reference to the intent object, so the
-// garbage collector removes them with it. The compiler never changes or
-// deletes a device object it did not create, and does not create one whose
-// switch target a device object it did not create already claims.
+// garbage collector removes them with it; the intent object's status records
+// them by UID (see the trust rule above). The compiler never changes or
+// deletes a device object that its status does not record, and does not
+// create one whose switch target a device object it did not create already
+// claims.
 //
 // VLAN IDs, VNIs, route targets and VRF names are allocated once, written to
 // the intent object's status before any device object refers to them, and
 // never changed afterwards: they are stable across manager restarts. Each is
-// the lowest free value of its range that no other intent object records,
-// no product of another intent object uses, and no device object outside
-// the intent layer uses on any switch. A lost status is re-learned from the
-// object's own products only when that evidence holds (see relearn and
-// relearnVRF).
+// the lowest free value of its range that no other intent object records and
+// no device object uses on any switch, except the intent object's own
+// recorded products. A lost status is not re-learned from device objects.
 type IntentCompiler struct {
 	client.Client
 	// APIReader reads intent objects for allocation without the cache, so
@@ -148,32 +194,47 @@ type IntentCompiler struct {
 	// Subnets (<asn>:<vni>).
 	RouteTargetASN uint32
 
-	// ports serializes the Subnet and External reconcilers. Each checks
-	// which ports other objects use (read from the API server) and then
-	// writes its own products; without a common lock, a Subnet attachment
-	// and an External on the same port, reconciled at the same time by
-	// their own workers, could both pass the check and the port would end
-	// up in two VPCs. The manager runs with leader election, so one process
-	// writes at a time.
+	// ports serializes the Subnet and External reconcilers and the orphan
+	// sweeper. Each checks which ports other objects use (read from the API
+	// server) and then writes its own products; without a common lock, a
+	// Subnet attachment and an External on the same port, reconciled at the
+	// same time by their own workers, could both pass the check and the port
+	// would end up in two VPCs. The manager runs with leader election, so one
+	// process writes at a time.
 	ports sync.Mutex
 
-	// ProductPolicyProblem, when set, says why the admission policy that
-	// reserves the intent layer's device objects for the manager
-	// (config/intent-products) was not found in force at startup (see
-	// CheckIntentProductPolicy). Every intent object then reports it in its
-	// condition ProductPolicy=False.
-	ProductPolicyProblem string
+	// ProductPolicy tells whether the admission policy that reserves the
+	// intent layer's device objects for the manager (config/intent-products)
+	// is in force (see CheckIntentProductPolicy and IntentPolicyMonitor).
+	// Every intent object reports a problem in its condition
+	// ProductPolicy=False. nil reports nothing.
+	ProductPolicy *ProductPolicyState
+	// policyNotify are the channels NotifyPolicyChanged sends on.
+	policyNotify []chan event.GenericEvent
+	// ReleaseGroup is the group whose members the policy lets delete a
+	// released SwitchVLAN or a placeholder (see config/intent-products). It
+	// is only named in messages.
+	ReleaseGroup string
+}
+
+// releaseGroup is the release group named in messages.
+func (c *IntentCompiler) releaseGroup() string {
+	if c.ReleaseGroup != "" {
+		return c.ReleaseGroup
+	}
+	return DefaultIntentReleaseGroup
 }
 
 // productPolicyCondition is the ProductPolicy condition intent objects
 // report, or nil when the policy is in place.
 func (c *IntentCompiler) productPolicyCondition(generation int64) *metav1.Condition {
-	if c.ProductPolicyProblem == "" {
+	problem := c.ProductPolicy.Problem()
+	if problem == "" {
 		return nil
 	}
 	return &metav1.Condition{
 		Type: api.IntentConditionProductPolicy, Status: metav1.ConditionFalse, ObservedGeneration: generation, Reason: "PolicyMissing",
-		Message: truncateMessage(c.ProductPolicyProblem + ": whoever may write SwitchVLANs and the other device objects may change which ports are in a tenant's Subnet; install config/intent-products"),
+		Message: truncateMessage(problem + ": whoever may write SwitchVLANs and the other device objects may change which ports are in a tenant's Subnet; install config/intent-products"),
 	}
 }
 
@@ -243,11 +304,16 @@ type intentProduct struct {
 type intentOwner struct {
 	kind string
 	obj  client.Object
-	// reclaim maps released SwitchVLANs that the owner may take back (see
-	// reclaimRefusal and checkMembers) to the resourceVersion that was
-	// verified; only a Subnet sets it. The object is taken back only in that
-	// version, and the update is refused if it changed since.
-	reclaim map[string]string
+	// status is the owner's status as the manager last wrote it: its
+	// deviceObjects are the only proof that an object is the owner's product
+	// (see provenBy).
+	status *api.IntentStatus
+	// reclaim maps switches to the released SwitchVLAN the owner may take
+	// back there (see reclaimRefusal and checkMembers) and the
+	// resourceVersion that was verified; only a Subnet sets it. The object is
+	// taken back only in that version, and the update is refused if it
+	// changed since.
+	reclaim map[string]reclaimRef
 	// recordRelease, when set, records a release in the owner's status
 	// before the SwitchVLAN is released (write-ahead), so that a release is
 	// never done without its record; only a Subnet sets it.
@@ -256,14 +322,113 @@ type intentOwner struct {
 	// SubnetStatus.VLANMembers); only a Subnet sets it. A released SwitchVLAN
 	// keeps them, also those its spec lost.
 	recorded map[string][]api.SwitchVLANMember
-	// proven, when set, reports whether the owner's status proves that the
-	// intent compiler wrote obj, an object that claims to be the owner's
-	// product on switch sw. Only such an object is listed in
-	// status.deviceObjects while it is kept unchanged (keepOn, or the whole
-	// owner kept): a forged product must never make the owner look like it
-	// runs (precedes) or has a legacy status (legacyRecord). Only a Subnet
-	// sets it.
-	proven func(sw string, obj client.Object) bool
+}
+
+// reclaimRef names a released SwitchVLAN in the version that was verified.
+type reclaimRef struct {
+	name, resourceVersion string
+}
+
+// provenBy reports whether the status proves that obj is the intent object's
+// product: status.deviceObjects lists its kind and name with its UID, or,
+// written by an earlier version that did not record UIDs, without one. Only
+// the manager writes the status; nothing on obj itself is evidence.
+func provenBy(status *api.IntentStatus, obj client.Object) bool {
+	if status == nil {
+		return false
+	}
+	kind := deviceKindOf(obj)
+	for _, d := range status.DeviceObjects {
+		if d.Kind == kind && d.Name == obj.GetName() && (d.UID == obj.GetUID() || d.UID == "") {
+			return true
+		}
+	}
+	return false
+}
+
+// claimsOwner reports whether obj names the intent object as its controller.
+// This is no evidence that the compiler wrote obj; it only makes the compiler
+// more careful (it freezes the switch, or holds the object's VLAN).
+func claimsOwner(obj client.Object, owner client.Object) bool {
+	_, uid := intentControllerOf(obj)
+	return uid != "" && uid == owner.GetUID()
+}
+
+// productOwner is the intent object whose status records a product.
+type productOwner struct {
+	kind string
+	uid  types.UID
+	name string
+	// vpc is the VPC of a Subnet or External, or the VPC itself.
+	vpc string
+}
+
+// intentIndex maps device objects to the intent objects whose statuses
+// record them as their products (by UID; by kind and name for an entry an
+// earlier version wrote without UID). It is the only way the port and target
+// checks attribute a device object to an intent object.
+type intentIndex struct {
+	byUID  map[types.UID]productOwner
+	byName map[string]productOwner
+}
+
+// owner returns the intent object that records obj as its product.
+func (x *intentIndex) owner(obj client.Object) (productOwner, bool) {
+	if x == nil {
+		return productOwner{}, false
+	}
+	if o, ok := x.byUID[obj.GetUID()]; ok && obj.GetUID() != "" {
+		return o, true
+	}
+	o, ok := x.byName[deviceKindOf(obj)+"/"+obj.GetName()]
+	return o, ok
+}
+
+// owns reports whether the intent object with the UID records obj as its
+// product.
+func (x *intentIndex) owns(uid types.UID, obj client.Object) bool {
+	o, ok := x.owner(obj)
+	return ok && o.uid == uid
+}
+
+// intentIndex reads every VPC, Subnet and External from the API server and
+// indexes the products their statuses record.
+func (c *IntentCompiler) intentIndex(ctx context.Context) (*intentIndex, error) {
+	x := &intentIndex{byUID: map[types.UID]productOwner{}, byName: map[string]productOwner{}}
+	add := func(o productOwner, status *api.IntentStatus) {
+		for _, d := range status.DeviceObjects {
+			if d.UID != "" {
+				x.byUID[d.UID] = o
+			} else {
+				x.byName[d.Kind+"/"+d.Name] = o
+			}
+		}
+	}
+	vpcs := &api.VPCList{}
+	if err := c.reader().List(ctx, vpcs); err != nil {
+		return nil, err
+	}
+	for i := range vpcs.Items {
+		v := &vpcs.Items[i]
+		add(productOwner{kind: intentKindVPC, uid: v.UID, name: v.Name, vpc: v.Name}, &v.Status.IntentStatus)
+	}
+	subnets := &api.SubnetList{}
+	if err := c.reader().List(ctx, subnets); err != nil {
+		return nil, err
+	}
+	for i := range subnets.Items {
+		s := &subnets.Items[i]
+		add(productOwner{kind: intentKindSubnet, uid: s.UID, name: s.Name, vpc: s.Spec.VPC}, &s.Status.IntentStatus)
+	}
+	externals := &api.ExternalList{}
+	if err := c.reader().List(ctx, externals); err != nil {
+		return nil, err
+	}
+	for i := range externals.Items {
+		e := &externals.Items[i]
+		add(productOwner{kind: intentKindExternal, uid: e.UID, name: e.Name, vpc: e.Spec.VPC}, &e.Status)
+	}
+	return x, nil
 }
 
 // intentVLANFinalizer holds the deletion of a SwitchVLAN that the intent
@@ -507,18 +672,134 @@ func setProductSpec(dst, src client.Object) {
 type writeResult struct {
 	product intentProduct
 	current client.Object // nil when the product was not written
+	// held is an existing product that is not written now (it is being
+	// deleted), but stays recorded in the owner's status while it exists.
+	held client.Object
+}
+
+// takeable reports whether obj, which the owner's status does not record,
+// may be taken as the product p: it is on p's switch, not being deleted, has
+// no owner reference or finalizer of anybody else and no release
+// annotation, and its spec is a part of what the compiler writes for p
+// anyway (for a SwitchVLAN: the same spec with a subset of the members, in
+// the same tagging modes; for the others: the same spec). Taking it then
+// changes nothing that the compiler would not write itself, so nothing is
+// adopted from it. This is how the compiler finds an object it created
+// before a crash kept it from recording the UID.
+func takeable(owner intentOwner, p intentProduct, obj client.Object) bool {
+	if !obj.GetDeletionTimestamp().IsZero() || compileSourceSwitch(obj) != p.sw || deviceKindOf(obj) != deviceKindOf(p.object) {
+		return false
+	}
+	for _, ref := range obj.GetOwnerReferences() {
+		if ref.UID != owner.obj.GetUID() {
+			return false
+		}
+	}
+	for _, f := range obj.GetFinalizers() {
+		if f != intentVLANFinalizer {
+			return false
+		}
+	}
+	if a := obj.GetAnnotations(); a[IntentReleasedAnnotation] != "" || a[IntentReleasedByAnnotation] != "" {
+		return false
+	}
+	if want, ok := p.object.(*api.SwitchVLAN); ok {
+		have := obj.(*api.SwitchVLAN).Spec.DeepCopy()
+		wanted := want.Spec.DeepCopy()
+		if !containsMembers(wanted.Members, have.Members) {
+			return false
+		}
+		have.Members, wanted.Members = nil, nil
+		return equality.Semantic.DeepEqual(have, wanted)
+	}
+	probe := obj.DeepCopyObject().(client.Object)
+	setProductSpec(probe, p.object)
+	return equality.Semantic.DeepEqual(probe, obj)
+}
+
+// productGenerateName is the generateName under which a product is created
+// when an object that is not the owner's has its deterministic name: the API
+// server appends five random characters, so the name cannot be taken before.
+// It keeps the readable part and the hash of the deterministic name, within
+// the 58 characters the API server keeps of a generateName, so that it stays
+// in the reserved name space (see intentProductNamePrefixes).
+func productGenerateName(full string) string {
+	const maxGenerateName = 58
+	hash := full[len(full)-10:]
+	head := strings.TrimRight(full[:len(full)-11], "-.")
+	if limit := maxGenerateName - len(hash) - 2; len(head) > limit {
+		head = strings.TrimRight(head[:limit], "-.")
+	}
+	return head + "-" + hash + "-"
+}
+
+// frozenSwitches returns the switches of desired on which an object of one
+// of the kinds names the owner as its controller but is not the owner's
+// product by its status and cannot be taken (takeable), with the reason. It
+// is a forged product, or the product of an owner whose status was lost: the
+// compiler cannot tell which, and does not guess. Nothing is written on such
+// a switch for the owner (its recorded products there stay as they are)
+// until the object is gone.
+func (c *IntentCompiler) frozenSwitches(ctx context.Context, owner intentOwner, kinds []string, desired []intentProduct) (map[string]string, error) {
+	bySwitch := map[string]map[string]intentProduct{}
+	for _, p := range desired {
+		if bySwitch[p.sw] == nil {
+			bySwitch[p.sw] = map[string]intentProduct{}
+		}
+		bySwitch[p.sw][p.kind] = p
+	}
+	frozen := map[string]string{}
+	for _, kind := range kinds {
+		_, list := compileObjects(kind)
+		if err := c.List(ctx, list); err != nil {
+			return nil, fmt.Errorf("list %s: %w", kind, err)
+		}
+		var objs []client.Object
+		if err := meta.EachListItem(list, func(item runtime.Object) error {
+			objs = append(objs, item.(client.Object))
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		for _, obj := range objs {
+			sw := compileSourceSwitch(obj)
+			if bySwitch[sw] == nil || frozen[sw] != "" || !claimsOwner(obj, owner.obj) || provenBy(owner.status, obj) {
+				continue
+			}
+			p, wanted := bySwitch[sw][kind]
+			if wanted && takeable(owner, p, obj) && !slices.ContainsFunc(objs, func(o client.Object) bool {
+				return o.GetUID() != obj.GetUID() && compileSourceSwitch(o) == sw && provenBy(owner.status, o)
+			}) {
+				continue
+			}
+			frozen[sw] = fmt.Sprintf("%s %s on switch %s names %s %s as its controller, but the %s's status does not record it as its product "+
+				"(the intent compiler did not create it, or the status was lost); nothing is written on switch %s for this %s until it is gone "+
+				"(see \"A lost status\" in docs/usage/intent.md)",
+				productDeviceKind(kind), obj.GetName(), sw, owner.kind, owner.obj.GetName(), owner.kind, sw, owner.kind)
+		}
+	}
+	return frozen, nil
 }
 
 // writeProducts creates or updates the owner's device objects and deletes
-// those it no longer needs. It never touches an object the owner does not
-// control, and leaves out a product whose target a foreign device object
-// claims on the same switch. The owner's existing objects on a switch in
-// keepOn are left exactly as they are, neither updated nor deleted nor
-// released: the caller could not build that switch's products because of a
-// transient problem, and desired holds none for it.
+// those it no longer needs. Only an object that the owner's status records
+// (provenBy), that it takes back (reclaim) or that it may take (takeable) is
+// changed; it never touches any other object. A product whose target a
+// device object that is not the owner's claims on the same switch is left
+// out, and so is a SwitchVLANVNI whose SwitchVLAN is left out. When an object
+// that is not the owner's has the product's name, the product is created
+// under a generated name (productGenerateName). The owner's existing objects
+// on a switch in keepOn are left exactly as they are, neither updated nor
+// deleted nor released: the caller could not build that switch's products
+// because of a transient problem, or froze it (frozenSwitches), and desired
+// holds none for it.
 //
 //nolint:gocyclo // One pass over desired, existing and foreign objects.
 func (c *IntentCompiler) writeProducts(ctx context.Context, owner intentOwner, kinds []string, desired []intentProduct, keepOn map[string]bool) ([]writeResult, []intentProblem, error) {
+	index, err := c.intentIndex(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
 	var problems []intentProblem
 	existing := map[string][]client.Object{}
 	for _, kind := range kinds {
@@ -533,69 +814,84 @@ func (c *IntentCompiler) writeProducts(ctx context.Context, owner intentOwner, k
 			return nil, nil, err
 		}
 	}
-	want := map[string]bool{}
+	used := map[types.UID]bool{}
+	vlanLeftOut := map[string]bool{}
 	var results []writeResult
 	for _, p := range desired {
-		want[p.kind+"/"+p.object.GetName()] = true
 		target, ok := productTarget(p.kind, p.object)
 		if !ok {
 			problems = append(problems, intentProblem{intentReasonInvalid, fmt.Sprintf("%s %s is not a valid device object", productDeviceKind(p.kind), p.object.GetName())})
 			continue
 		}
 		var mine client.Object
-		blocked, blockedByIntent := "", ""
-		reclaimed := false
-		for _, obj := range existing[p.kind] {
-			if obj.GetName() == p.object.GetName() {
-				switch _, uid := intentControllerOf(obj); {
-				case uid == owner.obj.GetUID():
-					mine = obj
-				case p.kind == compileKindVLAN && owner.reclaim[obj.GetName()] != "" && owner.reclaim[obj.GetName()] == obj.GetResourceVersion() && metav1.GetControllerOf(obj) == nil:
+		reclaimed, taken := false, false
+		if ref := owner.reclaim[p.sw]; p.kind == compileKindVLAN && ref.name != "" {
+			for _, obj := range existing[p.kind] {
+				if obj.GetName() == ref.name && obj.GetResourceVersion() == ref.resourceVersion && metav1.GetControllerOf(obj) == nil {
 					// Released by this owner and verified by the caller.
 					mine, reclaimed = obj, true
-				default:
-					blocked = fmt.Sprintf("%s %s exists and was not created by %s %s; it is never adopted", productDeviceKind(p.kind), obj.GetName(), owner.kind, owner.obj.GetName())
 				}
+			}
+		}
+		for _, obj := range existing[p.kind] {
+			if mine == nil && !used[obj.GetUID()] && compileSourceSwitch(obj) == p.sw && provenBy(owner.status, obj) {
+				mine = obj
+			}
+		}
+		if mine == nil {
+			for _, obj := range existing[p.kind] {
+				if _, other := index.owner(obj); mine == nil && !other && !used[obj.GetUID()] &&
+					(claimsOwner(obj, owner.obj) || obj.GetName() == p.object.GetName()) && takeable(owner, p, obj) {
+					mine, taken = obj, true
+				}
+			}
+		}
+		if mine != nil {
+			used[mine.GetUID()] = true
+		}
+		nameTaken := false
+		blocked, blockedByIntent := "", ""
+		for _, obj := range existing[p.kind] {
+			if mine != nil && obj.GetUID() == mine.GetUID() {
 				continue
 			}
-			if compileSourceSwitch(obj) != p.sw {
-				continue
+			if obj.GetName() == p.object.GetName() {
+				nameTaken = true
 			}
-			kind, uid := intentControllerOf(obj)
-			if uid == owner.obj.GetUID() {
+			if compileSourceSwitch(obj) != p.sw || index.owns(owner.obj.GetUID(), obj) {
 				continue
 			}
 			if t, ok := productTarget(p.kind, obj); ok && t == target {
-				if kind != "" {
+				if o, ok := index.owner(obj); ok {
 					// Allocation and the per-kind duplicate checks keep intent
 					// objects from sharing a target; only an edited or
 					// restored status gets here. The other object's product
 					// runs and is never displaced, and ours is not changed to
 					// its target (a SwitchVLANVNI would map its VLAN, with its
 					// ports, into our VNI).
-					blockedByIntent = fmt.Sprintf("%s %s of another intent object already claims %s on switch %s; this %s's %s is kept unchanged",
-						productDeviceKind(p.kind), obj.GetName(), target, p.sw, owner.kind, productDeviceKind(p.kind))
+					blockedByIntent = fmt.Sprintf("%s %s of %s %s already claims %s on switch %s; this %s's %s is kept unchanged",
+						productDeviceKind(p.kind), obj.GetName(), o.kind, o.name, target, p.sw, owner.kind, productDeviceKind(p.kind))
 					continue
 				}
 				blocked = fmt.Sprintf("%s %s already claims %s on switch %s; the intent layer does not override it", productDeviceKind(p.kind), obj.GetName(), target, p.sw)
 			}
 		}
+		if p.kind == "VLANVNI" && vlanLeftOut[p.sw] && blocked == "" && blockedByIntent == "" {
+			blocked = fmt.Sprintf("the SwitchVLAN of switch %s is left out, so its VLAN is not mapped into the VNI there", p.sw)
+		}
 		if blocked == "" && blockedByIntent != "" {
-			problems = append(problems, intentProblem{intentReasonConflict, blockedByIntent})
-			if mine != nil && mine.GetDeletionTimestamp().IsZero() && !reclaimed {
-				results = append(results, writeResult{product: p, current: mine})
-			} else {
-				results = append(results, writeResult{product: p})
-			}
-			continue
+			blocked = blockedByIntent
 		}
 		if blocked != "" {
 			problems = append(problems, intentProblem{intentReasonConflict, blocked})
+			if p.kind == compileKindVLAN {
+				vlanLeftOut[p.sw] = true
+			}
 			// The owner's own object, if any, is kept as it is: deleting it
 			// could take a running tenant's VLAN or route off the switch.
 			// The SwitchConfig compiler refuses both conflicting claims
 			// until one of them goes.
-			if mine != nil && !reclaimed {
+			if mine != nil && !reclaimed && !taken && mine.GetDeletionTimestamp().IsZero() {
 				results = append(results, writeResult{product: p, current: mine})
 			} else {
 				results = append(results, writeResult{product: p})
@@ -603,8 +899,15 @@ func (c *IntentCompiler) writeProducts(ctx context.Context, owner intentOwner, k
 			continue
 		}
 		if mine == nil {
+			if nameTaken {
+				// Somebody else's object has the name: the product is created
+				// under a generated name, which nobody can take before, and
+				// recorded by UID. A squatted name never blocks a tenant.
+				p.object.SetGenerateName(productGenerateName(p.object.GetName()))
+				p.object.SetName("")
+			}
 			if err := c.Create(ctx, p.object); err != nil {
-				return nil, nil, fmt.Errorf("create %s %s: %w", p.kind, p.object.GetName(), err)
+				return nil, nil, fmt.Errorf("create %s %s%s: %w", p.kind, p.object.GetName(), p.object.GetGenerateName(), err)
 			}
 			results = append(results, writeResult{product: p, current: p.object})
 			continue
@@ -612,7 +915,10 @@ func (c *IntentCompiler) writeProducts(ctx context.Context, owner intentOwner, k
 		if !mine.GetDeletionTimestamp().IsZero() {
 			// Recreated once the old object is gone.
 			problems = append(problems, intentProblem{intentReasonPending, fmt.Sprintf("%s %s is being deleted", productDeviceKind(p.kind), mine.GetName())})
-			results = append(results, writeResult{product: p})
+			if p.kind == compileKindVLAN {
+				vlanLeftOut[p.sw] = true
+			}
+			results = append(results, writeResult{product: p, held: mine})
 			continue
 		}
 		updated := mine.DeepCopyObject().(client.Object)
@@ -632,12 +938,15 @@ func (c *IntentCompiler) writeProducts(ctx context.Context, owner intentOwner, k
 			// Also on a SwitchVLAN written by an earlier version.
 			controllerutil.AddFinalizer(updated, intentVLANFinalizer)
 		}
-		if reclaimed {
+		switch {
+		case reclaimed:
 			updated.SetOwnerReferences(append(slices.Clone(updated.GetOwnerReferences()), owner.ref()))
 			annotations := maps.Clone(updated.GetAnnotations())
 			delete(annotations, IntentReleasedAnnotation)
 			delete(annotations, IntentReleasedByAnnotation)
 			updated.SetAnnotations(annotations)
+		case taken:
+			updated.SetOwnerReferences([]metav1.OwnerReference{owner.ref()})
 		}
 		if equality.Semantic.DeepEqual(updated, mine) {
 			results = append(results, writeResult{product: p, current: mine})
@@ -650,15 +959,17 @@ func (c *IntentCompiler) writeProducts(ctx context.Context, owner intentOwner, k
 	}
 	for _, kind := range kinds {
 		for _, obj := range existing[kind] {
-			if _, uid := intentControllerOf(obj); uid != owner.obj.GetUID() || want[kind+"/"+obj.GetName()] || !obj.GetDeletionTimestamp().IsZero() {
+			if !provenBy(owner.status, obj) || used[obj.GetUID()] {
 				continue
 			}
 			if sw := compileSourceSwitch(obj); keepOn[sw] {
-				// Kept as it is; listed as a product only when the owner's
-				// status proves that it wrote it (see intentOwner.proven).
-				if owner.proven == nil || owner.proven(sw, obj) {
-					results = append(results, writeResult{product: intentProduct{kind: kind, sw: sw, object: obj}, current: obj})
-				}
+				// Kept as it is, and still recorded.
+				results = append(results, writeResult{product: intentProduct{kind: kind, sw: sw, object: obj}, current: obj})
+				continue
+			}
+			if !obj.GetDeletionTimestamp().IsZero() {
+				// Recorded until it is gone.
+				results = append(results, writeResult{product: intentProduct{kind: kind, sw: compileSourceSwitch(obj), object: obj}, held: obj})
 				continue
 			}
 			if err := c.removeProduct(ctx, owner, obj); err != nil {
@@ -733,7 +1044,7 @@ func (c *IntentCompiler) releaseVLAN(ctx context.Context, owner intentOwner, v *
 	released.Spec.Members = unionMembers(v.Spec.Members, owner.recorded[v.Spec.SwitchRef.Name])
 	delete(released.Labels, api.IntentKindLabel)
 	delete(released.Labels, api.IntentNameLabel)
-	released.Annotations = releaseAnnotations(owner, released)
+	released.Annotations = releaseAnnotations(owner, released, c.releaseGroup())
 	released.Spec.ManagementPolicy = api.VLANManagementPolicyObserve
 	if owner.recordRelease != nil {
 		if err := owner.recordRelease(ctx, api.SubnetReleasedVLAN{
@@ -749,7 +1060,7 @@ func (c *IntentCompiler) releaseVLAN(ctx context.Context, owner intentOwner, v *
 
 // releaseAnnotations returns the annotations of v with those that mark it
 // as released by the owner.
-func releaseAnnotations(owner intentOwner, v *api.SwitchVLAN) map[string]string {
+func releaseAnnotations(owner intentOwner, v *api.SwitchVLAN, group string) map[string]string {
 	annotations := maps.Clone(v.Annotations)
 	if annotations == nil {
 		annotations = map[string]string{}
@@ -759,9 +1070,9 @@ func releaseAnnotations(owner intentOwner, v *api.SwitchVLAN) map[string]string 
 		members = append(members, m.InterfaceName)
 	}
 	annotations[IntentReleasedAnnotation] = fmt.Sprintf("released by %s %s (UID %s): VLAN %d with members %s stays on switch %s, because the per-kind VLAN reconciler never removes members or VLANs. "+
-		"Remove the VLAN from the switch, then delete this object; until then its VLAN ID is not allocated again and its ports cannot be attached to another Subnet. "+
+		"Remove the VLAN from the switch, then delete this object (with config/intent-products installed, only members of the group %s may); until then its VLAN ID is not allocated again and its ports cannot be attached to another Subnet. "+
 		"While the %s exists and this object is unchanged, it takes the object back when the switch is in its VPC again",
-		owner.kind, owner.obj.GetName(), owner.obj.GetUID(), v.Spec.VLANID, strings.Join(members, ","), v.Spec.SwitchRef.Name, owner.kind)
+		owner.kind, owner.obj.GetName(), owner.obj.GetUID(), v.Spec.VLANID, strings.Join(members, ","), v.Spec.SwitchRef.Name, group, owner.kind)
 	annotations[IntentReleasedByAnnotation] = releasedBy(owner.kind, owner.obj)
 	return annotations
 }
@@ -924,8 +1235,12 @@ func intentStatus(current api.IntentStatus, generation int64, switches []string,
 	status.Switches = append([]string(nil), switches...)
 	sort.Strings(status.Switches)
 	for _, r := range results {
-		if r.current != nil {
-			status.DeviceObjects = append(status.DeviceObjects, api.IntentDeviceObject{Kind: productDeviceKind(r.product.kind), Name: r.current.GetName(), Switch: r.product.sw})
+		obj := r.current
+		if obj == nil {
+			obj = r.held
+		}
+		if obj != nil {
+			status.DeviceObjects = append(status.DeviceObjects, api.IntentDeviceObject{Kind: productDeviceKind(r.product.kind), Name: obj.GetName(), Switch: r.product.sw, UID: obj.GetUID()})
 		}
 	}
 	sort.Slice(status.DeviceObjects, func(i, j int) bool {
@@ -994,22 +1309,26 @@ func precedes(a, b client.Object, aRuns, bRuns bool) bool {
 // runs reports whether an intent object has recorded products.
 func runs(status *api.IntentStatus) bool { return len(status.DeviceObjects) > 0 }
 
-// foreignValues collects values that device objects outside the intent
-// layer use on any switch.
-type foreignValues struct {
+// deviceValues collects the values that device objects use on any switch,
+// except the products that the status own records (provenBy). Whoever
+// created them, and whatever their labels and owner references say, a value
+// a device object uses is never allocated again: a released SwitchVLAN, a
+// placeholder, a forged product and the product of an intent object whose
+// status was lost all keep their values.
+type deviceValues struct {
 	vlans, vnis map[uint32]bool
 	rts         map[api.RouteIdentifier]bool
 	vrfs        map[string]bool
 }
 
-func (c *IntentCompiler) foreignValues(ctx context.Context) (*foreignValues, error) {
-	f := &foreignValues{vlans: map[uint32]bool{}, vnis: map[uint32]bool{}, rts: map[api.RouteIdentifier]bool{}, vrfs: map[string]bool{}}
+func (c *IntentCompiler) deviceValues(ctx context.Context, own *api.IntentStatus) (*deviceValues, error) {
+	f := &deviceValues{vlans: map[uint32]bool{}, vnis: map[uint32]bool{}, rts: map[api.RouteIdentifier]bool{}, vrfs: map[string]bool{}}
 	vlans := &api.SwitchVLANList{}
 	if err := c.reader().List(ctx, vlans); err != nil {
 		return nil, err
 	}
 	for i := range vlans.Items {
-		if kind, _ := intentControllerOf(&vlans.Items[i]); kind == "" {
+		if !provenBy(own, &vlans.Items[i]) {
 			f.vlans[vlans.Items[i].Spec.VLANID] = true
 		}
 	}
@@ -1019,7 +1338,7 @@ func (c *IntentCompiler) foreignValues(ctx context.Context) (*foreignValues, err
 	}
 	for i := range vnis.Items {
 		m := &vnis.Items[i]
-		if kind, _ := intentControllerOf(m); kind != "" {
+		if provenBy(own, m) {
 			continue
 		}
 		f.vlans[m.Spec.VLANID], f.vnis[m.Spec.VNI] = true, true
@@ -1032,7 +1351,7 @@ func (c *IntentCompiler) foreignValues(ctx context.Context) (*foreignValues, err
 		return nil, err
 	}
 	for i := range vrfs.Items {
-		if kind, _ := intentControllerOf(&vrfs.Items[i]); kind == "" {
+		if !provenBy(own, &vrfs.Items[i]) {
 			f.vrfs[vrfs.Items[i].Spec.Name] = true
 		}
 	}
@@ -1055,20 +1374,14 @@ func (r *VPCReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 	if !vpc.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
 	}
-	owner := intentOwner{kind: intentKindVPC, obj: vpc}
+	owner := intentOwner{kind: intentKindVPC, obj: vpc, status: vpc.Status.IntentStatus.DeepCopy()}
 	var problems []intentProblem
 	keep := false
 	if vpc.Status.VRF == "" {
-		vrf, refusal, err := r.allocateVRF(ctx, vpc)
+		vrf, err := r.allocateVRF(ctx, vpc)
 		switch {
 		case err != nil:
 			return ctrl.Result{}, err
-		case refusal != "":
-			// The status was lost and the VPC's own SwitchVRFs do not prove
-			// a VRF: never guess, never allocate anew (their name is
-			// immutable), and leave them as they are.
-			problems = append(problems, intentProblem{intentReasonConflict, refusal})
-			keep = true
 		case vrf == "":
 			problems = append(problems, intentProblem{intentReasonAllocationExhausted, "no free VRF name"})
 		default:
@@ -1106,8 +1419,13 @@ func (r *VPCReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 		}
 		switches = vpc.Status.Switches
 	} else {
+		desired, keepOn, frozenProblems, err := r.freeze(ctx, owner, vpcProductKinds, desired)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		problems = append(problems, frozenProblems...)
 		var writeProblems []intentProblem
-		if results, writeProblems, err = r.writeProducts(ctx, owner, vpcProductKinds, desired, nil); err != nil {
+		if results, writeProblems, err = r.writeProducts(ctx, owner, vpcProductKinds, desired, keepOn); err != nil {
 			return ctrl.Result{}, err
 		}
 		problems = append(problems, writeProblems...)
@@ -1124,21 +1442,39 @@ func (r *VPCReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 	return retryAfter(problems), nil
 }
 
-// allocateVRF returns the VPC's VRF name, for a VPC whose status records
-// none.
-//
-// A VPC whose status was lost still has its SwitchVRFs, and their name cannot
-// be changed. When something claims to be the VPC's product (a SwitchVRF
-// whose controller reference names the VPC's UID), the VRF is re-learned
-// from it (relearnVRF) or, when that is refused, refusal says why and
-// nothing is allocated. Otherwise the VRF is the lowest free name: not
-// recorded by another VPC, not used by a product of another intent object
-// (whose status may be lost too), and not used by a device object outside the
-// intent layer.
-func (r *VPCReconciler) allocateVRF(ctx context.Context, vpc *api.VPC) (vrf, refusal string, err error) {
+// freeze drops the products of the switches that frozenSwitches finds from
+// desired and returns them as switches to keep unchanged, with a problem
+// each.
+func (c *IntentCompiler) freeze(ctx context.Context, owner intentOwner, kinds []string, desired []intentProduct) ([]intentProduct, map[string]bool, []intentProblem, error) {
+	frozen, err := c.frozenSwitches(ctx, owner, kinds, desired)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	keepOn := map[string]bool{}
+	var problems []intentProblem
+	for _, sw := range sortedStrings(slices.Collect(maps.Keys(frozen))) {
+		keepOn[sw] = true
+		problems = append(problems, intentProblem{intentReasonConflict, frozen[sw]})
+	}
+	var out []intentProduct
+	for _, p := range desired {
+		if !keepOn[p.sw] {
+			out = append(out, p)
+		}
+	}
+	return out, keepOn, problems, nil
+}
+
+// allocateVRF returns the lowest free VRF name for a VPC whose status
+// records none: not recorded by another VPC and not used by any SwitchVRF
+// (whoever created it). A VPC whose status was lost is not re-learned from
+// the SwitchVRFs that claim to be its products: it gets a new name, and the
+// switches where those objects are are frozen for it (frozenSwitches) until
+// they are gone.
+func (r *VPCReconciler) allocateVRF(ctx context.Context, vpc *api.VPC) (string, error) {
 	list := &api.VPCList{}
 	if err := r.reader().List(ctx, list); err != nil {
-		return "", "", err
+		return "", err
 	}
 	used := map[string]bool{}
 	for i := range list.Items {
@@ -1146,100 +1482,17 @@ func (r *VPCReconciler) allocateVRF(ctx context.Context, vpc *api.VPC) (vrf, ref
 			used[list.Items[i].Status.VRF] = true
 		}
 	}
-	vrfs := &api.SwitchVRFList{}
-	if err := r.reader().List(ctx, vrfs); err != nil {
-		return "", "", err
-	}
-	var claimed []*api.SwitchVRF
-	for i := range vrfs.Items {
-		switch kind, uid := intentControllerOf(&vrfs.Items[i]); {
-		case kind == "":
-		case uid == vpc.UID:
-			claimed = append(claimed, &vrfs.Items[i])
-		default:
-			used[vrfs.Items[i].Spec.Name] = true
-		}
-	}
-	foreign, err := r.foreignValues(ctx)
+	devices, err := r.deviceValues(ctx, &vpc.Status.IntentStatus)
 	if err != nil {
-		return "", "", err
-	}
-	if len(claimed) > 0 {
-		vrf, refusal := r.relearnVRF(ctx, vpc, claimed, used, foreign)
-		if refusal != "" {
-			refusal = "the VPC records no VRF, and the SwitchVRFs that claim to be its products do not prove one: " + refusal +
-				"; nothing is allocated until they do (delete the SwitchVRFs that are not the VPC's)"
-		}
-		return vrf, refusal, nil
+		return "", err
 	}
 	for i := 1; i <= intentVRFMax; i++ {
 		name := "VrfVpc" + strconv.Itoa(i)
-		if !used[name] && !foreign.vrfs[name] {
-			return name, "", nil
+		if !used[name] && !devices.vrfs[name] {
+			return name, nil
 		}
 	}
-	return "", "", nil
-}
-
-// relearnVRF returns the VRF name that the VPC's own SwitchVRFs tell. A
-// re-learned value is evidence, never authority: owner references and labels
-// can be set by anyone who can create a SwitchVRF. It is accepted only when
-// every SwitchVRF that claims to be the VPC's product is exactly what the
-// intent compiler writes for it on a switch the VPC selects, they all name
-// the same VRF, the name is one the allocator hands out, and no other VPC
-// records it, no product of another intent object uses it and no device
-// object outside the intent layer uses it. Otherwise refusal says why.
-func (r *VPCReconciler) relearnVRF(ctx context.Context, vpc *api.VPC, claimed []*api.SwitchVRF, used map[string]bool, foreign *foreignValues) (string, string) {
-	switches, err := r.selectedSwitches(ctx, vpc)
-	if err != nil {
-		return "", fmt.Sprintf("the VPC's switches cannot be determined (%v)", err)
-	}
-	names := map[string]bool{}
-	for _, v := range claimed {
-		names[v.Spec.Name] = true
-	}
-	if len(names) != 1 {
-		return "", fmt.Sprintf("they disagree on it (%v)", sortedSet(names))
-	}
-	for _, v := range claimed {
-		sw := v.Spec.SwitchRef.Name
-		switch {
-		case !ownProductMeta(v, intentKindVPC, vpc.Name, vpcProductName(vpc.Name, sw)):
-			return "", fmt.Sprintf("SwitchVRF %s does not have the name, labels and owner reference the intent compiler writes for the VPC", v.Name)
-		case !slices.Contains(switches, sw):
-			return "", fmt.Sprintf("SwitchVRF %s is on switch %s, which the VPC does not select", v.Name, sw)
-		case v.Spec.NetworkResourceSpec != manageOn(sw):
-			return "", fmt.Sprintf("SwitchVRF %s is not in Manage policy", v.Name)
-		}
-	}
-	vrf := claimed[0].Spec.Name
-	switch {
-	case !allocatableVRF(vrf):
-		return "", fmt.Sprintf("VRF %s is not a name the allocator hands out", vrf)
-	case used[vrf]:
-		return "", fmt.Sprintf("VRF %s is recorded by another VPC or used by another intent object's device objects", vrf)
-	case foreign.vrfs[vrf]:
-		return "", fmt.Sprintf("VRF %s is used by a device object outside the intent layer", vrf)
-	}
-	return vrf, ""
-}
-
-// allocatableVRF reports whether allocateVRF can hand out the name.
-func allocatableVRF(name string) bool {
-	digits, ok := strings.CutPrefix(name, "VrfVpc")
-	n, err := strconv.Atoi(digits)
-	return ok && err == nil && n >= 1 && n <= intentVRFMax && strconv.Itoa(n) == digits
-}
-
-// ownProductMeta reports whether obj has the metadata the intent compiler
-// writes on a product of the intent object kind/name: its deterministic name,
-// both intent labels and a controller reference that names the object (the
-// caller has checked the UID).
-func ownProductMeta(obj client.Object, kind, name, productName string) bool {
-	ref := metav1.GetControllerOf(obj)
-	l := obj.GetLabels()
-	return ref != nil && ref.Kind == kind && ref.Name == name && obj.GetName() == productName &&
-		l[api.IntentKindLabel] == kind && l[api.IntentNameLabel] == intentLabelValue(name)
+	return "", nil
 }
 
 // duplicateVRF names a VPC that records the same VRF and keeps it against
@@ -1284,17 +1537,12 @@ func (r *SubnetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	defer r.ports.Unlock()
 	subnet := &api.Subnet{}
 	if err := r.Get(ctx, req.NamespacedName, subnet); err != nil {
-		if apierrors.IsNotFound(err) {
-			// The Subnet is gone. If it went without its finalizer, its
-			// SwitchVLANs are released here (sweepOrphanedVLANs).
-			return ctrl.Result{}, r.sweepOrphanedVLANs(ctx, req.Name, "")
-		}
-		return ctrl.Result{}, err
+		// A Subnet that went without its finalizer leaves products that the
+		// orphan sweeper (IntentOrphanReconciler) takes care of.
+		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if err := r.sweepOrphanedVLANs(ctx, subnet.Name, subnet.UID); err != nil {
-		return ctrl.Result{}, err
-	}
-	owner := intentOwner{kind: intentKindSubnet, obj: subnet, recordRelease: r.recordRelease(subnet), recorded: recordedVLANMembers(subnet)}
+	owner := intentOwner{kind: intentKindSubnet, obj: subnet, status: subnet.Status.IntentStatus.DeepCopy(),
+		recordRelease: r.recordRelease(subnet), recorded: recordedVLANMembers(subnet)}
 	if !subnet.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, r.finalizeSubnet(ctx, owner, subnet)
 	}
@@ -1302,24 +1550,10 @@ func (r *SubnetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// stays so until the members are recorded on every switch; any other is
 	// marked at the first status write.
 	legacy := legacyRecord(subnet)
-	recordedAtStart, listedAtStart := recordedVLANMembers(subnet), map[string]bool{}
-	for _, d := range subnet.Status.DeviceObjects {
-		listedAtStart[d.Kind+"/"+d.Name] = true
-	}
-	owner.proven = func(sw string, obj client.Object) bool {
-		_, ok := recordedAtStart[sw]
-		return ok || (legacy && listedAtStart[deviceKindOf(obj)+"/"+obj.GetName()])
-	}
-	mode := memberNormal
-	if legacy {
-		mode = memberLegacy
-	}
-	// A Subnet that carries the finalizer has run before: its products, and
-	// the ports in them, may be on the switches.
-	ranBefore := controllerutil.ContainsFinalizer(subnet, intentSubnetFinalizer)
-	if !ranBefore {
+	if !controllerutil.ContainsFinalizer(subnet, intentSubnetFinalizer) {
 		// Set before the first SwitchVLAN exists, so that a deleted Subnet's
-		// VLAN members are released, not lost.
+		// VLAN members are released, not lost. Its presence is no evidence
+		// of anything: a tenant may set or remove it.
 		controllerutil.AddFinalizer(subnet, intentSubnetFinalizer)
 		if err := r.Update(ctx, subnet); err != nil {
 			return ctrl.Result{}, fmt.Errorf("add Subnet finalizer: %w", err)
@@ -1328,35 +1562,18 @@ func (r *SubnetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	var problems []intentProblem
 	keep := false // keep the current products unchanged
 	if subnet.Status.VLANID == 0 || subnet.Status.VNI == 0 || subnet.Status.RouteTarget == "" {
-		vlan, vni, rt, relearned, refusal, err := r.allocate(ctx, subnet)
+		vlan, vni, rt, err := r.allocate(ctx, subnet)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		if refusal != "" {
-			// The status was lost and the device objects that claim to be
-			// the Subnet's do not prove one allocation: never guess, never
-			// allocate anew (their VLAN ID is immutable), and leave them as
-			// they are.
-			problems = append(problems, intentProblem{intentReasonConflict, refusal})
-			keep = true
-		} else if vlan == 0 || vni == 0 {
+		if vlan == 0 || vni == 0 {
 			problems = append(problems, intentProblem{intentReasonAllocationExhausted, fmt.Sprintf("no free VLAN ID in %d-%d or VNI in %d-%d", r.VLANMin, r.VLANMax, r.VNIMin, r.VNIMax)})
 		} else {
+			// Recorded before any device object refers to them.
 			subnet.Status.VLANID, subnet.Status.VNI, subnet.Status.RouteTarget = vlan, vni, rt
-			if relearned && ranBefore && !legacy {
-				// The status of a Subnet that ran was lost, and its
-				// allocation was re-learned from its own products: its
-				// members are re-learned in this reconcile too (memberRestore).
-				// The allocation is written together with the member record
-				// (recordMembers), so that a crash before never leaves an
-				// allocation without the evidence to re-learn the members.
-				mode = memberRestore
-			} else {
-				// Recorded before any device object refers to them.
-				subnet.Status.VLANMembersRecorded = subnet.Status.VLANMembersRecorded || !legacy
-				if err := r.Status().Update(ctx, subnet); err != nil {
-					return ctrl.Result{}, fmt.Errorf("record Subnet allocation: %w", err)
-				}
+			subnet.Status.VLANMembersRecorded = subnet.Status.VLANMembersRecorded || !legacy
+			if err := r.Status().Update(ctx, subnet); err != nil {
+				return ctrl.Result{}, fmt.Errorf("record Subnet allocation: %w", err)
 			}
 		}
 	}
@@ -1424,7 +1641,7 @@ func (r *SubnetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			return ctrl.Result{}, err
 		}
 		problems = append(problems, reclaimProblems...)
-		decision, attachProblems, err = r.checkMembers(ctx, subnet, vpc, switches, asked, candidates, mode)
+		decision, attachProblems, err = r.checkMembers(ctx, subnet, vpc, switches, asked, candidates)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -1493,16 +1710,29 @@ func (r *SubnetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		}
 		switches = subnet.Status.Switches
 	} else {
+		// A switch where an object claims to be the Subnet's product that
+		// its status does not record is frozen before anything is recorded
+		// for it.
+		var frozen map[string]bool
+		var frozenProblems []intentProblem
+		var err error
+		desired, frozen, frozenProblems, err = r.freeze(ctx, owner, subnetProductKinds, desired)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		problems = append(problems, frozenProblems...)
+		for sw := range frozen {
+			keepOn[sw] = true
+		}
 		if decision != nil {
-			if err := r.recordMembers(ctx, subnet, &owner, decision, desired, keepOn, mode == memberRestore); err != nil {
+			if err := r.recordMembers(ctx, subnet, &owner, decision, desired, keepOn); err != nil {
 				return ctrl.Result{}, err
 			}
-			if err := r.releaseDeletedVLANs(ctx, subnet, keepOn); err != nil {
+			if err := r.releaseDeletedVLANs(ctx, owner, keepOn); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
 		var writeProblems []intentProblem
-		var err error
 		results, writeProblems, err = r.writeProducts(ctx, owner, subnetProductKinds, desired, keepOn)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -1549,7 +1779,8 @@ func subnetGatewayCondition(generation int64, gateway string) metav1.Condition {
 	}
 }
 
-// currentProducts returns the owner's existing device objects unchanged.
+// currentProducts returns the owner's existing device objects (by its
+// status) unchanged.
 func (c *IntentCompiler) currentProducts(ctx context.Context, owner intentOwner, kinds []string) ([]writeResult, error) {
 	var results []writeResult
 	for _, kind := range kinds {
@@ -1559,7 +1790,7 @@ func (c *IntentCompiler) currentProducts(ctx context.Context, owner intentOwner,
 		}
 		if err := meta.EachListItem(list, func(item runtime.Object) error {
 			obj := item.(client.Object)
-			if _, uid := intentControllerOf(obj); uid == owner.obj.GetUID() && (owner.proven == nil || owner.proven(compileSourceSwitch(obj), obj)) {
+			if provenBy(owner.status, obj) {
 				results = append(results, writeResult{product: intentProduct{kind: kind, sw: compileSourceSwitch(obj), object: obj}, current: obj})
 			}
 			return nil
@@ -1623,35 +1854,44 @@ func subnetMembers(subnet *api.Subnet, switches []string) (map[string][]api.Swit
 }
 
 // finalizeSubnet lets a deleted Subnet go once every port that may be in one
-// of its VLANs on a switch is held by an object that outlives it:
+// of its VLANs on a switch is held by an object that outlives it, and its
+// other products are gone:
 //
-//  1. Its SwitchVLANs that are not being deleted and have members, or whose
-//     switch has recorded members, are released (releaseVLAN), with the
-//     recorded members added.
-//  2. For a switch whose SwitchVLAN is being deleted (for example by the
+//  1. Its SwitchVLANs (by its status, provenBy) that are not being deleted
+//     and have members, or whose switch has recorded members, are released
+//     (releaseVLAN), with the recorded members added. Those without members
+//     and without recorded members are deleted.
+//  2. Its other products (by its status) are deleted. The garbage collector
+//     would do the same, but not when the Subnet is deleted with
+//     propagationPolicy Orphan: the products would then outlive it with the
+//     intent layer's marks, which only the manager may remove.
+//  3. For a switch whose SwitchVLAN is being deleted (for example by the
 //     garbage collector of a foreground deletion, which deletes the
 //     dependents first) or gone, while recorded members may still be on the
 //     switch, a released placeholder SwitchVLAN in Observe policy is created
 //     (holdVLAN) that holds the Subnet's VLAN ID and the recorded ports.
-//  3. Only then the finalizer intentVLANFinalizer of its SwitchVLANs that are
+//  4. A SwitchVLAN that carries intentVLANFinalizer and names the Subnet as
+//     its controller, but that the Subnet's status does not record (a forged
+//     product, or one of a status that was lost), is not the Subnet's: its
+//     members are never recorded. But its VLAN may be on the switch with its
+//     members, so they are held as well (a placeholder with its VLAN ID and
+//     members) before its finalizer is removed: holding a port only keeps it
+//     from other tenants, it never puts it anywhere.
+//  5. Only then the finalizer intentVLANFinalizer of its SwitchVLANs that are
 //     being deleted, and last the Subnet's own finalizer, are removed.
 //
-// What is held comes only from the Subnet's status, which only the intent
-// compiler writes: its VLAN ID (status.vlanID) and the recorded members. A
-// SwitchVLAN is the Subnet's product only with the product name of its switch
-// and the Subnet's VLAN ID; any other object whose controller reference names
-// the Subnet (anyone who can create a SwitchVLAN can set one) is ignored for
-// the hold, reported in the Subnet's status, and loses a forged
-// intentVLANFinalizer. Only for a legacy status (legacyRecord) the members of
-// the products its status lists are held as well, because that version did
-// not record them, and when the status was lost (it records no VLAN ID), the
-// VLAN ID and members of the product of each switch.
+// What is held for the Subnet comes only from its status: its VLAN ID
+// (status.vlanID) and the recorded members, and for a legacy status
+// (legacyRecord) the members of the SwitchVLANs it lists, because that
+// version did not record them.
 //
 // Each step is repeated from the start after a failure or crash at any point
 // and finds the previous steps' work done: a released SwitchVLAN or a
 // placeholder that holds the ports is recognised (holdsVLAN), and the record
-// in the Subnet's status stays until the Subnet is gone. The garbage
-// collector deletes the rest.
+// in the Subnet's status stays until the Subnet is gone.
+//
+// It is also run while the intent compiler is disabled
+// (IntentDisabledSubnetReconciler).
 //
 //nolint:gocyclo // One pass over the Subnet's SwitchVLANs, then the holds.
 func (r *SubnetReconciler) finalizeSubnet(ctx context.Context, owner intentOwner, subnet *api.Subnet) error {
@@ -1662,44 +1902,51 @@ func (r *SubnetReconciler) finalizeSubnet(ctx context.Context, owner intentOwner
 	if err := r.reader().List(ctx, vlans); err != nil {
 		return err
 	}
+	type holdRequest struct {
+		sw      string
+		vlan    uint32
+		members []api.SwitchVLANMember
+	}
 	hold := map[string][]api.SwitchVLANMember{}
-	holdID := map[string]uint32{}
 	for sw, members := range owner.recorded {
 		if len(members) > 0 {
-			hold[sw], holdID[sw] = members, subnet.Status.VLANID
+			hold[sw] = members
 		}
 	}
 	legacy, listed := legacyRecord(subnet), listedVLANs(subnet)
-	lost := subnet.Status.VLANID == 0
 	var problems []string
 	var deleting []*api.SwitchVLAN
+	var foreign []holdRequest
+	var unproven []*api.SwitchVLAN
 	for i := range vlans.Items {
 		v := &vlans.Items[i]
 		sw := v.Spec.SwitchRef.Name
-		if _, uid := intentControllerOf(v); uid != subnet.UID {
-			continue
-		}
-		if v.Name != subnetProductName(subnet.Name, sw) || (!lost && v.Spec.VLANID != subnet.Status.VLANID) {
-			problems = append(problems, fmt.Sprintf("SwitchVLAN %s (VLAN %d on switch %s) names the Subnet as its controller, but is not its product; it is not held and keeps nothing",
-				v.Name, v.Spec.VLANID, sw))
-			if err := r.dropVLANFinalizer(ctx, v); err != nil {
-				return fmt.Errorf("remove the finalizer of SwitchVLAN %s: %w", v.Name, err)
+		if !provenBy(owner.status, v) {
+			if claimsOwner(v, subnet) && controllerutil.ContainsFinalizer(v, intentVLANFinalizer) {
+				if len(v.Spec.Members) > 0 {
+					problems = append(problems, fmt.Sprintf("SwitchVLAN %s (VLAN %d on switch %s) names the Subnet as its controller, but its status does not record it; its VLAN and members %s are held, never recorded",
+						v.Name, v.Spec.VLANID, sw, memberNames(v.Spec.Members)))
+					foreign = append(foreign, holdRequest{sw, v.Spec.VLANID, slices.Clone(v.Spec.Members)})
+				}
+				unproven = append(unproven, v)
 			}
 			continue
 		}
-		if (legacy && listed[v.Name] && len(owner.recorded[sw]) == 0 || lost) && len(v.Spec.Members) > 0 {
-			// Its version did not record members, or its status was lost
-			// (and with it the VLAN ID): the product tells what to hold.
-			hold[sw], holdID[sw] = unionMembers(hold[sw], v.Spec.Members), v.Spec.VLANID
+		if legacy && listed[v.Name] && len(owner.recorded[sw]) == 0 && len(v.Spec.Members) > 0 {
+			// Its version did not record members: the product its status
+			// lists tells what to hold.
+			hold[sw] = unionMembers(hold[sw], v.Spec.Members)
 		}
 		if !v.DeletionTimestamp.IsZero() {
 			deleting = append(deleting, v)
 			continue
 		}
 		if len(v.Spec.Members) == 0 && len(hold[sw]) == 0 {
-			// Nothing to hold; the garbage collector deletes it.
 			if err := r.dropVLANFinalizer(ctx, v); err != nil {
 				return fmt.Errorf("remove the finalizer of SwitchVLAN %s: %w", v.Name, err)
+			}
+			if err := client.IgnoreNotFound(r.Delete(ctx, v, client.Preconditions{UID: ptrTo(v.UID)})); err != nil {
+				return fmt.Errorf("delete SwitchVLAN %s: %w", v.Name, err)
 			}
 			continue
 		}
@@ -1707,10 +1954,20 @@ func (r *SubnetReconciler) finalizeSubnet(ctx context.Context, owner intentOwner
 		if err := r.releaseVLAN(ctx, owner, v); err != nil {
 			return fmt.Errorf("release SwitchVLAN %s: %w", v.Name, err)
 		}
-		delete(hold, sw) // the released SwitchVLAN holds the ports
+		if v.Spec.VLANID == subnet.Status.VLANID || subnet.Status.VLANID == 0 {
+			delete(hold, sw) // the released SwitchVLAN holds the ports
+		}
 	}
+	if err := r.deleteRecordedProducts(ctx, owner, []string{"VLANVNI", "L3Interface"}); err != nil {
+		return err
+	}
+	var holds []holdRequest
 	for _, sw := range sortedStrings(slices.Collect(maps.Keys(hold))) {
-		problem, err := r.holdVLAN(ctx, owner, sw, holdID[sw], hold[sw], vlans.Items)
+		holds = append(holds, holdRequest{sw, subnet.Status.VLANID, hold[sw]})
+	}
+	holds = append(holds, foreign...)
+	for _, h := range holds {
+		problem, err := r.holdVLAN(ctx, owner, h.sw, h.vlan, h.members, vlans.Items)
 		if problem != "" {
 			problems = append(problems, problem)
 		}
@@ -1727,7 +1984,7 @@ func (r *SubnetReconciler) finalizeSubnet(ctx context.Context, owner intentOwner
 	if err := r.reportFinalizeProblems(ctx, subnet, problems); err != nil {
 		return err
 	}
-	for _, v := range deleting {
+	for _, v := range append(deleting, unproven...) {
 		if err := r.dropVLANFinalizer(ctx, v); err != nil {
 			return fmt.Errorf("remove the finalizer of SwitchVLAN %s: %w", v.Name, err)
 		}
@@ -1735,6 +1992,39 @@ func (r *SubnetReconciler) finalizeSubnet(ctx context.Context, owner intentOwner
 	controllerutil.RemoveFinalizer(subnet, intentSubnetFinalizer)
 	if err := r.Update(ctx, subnet); err != nil {
 		return client.IgnoreNotFound(err)
+	}
+	return nil
+}
+
+// memberNames lists the ports of members.
+func memberNames(members []api.SwitchVLANMember) string {
+	names := make([]string, 0, len(members))
+	for _, m := range members {
+		names = append(names, m.InterfaceName)
+	}
+	return strings.Join(names, ",")
+}
+
+// deleteRecordedProducts deletes the owner's products of the kinds that its
+// status records (provenBy), by UID.
+func (c *IntentCompiler) deleteRecordedProducts(ctx context.Context, owner intentOwner, kinds []string) error {
+	for _, kind := range kinds {
+		_, list := compileObjects(kind)
+		if err := c.reader().List(ctx, list); err != nil {
+			return fmt.Errorf("list %s: %w", kind, err)
+		}
+		if err := meta.EachListItem(list, func(item runtime.Object) error {
+			obj := item.(client.Object)
+			if !provenBy(owner.status, obj) || !obj.GetDeletionTimestamp().IsZero() {
+				return nil
+			}
+			if err := c.Delete(ctx, obj, client.Preconditions{UID: ptrTo(obj.GetUID())}); client.IgnoreNotFound(err) != nil {
+				return fmt.Errorf("delete %s %s: %w", productDeviceKind(kind), obj.GetName(), err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1768,37 +2058,38 @@ func heldVLANName(subnet *api.Subnet, sw string) string {
 	return intentObjectName(productBaseSubnetHeld, subnet.Name, string(subnet.UID), sw)
 }
 
-// heldVLANGenerateName is the generateName of the placeholder that is created
-// when an object that is no hold already has the name heldVLANName: the API
-// server appends five random characters, so nobody can take the name before.
-// The API server shortens a generateName to 58 characters, so the readable
-// part is shortened here and the hash of heldVLANName is kept.
-func heldVLANGenerateName(subnet *api.Subnet, sw string) string {
-	const maxGenerateName = 58
-	full := heldVLANName(subnet, sw)
-	hash := full[len(full)-10:]
-	head := strings.TrimRight(full[:len(full)-11], "-.")
-	if limit := maxGenerateName - len(hash) - 2; len(head) > limit {
-		head = strings.TrimRight(head[:limit], "-.")
+// heldVLANNameFor is the name of the placeholder that holds the VLAN ID vlan
+// of the Subnet on a switch: heldVLANName for the Subnet's own VLAN ID, and a
+// name that includes the VLAN ID for another one (an object that claimed to
+// be the Subnet's product under another VLAN ID).
+func heldVLANNameFor(subnet *api.Subnet, sw string, vlan uint32) string {
+	if vlan == subnet.Status.VLANID || subnet.Status.VLANID == 0 {
+		return heldVLANName(subnet, sw)
 	}
-	return head + "-" + hash + "-"
+	return intentObjectName(productBaseSubnetHeld, subnet.Name, string(subnet.UID), sw, strconv.FormatUint(uint64(vlan), 10))
+}
+
+// heldVLANGenerateName is the generateName of the placeholder that is created
+// when an object that is no hold already has the name heldVLANName.
+func heldVLANGenerateName(subnet *api.Subnet, sw string) string {
+	return productGenerateName(heldVLANName(subnet, sw))
 }
 
 // holdsVLAN reports whether v is a released SwitchVLAN of the Subnet that
 // holds the VLAN and the members on the switch: released by the Subnet (name
 // and UID), without controller, not being deleted, in Observe policy, on the
-// switch with the VLAN ID and at least the members, and named as the Subnet's
-// product on the switch or as its placeholder.
+// switch with the VLAN ID and at least the members, and one of the Subnet's
+// own products (by its status) or named as one of its placeholders.
 func holdsVLAN(subnet *api.Subnet, sw string, vlan uint32, members []api.SwitchVLANMember, v *api.SwitchVLAN) bool {
 	generated := heldVLANGenerateName(subnet, sw)
-	named := v.Name == subnetProductName(subnet.Name, sw) || v.Name == heldVLANName(subnet, sw) ||
+	named := provenBy(&subnet.Status.IntentStatus, v) || v.Name == heldVLANName(subnet, sw) || v.Name == heldVLANNameFor(subnet, sw, vlan) ||
 		(strings.HasPrefix(v.Name, generated) && len(v.Name) == len(generated)+5)
 	return named && metav1.GetControllerOf(v) == nil && v.DeletionTimestamp.IsZero() && v.Annotations[IntentReleasedByAnnotation] == releasedBy(intentKindSubnet, subnet) &&
 		v.Spec.SwitchRef.Name == sw && v.Spec.VLANID == vlan && v.Spec.ManagementPolicy == api.VLANManagementPolicyObserve && containsMembers(v.Spec.Members, members)
 }
 
 // holdVLAN makes sure that a released SwitchVLAN holds the deleted Subnet's
-// VLAN and members on the switch, and creates the placeholder heldVLANName
+// VLAN and members on the switch, and creates the placeholder heldVLANNameFor
 // otherwise. When an object that does not hold them already has that name,
 // it is left as it is, problem names it, and the placeholder is created under
 // a generated name instead (heldVLANGenerateName), so that no object anybody
@@ -1815,13 +2106,13 @@ func (r *SubnetReconciler) holdVLAN(ctx context.Context, owner intentOwner, sw s
 		return "", fmt.Errorf("switch %s has recorded members %v, but the Subnet records no VLAN ID to hold them with", sw, members)
 	}
 	placeholder := &api.SwitchVLAN{
-		ObjectMeta: metav1.ObjectMeta{Name: heldVLANName(subnet, sw)},
+		ObjectMeta: metav1.ObjectMeta{Name: heldVLANNameFor(subnet, sw, vlan)},
 		Spec: api.SwitchVLANSpec{
 			SwitchRef: api.SwitchVLANReference{Name: sw}, VLANID: vlan, ManagementPolicy: api.VLANManagementPolicyObserve,
 			ReconcilePolicy: api.VLANReconcilePolicyAdditive, DeletionPolicy: api.VLANDeletionPolicyOrphan, Members: members,
 		},
 	}
-	placeholder.Annotations = releaseAnnotations(owner, placeholder)
+	placeholder.Annotations = releaseAnnotations(owner, placeholder, r.releaseGroup())
 	err = r.Create(ctx, placeholder)
 	if !apierrors.IsAlreadyExists(err) {
 		if err != nil {
@@ -1837,64 +2128,6 @@ func (r *SubnetReconciler) holdVLAN(ctx context.Context, owner intentOwner, sw s
 		return problem, fmt.Errorf("create a SwitchVLAN named %s<random> to hold VLAN %d with members %v on switch %s: %w", placeholder.GenerateName, vlan, members, sw, err)
 	}
 	return problem, nil
-}
-
-// sweepOrphanedVLANs releases the SwitchVLANs that carry intentVLANFinalizer
-// and name a Subnet called name as their controller, but not the Subnet that
-// exists now (live, "" when none does): their Subnet went without its
-// finalizer (finalizeSubnet), for example because someone removed it, or the
-// SwitchVLAN belongs to a Subnet that was recreated under the same name.
-// Without this, a produced SwitchVLAN that the garbage collector deletes
-// would stay Terminating forever on intentVLANFinalizer, and one that is not
-// deleted would keep a dead Subnet's labels.
-//
-// Nothing records the dead Subnet's members any more, so the SwitchVLAN
-// itself tells what to hold, and only when it has the product name of its
-// switch (a SwitchVLAN that does not was never the Subnet's product and just
-// loses the forged finalizer): one that is not being deleted is released in
-// place (releaseVLAN: no owner, no intent labels, Observe policy, annotated);
-// for one that is being deleted, a placeholder that holds its VLAN ID and
-// members is created first (holdVLAN), and only then its finalizer is
-// removed. Holding a port that was not the Subnet's keeps it from being
-// attached elsewhere until an administrator cleans up the switch and deletes
-// the hold; it never puts a port anywhere. Each step is repeated after a
-// crash and finds the previous ones done.
-func (r *SubnetReconciler) sweepOrphanedVLANs(ctx context.Context, name string, live types.UID) error {
-	vlans := &api.SwitchVLANList{}
-	if err := r.reader().List(ctx, vlans); err != nil {
-		return err
-	}
-	for i := range vlans.Items {
-		v := &vlans.Items[i]
-		if !controllerutil.ContainsFinalizer(v, intentVLANFinalizer) {
-			continue
-		}
-		ref := metav1.GetControllerOf(v)
-		if kind, uid := intentControllerOf(v); kind != intentKindSubnet || ref.Name != name || uid == live {
-			continue
-		}
-		sw := v.Spec.SwitchRef.Name
-		dead := &api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: ref.Name, UID: ref.UID}}
-		owner := intentOwner{kind: intentKindSubnet, obj: dead}
-		switch {
-		case v.Name != subnetProductName(ref.Name, sw) || len(v.Spec.Members) == 0:
-			if err := r.dropVLANFinalizer(ctx, v); err != nil {
-				return fmt.Errorf("remove the finalizer of SwitchVLAN %s: %w", v.Name, err)
-			}
-		case v.DeletionTimestamp.IsZero():
-			if err := r.releaseVLAN(ctx, owner, v); err != nil {
-				return fmt.Errorf("release SwitchVLAN %s of the deleted Subnet %s: %w", v.Name, ref.Name, err)
-			}
-		default:
-			if _, err := r.holdVLAN(ctx, owner, sw, v.Spec.VLANID, v.Spec.Members, vlans.Items); err != nil {
-				return err
-			}
-			if err := r.dropVLANFinalizer(ctx, v); err != nil {
-				return fmt.Errorf("remove the finalizer of SwitchVLAN %s: %w", v.Name, err)
-			}
-		}
-	}
-	return nil
 }
 
 // overlap names a Subnet of the same VPC whose prefix overlaps this one's
@@ -1930,7 +2163,14 @@ type portUse struct {
 	vlans []api.SwitchVLAN
 	pcs   []api.SwitchPortChannel
 	l3s   []api.SwitchL3Interface
+	// index attributes device objects to the intent objects whose statuses
+	// record them; an object it does not attribute is outside the intent
+	// layer, whatever its owner references say.
+	index *intentIndex
 	vpcOf map[types.UID]string // Subnet UID to VPC name
+	// selects tells, per VPC, the switches it selects: an attachment on
+	// another switch is never the Subnet's (subnetMembers leaves it out).
+	selects map[string]map[string]bool
 	// records are the members other Subnets' statuses record: they hold
 	// their ports also while the SwitchVLAN does not exist.
 	records []subnetRecord
@@ -1965,13 +2205,10 @@ type portClaim struct {
 	// another untagged VLAN of the VPC) refuses it, not a VLAN outside the
 	// intent layer or a port channel that took the port as well.
 	adopt bool
-	// anyAsk counts every other Subnet's attachment of the port, whether or
-	// not that Subnet precedes.
-	anyAsk bool
 }
 
 func (c *IntentCompiler) portUse(ctx context.Context) (*portUse, error) {
-	u := &portUse{vpcOf: map[types.UID]string{}}
+	u := &portUse{vpcOf: map[types.UID]string{}, selects: map[string]map[string]bool{}}
 	vlans := &api.SwitchVLANList{}
 	if err := c.reader().List(ctx, vlans); err != nil {
 		return nil, err
@@ -1988,7 +2225,32 @@ func (c *IntentCompiler) portUse(ctx context.Context) (*portUse, error) {
 	if err := c.reader().List(ctx, subnets); err != nil {
 		return nil, err
 	}
-	u.vlans, u.pcs, u.l3s, u.subnets = vlans.Items, pcs.Items, l3s.Items, subnets.Items
+	index, err := c.intentIndex(ctx)
+	if err != nil {
+		return nil, err
+	}
+	vpcs := &api.VPCList{}
+	if err := c.List(ctx, vpcs); err != nil {
+		return nil, err
+	}
+	switches := &api.SwitchList{}
+	if err := c.List(ctx, switches); err != nil {
+		return nil, err
+	}
+	for i := range vpcs.Items {
+		v := &vpcs.Items[i]
+		sel, err := metav1.LabelSelectorAsSelector(&v.Spec.SwitchSelector)
+		if err != nil || sel.Empty() || !v.DeletionTimestamp.IsZero() {
+			continue
+		}
+		u.selects[v.Name] = map[string]bool{}
+		for j := range switches.Items {
+			if sw := &switches.Items[j]; sw.DeletionTimestamp.IsZero() && sel.Matches(labels.Set(sw.Labels)) {
+				u.selects[v.Name][sw.Name] = true
+			}
+		}
+	}
+	u.vlans, u.pcs, u.l3s, u.subnets, u.index = vlans.Items, pcs.Items, l3s.Items, subnets.Items, index
 	for i := range subnets.Items {
 		s := &subnets.Items[i]
 		u.vpcOf[s.UID] = s.Spec.VPC
@@ -1999,12 +2261,12 @@ func (c *IntentCompiler) portUse(ctx context.Context) (*portUse, error) {
 	return u, nil
 }
 
-// routes reports whether the owner already has a routed interface named
-// port on the switch.
-func (u *portUse) routes(owner types.UID, sw, port string) bool {
+// routes reports whether the External's status records a routed interface
+// named port on the switch as its product (and the object still is one).
+func (u *portUse) routes(ext *api.External, sw, port string) bool {
 	for i := range u.l3s {
 		l3 := &u.l3s[i]
-		if _, uid := intentControllerOf(l3); uid == owner && l3.Spec.SwitchRef.Name == sw && l3.Spec.Name == port {
+		if provenBy(&ext.Status, l3) && l3.Spec.SwitchRef.Name == sw && l3.Spec.Name == port {
 			return true
 		}
 	}
@@ -2012,22 +2274,27 @@ func (u *portUse) routes(owner types.UID, sw, port string) bool {
 }
 
 // conflict says why a port of a switch cannot be given to the claim's owner,
-// or "". An object of the owner itself is ignored.
+// or "". An object that the owner's status records as its product is
+// ignored; every other object counts, whatever its owner references say. A
+// SwitchVLAN is another Subnet's (and of that Subnet's VPC) only when that
+// Subnet's status records it.
 //
 // Besides device objects and other Subnets' member records, an attachment
 // that another Subnet asks for counts when that Subnet precedes the owner
 // (precedes: one with device objects before one without, then the older, then
-// the lower UID), so that a port two tenants ask for at the same time goes to
-// exactly one of them, whichever is reconciled first, and never to a
-// forged product of the other: the port is recorded by the Subnet that
-// precedes, and its record then refuses it to every other.
+// the lower UID) and could get it at all (its VPC selects the switch), so
+// that a port two tenants ask for at the same time goes to exactly one of
+// them, whichever is reconciled first: the port is recorded by the Subnet
+// that precedes, and its record then refuses it to every other. An
+// attachment a Subnet can never get (its VPC does not select the switch)
+// blocks nobody.
 //
 //nolint:gocyclo // One case per kind of use.
 func (u *portUse) conflict(claim portClaim, sw, port string) string {
 	owner := claim.owner.GetUID()
 	for i := range u.l3s {
 		l3 := &u.l3s[i]
-		if _, uid := intentControllerOf(l3); uid == owner || l3.Spec.SwitchRef.Name != sw || l3.Spec.Name != port {
+		if u.index.owns(owner, l3) || l3.Spec.SwitchRef.Name != sw || l3.Spec.Name != port {
 			continue
 		}
 		return fmt.Sprintf("%s is a routed interface (SwitchL3Interface %s)", port, l3.Name)
@@ -2040,23 +2307,22 @@ func (u *portUse) conflict(claim portClaim, sw, port string) string {
 	}
 	for i := range u.vlans {
 		v := &u.vlans[i]
-		kind, uid := intentControllerOf(v)
-		if uid == owner || v.Spec.SwitchRef.Name != sw {
+		if v.Spec.SwitchRef.Name != sw || u.index.owns(owner, v) {
 			continue
 		}
+		o, intent := u.index.owner(v)
 		for _, m := range v.Spec.Members {
 			if m.InterfaceName != port {
 				continue
 			}
-			otherVPC, known := u.vpcOf[uid]
 			switch {
 			case claim.routed:
 				return fmt.Sprintf("%s is a member of VLAN %d (SwitchVLAN %s)", port, v.Spec.VLANID, v.Name)
-			case kind != intentKindSubnet:
+			case !intent || o.kind != intentKindSubnet:
 				if !claim.adopt {
 					return fmt.Sprintf("%s is a member of VLAN %d (SwitchVLAN %s), which the intent layer does not manage", port, v.Spec.VLANID, v.Name)
 				}
-			case !known || otherVPC != claim.vpc:
+			case o.vpc != claim.vpc:
 				return fmt.Sprintf("%s is a member of VLAN %d (SwitchVLAN %s) of another VPC", port, v.Spec.VLANID, v.Name)
 			case claim.untagged && m.TaggingMode == "untagged":
 				return fmt.Sprintf("%s is already the untagged member of VLAN %d (SwitchVLAN %s)", port, v.Spec.VLANID, v.Name)
@@ -2083,11 +2349,11 @@ func (u *portUse) conflict(claim portClaim, sw, port string) string {
 	}
 	for i := range u.subnets {
 		o := &u.subnets[i]
-		if o.UID == owner || !o.DeletionTimestamp.IsZero() || (!claim.anyAsk && !precedes(o, claim.owner, runs(&o.Status.IntentStatus), claim.runs)) {
+		if o.UID == owner || !o.DeletionTimestamp.IsZero() || !precedes(o, claim.owner, runs(&o.Status.IntentStatus), claim.runs) {
 			continue
 		}
 		for _, a := range o.Spec.Attachments {
-			if a.Switch != sw || a.InterfaceName != port {
+			if a.Switch != sw || a.InterfaceName != port || !u.selects[o.Spec.VPC][sw] {
 				continue
 			}
 			switch {
@@ -2111,9 +2377,9 @@ type memberDecision struct {
 	// record are the members to record per switch before any SwitchVLAN
 	// carries them (see SubnetStatus.VLANMembers).
 	record map[string][]api.SwitchVLANMember
-	// reclaim maps released SwitchVLANs to take back to their verified
-	// resourceVersion.
-	reclaim map[string]string
+	// reclaim maps switches to the released SwitchVLAN to take back there,
+	// in its verified resourceVersion.
+	reclaim map[string]reclaimRef
 	// keep are switches whose products stay exactly as they are, because
 	// their SwitchVLAN has members that cannot be verified.
 	keep map[string]bool
@@ -2154,60 +2420,28 @@ func listedVLANs(subnet *api.Subnet) map[string]bool {
 	return listed
 }
 
-// memberMode is how checkMembers treats members of the Subnet's own
-// SwitchVLANs that its status does not record.
-type memberMode int
-
-const (
-	// memberNormal: the status is this version's. An unrecorded member was
-	// not written by the intent compiler.
-	memberNormal memberMode = iota
-	// memberLegacy: the status was written by a version without member
-	// records (legacyRecord).
-	memberLegacy
-	// memberRestore: the status of a Subnet that ran (it carries its
-	// finalizer) was lost, and the allocation was re-learned from its own
-	// products in this reconcile.
-	memberRestore
-)
-
 // checkMembers decides the members of the Subnet's SwitchVLANs.
 //
-// Only members that the Subnet's status records (SubnetStatus.VLANMembers)
-// are the Subnet's current members: the intent compiler records a port before
-// any SwitchVLAN carries it, and the VLAN write path cannot remove a member
-// or change its tagging mode, so they are kept. A controller reference is
-// not evidence of who wrote an object: anyone who can create a SwitchVLAN can
-// set one. A member of the Subnet's own SwitchVLAN (its product name) that
-// the status does not record is therefore never kept on trust, and, unless
-// there is positive evidence that the intent compiler wrote it, never
-// recorded unless an attachment asks for it and it passes the check of a new
-// attachment:
+// The members of the Subnet's SwitchVLAN on a switch are the members its
+// status records (SubnetStatus.VLANMembers), which must stay held because
+// the VLAN write path cannot remove a member or change its tagging mode, plus
+// the attachments its spec asks for that pass the check of a new attachment.
+// Nothing is learned from a SwitchVLAN: a member of the Subnet's own
+// SwitchVLAN (by its status) that the status does not record was not put
+// there by the intent compiler; it stays only when an attachment asks for it
+// and it passes the check, and is otherwise removed from the SwitchVLAN and
+// reported. Objects that claim to be the Subnet's product but are not by its
+// status never get here: their switch is frozen (frozenSwitches).
 //
-//   - memberNormal, when the status records members of some switch:
-//     an unrecorded member was not written by the intent compiler. One that
-//     an attachment asks for is checked like a new attachment; any other is
-//     removed from the SwitchVLAN and reported.
-//   - memberNormal, when the status records no member yet (a new
-//     Subnet, or one whose VPC has no usable switch yet): as above, but when
-//     an unrecorded member's port is used or asked for by anything else, the
-//     switch's products are kept exactly as they are (no SwitchVLANVNI is
-//     created that would map a VLAN that may carry another tenant's port on
-//     the switch) and reported.
-//   - memberLegacy, for a switch the record does not list and a SwitchVLAN
-//     the status lists: the members were written by the version before the
-//     upgrade. Those an attachment of the Subnet asks for are recorded,
-//     unless another tenant claims the port (see portClaim.adopt). If one
-//     does, or a member is one no attachment asks for (for example an
-//     attachment removed before the upgrade, which the VLAN write path left on
-//     the switch), the switch's products are kept exactly as they are and
-//     reported, never guessed at.
-//   - memberRestore: the Subnet's lost status was re-learned from its own
-//     products in this reconcile, and the Subnet carries its finalizer, so
-//     it ran before. The members of its SwitchVLAN are re-learned (a removed
-//     attachment's port stays on the switch) only when every one passes the
-//     check of a new attachment; otherwise the switch's products are kept
-//     exactly as they are and reported.
+// The one exception is the upgrade path: for a status written by a version
+// without member records (legacyRecord), the members of a SwitchVLAN that
+// such a status lists, on a switch it does not record yet, are recorded when
+// an attachment of the Subnet asks for each, unless another tenant claims the
+// port (see portClaim.adopt). If one does, or a member is one no attachment
+// asks for (for example an attachment removed before the upgrade, which the
+// VLAN write path left on the switch), the switch's products are kept exactly
+// as they are and reported, never guessed at. The evidence is the status that
+// the earlier manager wrote, never the SwitchVLAN.
 //
 // A new attachment is left out when its port something else on the switch
 // uses: another VPC's or a foreign VLAN, a port channel, a routed interface,
@@ -2217,13 +2451,14 @@ const (
 // candidates are released SwitchVLANs, by switch, that the Subnet may take
 // back as far as their identity goes (see reclaimCandidates). One is taken
 // back only when no other object uses one of its ports in a way that would
-// refuse that port as a new attachment; then its members are the Subnet's
-// current members on that switch. The SwitchVLANs to take back are returned
-// with their verified resourceVersion.
+// refuse that port as a new attachment; then its members (as its status
+// recorded them at the release) are the Subnet's current members on that
+// switch. The SwitchVLANs to take back are returned with their verified
+// resourceVersion.
 //
 //nolint:gocyclo // Recorded members, legacy records, take-backs and new attachments per switch.
 func (r *SubnetReconciler) checkMembers(ctx context.Context, subnet *api.Subnet, vpc *api.VPC, switches []string, desired map[string][]api.SwitchVLANMember,
-	candidates map[string]*api.SwitchVLAN, mode memberMode) (*memberDecision, []intentProblem, error) {
+	candidates map[string]*api.SwitchVLAN) (*memberDecision, []intentProblem, error) {
 	use, err := r.portUse(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -2239,10 +2474,7 @@ func (r *SubnetReconciler) checkMembers(ctx context.Context, subnet *api.Subnet,
 			current[sw][m.InterfaceName] = m.TaggingMode
 		}
 	}
-	listed := listedVLANs(subnet)
-	// Only the member record: status.deviceObjects lists what was written,
-	// and a legacy status is handled above.
-	recordsSomething := len(subnet.Status.VLANMembers) > 0
+	legacy, listed := legacyRecord(subnet), listedVLANs(subnet)
 	keep := map[string]bool{}
 	var problems []intentProblem
 	freeze := func(sw, why string) {
@@ -2260,7 +2492,7 @@ func (r *SubnetReconciler) checkMembers(ctx context.Context, subnet *api.Subnet,
 	for i := range use.vlans {
 		v := &use.vlans[i]
 		sw := v.Spec.SwitchRef.Name
-		if _, uid := intentControllerOf(v); uid != subnet.UID || v.Name != subnetProductName(subnet.Name, sw) {
+		if !provenBy(&subnet.Status.IntentStatus, v) {
 			continue
 		}
 		var unrecorded []api.SwitchVLANMember
@@ -2272,9 +2504,7 @@ func (r *SubnetReconciler) checkMembers(ctx context.Context, subnet *api.Subnet,
 		if len(unrecorded) == 0 {
 			continue
 		}
-		_, swRecorded := recorded[sw]
-		switch {
-		case mode == memberLegacy && listed[v.Name] && !swRecorded:
+		if _, swRecorded := recorded[sw]; legacy && listed[v.Name] && !swRecorded {
 			var notAsked []string
 			reason := ""
 			for _, m := range unrecorded {
@@ -2297,45 +2527,17 @@ func (r *SubnetReconciler) checkMembers(ctx context.Context, subnet *api.Subnet,
 				continue
 			}
 			adopt(sw, unrecorded)
-		case mode == memberRestore && !swRecorded:
-			reason := ""
-			for _, m := range unrecorded {
-				if reason = use.conflict(claim(m.TaggingMode == "untagged", false), sw, m.InterfaceName); reason != "" {
-					break
-				}
-			}
-			if reason != "" {
-				freeze(sw, fmt.Sprintf("SwitchVLAN %s has members that the Subnet's status does not record (its status was lost), and %s; "+
-					"remove the members that are not the Subnet's from the switch and from the SwitchVLAN", v.Name, reason))
-				continue
-			}
-			adopt(sw, unrecorded)
-		default:
-			reason := ""
-			if !recordsSomething {
-				for _, m := range unrecorded {
-					c := claim(m.TaggingMode == "untagged", false)
-					c.anyAsk = true
-					if reason = use.conflict(c, sw, m.InterfaceName); reason != "" {
-						break
-					}
-				}
-			}
-			if reason != "" {
-				freeze(sw, fmt.Sprintf("SwitchVLAN %s has members that the Subnet's status does not record (the intent compiler did not write them), and %s; "+
-					"remove them from the switch and from the SwitchVLAN", v.Name, reason))
-				continue
-			}
-			for _, m := range unrecorded {
-				if !slices.Contains(desired[sw], m) {
-					problems = append(problems, intentProblem{intentReasonConflict, fmt.Sprintf(
-						"member %s (%s) of SwitchVLAN %s was not put there by the intent compiler and no attachment asks for it; it is removed (if it reached the switch, remove it there too)",
-						m.InterfaceName, m.TaggingMode, v.Name)})
-				}
+			continue
+		}
+		for _, m := range unrecorded {
+			if !slices.Contains(desired[sw], m) {
+				problems = append(problems, intentProblem{intentReasonConflict, fmt.Sprintf(
+					"member %s (%s) of SwitchVLAN %s was not put there by the intent compiler and no attachment asks for it; it is removed (if it reached the switch, remove it there too)",
+					m.InterfaceName, m.TaggingMode, v.Name)})
 			}
 		}
 	}
-	reclaim := map[string]string{}
+	reclaim := map[string]reclaimRef{}
 	for _, sw := range sortedStrings(slices.Collect(maps.Keys(candidates))) {
 		v := candidates[sw]
 		others := use.without(v.Name)
@@ -2347,14 +2549,16 @@ func (r *SubnetReconciler) checkMembers(ctx context.Context, subnet *api.Subnet,
 		}
 		if reason != "" {
 			problems = append(problems, intentProblem{intentReasonConflict, fmt.Sprintf(
-				"SwitchVLAN %s, which this Subnet released, is not taken back: %s; clean up the switch and delete it", v.Name, reason)})
+				"SwitchVLAN %s, which this Subnet released, is not taken back: %s; clean up the switch and have it deleted", v.Name, reason)})
 			continue
 		}
-		reclaim[v.Name] = v.ResourceVersion
+		reclaim[sw] = reclaimRef{name: v.Name, resourceVersion: v.ResourceVersion}
 		use = others // the VLAN is the Subnet's again: its ports are not foreign
 		if current[sw] == nil {
 			current[sw] = map[string]string{}
 		}
+		// Its members are those the Subnet's status recorded at the release
+		// (reclaimRefusal checked that they are unchanged).
 		for _, m := range v.Spec.Members {
 			if _, ok := current[sw][m.InterfaceName]; !ok {
 				current[sw][m.InterfaceName] = m.TaggingMode
@@ -2447,7 +2651,7 @@ func countRecorded(current map[string]string, out []api.SwitchVLANMember) int {
 // tells that the intent compiler writes that switch's SwitchVLAN. A record is
 // only ever extended here; pruneVLANMembers drops it once another object
 // holds the ports.
-func (r *SubnetReconciler) recordMembers(ctx context.Context, subnet *api.Subnet, owner *intentOwner, decision *memberDecision, desired []intentProduct, keepOn map[string]bool, force bool) error {
+func (r *SubnetReconciler) recordMembers(ctx context.Context, subnet *api.Subnet, owner *intentOwner, decision *memberDecision, desired []intentProduct, keepOn map[string]bool) error {
 	record := map[string][]api.SwitchVLANMember{}
 	for sw, members := range owner.recorded {
 		record[sw] = slices.Clone(members)
@@ -2464,12 +2668,11 @@ func (r *SubnetReconciler) recordMembers(ctx context.Context, subnet *api.Subnet
 	}
 	owner.recorded = record
 	list := vlanMembersList(record)
-	if !force && equality.Semantic.DeepEqual(list, subnet.Status.VLANMembers) {
+	if equality.Semantic.DeepEqual(list, subnet.Status.VLANMembers) {
 		return nil
 	}
 	subnet.Status.VLANMembers = list
 	if !legacyRecord(subnet) {
-		// Also in memberRestore: the record holds what was re-learned.
 		subnet.Status.VLANMembersRecorded = true
 	}
 	if err := r.Status().Update(ctx, subnet); err != nil {
@@ -2478,20 +2681,20 @@ func (r *SubnetReconciler) recordMembers(ctx context.Context, subnet *api.Subnet
 	return nil
 }
 
-// releaseDeletedVLANs lets the Subnet's SwitchVLANs that are being deleted
-// go, once recordMembers has recorded the members the Subnet keeps: the
-// record holds them and the SwitchVLAN is written again from it while the
-// switch is in the VPC. Members it did not record were not the Subnet's.
-// A SwitchVLAN on a switch whose products are kept unchanged keeps its
-// finalizer.
-func (r *SubnetReconciler) releaseDeletedVLANs(ctx context.Context, subnet *api.Subnet, keepOn map[string]bool) error {
+// releaseDeletedVLANs lets the Subnet's SwitchVLANs (by its status) that are
+// being deleted go, once recordMembers has recorded the members the Subnet
+// keeps: the record holds them and the SwitchVLAN is written again from it
+// while the switch is in the VPC. Members it did not record were not the
+// Subnet's. A SwitchVLAN on a switch whose products are kept unchanged keeps
+// its finalizer.
+func (r *SubnetReconciler) releaseDeletedVLANs(ctx context.Context, owner intentOwner, keepOn map[string]bool) error {
 	vlans := &api.SwitchVLANList{}
 	if err := r.reader().List(ctx, vlans); err != nil {
 		return err
 	}
 	for i := range vlans.Items {
 		v := &vlans.Items[i]
-		if _, uid := intentControllerOf(v); uid != subnet.UID || v.DeletionTimestamp.IsZero() || keepOn[v.Spec.SwitchRef.Name] {
+		if !provenBy(owner.status, v) || v.DeletionTimestamp.IsZero() || keepOn[v.Spec.SwitchRef.Name] {
 			continue
 		}
 		if err := r.dropVLANFinalizer(ctx, v); err != nil {
@@ -2540,9 +2743,10 @@ func (u *portUse) without(name string) *portUse {
 	return &out
 }
 
-// reclaimCandidates returns, by switch, the released SwitchVLANs with the
-// Subnet's product name on the given switches that reclaimRefusal accepts.
-// A released SwitchVLAN that names this Subnet but is refused is reported.
+// reclaimCandidates returns, by switch, the released SwitchVLANs that the
+// Subnet's status records as released (status.releasedVLANs, by name and UID)
+// on the given switches and that reclaimRefusal accepts. A recorded one that
+// is refused is reported.
 func (r *SubnetReconciler) reclaimCandidates(ctx context.Context, subnet *api.Subnet, switches []string) (map[string]*api.SwitchVLAN, []intentProblem, error) {
 	if len(subnet.Status.ReleasedVLANs) == 0 {
 		return nil, nil, nil
@@ -2557,18 +2761,20 @@ func (r *SubnetReconciler) reclaimCandidates(ctx context.Context, subnet *api.Su
 	}
 	out := map[string]*api.SwitchVLAN{}
 	var problems []intentProblem
-	for _, sw := range switches {
-		v := byName[subnetProductName(subnet.Name, sw)]
-		if v == nil || metav1.GetControllerOf(v) != nil || v.Annotations[IntentReleasedByAnnotation] == "" {
+	for _, rec := range subnet.Status.ReleasedVLANs {
+		v := byName[rec.Name]
+		if v == nil || metav1.GetControllerOf(v) != nil || !slices.Contains(switches, rec.Switch) || out[rec.Switch] != nil {
+			// Gone, or not released (a release that was recorded but did
+			// not happen).
 			continue
 		}
-		if reason := reclaimRefusal(subnet, sw, v); reason != "" {
+		if reason := reclaimRefusal(subnet, rec.Switch, v); reason != "" {
 			if strings.HasPrefix(v.Annotations[IntentReleasedByAnnotation], intentKindSubnet+"/"+subnet.Name+"/") {
 				problems = append(problems, intentProblem{intentReasonConflict, fmt.Sprintf("SwitchVLAN %s is not taken back: %s", v.Name, reason)})
 			}
 			continue
 		}
-		out[sw] = v
+		out[rec.Switch] = v
 	}
 	return out, problems, nil
 }
@@ -2627,41 +2833,36 @@ func (c *IntentCompiler) tunnels(ctx context.Context) (map[string]*api.SwitchVXL
 }
 
 // allocate returns the Subnet's VLAN ID, VNI and route target for the
-// values its status does not record yet. relearned is set when they were
-// re-learned from the Subnet's own products.
+// values its status does not record yet: each the lowest free one, not
+// recorded by another Subnet and not used by any device object (whoever
+// created it), except the Subnet's own products by its status.
 //
 // A Subnet whose status was lost (for example restored from a backup without
-// status) still has its device objects on the switches, and a SwitchVLAN's
-// VLAN ID cannot be changed. When something claims to be the Subnet's
-// product (a SwitchVLAN or SwitchVLANVNI whose controller reference names the
-// Subnet's UID), the values are re-learned from it (relearn) or, when that is
-// refused, refusal says why and nothing is returned. Otherwise each value is
-// the lowest free one: not recorded by another Subnet, not used by a product
-// of another intent object (whose status may be lost too), and not used by a
-// device object outside the intent layer.
-func (r *SubnetReconciler) allocate(ctx context.Context, subnet *api.Subnet) (vlan, vni uint32, rt api.RouteIdentifier, relearned bool, refusal string, err error) {
-	used, err := r.intentValues(ctx, subnet)
-	if err != nil {
-		return 0, 0, "", false, "", err
+// status) still has its device objects on the switches, but nothing proves
+// that they are its products: their values are never re-learned. They count
+// as used, so the Subnet gets new values, and the switches where objects
+// claim to be its products are frozen for it (frozenSwitches) until they are
+// gone. See "A lost status" in docs/usage/intent.md.
+func (r *SubnetReconciler) allocate(ctx context.Context, subnet *api.Subnet) (vlan, vni uint32, rt api.RouteIdentifier, err error) {
+	list := &api.SubnetList{}
+	if err := r.reader().List(ctx, list); err != nil {
+		return 0, 0, "", err
 	}
-	usedVLAN, usedVNI, usedRT := used.vlans, used.vnis, used.rts
-	foreign, err := r.foreignValues(ctx)
-	if err != nil {
-		return 0, 0, "", false, "", err
-	}
-	if own, claimed, refusal, err := r.relearn(ctx, subnet, used, foreign); err != nil || claimed {
-		if refusal != "" {
-			refusal = "the Subnet records no complete allocation, and the device objects that claim to be its products do not prove one: " + refusal +
-				"; nothing is allocated until they do. If they are the Subnet's own products (for example after --intent-vlan-range, --intent-vni-range or --intent-route-target-asn changed), " +
-				"restore the previous flags, or delete the Subnet: its SwitchVLANs with members are then released and keep their VLAN ID and ports. " +
-				"Never delete the Subnet's own SwitchVLANs to get out of this: their ports stay in the VLAN on the switch. Delete only objects that are not the Subnet's"
+	usedVLAN, usedVNI, usedRT := map[uint32]bool{}, map[uint32]bool{}, map[api.RouteIdentifier]bool{}
+	for i := range list.Items {
+		s := &list.Items[i]
+		if s.UID != subnet.UID {
+			usedVLAN[s.Status.VLANID], usedVNI[s.Status.VNI], usedRT[s.Status.RouteTarget] = true, true, true
 		}
-		return own.vlan, own.vni, own.rt, err == nil && refusal == "", refusal, err
+	}
+	devices, err := r.deviceValues(ctx, &subnet.Status.IntentStatus)
+	if err != nil {
+		return 0, 0, "", err
 	}
 	vlan = subnet.Status.VLANID
 	if vlan == 0 {
 		for v := r.VLANMin; v <= r.VLANMax; v++ {
-			if !usedVLAN[v] && !foreign.vlans[v] {
+			if !usedVLAN[v] && !devices.vlans[v] {
 				vlan = v
 				break
 			}
@@ -2671,7 +2872,7 @@ func (r *SubnetReconciler) allocate(ctx context.Context, subnet *api.Subnet) (vl
 	if vni == 0 {
 		for v := r.VNIMin; v <= r.VNIMax; v++ {
 			candidate := api.RouteIdentifier(fmt.Sprintf("%d:%d", r.RouteTargetASN, v))
-			if !usedVNI[v] && !foreign.vnis[v] && !usedRT[candidate] && !foreign.rts[candidate] {
+			if !usedVNI[v] && !devices.vnis[v] && !usedRT[candidate] && !devices.rts[candidate] {
 				vni, rt = v, candidate
 				break
 			}
@@ -2680,193 +2881,7 @@ func (r *SubnetReconciler) allocate(ctx context.Context, subnet *api.Subnet) (vl
 	if rt == "" && vni != 0 {
 		rt = api.RouteIdentifier(fmt.Sprintf("%d:%d", r.RouteTargetASN, vni))
 	}
-	return vlan, vni, rt, false, "", nil
-}
-
-// subnetAllocation is the VLAN ID, VNI and route target of a Subnet.
-type subnetAllocation struct {
-	vlan, vni uint32
-	rt        api.RouteIdentifier
-}
-
-// relearn returns the allocation that the Subnet's own products tell, and
-// whether anything claims to be its product at all (a SwitchVLAN or
-// SwitchVLANVNI whose controller reference names the Subnet's UID). Owner
-// references and labels can be set by anyone who can create a device object,
-// so a re-learned value is evidence, never authority. It is accepted only
-// when:
-//
-//   - every object that claims to be the Subnet's product is exactly what
-//     the intent compiler writes for it (name, labels, owner reference,
-//     policies, a single route target that is both import and export, and a
-//     route distinguisher that ends in the VLAN ID), on a switch of the
-//     Subnet's VPC;
-//   - they all agree on one VLAN ID, VNI and route target, and at least one
-//     switch has both the SwitchVLAN and the SwitchVLANVNI;
-//   - the values are inside the configured ranges, and the route target is
-//     <asn>:<vni> with the configured ASN;
-//   - no other Subnet records one of the values, no product of another intent
-//     object uses one, and no device object outside the intent layer uses
-//     one;
-//   - the values agree with the part of an allocation the status may still
-//     record.
-//
-// Otherwise refusal says why.
-//
-//nolint:gocyclo // One check per condition above.
-func (r *SubnetReconciler) relearn(ctx context.Context, subnet *api.Subnet, used *intentUse, foreign *foreignValues) (own subnetAllocation, claimed bool, refusal string, err error) {
-	var vlans []*api.SwitchVLAN
-	var mappings []*api.SwitchVLANVNI
-	for i := range used.subnetVLANs {
-		if _, uid := intentControllerOf(&used.subnetVLANs[i]); uid == subnet.UID {
-			vlans = append(vlans, &used.subnetVLANs[i])
-		}
-	}
-	for i := range used.subnetMappings {
-		if _, uid := intentControllerOf(&used.subnetMappings[i]); uid == subnet.UID {
-			mappings = append(mappings, &used.subnetMappings[i])
-		}
-	}
-	if len(vlans) == 0 && len(mappings) == 0 {
-		return subnetAllocation{}, false, "", nil
-	}
-	vlanIDs, vniIDs, rts := map[uint32]bool{}, map[uint32]bool{}, map[api.RouteIdentifier]bool{}
-	hasVLAN, hasMapping := map[string]bool{}, map[string]bool{}
-	for _, v := range vlans {
-		vlanIDs[v.Spec.VLANID] = true
-		hasVLAN[v.Spec.SwitchRef.Name] = true
-	}
-	for _, m := range mappings {
-		vlanIDs[m.Spec.VLANID], vniIDs[m.Spec.VNI] = true, true
-		for _, t := range append(slices.Clone(m.Spec.ImportRouteTargets), m.Spec.ExportRouteTargets...) {
-			rts[t] = true
-		}
-		hasMapping[m.Spec.SwitchRef.Name] = true
-	}
-	if len(vlanIDs) != 1 || len(vniIDs) > 1 || len(rts) > 1 || len(vniIDs) != len(rts) {
-		return subnetAllocation{}, true, fmt.Sprintf("its own SwitchVLANs and SwitchVLANVNIs disagree on it (VLAN IDs %v, VNIs %v, route targets %v)",
-			sortedSet(vlanIDs), sortedSet(vniIDs), sortedSet(rts)), nil
-	}
-	paired := false
-	for sw := range hasVLAN {
-		paired = paired || hasMapping[sw]
-	}
-	if !paired {
-		return subnetAllocation{}, true, "no switch has both its SwitchVLAN and its SwitchVLANVNI", nil
-	}
-	vpc := &api.VPC{}
-	if err := r.Get(ctx, client.ObjectKey{Name: subnet.Spec.VPC}, vpc); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return subnetAllocation{}, true, "", err
-		}
-		return subnetAllocation{}, true, fmt.Sprintf("VPC %s does not exist", subnet.Spec.VPC), nil
-	}
-	switches, err := r.selectedSwitches(ctx, vpc)
-	if err != nil || !vpc.DeletionTimestamp.IsZero() {
-		return subnetAllocation{}, true, fmt.Sprintf("the switches of VPC %s cannot be determined", vpc.Name), nil
-	}
-	shape := func(obj client.Object, sw string) string {
-		switch {
-		case !ownProductMeta(obj, intentKindSubnet, subnet.Name, subnetProductName(subnet.Name, sw)):
-			return "does not have the name, labels and owner reference the intent compiler writes for the Subnet"
-		case !slices.Contains(switches, sw):
-			return fmt.Sprintf("is on switch %s, which VPC %s does not select", sw, vpc.Name)
-		}
-		return ""
-	}
-	for _, v := range vlans {
-		reason := shape(v, v.Spec.SwitchRef.Name)
-		if reason == "" && (v.Spec.ManagementPolicy != api.VLANManagementPolicyManage || v.Spec.ReconcilePolicy != api.VLANReconcilePolicyAdditive || v.Spec.DeletionPolicy != api.VLANDeletionPolicyOrphan) {
-			reason = "does not have the policies the intent compiler writes"
-		}
-		if reason != "" {
-			return subnetAllocation{}, true, fmt.Sprintf("SwitchVLAN %s %s", v.Name, reason), nil
-		}
-	}
-	for _, m := range mappings {
-		reason := shape(m, m.Spec.SwitchRef.Name)
-		if reason == "" && (m.Spec.NetworkResourceSpec != manageOn(m.Spec.SwitchRef.Name) || len(m.Spec.ImportRouteTargets) != 1 || len(m.Spec.ExportRouteTargets) != 1 ||
-			!strings.HasSuffix(string(m.Spec.RouteDistinguisher), fmt.Sprintf(":%d", m.Spec.VLANID))) {
-			reason = "does not have the policy, route targets and route distinguisher the intent compiler writes"
-		}
-		if reason != "" {
-			return subnetAllocation{}, true, fmt.Sprintf("SwitchVLANVNI %s %s", m.Name, reason), nil
-		}
-	}
-	own = subnetAllocation{vlan: sortedSet(vlanIDs)[0], vni: sortedSet(vniIDs)[0], rt: sortedSet(rts)[0]}
-	switch {
-	case own.vlan < r.VLANMin || own.vlan > r.VLANMax || own.vni < r.VNIMin || own.vni > r.VNIMax:
-		return subnetAllocation{}, true, fmt.Sprintf("VLAN %d or VNI %d is outside the configured ranges", own.vlan, own.vni), nil
-	case own.rt != api.RouteIdentifier(fmt.Sprintf("%d:%d", r.RouteTargetASN, own.vni)):
-		return subnetAllocation{}, true, fmt.Sprintf("route target %s is not %d:%d", own.rt, r.RouteTargetASN, own.vni), nil
-	case used.vlans[own.vlan] || used.vnis[own.vni] || used.rts[own.rt]:
-		return subnetAllocation{}, true, fmt.Sprintf("VLAN %d, VNI %d or route target %s is recorded by another Subnet or used by another intent object's device objects", own.vlan, own.vni, own.rt), nil
-	case foreign.vlans[own.vlan] || foreign.vnis[own.vni] || foreign.rts[own.rt]:
-		return subnetAllocation{}, true, fmt.Sprintf("VLAN %d, VNI %d or route target %s is used by a device object outside the intent layer", own.vlan, own.vni, own.rt), nil
-	case (subnet.Status.VLANID != 0 && subnet.Status.VLANID != own.vlan) || (subnet.Status.VNI != 0 && subnet.Status.VNI != own.vni) ||
-		(subnet.Status.RouteTarget != "" && subnet.Status.RouteTarget != own.rt):
-		return subnetAllocation{}, true, "they contradict the part of the allocation the status records", nil
-	}
-	return own, true, "", nil
-}
-
-// intentUse is what other intent objects use: values their status records
-// and values their products use. subnetVLANs and subnetMappings are every
-// SwitchVLAN and SwitchVLANVNI, for relearn.
-type intentUse struct {
-	vlans, vnis    map[uint32]bool
-	rts            map[api.RouteIdentifier]bool
-	subnetVLANs    []api.SwitchVLAN
-	subnetMappings []api.SwitchVLANVNI
-}
-
-// intentValues collects the values that intent objects other than subnet
-// use, read from the API server.
-func (r *SubnetReconciler) intentValues(ctx context.Context, subnet *api.Subnet) (*intentUse, error) {
-	u := &intentUse{vlans: map[uint32]bool{}, vnis: map[uint32]bool{}, rts: map[api.RouteIdentifier]bool{}}
-	list := &api.SubnetList{}
-	if err := r.reader().List(ctx, list); err != nil {
-		return nil, err
-	}
-	for i := range list.Items {
-		s := &list.Items[i]
-		if s.UID != subnet.UID {
-			u.vlans[s.Status.VLANID], u.vnis[s.Status.VNI], u.rts[s.Status.RouteTarget] = true, true, true
-		}
-	}
-	vlans := &api.SwitchVLANList{}
-	if err := r.reader().List(ctx, vlans); err != nil {
-		return nil, err
-	}
-	mappings := &api.SwitchVLANVNIList{}
-	if err := r.reader().List(ctx, mappings); err != nil {
-		return nil, err
-	}
-	u.subnetVLANs, u.subnetMappings = vlans.Items, mappings.Items
-	// A product of another intent object holds its values even when that
-	// object's status was lost.
-	for i := range vlans.Items {
-		if kind, uid := intentControllerOf(&vlans.Items[i]); kind != "" && uid != subnet.UID {
-			u.vlans[vlans.Items[i].Spec.VLANID] = true
-		}
-	}
-	for i := range mappings.Items {
-		m := &mappings.Items[i]
-		if kind, uid := intentControllerOf(m); kind != "" && uid != subnet.UID {
-			u.vlans[m.Spec.VLANID], u.vnis[m.Spec.VNI] = true, true
-			for _, t := range append(slices.Clone(m.Spec.ImportRouteTargets), m.Spec.ExportRouteTargets...) {
-				u.rts[t] = true
-			}
-		}
-	}
-	return u, nil
-}
-
-// sortedSet returns the members of a set in order.
-func sortedSet[K ~string | ~uint32](m map[K]bool) []K {
-	keys := slices.Collect(maps.Keys(m))
-	slices.Sort(keys)
-	return keys
+	return vlan, vni, rt, nil
 }
 
 // duplicate reports a Subnet that records the same VLAN, VNI or route
@@ -2969,7 +2984,7 @@ func (r *ExternalReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if !ext.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
 	}
-	owner := intentOwner{kind: intentKindExternal, obj: ext}
+	owner := intentOwner{kind: intentKindExternal, obj: ext, status: ext.Status.DeepCopy()}
 	var problems []intentProblem
 	var desired []intentProduct
 	sw := ext.Spec.Switch
@@ -3007,14 +3022,17 @@ func (r *ExternalReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		// Checked only before the routed port exists: the first claim stays.
-		if !use.routes(ext.UID, sw, ext.Spec.InterfaceName) {
+		// Checked only before the routed port exists (the External's status
+		// records it as its product): the first claim stays. A routed
+		// interface that merely names the External as its controller is no
+		// such evidence.
+		if !use.routes(ext, sw, ext.Spec.InterfaceName) {
 			if reason := use.conflict(portClaim{owner: ext, runs: runs(&ext.Status), vpc: vpc.Name, routed: true}, sw, ext.Spec.InterfaceName); reason != "" {
 				problems = append(problems, intentProblem{intentReasonConflict, reason})
 				break
 			}
 		}
-		underlay, err := r.defaultBGP(ctx, sw)
+		underlay, err := r.defaultBGP(ctx, sw, use.index)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -3070,15 +3088,21 @@ func (r *ExternalReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 		switches = ext.Status.Switches
 	} else {
-		var writeProblems []intentProblem
-		results, writeProblems, err = r.writeProducts(ctx, owner, externalProductKinds, desired, nil)
+		if len(desired) > 0 {
+			switches = []string{sw}
+		}
+		var keepOn map[string]bool
+		var frozenProblems, writeProblems []intentProblem
+		desired, keepOn, frozenProblems, err = r.freeze(ctx, owner, externalProductKinds, desired)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		problems = append(problems, frozenProblems...)
+		results, writeProblems, err = r.writeProducts(ctx, owner, externalProductKinds, desired, keepOn)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		problems = append(problems, writeProblems...)
-		if len(desired) > 0 {
-			switches = []string{sw}
-		}
 	}
 	status := intentStatus(ext.Status, ext.Generation, switches, problems, results)
 	r.withPolicyCondition(&status.Conditions, ext.Generation)
@@ -3131,8 +3155,8 @@ func externalDuplicate(externals []api.External, ext *api.External) string {
 }
 
 // defaultBGP returns the switch's single managed default-VRF SwitchBGP that
-// the intent layer did not create.
-func (r *ExternalReconciler) defaultBGP(ctx context.Context, sw string) (*api.SwitchBGP, error) {
+// no intent object's status records as its product.
+func (r *ExternalReconciler) defaultBGP(ctx context.Context, sw string, index *intentIndex) (*api.SwitchBGP, error) {
 	list := &api.SwitchBGPList{}
 	if err := r.List(ctx, list); err != nil {
 		return nil, err
@@ -3143,7 +3167,7 @@ func (r *ExternalReconciler) defaultBGP(ctx context.Context, sw string) (*api.Sw
 		if b.Spec.SwitchRef.Name != sw || (b.Spec.VRF != "" && b.Spec.VRF != "default") || b.Spec.ManagementPolicy != api.NetworkManagementPolicyManage || !b.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if kind, _ := intentControllerOf(b); kind != "" {
+		if _, ok := index.owner(b); ok {
 			continue
 		}
 		if found != nil {
@@ -3178,16 +3202,16 @@ func (r *ExternalReconciler) vpcPrefixes(ctx context.Context, vpc string) ([]api
 }
 
 // verifySubnetMapping reports whether a SwitchVLANVNI is the product of an
-// existing Subnet for the switch, as the intent compiler writes it: the
-// Subnet is its controller (name and UID), it has the Subnet's deterministic
-// product name and intent labels, and its VLAN, VNI and route targets are
-// those recorded in the Subnet's status, and it is on the switch, which is
-// one of the Subnet's switches as its status records them. Labels and owner
-// references can be set by anyone who can create a SwitchVLANVNI; the
-// Subnet's status cannot. Only a verified mapping can be selected by a
-// mappingSelector.
+// existing Subnet for the switch: the Subnet named by its controller
+// reference exists with that UID, its status records the mapping as its
+// SwitchVLANVNI on the switch (by name and UID, see provenBy), the switch is
+// one of the Subnet's switches as its status records them, and its VLAN,
+// VNI and route targets are those recorded in the Subnet's status. Labels,
+// names and owner references can be set by anyone who can create a
+// SwitchVLANVNI; the Subnet's status cannot. Only a verified mapping can be
+// selected by a mappingSelector.
 func verifySubnetMapping(ctx context.Context, reader client.Reader, sw string, m *api.SwitchVLANVNI) (bool, error) {
-	if m.Labels[api.IntentKindLabel] != intentKindSubnet {
+	if m.Labels[api.IntentKindLabel] != intentKindSubnet || m.Spec.SwitchRef.Name != sw {
 		return false, nil
 	}
 	ref := metav1.GetControllerOf(m)
@@ -3197,9 +3221,6 @@ func verifySubnetMapping(ctx context.Context, reader client.Reader, sw string, m
 	if gv, err := schema.ParseGroupVersion(ref.APIVersion); err != nil || gv.Group != api.GroupVersion.Group {
 		return false, nil
 	}
-	if m.Labels[api.IntentNameLabel] != intentLabelValue(ref.Name) || m.Name != subnetProductName(ref.Name, sw) || m.Spec.SwitchRef.Name != sw {
-		return false, nil
-	}
 	subnet := &api.Subnet{}
 	if err := reader.Get(ctx, client.ObjectKey{Name: ref.Name}, subnet); err != nil {
 		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
@@ -3207,8 +3228,12 @@ func verifySubnetMapping(ctx context.Context, reader client.Reader, sw string, m
 		}
 		return false, err
 	}
+	recorded := false
+	for _, d := range subnet.Status.DeviceObjects {
+		recorded = recorded || (d.Kind == "SwitchVLANVNI" && d.Name == m.Name && d.Switch == sw && (d.UID == m.UID || d.UID == ""))
+	}
 	rt := []api.RouteIdentifier{subnet.Status.RouteTarget}
-	return subnet.UID == ref.UID && slices.Contains(subnet.Status.Switches, sw) && subnet.Status.VLANID != 0 && subnet.Status.VLANID == m.Spec.VLANID && subnet.Status.VNI == m.Spec.VNI &&
+	return subnet.UID == ref.UID && recorded && slices.Contains(subnet.Status.Switches, sw) && subnet.Status.VLANID != 0 && subnet.Status.VLANID == m.Spec.VLANID && subnet.Status.VNI == m.Spec.VNI &&
 		slices.Equal(m.Spec.ImportRouteTargets, rt) && slices.Equal(m.Spec.ExportRouteTargets, rt), nil
 }
 
@@ -3279,6 +3304,16 @@ var intentProductChanged = predicate.Funcs{
 		}
 		return false
 	},
+}
+
+// NotifyPolicyChanged re-runs every intent object (see IntentPolicyMonitor).
+func (c *IntentCompiler) NotifyPolicyChanged(context.Context) {
+	for _, ch := range c.policyNotify {
+		select {
+		case ch <- event.GenericEvent{Object: &api.VPC{}}:
+		default: // one is pending already
+		}
+	}
 }
 
 // SetupWithManager registers the VPC, Subnet, External and VPCPeering
@@ -3369,8 +3404,16 @@ func (c *IntentCompiler) SetupWithManager(mgr ctrl.Manager) error {
 	// from the API server).
 	products := builder.WithPredicates(intentProductChanged)
 	one := crcontroller.Options{MaxConcurrentReconciles: 1}
+	// A change of the policy check (IntentPolicyMonitor) re-runs every
+	// intent object, which writes the ProductPolicy condition.
+	policyChanged := func(list client.ObjectList) source.TypedSource[reconcile.Request] {
+		ch := make(chan event.GenericEvent, 1)
+		c.policyNotify = append(c.policyNotify, ch)
+		return source.Channel(ch, all(list))
+	}
 	if err := ctrl.NewControllerManagedBy(mgr).Named("intent-vpc").WithOptions(one).
 		For(&api.VPC{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		WatchesRawSource(policyChanged(&api.VPCList{})).
 		Owns(&api.SwitchVRF{}, products).
 		Watches(&api.Switch{}, all(&api.VPCList{}), switchMembership).
 		Complete(&VPCReconciler{c}); err != nil {
@@ -3380,6 +3423,7 @@ func (c *IntentCompiler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := ctrl.NewControllerManagedBy(mgr).Named("intent-subnet").WithOptions(one).
 		For(&api.Subnet{}, builder.WithPredicates(predicate.Or[client.Object](predicate.GenerationChangedPredicate{}, deletionStarted))).
 		Owns(&api.SwitchVLAN{}, products).Owns(&api.SwitchVLANVNI{}, products).Owns(&api.SwitchL3Interface{}, products).
+		WatchesRawSource(policyChanged(&api.SubnetList{})).
 		Watches(&api.VPC{}, byVPC(&api.SubnetList{}, subnetOfVPC)).
 		Watches(&api.Subnet{}, sharing, builder.WithPredicates(contestChanged)).
 		Watches(&api.Switch{}, all(&api.SubnetList{}), switchMembership).
@@ -3391,6 +3435,7 @@ func (c *IntentCompiler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := ctrl.NewControllerManagedBy(mgr).Named("intent-external").WithOptions(one).
 		For(&api.External{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Owns(&api.SwitchL3Interface{}, products).Owns(&api.SwitchBGP{}, products).Owns(&api.SwitchBGPPeer{}, products).
+		WatchesRawSource(policyChanged(&api.ExternalList{})).
 		Watches(&api.VPC{}, byVPC(&api.ExternalList{}, externalOfVPC)).
 		Watches(&api.Subnet{}, byVPC(&api.ExternalList{}, externalOfVPC), builder.WithPredicates(predicate.Or[client.Object](predicate.GenerationChangedPredicate{}, allocationChanged))).
 		Watches(&api.Switch{}, all(&api.ExternalList{}), switchMembership).
@@ -3400,6 +3445,7 @@ func (c *IntentCompiler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	return ctrl.NewControllerManagedBy(mgr).Named("intent-vpcpeering").WithOptions(one).
 		For(&api.VPCPeering{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		WatchesRawSource(policyChanged(&api.VPCPeeringList{})).
 		Watches(&api.VPC{}, all(&api.VPCPeeringList{})).
 		Complete(&VPCPeeringReconciler{c})
 }

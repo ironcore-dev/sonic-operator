@@ -5,6 +5,7 @@ package controller
 import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -59,6 +60,24 @@ var _ = Describe("Intent compiler against forged device objects", func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name}, s)).To(Succeed())
 		return s
 	}
+	compiledOf := func(s *api.Subnet) *metav1.Condition {
+		GinkgoHelper()
+		c := apimeta.FindStatusCondition(s.Status.Conditions, api.IntentConditionCompiled)
+		Expect(c).NotTo(BeNil())
+		return c
+	}
+	vlansOn := func(sw string) []api.SwitchVLAN {
+		GinkgoHelper()
+		list := &api.SwitchVLANList{}
+		Expect(k8sClient.List(ctx, list)).To(Succeed())
+		var out []api.SwitchVLAN
+		for _, v := range list.Items {
+			if v.Spec.SwitchRef.Name == sw {
+				out = append(out, v)
+			}
+		}
+		return out
+	}
 	getVLAN := func(name string) *api.SwitchVLAN {
 		GinkgoHelper()
 		v := &api.SwitchVLAN{}
@@ -98,9 +117,17 @@ var _ = Describe("Intent compiler against forged device objects", func() {
 		reconcileSubnet(c, "rv1-a1")
 		reconcileSubnet(c, "rv1-a1")
 
-		Expect(recordedVLANMembers(getSubnet("rv1-a1"))[sw]).NotTo(ContainElement(HaveField("InterfaceName", "Ethernet99")),
+		got := getSubnet("rv1-a1")
+		Expect(recordedVLANMembers(got)[sw]).NotTo(ContainElement(HaveField("InterfaceName", "Ethernet99")),
 			"no attachment asks for Ethernet99; it must not become a recorded member of rv1-a1")
-		Expect(getVLAN(forged.Name).Spec.Members).NotTo(ContainElement(HaveField("InterfaceName", "Ethernet99")))
+		// The forged object is not rv1-a1's: it is neither recorded, nor
+		// changed, nor mapped into rv1-a1's VNI; the switch is frozen.
+		Expect(got.Status.DeviceObjects).To(BeEmpty())
+		Expect(getVLAN(forged.Name).Spec.Members).To(Equal(forged.Spec.Members), "the compiler changed an object it does not own")
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: forged.Name}, &api.SwitchVLANVNI{})).NotTo(Succeed(), "the VLAN with Ethernet99 is mapped into rv1-a1's VNI")
+		cond := compiledOf(got)
+		Expect(cond.Reason).To(Equal(intentReasonConflict))
+		Expect(cond.Message).To(ContainSubstring("does not record it as its product"))
 	})
 
 	It("never puts another tenant's not-yet-reconciled port into a Subnet's VLAN", func() {
@@ -126,13 +153,25 @@ var _ = Describe("Intent compiler against forged device objects", func() {
 		reconcileSubnet(c, "rv2-b1")
 		reconcileSubnet(c, "rv2-a1")
 		name := intentObjectName("subnet", "rv2-a1", sw)
-		m := &api.SwitchVLANVNI{}
-		GinkgoWriter.Printf("a1 VNI mapping err=%v; a1 VLAN members %v; b1 msg %q\n", k8sClient.Get(ctx, client.ObjectKey{Name: name}, m), getVLAN(name).Spec.Members, getSubnet("rv2-b1").Status.Conditions)
+		a1 = getSubnet("rv2-a1")
+		Expect(recordedVLANMembers(a1)[sw]).NotTo(ContainElement(HaveField("InterfaceName", "Ethernet5")), "VPC rv2-b's port is in VPC rv2-a's VLAN")
+		Expect(a1.Status.DeviceObjects).To(BeEmpty(), "the forged product is recorded as rv2-a1's")
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name}, &api.SwitchVLANVNI{})).NotTo(Succeed(), "the forged VLAN with Ethernet5 is mapped into rv2-a's VNI")
+		Expect(compiledOf(a1).Reason).To(Equal(intentReasonConflict))
+		// The forged VLAN is a device object outside the intent layer: its
+		// port is refused to every tenant while it exists (device write
+		// access is switch access).
+		Expect(recordedVLANMembers(getSubnet("rv2-b1"))[sw]).To(BeEmpty())
+		Expect(compiledOf(getSubnet("rv2-b1")).Message).To(ContainSubstring("Ethernet5 is left out"))
 
-		aRec := recordedVLANMembers(getSubnet("rv2-a1"))[sw]
-		bRec := recordedVLANMembers(getSubnet("rv2-b1"))[sw]
-		GinkgoWriter.Printf("a1 record %v b1 record %v\n", aRec, bRec)
-		Expect(aRec).NotTo(ContainElement(HaveField("InterfaceName", "Ethernet5")), "VPC rv2-b's port is in VPC rv2-a's VLAN")
+		By("once the forged object is gone, B gets its port and A compiles without it")
+		Expect(k8sClient.Delete(ctx, getVLAN(name))).To(Succeed())
+		reconcileSubnet(c, "rv2-b1")
+		reconcileSubnet(c, "rv2-a1")
+		Expect(recordedVLANMembers(getSubnet("rv2-b1"))[sw]).To(ConsistOf(HaveField("InterfaceName", "Ethernet5")))
+		Expect(recordedVLANMembers(getSubnet("rv2-a1"))[sw]).To(BeEmpty())
+		Expect(getVLAN(name).Spec.Members).To(BeEmpty())
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name}, &api.SwitchVLANVNI{})).To(Succeed())
 	})
 
 	It("never adopts the member of a forged product pair that races a brand-new Subnet's first reconcile", func() {
@@ -155,8 +194,10 @@ var _ = Describe("Intent compiler against forged device objects", func() {
 		reconcileSubnet(c, "rv3-a1")
 		reconcileSubnet(c, "rv3-a1")
 		s := getSubnet("rv3-a1")
-		GinkgoWriter.Printf("status vlan %d vni %d members %v\n", s.Status.VLANID, s.Status.VNI, s.Status.VLANMembers)
 		Expect(recordedVLANMembers(s)[sw]).NotTo(ContainElement(HaveField("InterfaceName", "Ethernet77")), "a port nobody asked for joined a brand-new Subnet")
+		Expect(s.Status.DeviceObjects).To(BeEmpty())
+		Expect(s.Status.VLANID).NotTo(BeEquivalentTo(3735), "the forged VLAN ID counts as used")
+		Expect(getVLAN(vlan.Name).Spec.Members).To(Equal(vlan.Spec.Members))
 	})
 
 	gcForeground := func(s *api.Subnet, names ...string) {
@@ -209,22 +250,26 @@ var _ = Describe("Intent compiler against forged device objects", func() {
 		}
 		gcFinish("rv4-a1")
 
-		vlans := &api.SwitchVLANList{}
-		Expect(k8sClient.List(ctx, vlans)).To(Succeed())
-		holds := false
-		for _, v := range vlans.Items {
-			if v.Spec.SwitchRef.Name == sw {
-				GinkgoWriter.Printf("left on %s: %s vlan %d members %v deleting=%v\n", sw, v.Name, v.Spec.VLANID, v.Spec.Members, v.DeletionTimestamp != nil)
-				if v.DeletionTimestamp == nil && v.Spec.VLANID == a1.Status.VLANID {
-					holds = true
-				}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "rv4-a1"}, &api.Subnet{})).NotTo(Succeed())
+		held := getVLAN(heldVLANName(a1, sw))
+		Expect(held.DeletionTimestamp).To(BeNil())
+		Expect(held.Spec.VLANID).To(Equal(a1.Status.VLANID), "nothing holds VLAN %d on %s although Ethernet1 is still in it on the switch", a1.Status.VLANID, sw)
+		Expect(held.Spec.Members).To(Equal([]api.SwitchVLANMember{{InterfaceName: "Ethernet1", TaggingMode: "untagged"}}))
+		for _, v := range vlansOn(sw) {
+			if v.Annotations[IntentReleasedByAnnotation] != "" {
+				Expect(v.Spec.VLANID).NotTo(BeEquivalentTo(4000), "the forged VLAN ID is held by %s", v.Name)
 			}
 		}
-		By("another tenant's Subnet")
-		Expect(k8sClient.Create(ctx, subnet("rv4-b1", "rv4-b", "10.96.1.0/24"))).To(Succeed())
+		left := getVLAN(forged.Name)
+		Expect(left.Finalizers).To(Equal([]string{"example.com/hold"}), "the compiler changed an object it does not own")
+
+		By("another tenant's Subnet gets neither the held VLAN ID nor the port")
+		Expect(k8sClient.Create(ctx, subnet("rv4-b1", "rv4-b", "10.96.1.0/24", api.SubnetAttachment{Switch: sw, InterfaceName: "Ethernet1"}))).To(Succeed())
 		reconcileSubnet(c, "rv4-b1")
-		GinkgoWriter.Printf("rv4-a1 had VLAN %d; rv4-b1 got VLAN %d\n", a1.Status.VLANID, getSubnet("rv4-b1").Status.VLANID)
-		Expect(holds).To(BeTrue(), "nothing holds VLAN %d on %s although Ethernet1 is still in it on the switch", a1.Status.VLANID, sw)
+		reconcileSubnet(c, "rv4-b1")
+		b1 := getSubnet("rv4-b1")
+		Expect(b1.Status.VLANID).NotTo(Equal(a1.Status.VLANID))
+		Expect(recordedVLANMembers(b1)[sw]).To(BeEmpty())
 	})
 
 	It("a squatted placeholder name never wedges a Subnet deletion", func() {

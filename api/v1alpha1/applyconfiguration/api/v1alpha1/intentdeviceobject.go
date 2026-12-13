@@ -5,6 +5,10 @@
 
 package v1alpha1
 
+import (
+	types "k8s.io/apimachinery/pkg/types"
+)
+
 // IntentDeviceObjectApplyConfiguration represents a declarative configuration of the IntentDeviceObject type for use
 // with apply.
 //
@@ -16,6 +20,14 @@ type IntentDeviceObjectApplyConfiguration struct {
 	Name *string `json:"name,omitempty"`
 	// Switch is the switch the device object configures.
 	Switch *string `json:"switch,omitempty"`
+	// UID is the UID of the device object the intent compiler created. Only
+	// the manager writes an intent object's status, so the UID recorded here
+	// is the evidence that the intent compiler created (or took, see the
+	// documentation) exactly that object; its name, labels and owner
+	// references are no such evidence. A status written by an earlier version
+	// lists objects without UID; the object of that name is then taken as the
+	// product once and its UID recorded.
+	UID *types.UID `json:"uid,omitempty"`
 }
 
 // IntentDeviceObjectApplyConfiguration constructs a declarative configuration of the IntentDeviceObject type for use with
@@ -45,5 +57,13 @@ func (b *IntentDeviceObjectApplyConfiguration) WithName(value string) *IntentDev
 // If called multiple times, the Switch field is set to the value of the last call.
 func (b *IntentDeviceObjectApplyConfiguration) WithSwitch(value string) *IntentDeviceObjectApplyConfiguration {
 	b.Switch = &value
+	return b
+}
+
+// WithUID sets the UID field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the UID field is set to the value of the last call.
+func (b *IntentDeviceObjectApplyConfiguration) WithUID(value types.UID) *IntentDeviceObjectApplyConfiguration {
+	b.UID = &value
 	return b
 }
