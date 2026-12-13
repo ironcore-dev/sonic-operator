@@ -881,7 +881,7 @@ func (r *FabricRolloutReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// The same objects, read through the same cache, that the compiler
 	// compiles: a digest that differs from the one recorded on the Switch
 	// means the compiler has not reached the switch's current inputs.
-	sources, err := listCompileSources(ctx, r.Client, r.reader(), func(sw string) bool { return in.members[sw] != nil })
+	sources, err := listCompileSources(ctx, r.Client, newStepReader(r.reader()), func(sw string) bool { return in.members[sw] != nil })
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -919,6 +919,39 @@ func (r *FabricRolloutReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 	}
 	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+// stepReader serves repeated Gets of one object within one rollout step
+// from the first read, so that an object the inputs of many switches refer
+// to (a Subnet of their mappings) is read without the cache only once per
+// step. NotFound is remembered too; other errors are not.
+type stepReader struct {
+	client.Reader
+	got map[string]client.Object
+	err map[string]error
+}
+
+func newStepReader(r client.Reader) *stepReader {
+	return &stepReader{Reader: r, got: map[string]client.Object{}, err: map[string]error{}}
+}
+
+func (r *stepReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	k := fmt.Sprintf("%T/%s", obj, key)
+	if o, ok := r.got[k]; ok {
+		reflect.ValueOf(obj).Elem().Set(reflect.ValueOf(o.DeepCopyObject()).Elem())
+		return nil
+	}
+	if err, ok := r.err[k]; ok {
+		return err
+	}
+	if err := r.Reader.Get(ctx, key, obj, opts...); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.err[k] = err
+		}
+		return err
+	}
+	r.got[k] = obj.DeepCopyObject().(client.Object)
+	return nil
 }
 
 func (r *FabricRolloutReconciler) reader() client.Reader {

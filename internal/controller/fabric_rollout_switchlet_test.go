@@ -104,3 +104,39 @@ func TestRolloutDecisionTreatsAWrittenSwitchletConfigAsDelivered(t *testing.T) {
 		})
 	}
 }
+
+// countingReader counts the Gets that reach it.
+type countingReader struct {
+	client.Reader
+	gets int
+}
+
+func (c *countingReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	c.gets++
+	return c.Reader.Get(ctx, key, obj, opts...)
+}
+
+// One rollout step reads an object that the inputs of many switches refer
+// to without the cache only once, and hands each caller its own copy.
+func TestRolloutStepReaderReadsAnObjectOnce(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = api.AddToScheme(scheme)
+	subnet := &api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "blue"}}
+	counter := &countingReader{Reader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(subnet).Build()}
+	r := newStepReader(counter)
+	for range 3 {
+		got := &api.Subnet{}
+		if err := r.Get(context.Background(), client.ObjectKey{Name: "blue"}, got); err != nil || got.Name != "blue" {
+			t.Fatalf("got %q, %v", got.Name, err)
+		}
+		got.Name = "changed by the caller"
+	}
+	for range 2 {
+		if err := r.Get(context.Background(), client.ObjectKey{Name: "missing"}, &api.Subnet{}); err == nil {
+			t.Fatal("want NotFound for a missing Subnet")
+		}
+	}
+	if counter.gets != 2 {
+		t.Fatalf("want 2 reads, one per object, got %d", counter.gets)
+	}
+}
