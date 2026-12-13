@@ -51,19 +51,39 @@ With the flag, for a `Switchlet` switch the manager:
 - sets `status.state` from the `SwitchletConnected` condition below, whatever
   the state was under push: `Ready` while the switchlet renews its Lease,
   `Pending` while the Lease is missing or was never renewed (the switch has
-  not enrolled yet), and `Failed` once the Lease lapsed or the certificate
-  expired. Whether a generation was applied is reported by the SwitchConfig
-  and `status.appliedSwitchConfigGeneration`, not by the state, as under
-  push;
+  not enrolled yet) and while the manager has not watched the Lease long
+  enough to tell (`LeaseObserving`), and `Failed` once the Lease lapsed or
+  the certificate expired. Whether a generation was applied is reported by
+  the SwitchConfig and `status.appliedSwitchConfigGeneration`, not by the
+  state, as under push;
 - sets the `SwitchletConnected` condition from the switch's Lease:
 
   | Reason | Meaning |
   |--------|---------|
-  | `LeaseRenewed` | The switchlet renewed its Lease within the lease duration. |
+  | `LeaseRenewed` | The manager saw the switchlet renew its Lease within the last lease duration. |
+  | `LeaseObserving` | The manager has read the Lease but not yet seen it renewed: after a manager restart or leader change, for about one renew interval (10 seconds). Status `Unknown`, state `Pending`. |
   | `LeaseMissing` | The Lease does not exist or cannot be read. The switch has not enrolled yet. |
   | `LeaseNeverRenewed` | The approver created the Lease, but the switchlet has not renewed it yet. |
-  | `LeaseExpired` | The switchlet is down or cannot reach kube-apiserver. It keeps its last applied configuration. |
+  | `LeaseExpired` | The manager saw no renewal for a whole lease duration. The switchlet is down or cannot reach kube-apiserver. It keeps its last applied configuration. |
   | `CertificateExpired` | The client certificate expired. Set `spec.enrollment.reopenWindow` to a new value and run ZTP on the switch again while the window is open; see [Re-enrollment after expiry](#re-enrollment-after-expiry). |
+
+  The switchlet writes `renewTime` from the switch's clock, which may be
+  skewed against the manager's. The manager therefore never compares
+  `renewTime` with its own clock. Like client-go leader election, it
+  remembers the `renewTime` it read last and when, by its own clock, it saw
+  it change: the switch is connected while the last change it saw is less
+  than one lease duration (`leaseDurationSeconds`, 40 seconds) old. It reads
+  the Lease at least every 30 seconds and again right after the Lease would
+  lapse, so a lapse shows without any event, at most about one lease
+  duration plus one read interval after the last renewal. When a renewal
+  shows that the switch's clock is more than 10 seconds off the manager's,
+  the condition message says by how much at least; synchronize the switch's
+  clock (NTP). This record is kept in the manager's memory only: a manager
+  that restarts, or a replica that becomes leader, starts with
+  `LeaseObserving` and never reports a switch connected or lapsed before it
+  has seen a renewal or waited a whole lease duration. The record of a
+  Switch is dropped when the Switch is deleted or no longer delivered by
+  its switchlet.
 
 The manager reads Leases in `sonic-switches` with the Role
 `sonic-operator-switchconfig-compiler` from `config/switchconfig`

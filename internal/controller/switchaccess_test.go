@@ -390,7 +390,15 @@ var _ = Describe("Switch API access", Ordered, func() {
 		Expect(ca.Update(ctx, lease)).To(Succeed())
 		// The manager reads the Lease with its shipped RBAC for the
 		// SwitchletConnected condition, and cannot write it.
-		connected := switchletCondition(ctx, managerClient, api.SwitchConfigNamespace, a.name, time.Now())
+		// The first read starts the manager's record, the read after the
+		// next renewal shows the switchlet connected.
+		leases := &switchletLeases{}
+		connected, _ := leases.condition(ctx, managerClient, api.SwitchConfigNamespace, a.name, time.Now())
+		Expect(connected.Reason).To(Equal(switchletReasonObserving), connected.Message)
+		Expect(ca.Get(ctx, own, lease)).To(Succeed())
+		lease.Spec.RenewTime = ptr.To(metav1.NewMicroTime(time.Now()))
+		Expect(ca.Update(ctx, lease)).To(Succeed())
+		connected, _ = leases.condition(ctx, managerClient, api.SwitchConfigNamespace, a.name, time.Now())
 		Expect(connected.Reason).To(Equal(switchletReasonRenewing), connected.Message)
 		Expect(managerClient.Update(ctx, lease)).To(Satisfy(forbidden))
 

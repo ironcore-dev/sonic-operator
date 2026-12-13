@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
@@ -26,6 +27,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -52,6 +55,9 @@ type SwitchReconciler struct {
 	SwitchNamespace string
 	// Now overrides the clock in tests.
 	Now func() time.Time
+
+	// leases is what the manager saw of the switchlets' Leases.
+	leases switchletLeases
 }
 
 // +kubebuilder:rbac:groups=sonic.k8c.io,resources=switches,verbs=get;list;watch;create;update;patch;delete
@@ -66,6 +72,9 @@ func (r *SwitchReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	log := logf.FromContext(ctx)
 	s := &networkingv1alpha1.Switch{}
 	if err := r.Get(ctx, req.NamespacedName, s); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.leases.forget(r.switchNamespace(), req.Name)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
@@ -83,6 +92,7 @@ func (r *SwitchReconciler) delete(ctx context.Context, log logr.Logger, s *netwo
 	log.Info("Deleting Switch")
 
 	switchUtil.ForgetSwitch(s.UID)
+	r.leases.forget(r.switchNamespace(), s.Name)
 
 	if _, err := clientutils.PatchEnsureNoFinalizer(ctx, r.Client, s, networkingv1alpha1.SwitchFinalizer); err != nil {
 		return ctrl.Result{}, err
@@ -114,9 +124,11 @@ func (r *SwitchReconciler) reconcile(ctx context.Context, log logr.Logger, s *ne
 		// The manager never dials a switchlet. Its heartbeat is its Lease,
 		// and the state follows it, whatever the state was under push.
 		switchUtil.ForgetSwitch(s.UID)
-		s.Status.State = switchletState(r.setSwitchletConnected(ctx, s))
-		return ctrl.Result{RequeueAfter: switchletHeartbeatCheck}, nil
+		c, requeue := r.setSwitchletConnected(ctx, s)
+		s.Status.State = switchletState(c)
+		return ctrl.Result{RequeueAfter: requeue}, nil
 	}
+	r.leases.forget(r.switchNamespace(), s.Name)
 
 	// A Switch is declaratively ready as soon as it is accepted by the
 	// controller. The SONiC agent enriches status when reachable, but agent
@@ -295,12 +307,19 @@ func (r *SwitchReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-// switchletHeartbeatCheck is how often the Lease of a switchlet is checked.
+// switchletHeartbeatCheck is the longest wait between two reads of a
+// switchlet's Lease.
 const switchletHeartbeatCheck = 30 * time.Second
+
+// switchletSkewTolerance is how far a renewTime may lie outside the window in
+// which the manager saw it change before it reports the switch's clock as
+// skewed: request latency and the switchlet's request timeout.
+const switchletSkewTolerance = 10 * time.Second
 
 // Reasons of the SwitchletConnected condition.
 const (
 	switchletReasonRenewing           = "LeaseRenewed"
+	switchletReasonObserving          = "LeaseObserving"
 	switchletReasonNoLease            = "LeaseMissing"
 	switchletReasonNeverRenewed       = "LeaseNeverRenewed"
 	switchletReasonLeaseExpired       = "LeaseExpired"
@@ -311,14 +330,16 @@ const (
 // switchletState is the state of a switch delivered by its switchlet, from
 // its SwitchletConnected condition: Ready while the switchlet renews its
 // Lease, Pending until it renewed it for the first time (the switch has not
-// enrolled yet), and Failed once the Lease lapsed or the client certificate
-// expired. Whether a SwitchConfig generation was applied is reported by the
-// SwitchConfig and the Switch's appliedSwitchConfigGeneration, as under push.
+// enrolled yet) and while the manager has not watched the Lease long enough
+// to tell (after a manager restart or leader change), and Failed once the
+// Lease lapsed or the client certificate expired. Whether a SwitchConfig
+// generation was applied is reported by the SwitchConfig and the Switch's
+// appliedSwitchConfigGeneration, as under push.
 func switchletState(c metav1.Condition) networkingv1alpha1.SwitchState {
 	switch {
 	case c.Status == metav1.ConditionTrue:
 		return networkingv1alpha1.SwitchStateReady
-	case c.Reason == switchletReasonNoLease || c.Reason == switchletReasonNeverRenewed:
+	case c.Reason == switchletReasonNoLease || c.Reason == switchletReasonNeverRenewed || c.Reason == switchletReasonObserving:
 		return networkingv1alpha1.SwitchStatePending
 	default:
 		return networkingv1alpha1.SwitchStateFailed
@@ -326,54 +347,173 @@ func switchletState(c metav1.Condition) networkingv1alpha1.SwitchState {
 }
 
 // setSwitchletConnected sets SwitchletConnected from the switch's Lease and
-// returns it. The switchlet renews the Lease as its heartbeat; the approver
-// creates it.
-func (r *SwitchReconciler) setSwitchletConnected(ctx context.Context, s *networkingv1alpha1.Switch) metav1.Condition {
+// returns it with the wait until the Lease should be read again. The
+// switchlet renews the Lease as its heartbeat; the approver creates it.
+func (r *SwitchReconciler) setSwitchletConnected(ctx context.Context, s *networkingv1alpha1.Switch) (metav1.Condition, time.Duration) {
 	now := time.Now()
 	if r.Now != nil {
 		now = r.Now()
-	}
-	ns := r.SwitchNamespace
-	if ns == "" {
-		ns = networkingv1alpha1.SwitchConfigNamespace
 	}
 	reader := r.APIReader
 	if reader == nil {
 		reader = r.Client
 	}
-	c := switchletCondition(ctx, reader, ns, s.Name, now)
+	c, requeue := r.leases.condition(ctx, reader, r.switchNamespace(), s.Name, now)
 	c.ObservedGeneration = s.Generation
 	meta.SetStatusCondition(&s.Status.Conditions, c)
-	return c
+	return c, requeue
 }
 
-func switchletCondition(ctx context.Context, reader client.Reader, namespace, name string, now time.Time) metav1.Condition {
+func (r *SwitchReconciler) switchNamespace() string {
+	if r.SwitchNamespace != "" {
+		return r.SwitchNamespace
+	}
+	return networkingv1alpha1.SwitchConfigNamespace
+}
+
+// switchletLeases judges switchlets' Leases the way client-go leader election
+// judges a Lease held by another process: by whether the Lease record
+// changed, timed by the manager's own clock. The renewTime a switchlet
+// writes is read from the switch's clock, which may be skewed against the
+// manager's; it is compared only with the renewTime read before, never
+// with the manager's clock. A switch whose clock is behind is therefore not
+// reported lapsed while it renews, and one whose clock is ahead is not
+// reported connected after it stopped renewing.
+//
+// The record lives in the manager's memory. After a manager restart or a
+// leader change the new leader has seen no renewal yet: it reports
+// LeaseObserving (state Pending) until it sees the Lease renewed, which
+// takes one renew interval, and LeaseExpired once a whole lease duration
+// passed on its clock without a renewal. It never reports a switch
+// connected or lapsed without that evidence. Only the leader runs the
+// reconciler, so replicas do not need to share the record.
+type switchletLeases struct {
+	mu   sync.Mutex
+	seen map[string]switchletLeaseRecord
+}
+
+// switchletLeaseRecord is what the manager saw of one Lease.
+type switchletLeaseRecord struct {
+	uid types.UID
+	// renewTime and holder are the Lease's as last read, compared only with
+	// the next read.
+	renewTime metav1.MicroTime
+	holder    string
+	// changed is when, by the manager's clock, the manager first read the
+	// current renewTime and holder.
+	changed time.Time
+	// renewed is set once the manager saw the Lease change.
+	renewed bool
+	// read is when, by the manager's clock, the manager last read the Lease.
+	read time.Time
+	// skew is the least offset of the switch's clock against the manager's
+	// (positive: ahead) that explains the last renewTime, or 0 when it lies
+	// within switchletSkewTolerance of the window in which it changed.
+	skew time.Duration
+}
+
+func leaseKey(namespace, name string) string { return namespace + "/" + name }
+
+// forget drops the record of a Lease, for a deleted Switch or one no longer
+// delivered by its switchlet.
+func (l *switchletLeases) forget(namespace, name string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.seen, leaseKey(namespace, name))
+}
+
+// observe records the Lease as read at now and returns the record.
+func (l *switchletLeases) observe(lease *coordinationv1.Lease, now time.Time) switchletLeaseRecord {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.seen == nil {
+		l.seen = map[string]switchletLeaseRecord{}
+	}
+	key := leaseKey(lease.Namespace, lease.Name)
+	holder := ptr.Deref(lease.Spec.HolderIdentity, "")
+	rec, ok := l.seen[key]
+	switch {
+	case !ok || rec.uid != lease.UID:
+		rec = switchletLeaseRecord{uid: lease.UID, renewTime: *lease.Spec.RenewTime, holder: holder, changed: now}
+	case !rec.renewTime.Equal(lease.Spec.RenewTime) || rec.holder != holder:
+		// The switchlet renewed the Lease after the last read and before
+		// this one: its renewTime, by the switch's clock, lies in that
+		// window by the manager's clock unless the clocks differ.
+		rec.skew = 0
+		switch renewed := lease.Spec.RenewTime.Time; {
+		case renewed.After(now.Add(switchletSkewTolerance)):
+			rec.skew = renewed.Sub(now)
+		case renewed.Before(rec.read.Add(-switchletSkewTolerance)):
+			rec.skew = renewed.Sub(rec.read)
+		}
+		rec.renewTime, rec.holder, rec.changed, rec.renewed = *lease.Spec.RenewTime, holder, now, true
+	}
+	rec.read = now
+	l.seen[key] = rec
+	return rec
+}
+
+// condition returns the SwitchletConnected condition from the switch's Lease
+// read at now, by the manager's clock, and the wait until the Lease should be
+// read again so that a lapse is noticed within a lease duration and a read
+// without any event.
+func (l *switchletLeases) condition(ctx context.Context, reader client.Reader, namespace, name string, now time.Time) (metav1.Condition, time.Duration) {
 	c := metav1.Condition{Type: networkingv1alpha1.SwitchConditionSwitchletConnected, Status: metav1.ConditionFalse}
 	lease := &coordinationv1.Lease{}
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, lease); err != nil {
+		l.forget(namespace, name)
 		c.Status, c.Reason = metav1.ConditionUnknown, switchletReasonNoLease
 		c.Message = fmt.Sprintf("Lease %s/%s cannot be read: %v; the switch is not enrolled yet, or the approver has not created its Lease", namespace, name, err)
 		if apierrors.IsNotFound(err) {
 			c.Message = fmt.Sprintf("Lease %s/%s does not exist; the switch is not enrolled yet", namespace, name)
 		}
-		return c
+		return c, switchletHeartbeatCheck
 	}
-	if lease.Spec.RenewTime == nil || lease.Spec.LeaseDurationSeconds == nil {
+	if lease.Spec.RenewTime == nil || lease.Spec.LeaseDurationSeconds == nil || *lease.Spec.LeaseDurationSeconds <= 0 {
+		l.forget(namespace, name)
 		c.Reason, c.Message = switchletReasonNeverRenewed, "The switchlet has not renewed its Lease yet"
-		return c
+		return c, switchletHeartbeatCheck
 	}
-	expires := lease.Spec.RenewTime.Add(time.Duration(*lease.Spec.LeaseDurationSeconds) * time.Second)
-	if now.Before(expires) {
+	lease.Namespace, lease.Name = namespace, name
+	duration := time.Duration(*lease.Spec.LeaseDurationSeconds) * time.Second
+	rec := l.observe(lease, now)
+	renewTime := lease.Spec.RenewTime.UTC().Format(time.RFC3339)
+	if expires := rec.changed.Add(duration); now.Before(expires) {
+		requeue := min(max(expires.Sub(now)+time.Second, time.Second), switchletHeartbeatCheck)
+		if !rec.renewed {
+			// No evidence yet either way: look again within a renew
+			// interval to see a renewal.
+			c.Status, c.Reason = metav1.ConditionUnknown, switchletReasonObserving
+			c.Message = fmt.Sprintf("The manager started watching Lease %s/%s at %s by its own clock and has not seen it renewed yet; it reports the switchlet connected once it sees a renewal, and lapsed if it sees none for %s (renewTime by the switch's clock: %s)",
+				namespace, name, rec.changed.UTC().Format(time.RFC3339), duration, renewTime)
+			return c, min(requeue, max(duration/4, time.Second))
+		}
 		c.Status, c.Reason = metav1.ConditionTrue, switchletReasonRenewing
-		c.Message = fmt.Sprintf("The switchlet renewed its Lease at %s", lease.Spec.RenewTime.UTC().Format(time.RFC3339))
-		return c
+		c.Message = fmt.Sprintf("The manager saw the switchlet renew its Lease at %s by its own clock (renewTime by the switch's clock: %s)%s",
+			rec.changed.UTC().Format(time.RFC3339), renewTime, skewNote(rec.skew))
+		return c, requeue
 	}
+	// The certificate's notAfter is the signer's, so it is compared with the
+	// manager's clock.
 	if notAfter, err := time.Parse(time.RFC3339, lease.Annotations[networkingv1alpha1.LeaseAnnotationClientCertificateNotAfter]); err == nil && !now.Before(notAfter) {
 		c.Reason = switchletReasonCertificateExpired
 		c.Message = fmt.Sprintf("The switch's client certificate expired at %s and the switchlet can no longer reach kube-apiserver. To re-enroll it with its existing key, set spec.enrollment.reopenWindow to a new value and run ZTP on the switch again while the window is open: the switchlet enrolls with the join token that ZTP writes to its bootstrap; it does not fetch one itself", notAfter.UTC().Format(time.RFC3339))
-		return c
+		return c, switchletHeartbeatCheck
 	}
 	c.Reason = switchletReasonLeaseExpired
-	c.Message = fmt.Sprintf("The switchlet last renewed its Lease at %s; it is down or cannot reach kube-apiserver. It keeps its last applied configuration meanwhile", lease.Spec.RenewTime.UTC().Format(time.RFC3339))
-	return c
+	c.Message = fmt.Sprintf("The manager has seen no renewal of the switchlet's Lease since %s by its own clock, longer than the lease duration %s (last renewTime by the switch's clock: %s); it is down or cannot reach kube-apiserver. It keeps its last applied configuration meanwhile%s",
+		rec.changed.UTC().Format(time.RFC3339), duration, renewTime, skewNote(rec.skew))
+	return c, switchletHeartbeatCheck
+}
+
+// skewNote reports a clock offset of the switch that its last renewal showed.
+func skewNote(skew time.Duration) string {
+	skew = skew.Round(time.Second)
+	switch {
+	case skew > 0:
+		return fmt.Sprintf(". The switch's clock is at least %s ahead of the manager's; synchronize it (NTP)", skew)
+	case skew < 0:
+		return fmt.Sprintf(". The switch's clock is at least %s behind the manager's; synchronize it (NTP)", -skew)
+	}
+	return ""
 }
