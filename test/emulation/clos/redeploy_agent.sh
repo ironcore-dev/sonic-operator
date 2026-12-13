@@ -31,15 +31,23 @@ REMOTE_TXN_DIR="/var/lib/sonic-operator-txn"
 # ${REMOTE_HOST_JOURNAL_DIR}, so that both use the same journals. It is
 # created and mounted always.
 REMOTE_HOST_JOURNAL_DIR="/var/lib/sonic-operator-host-journal"
-# The switchlet's state: its credentials (--switchlet-credentials-dir,
-# default /var/lib/sonic-operator/switchlet) and the record of the Reboot
-# requests it started (--switchlet-command-record-dir, default
-# /var/lib/sonic-operator/switchlet-commands). Both must survive a reboot and
-# a replacement of the agent container, so they live on the host, mounted at
-# the same path. Without the mount the record would be lost with the
-# container on every redeploy, and a Reboot id could run again within its
-# validity.
+# The switchlet's credentials (--switchlet-credentials-dir, default
+# /var/lib/sonic-operator/switchlet) must survive a replacement of the agent
+# container, so they live on the host, mounted at the same path. /var/lib is
+# in the overlay of the running SONiC image: they do not carry over to
+# another image.
 REMOTE_STATE_DIR="/var/lib/sonic-operator"
+# The switchlet's record of the Reboot requests it started
+# (--switchlet-command-record-dir, default
+# /host/sonic-operator-switchlet-commands). It lives on /host, the partition
+# that holds every installed SONiC image, so that it is the same record
+# whichever image boots, and is mounted at the same path. Without the mount
+# it would be lost with the container on every redeploy; the switchlet then
+# creates a new record and refuses every Reboot issued before it plus an
+# hour, so no Reboot id runs twice, but none issued before runs either.
+# The lab does not run the switchlet yet (AGENT_ARGS has no --switchlet
+# flags); the directory is created and mounted always.
+REMOTE_RECORD_DIR="/host/sonic-operator-switchlet-commands"
 
 # Extra agent flags. The default lets the operator write network configuration;
 # set AGENT_ARGS="" for a read-only agent.
@@ -105,13 +113,13 @@ for h in "${SWITCH_IPS[@]}"; do
   # Install the TLS material root-only; the agent rejects anything laxer.
   tar -C "${TLS_DIR}" -cf - ca.crt server.crt server.key |
     sshpass -p 'admin' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "admin@${h}" \
-      "sudo install -d -m 0700 -o root -g root ${REMOTE_TLS_DIR} ${REMOTE_JOURNAL_DIR} ${REMOTE_TXN_DIR} ${REMOTE_HOST_JOURNAL_DIR} ${REMOTE_STATE_DIR} && sudo tar -C ${REMOTE_TLS_DIR} --no-same-owner -xf - && sudo sh -c 'chown root:root ${REMOTE_TLS_DIR}/* && chmod 0600 ${REMOTE_TLS_DIR}/*'"
+      "sudo install -d -m 0700 -o root -g root ${REMOTE_TLS_DIR} ${REMOTE_JOURNAL_DIR} ${REMOTE_TXN_DIR} ${REMOTE_HOST_JOURNAL_DIR} ${REMOTE_STATE_DIR} ${REMOTE_RECORD_DIR} && sudo tar -C ${REMOTE_TLS_DIR} --no-same-owner -xf - && sudo sh -c 'chown root:root ${REMOTE_TLS_DIR}/* && chmod 0600 ${REMOTE_TLS_DIR}/*'"
 
   # Execute remote commands to load image and restart container.
   # Pass variables as arguments to the remote script for safety and clarity.
   # ssh joins its arguments into one remote command line, so each argument is
   # quoted; otherwise AGENT_ARGS would be split into separate arguments.
-  sshpass -p 'admin' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "admin@${h}" "bash -s -- $(printf '%q ' "${CONTAINER_NAME}" "${IMAGE_SPEC}" "${REMOTE_TLS_DIR}" "${REMOTE_JOURNAL_DIR}" "${AGENT_ARGS}" "${REMOTE_TXN_DIR}" "${REMOTE_HOST_JOURNAL_DIR}" "${REMOTE_STATE_DIR}")" <<'EOF'
+  sshpass -p 'admin' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "admin@${h}" "bash -s -- $(printf '%q ' "${CONTAINER_NAME}" "${IMAGE_SPEC}" "${REMOTE_TLS_DIR}" "${REMOTE_JOURNAL_DIR}" "${AGENT_ARGS}" "${REMOTE_TXN_DIR}" "${REMOTE_HOST_JOURNAL_DIR}" "${REMOTE_STATE_DIR}" "${REMOTE_RECORD_DIR}")" <<'EOF'
     set -eux
 
     REMOTE_CONTAINER_NAME="$1"
@@ -122,6 +130,7 @@ for h in "${SWITCH_IPS[@]}"; do
     TXN_DIR="$6"
     HOST_JOURNAL_DIR="$7"
     STATE_DIR="$8"
+    RECORD_DIR="$9"
 
     echo "Loading docker image on remote host..."
     docker load < /tmp/image.tar
@@ -146,6 +155,7 @@ for h in "${SWITCH_IPS[@]}"; do
       -v "${TXN_DIR}:${TXN_DIR}:rw" \
       -v "${HOST_JOURNAL_DIR}:${HOST_JOURNAL_DIR}:rw" \
       -v "${STATE_DIR}:${STATE_DIR}:rw" \
+      -v "${RECORD_DIR}:${RECORD_DIR}:rw" \
       "${REMOTE_IMAGE_SPEC}" \
       -port 57400 \
       -bind-address 0.0.0.0 \

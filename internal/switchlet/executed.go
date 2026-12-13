@@ -3,6 +3,8 @@
 package switchlet
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,18 +37,35 @@ import (
 //     expires.
 //   - The record holds at most maxExecutedRecords entries. An entry is
 //     dropped only to make room for a new one, oldest first, and only when
-//     it provably cannot be replayed: kube-apiserver's clock, read by this
-//     process just before (see Switchlet.checkServerClock), is more than
-//     executedRecordMargin past the entry's notAfter, and the switch admits
-//     a destructive request only while kube-apiserver's clock is not past
-//     its notAfter. An entry without a notAfter, or whose start or issue
-//     time lies after that clock, is never dropped. When the record is full
-//     and no entry may be dropped, no destructive request runs.
-//   - A record that does not exist is created with the time it was created
-//     on kube-apiserver's clock (since). A destructive request issued before
-//     that, or within freshRecordMargin after it, is refused: it may have
-//     run against a record that was lost (a new disk, a container without
-//     the host directory, a removed directory).
+//     dropping it cannot let a request run twice (see droppable): the entry
+//     of a request the switch never started; one that kube-apiserver's
+//     clock, read by this process just before (see
+//     Switchlet.checkServerClock), is more than executedRecordMargin past
+//     the entry's notAfter, while the switch admits a destructive request
+//     only while kube-apiserver's clock is not past its notAfter; and one
+//     issued so far after that clock that the switch cannot have admitted
+//     it. When the record is full and no entry may be dropped, no
+//     destructive request runs.
+//   - The record is trusted only from a time on kube-apiserver's clock
+//     (since) on. A destructive request issued before since plus
+//     freshRecordMargin is refused: it may have run against an earlier
+//     state of the record. since is set when the record is created (it did
+//     not exist: a new disk, a container without the host directory, a
+//     removed directory), when it is found to have gone back (see seen:
+//     a file restored from an older copy while this process runs), and for
+//     a record of an earlier release, which has none. It only ever moves
+//     forward.
+//   - A destructive request issued before this switchlet process started
+//     (on kube-apiserver's clock, estimated from its Date and a monotonic
+//     clock; see observe) plus startMargin is refused as well. Within the
+//     process, the record cannot go back unnoticed (seen). Across processes
+//     it can: SONiC boots another image, whose overlay holds another
+//     /var/lib; a disk or VM snapshot is restored; an older copy is put
+//     back while the agent is stopped. Every request that ran in an earlier
+//     process was issued before this one started, so none of them runs
+//     again, whatever the record holds. The durable record still tells a
+//     Reboot that completed from one that did not (its boot ID) after a
+//     restart, and refuses an id it holds whatever its issuedAt.
 const (
 	// executedRecordFile is the record's file in Config.CommandRecordDir.
 	executedRecordFile = "executed-requests.json"
@@ -60,11 +79,30 @@ const (
 	// uncertainty of the clock check and steps of kube-apiserver's clock
 	// back by up to that much.
 	executedRecordMargin = api.SwitchCommandMaxValidity
-	// freshRecordMargin is how long after a new record was created a
-	// destructive request must have been issued to run: the issuer's clock
-	// may be ClockSkew ahead of kube-apiserver's, and the time of creation
-	// is known to within a round trip.
-	freshRecordMargin = switchcommand.ClockSkew + 5*time.Minute
+	// freshRecordMargin is how long after since a destructive request must
+	// have been issued to run: the issuer's clock may be ClockSkew ahead of
+	// kube-apiserver's, and the kube-apiserver replica whose Date set since
+	// may have been up to executedRecordMargin behind the one that admitted
+	// a request against the earlier record, the same tolerance as for
+	// dropping entries.
+	freshRecordMargin = switchcommand.ClockSkew + executedRecordMargin
+	// startMargin is how long after this process started a destructive
+	// request must have been issued to run: the issuer's clock may be
+	// ClockSkew ahead, and kube-apiserver's clock may have stepped back by
+	// up to 5 minutes since an earlier process admitted the request. It is
+	// shorter than freshRecordMargin, so that a switch can be rebooted
+	// again soon after it is back; the start is estimated from the latest
+	// of all readings in this process (see observe), so one lagging
+	// replica does not lower it.
+	startMargin = switchcommand.ClockSkew + 5*time.Minute
+	// impossibleIssueMargin is how far an entry's issuedAt may lie after
+	// kube-apiserver's clock for a request the switch admitted: issuedAt
+	// was at most ClockSkew (plus half a round trip) after kube-apiserver's
+	// clock then, and that clock does not step back by more than
+	// executedRecordMargin. An entry issued later than that was never
+	// admitted (an earlier release recorded requests found Running without
+	// checking them), and may be dropped.
+	impossibleIssueMargin = executedRecordMargin + switchcommand.ClockSkew + 5*time.Minute
 	// executedRecordVersion is the record file's format. Version 1 files of
 	// earlier releases are read; their keepUntil is ignored.
 	executedRecordVersion = 1
@@ -81,25 +119,43 @@ var errRecordMissing = fmt.Errorf("%w: it does not exist", ErrRecordUnavailable)
 // errRecordFull marks a full record none of whose entries may be dropped.
 var errRecordFull = fmt.Errorf("%w: it is full", ErrRecordUnavailable)
 
+// errRecordBehind marks a record that went back while this process used
+// it: another file (another epoch) or an older state of it (a lower seq)
+// is in its place, so ids it held may be missing. The next destructive
+// request moves its since forward (see admits).
+var errRecordBehind = fmt.Errorf("%w: it went back to an older or another copy while the switchlet ran, so ids of Reboots that ran may be missing from it", ErrRecordUnavailable)
+
 // executedEntry is a destructive request the switch started.
 type executedEntry struct {
 	ID       string                `json:"id"`
 	Command  api.SwitchCommandName `json:"command"`
 	IssuedAt time.Time             `json:"issuedAt"`
 	NotAfter time.Time             `json:"notAfter"`
-	// StartedAt is when the request started, on the switch's clock: for
-	// people only.
+	// StartedAt is when the request started, on the switch's clock (for
+	// people only), or for a request that never started, kube-apiserver's
+	// clock when it was recorded.
 	StartedAt time.Time `json:"startedAt"`
 	// BootID is the switch's boot ID when the request started.
 	BootID string    `json:"bootID,omitempty"`
 	UID    types.UID `json:"uid,omitempty"`
+	// NeverStarted marks a request the switch did not start: it was found
+	// Running without an entry (see Switchlet.recordNeverStarted). It is
+	// recorded so that the final status ("not run again") holds, and is
+	// the first to be dropped: dropping it cannot make a request run twice.
+	NeverStarted bool `json:"neverStarted,omitempty"`
 }
 
 type executedFile struct {
 	Version int `json:"version"`
-	// Since is when the record was created, on kube-apiserver's clock;
-	// nil for a record an earlier release created.
-	Since   *time.Time      `json:"since,omitempty"`
+	// Since is when the record started to be complete, on kube-apiserver's
+	// clock: when it was created, or later (see executedRecord.rebase); nil
+	// for a record an earlier release created.
+	Since *time.Time `json:"since,omitempty"`
+	// Epoch names this record: a new one is chosen when it is created or
+	// rebased. Seq counts its writes. Both only detect a record that goes
+	// back while this process runs (see executedRecord.seen).
+	Epoch   string          `json:"epoch,omitempty"`
+	Seq     uint64          `json:"seq,omitempty"`
 	Entries []executedEntry `json:"entries"`
 }
 
@@ -114,6 +170,21 @@ type executedRecord struct {
 	// writeFault, when set (by tests), is called before every write; an
 	// error fails the write.
 	writeFault func() error
+	// seen is the epoch and seq of the record as this process last read
+	// or wrote it. A record read with another epoch or a lower seq went
+	// back (errRecordBehind).
+	seen struct {
+		epoch string
+		seq   uint64
+		ok    bool
+	}
+	// elapsed returns the time since this process started, on a monotonic
+	// clock that does not follow steps of the wall clock. nil disables the
+	// start rule (see observe); the switchlet always sets it.
+	elapsed func() time.Duration
+	// started is the latest estimate of when this process started, on
+	// kube-apiserver's clock (see observe).
+	started time.Time
 }
 
 func newExecutedRecord(dir string) *executedRecord {
@@ -267,7 +338,27 @@ func (r *executedRecord) load() (executedFile, error) {
 	return r.loadIn(d)
 }
 
+// loadIn reads the record in d (see readIn) and checks that it did not go
+// back since this process last read or wrote it (errRecordBehind).
 func (r *executedRecord) loadIn(d *os.File) (executedFile, error) {
+	f, err := r.readIn(d)
+	if err != nil {
+		return executedFile{}, err
+	}
+	if r.seen.ok && (f.Epoch != r.seen.epoch || f.Seq < r.seen.seq) {
+		return executedFile{}, fmt.Errorf("%w (%s: epoch %q seq %d, this process last saw epoch %q seq %d)",
+			errRecordBehind, r.path(), f.Epoch, f.Seq, r.seen.epoch, r.seen.seq)
+	}
+	r.saw(f)
+	return f, nil
+}
+
+func (r *executedRecord) saw(f executedFile) {
+	r.seen.epoch, r.seen.seq, r.seen.ok = f.Epoch, f.Seq, true
+}
+
+// readIn reads and parses the record file in d.
+func (r *executedRecord) readIn(d *os.File) (executedFile, error) {
 	data, err := readRecordFile(d)
 	if errors.Is(err, unix.ENOENT) {
 		return executedFile{}, fmt.Errorf("%w (%s)", errRecordMissing, r.path())
@@ -337,25 +428,76 @@ func (r *executedRecord) Create(since time.Time) (created bool, err error) {
 		return false, err
 	}
 	since = since.UTC()
-	if err := r.store(d, executedFile{Version: executedRecordVersion, Since: &since}); err != nil {
+	if err := r.store(d, executedFile{Version: executedRecordVersion, Since: &since, Epoch: newEpoch()}); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-// evictable returns the index of the oldest entry that provably cannot be
-// replayed at verified, a time on kube-apiserver's clock that this process
-// read: one whose notAfter lies more than executedRecordMargin before
-// verified, and whose issue and start times do not lie after it. It
-// returns -1 when there is none or verified is zero.
-func evictable(entries []executedEntry, verified time.Time) int {
-	if verified.IsZero() {
-		return -1
+// rebase moves the record's since forward to at least since, under a new
+// epoch, keeping its entries: for a record that went back
+// (errRecordBehind) and for a record of an earlier release, which has no
+// since. since is a time on kube-apiserver's clock this process read.
+func (r *executedRecord) rebase(since time.Time) error {
+	if r == nil {
+		_, err := r.openDir(false)
+		return err
 	}
-	return slices.IndexFunc(entries, func(e executedEntry) bool {
-		return !e.NotAfter.IsZero() && verified.After(e.NotAfter.Add(executedRecordMargin)) &&
-			!e.IssuedAt.After(verified) && !e.StartedAt.After(verified)
-	})
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, err := r.openDir(false)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	f, err := r.readIn(d)
+	if err != nil {
+		return err
+	}
+	since = since.UTC()
+	if f.Since == nil || f.Since.Before(since) {
+		f.Since = &since
+	}
+	f.Epoch = newEpoch()
+	return r.store(d, f)
+}
+
+// newEpoch returns a random name for a record.
+func newEpoch() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// droppable reports whether dropping e from a full record cannot let a
+// request run twice, at verified, a time on kube-apiserver's clock that
+// this process read (zero when there is none):
+//
+//   - e is of a request the switch never started (NeverStarted);
+//   - its notAfter lies more than executedRecordMargin before verified, and
+//     its issue and start times do not lie after verified: the request is
+//     refused as Expired, unless kube-apiserver's clock steps back by more
+//     than executedRecordMargin;
+//   - its issuedAt lies more than impossibleIssueMargin after verified: the
+//     switch never admitted it (see impossibleIssueMargin), unless
+//     kube-apiserver's clock stepped back by more than executedRecordMargin.
+func droppable(e executedEntry, verified time.Time) bool {
+	switch {
+	case e.NeverStarted:
+		return true
+	case verified.IsZero():
+		return false
+	case !e.IssuedAt.IsZero() && e.IssuedAt.After(verified.Add(impossibleIssueMargin)):
+		return true
+	}
+	return !e.NotAfter.IsZero() && verified.After(e.NotAfter.Add(executedRecordMargin)) &&
+		!e.IssuedAt.After(verified) && !e.StartedAt.After(verified)
+}
+
+// evictable returns the index of the oldest entry that may be dropped at
+// verified (see droppable), or -1.
+func evictable(entries []executedEntry, verified time.Time) int {
+	return slices.IndexFunc(entries, func(e executedEntry) bool { return droppable(e, verified) })
 }
 
 // Usable checks, before anything about a destructive request is written,
@@ -386,7 +528,7 @@ func (r *executedRecord) Usable(verified time.Time) error {
 }
 
 func fullError(n int) error {
-	return fmt.Errorf("%w: it holds %d requests, the most it keeps, and none of them lies more than %s past its notAfter on kube-apiserver's clock, so none may be dropped",
+	return fmt.Errorf("%w: it holds %d requests, the most it keeps, and none of them may be dropped: none is of a request the switch never started, lies more than %s past its notAfter on kube-apiserver's clock, or was issued too far after it to have been admitted",
 		errRecordFull, n, executedRecordMargin)
 }
 
@@ -415,11 +557,16 @@ func (r *executedRecord) probe(d *os.File) error {
 	return nil
 }
 
-// store replaces the record file in d atomically and durably.
+// store replaces the record file in d atomically and durably, with its seq
+// counted up (and an epoch, if it has none).
 func (r *executedRecord) store(d *os.File, f executedFile) error {
 	if f.Entries == nil {
 		f.Entries = []executedEntry{}
 	}
+	if f.Epoch == "" {
+		f.Epoch = newEpoch()
+	}
+	f.Seq = max(f.Seq, r.seen.seq) + 1
 	data, err := json.Marshal(f)
 	if err != nil {
 		return err
@@ -432,6 +579,7 @@ func (r *executedRecord) store(d *os.File, f executedFile) error {
 	if err := writeAt(d, executedRecordFile, data); err != nil {
 		return fmt.Errorf("%w: %v", ErrRecordUnavailable, err)
 	}
+	r.saw(f)
 	return nil
 }
 
@@ -508,29 +656,104 @@ func (r *executedRecord) Add(e executedEntry, verified time.Time) error {
 
 // admits checks, for a destructive request that the record does not hold,
 // that the record can take it at verified, kube-apiserver's clock as this
-// process just read it: a record that does not exist is created (created
-// reports that), and the request is refused if it was issued before the
-// record was created, or within freshRecordMargin after (it may have run
-// against a record that was lost), or if Add could not succeed (see Usable).
-// Nothing is written but a record that did not exist.
-func (r *executedRecord) admits(req *api.SwitchCommandRequest, verified time.Time) (created bool, err error) {
-	if _, err := r.Lookup(req.ID); errors.Is(err, errRecordMissing) {
-		if created, err = r.Create(verified); err != nil {
-			return false, fmt.Errorf("%w, since the switch could not create its record of executed requests", err)
+// process just read it. A record that does not exist is created; one that
+// went back (errRecordBehind), or of an earlier release (no since), is
+// rebased to verified; changed says which, for the log. The request is
+// refused if the record cannot vouch for it (see vouches) or if Add could
+// not succeed (see Usable). Nothing is written but the record's creation or
+// rebase.
+func (r *executedRecord) admits(req *api.SwitchCommandRequest, verified time.Time) (changed string, err error) {
+	_, err = r.Lookup(req.ID)
+	switch {
+	case errors.Is(err, errRecordMissing):
+		created, err := r.Create(verified)
+		if err != nil {
+			return "", fmt.Errorf("%w, since the switch could not create its record of executed requests", err)
+		}
+		if created {
+			changed = "created a new, empty record"
+		}
+	case errors.Is(err, errRecordBehind):
+		if err := r.rebase(verified); err != nil {
+			return "", fmt.Errorf("%w, since the switch's record of executed requests went back and could not be rebased", err)
+		}
+		changed = "the record went back to an older or another copy; it is trusted only from now on"
+	case err == nil:
+		if since, err := r.Since(); err == nil && since.IsZero() {
+			if err := r.rebase(verified); err != nil {
+				return "", fmt.Errorf("%w, since the switch could not set the creation time of its record of executed requests", err)
+			}
+			changed = "the record, of an earlier release, had no creation time; it is trusted only from now on"
 		}
 	}
-	since, err := r.Since()
-	if err != nil {
-		return created, fmt.Errorf("%w, so the switch cannot tell whether it already ran this id", err)
-	}
-	if !since.IsZero() && (req.IssuedAt == nil || req.IssuedAt.Time.Before(since.Add(freshRecordMargin))) {
-		return created, fmt.Errorf("%w: it was created at %s (kube-apiserver's clock), and the request was issued before %s, so it may have run against an earlier record that was lost. Issue it again with a new id (kubectl sonic does)",
-			ErrRecordUnavailable, since.UTC().Format(time.RFC3339), since.Add(freshRecordMargin).UTC().Format(time.RFC3339))
+	if err := r.vouches(req, verified); err != nil {
+		return changed, err
 	}
 	if err := r.Usable(verified); err != nil {
-		return created, fmt.Errorf("%w, so the switch could not record the request before it runs", err)
+		return changed, fmt.Errorf("%w, so the switch could not record the request before it runs", err)
 	}
-	return created, nil
+	return changed, nil
+}
+
+// vouches checks that the record would hold req had this switch started it:
+// that it did not go back while this process ran, and that req was issued
+// after since plus freshRecordMargin and after this process started plus
+// startMargin (see executedRecord). verified is kube-apiserver's clock as
+// this process just read it. It never writes.
+func (r *executedRecord) vouches(req *api.SwitchCommandRequest, verified time.Time) error {
+	if r == nil {
+		_, err := r.openDir(false)
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	f, err := r.load()
+	if err != nil {
+		return fmt.Errorf("%w, so the switch cannot tell whether it already ran this id", err)
+	}
+	if f.Since == nil {
+		return fmt.Errorf("%w: it was written by an earlier release and has no creation time yet, so the switch cannot tell whether it already ran this id", ErrRecordUnavailable)
+	}
+	since := *f.Since
+	if req.IssuedAt == nil || req.IssuedAt.Time.Before(since.Add(freshRecordMargin)) {
+		return fmt.Errorf("%w: it is trusted from %s on (kube-apiserver's clock: it was created then, or an earlier copy may have been lost or replaced), and the request was issued before %s, so it may have run against an earlier record that was lost. Issue it again with a new id (kubectl sonic does)",
+			ErrRecordUnavailable, since.UTC().Format(time.RFC3339), since.Add(freshRecordMargin).UTC().Format(time.RFC3339))
+	}
+	if r.elapsed == nil {
+		return nil
+	}
+	if started := r.observe(verified); req.IssuedAt.Time.Before(started.Add(startMargin)) {
+		return fmt.Errorf("%w: the switchlet started at about %s (kube-apiserver's clock), and the request was issued before %s; an earlier switchlet may have run it against a copy of the record that is gone (another SONiC image, a restored snapshot or backup), so it may have run before. Issue it again with a new id (kubectl sonic does)",
+			ErrRecordUnavailable, started.UTC().Format(time.RFC3339), started.Add(startMargin).UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
+// observe takes verified, kube-apiserver's clock as this process read it,
+// into the estimate of when this process started on that clock: verified
+// minus the time elapsed since the start, read after it; the latest of
+// all estimates. Reading the elapsed time after kube-apiserver's clock
+// keeps each estimate no later than the start as long as that reading was
+// not ahead; a reading that lags lowers no estimate, because the latest
+// one counts. With r.mu held.
+func (r *executedRecord) observe(verified time.Time) time.Time {
+	if r.elapsed == nil || verified.IsZero() {
+		return r.started
+	}
+	if b := verified.Add(-r.elapsed()); b.After(r.started) {
+		r.started = b
+	}
+	return r.started
+}
+
+// Observe is observe with the lock.
+func (r *executedRecord) Observe(verified time.Time) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.observe(verified)
 }
 
 // entryFor returns the record entry of a request the switch starts at now,
@@ -540,5 +763,16 @@ func entryFor(req *api.SwitchCommandRequest, uid types.UID, bootID string, now t
 	if req.IssuedAt != nil && req.NotAfter != nil {
 		e.IssuedAt, e.NotAfter = req.IssuedAt.Time, req.NotAfter.Time
 	}
+	return e
+}
+
+// neverStartedEntry returns the record entry of a request found Running
+// that the switch never started, recorded at verified, kube-apiserver's
+// clock (zero when it could not be read). It may be dropped at any time
+// (see droppable), so its unchecked issuedAt and notAfter cannot fill the
+// record.
+func neverStartedEntry(req *api.SwitchCommandRequest, uid types.UID, verified time.Time) executedEntry {
+	e := entryFor(req, uid, "", verified)
+	e.NeverStarted = true
 	return e
 }

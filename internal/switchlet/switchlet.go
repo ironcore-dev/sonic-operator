@@ -135,6 +135,11 @@ type Config struct {
 	// durable record of the destructive SwitchCommand requests it started
 	// (see executedRecord). Without it, no Reboot runs.
 	CommandRecordDir string
+	// Elapsed returns the time since the switchlet started, on a clock that
+	// does not step with the wall clock: a Reboot issued before the
+	// switchlet started is refused (see executedRecord). Default: the
+	// monotonic time since New.
+	Elapsed func() time.Duration
 	// RebootApplyHold is how long the switchlet applies no generation after
 	// the switch accepted a Reboot, while it shuts down. Default 10m; the
 	// process normally ends before.
@@ -234,6 +239,10 @@ func New(cfg Config) (*Switchlet, error) {
 	}
 	if cfg.RebootApplyHold <= 0 {
 		cfg.RebootApplyHold = DefaultRebootApplyHold
+	}
+	if cfg.Elapsed == nil {
+		start := time.Now()
+		cfg.Elapsed = func() time.Duration { return time.Since(start) }
 	}
 	clients, err := newKubeClients(cfg.Endpoint, cfg.Credentials, 0)
 	if err != nil {

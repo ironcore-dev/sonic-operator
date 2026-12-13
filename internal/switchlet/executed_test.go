@@ -146,7 +146,13 @@ func TestExecutedRecord(t *testing.T) {
 }
 
 // A version 1 record of an earlier release, with its keepUntil, is read as
-// it is: nothing is dropped, and it refuses no request for being new.
+// it is: nothing is dropped. It has no since, and it may have dropped
+// entries early on the switch's clock (keepUntil): it gets a since at the
+// first destructive request (or the switchlet's start), and refuses the
+// requests issued before it plus freshRecordMargin, like a new record.
+//
+// Before, such a record refused no request, and a Reboot whose entry the
+// earlier release had dropped could run again after an upgrade.
 func TestExecutedRecordOfAnEarlierRelease(t *testing.T) {
 	dir := filepath.Join(privateTempDir(t), "commands")
 	if err := os.Mkdir(dir, 0o700); err != nil {
@@ -163,9 +169,19 @@ func TestExecutedRecordOfAnEarlierRelease(t *testing.T) {
 	if since, err := r.Since(); err != nil || !since.IsZero() {
 		t.Fatalf("since: %v %v", since, err)
 	}
-	now := time.Now()
-	if _, err := r.admits(rebootRequest(now), now); err != nil {
-		t.Fatalf("a record of an earlier release refuses a request: %v", err)
+	now := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	if changed, err := r.admits(rebootRequest(now), now); !errors.Is(err, ErrRecordUnavailable) || !strings.Contains(changed, "earlier release") {
+		t.Fatalf("a record of an earlier release admits a request issued before it was given a since: %q %v", changed, err)
+	}
+	if since, err := r.Since(); err != nil || !since.Equal(now) {
+		t.Fatalf("since: %v %v", since, err)
+	}
+	if e, err := r.Lookup("old-1"); err != nil || e == nil {
+		t.Fatalf("entry of an earlier release after the since was set: %+v %v", e, err)
+	}
+	later := now.Add(freshRecordMargin + time.Minute)
+	if _, err := r.admits(rebootRequest(later), later); err != nil {
+		t.Fatalf("a request issued after the since: %v", err)
 	}
 }
 
@@ -175,7 +191,7 @@ func rebootRequest(now time.Time) *api.SwitchCommandRequest {
 }
 
 // The record directory is created with its missing parents, as the flag
-// help and the docs say: on a switch without /var/lib/sonic-operator a
+// help and the docs say: on a switch without the record's parent a
 // Reboot is not refused for it. Every created component is private.
 func TestExecutedRecordCreatesMissingParents(t *testing.T) {
 	base := privateTempDir(t)
@@ -338,8 +354,8 @@ func TestRecordGroupWritableParentIsRefused(t *testing.T) {
 	}
 	// A new record is created only with kube-apiserver's clock, and refuses
 	// every request issued before it (see admits).
-	if created, err := r.admits(req, now); !created || !errors.Is(err, ErrRecordUnavailable) || !strings.Contains(err.Error(), "may have run against an earlier record") {
-		t.Fatalf("a request issued before the new record: %v %v", created, err)
+	if changed, err := r.admits(req, now); changed == "" || !errors.Is(err, ErrRecordUnavailable) || !strings.Contains(err.Error(), "may have run against an earlier record") {
+		t.Fatalf("a request issued before the new record: %q %v", changed, err)
 	}
 	later := rebootRequest(now.Add(freshRecordMargin + 2*time.Minute))
 	if _, err := r.admits(later, now.Add(freshRecordMargin+2*time.Minute)); err != nil {
@@ -403,7 +419,9 @@ func TestExecutedRecordEviction(t *testing.T) {
 		case 1:
 			e.StartedAt = now.Add(48 * time.Hour) // started "in the future"
 		case 2:
-			e.IssuedAt = now.Add(48 * time.Hour)
+			// Issued "after" every clock below, but not so far that the
+			// switch cannot have admitted it (see impossibleIssueMargin).
+			e.IssuedAt, e.NotAfter = now.Add(61*time.Minute), now.Add(65*time.Minute)
 		}
 		entries = append(entries, e)
 	}
@@ -434,6 +452,181 @@ func TestExecutedRecordEviction(t *testing.T) {
 		if e, err := r.Lookup(id); err != nil || (e != nil) != want {
 			t.Errorf("%s: %+v %v, want present %v", id, e, err, want)
 		}
+	}
+}
+
+// An entry that cannot make a request run twice may be dropped from a full
+// record at any time: the entry of a request the switch never started, and
+// one issued so far after kube-apiserver's clock that the switch cannot
+// have admitted it (an earlier release recorded requests found Running
+// without checking them). An entry issued in the future by less than that
+// is kept.
+//
+// Before, an entry with issuedAt and notAfter in 2100, which status written
+// Running by anyone with switchcommands/status made the switch record, was
+// never dropped, and 256 of them refused every Reboot for good.
+func TestNeverStartedEntryIsDroppable(t *testing.T) {
+	now := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	far := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+	forged := &api.SwitchCommandRequest{ID: "forged", Command: api.SwitchCommandReboot,
+		IssuedAt: &metav1.Time{Time: far}, NotAfter: &metav1.Time{Time: far.Add(time.Hour)}}
+	// As an earlier release recorded it (entryFor, the switch's clock).
+	if i := evictable([]executedEntry{entryFor(forged, "uid", "", now)}, now.Add(48*time.Hour)); i != 0 {
+		t.Fatalf("an entry issued in %s, which the switch cannot have admitted, cannot be dropped: %d", far, i)
+	}
+	// As this release records it: droppable without any clock.
+	if i := evictable([]executedEntry{neverStartedEntry(forged, "uid", time.Time{})}, time.Time{}); i != 0 {
+		t.Fatalf("a never-started entry cannot be dropped: %d", i)
+	}
+	near := entryFor(rebootRequest(now.Add(impossibleIssueMargin-time.Minute)), "uid", "", now)
+	if i := evictable([]executedEntry{near}, now); i != -1 {
+		t.Fatalf("an entry the switch may have admitted before kube-apiserver's clock stepped back was dropped: %d", i)
+	}
+}
+
+// A record that comes back older while the switchlet runs (a backup or an
+// older copy restored over it) has lost the entries written since: it is
+// not trusted as complete. The switch refuses the Reboot that ran, and the
+// record is trusted again only from kube-apiserver's clock on.
+//
+// Before, the older copy was read like the current one, and a Reboot that
+// ran was admitted again within its validity.
+func TestRolledBackRecordRefusesReplay(t *testing.T) {
+	dir := filepath.Join(privateTempDir(t), "commands")
+	S := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	rec := newExecutedRecord(dir)
+	if _, err := rec.Create(S.Add(-30 * 24 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := readRecord(t, dir) // the other image's copy
+	req := &api.SwitchCommandRequest{ID: "boot-y", Command: api.SwitchCommandReboot,
+		IssuedAt: &metav1.Time{Time: S.Add(-time.Minute)}, NotAfter: &metav1.Time{Time: S.Add(59 * time.Minute)}}
+	runs := 0
+	attempt := func(server time.Time) {
+		if e, err := rec.Lookup(req.ID); e != nil || (err != nil && !errors.Is(err, errRecordMissing)) {
+			return
+		}
+		if switchcommand.CheckValidity(req, server) != nil || switchcommand.CheckServerClock(req, server, server, time.Second) != nil {
+			return
+		}
+		if _, err := rec.admits(req, server); err != nil {
+			return
+		}
+		if err := rec.Add(entryFor(req, "uid", "boot-1", server), server); err != nil {
+			return
+		}
+		runs++
+	}
+	attempt(S)
+	// The record comes back as the older copy.
+	if err := os.WriteFile(filepath.Join(dir, executedRecordFile), snapshot, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	attempt(S.Add(10 * time.Minute))
+	if runs != 1 {
+		t.Fatalf("Reboot %s ran %d times: a record that came back older is trusted as complete", req.ID, runs)
+	}
+	// The switchlet's own path (admitCommand) rebases the record and
+	// refuses the request; a request issued later runs.
+	if _, err := rec.Lookup(req.ID); !errors.Is(err, errRecordBehind) {
+		t.Fatalf("a record that went back: %v", err)
+	}
+	if changed, err := rec.admits(req, S.Add(10*time.Minute)); !errors.Is(err, ErrRecordUnavailable) || !strings.Contains(changed, "went back") {
+		t.Fatalf("a record that went back admits the Reboot that ran: %q %v", changed, err)
+	}
+	later := S.Add(10*time.Minute + freshRecordMargin + time.Minute)
+	if _, err := rec.admits(rebootRequest(later), later); err != nil {
+		t.Fatalf("a request issued after the rebase: %v", err)
+	}
+}
+
+// A record lost and created again from the Date of a kube-apiserver
+// replica whose clock is behind (here 11 minutes, within the hour the
+// record tolerates) still refuses a Reboot that ran against the lost one.
+//
+// Before, the margin after a new record's creation was 7 minutes, and that
+// Reboot ran twice.
+func TestNewRecordRefusesReplayWhenServerClockLaggedAtCreation(t *testing.T) {
+	dir := filepath.Join(privateTempDir(t), "commands")
+	S := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC) // true kube-apiserver time
+	rec := newExecutedRecord(dir)
+	if _, err := rec.Create(S.Add(-24 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	req := &api.SwitchCommandRequest{ID: "boot-x", Command: api.SwitchCommandReboot,
+		IssuedAt: &metav1.Time{Time: S.Add(-time.Minute)}, NotAfter: &metav1.Time{Time: S.Add(59 * time.Minute)}}
+	runs := 0
+	attempt := func(server, switchNow time.Time) {
+		if e, err := rec.Lookup(req.ID); e != nil || (err != nil && !errors.Is(err, errRecordMissing)) {
+			return
+		}
+		if switchcommand.CheckValidity(req, switchNow) != nil || switchcommand.CheckServerClock(req, switchNow, server, time.Second) != nil {
+			return
+		}
+		if _, err := rec.admits(req, server); err != nil {
+			return
+		}
+		if err := rec.Add(entryFor(req, "uid", "boot", switchNow), server); err != nil {
+			return
+		}
+		runs++
+	}
+	attempt(S, S)
+	if runs != 1 {
+		t.Fatalf("setup: the Reboot did not run (%d)", runs)
+	}
+	// S+3min: the record is lost and created again from the Date of a
+	// replica 11 minutes behind.
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	rec = newExecutedRecord(dir)
+	if _, err := rec.Create(S.Add(3*time.Minute - 11*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// S+5min: the same request is replayed; a correct replica answers.
+	attempt(S.Add(5*time.Minute), S.Add(5*time.Minute))
+	if runs > 1 {
+		t.Fatalf("Reboot %s ran %d times: a new record created from a kube-apiserver Date 11m behind admitted a replay", req.ID, runs)
+	}
+}
+
+// A Reboot issued before this switchlet process started is refused,
+// whatever the record holds: across processes, the record may have come
+// back as an older copy (another SONiC image, a restored snapshot or
+// backup) and lack it. The start is estimated on kube-apiserver's clock
+// from the latest of the readings and a monotonic clock; a reading that
+// lags does not lower it.
+func TestRebootIssuedBeforeTheSwitchletStartedIsRefused(t *testing.T) {
+	dir := filepath.Join(privateTempDir(t), "commands")
+	S := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	rec := newExecutedRecord(dir)
+	if _, err := rec.Create(S.Add(-30 * 24 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	// The switchlet started at S-3m (true time); the times passed to
+	// admits are kube-apiserver's clock.
+	start := S.Add(-3 * time.Minute)
+	trueNow := S
+	rec.elapsed = func() time.Duration { return trueNow.Sub(start) }
+	// The record came back without boot-z, which ran at S-4m in the
+	// switchlet before.
+	ran := &api.SwitchCommandRequest{ID: "boot-z", Command: api.SwitchCommandReboot,
+		IssuedAt: &metav1.Time{Time: S.Add(-5 * time.Minute)}, NotAfter: &metav1.Time{Time: S.Add(50 * time.Minute)}}
+	if _, err := rec.admits(ran, S); !errors.Is(err, ErrRecordUnavailable) || !strings.Contains(err.Error(), "switchlet started") {
+		t.Fatalf("a Reboot issued before the switchlet started was admitted: %v", err)
+	}
+	// A lagging reading later does not lower the estimate.
+	trueNow = S.Add(time.Minute)
+	if _, err := rec.admits(ran, S.Add(-20*time.Minute)); !errors.Is(err, ErrRecordUnavailable) {
+		t.Fatalf("a lagging reading lowered the switchlet's start: %v", err)
+	}
+	// Issued after the start plus startMargin: it runs.
+	trueNow = start.Add(startMargin + 2*time.Minute)
+	fresh := rebootRequest(trueNow)
+	fresh.ID = "after-start"
+	if _, err := rec.admits(fresh, trueNow); err != nil {
+		t.Fatalf("a Reboot issued after the switchlet started: %v", err)
 	}
 }
 
@@ -497,27 +690,43 @@ func TestFitCommandStatus(t *testing.T) {
 // A model of the switch's use of its record, driven by seeded random
 // sequences of: requests issued and replayed, restarts of the switchlet,
 // steps of the switch's clock by hours either way and their correction by
-// NTP, a full record, failing writes, and a lost record. Every attempt to
-// run a Reboot goes through the switchlet's checks in its order (the
-// record, the validity on the switch's clock, kube-apiserver's clock, the
-// record's admits, Add before the run). Asserted after every step: no id
-// runs twice, and an id the record holds is never reported absent while
+// NTP, steps of kube-apiserver's clock, a full record and the edge of
+// eviction, failing writes, and a lost record. Every attempt to run a
+// Reboot goes through the switchlet's checks in its order (the record, the
+// validity on the switch's clock, kube-apiserver's clock, the record's
+// admits, Add before the run). Asserted after every step: no id runs
+// twice, and an id the record holds is never reported absent while
 // kube-apiserver's clock would still admit it.
+//
+// Two variants, one per tolerance the record claims:
+//
+//   - kube-apiserver's clock steps back and forth by up to 59 minutes
+//     against the latest reading, within executedRecordMargin (eviction,
+//     a new record);
+//   - the record goes back to an older copy, while the switchlet runs and
+//     across restarts, and kube-apiserver's clock steps by up to 4m30s,
+//     within startMargin.
+//
+// Before, the model never stepped kube-apiserver's clock back, so dropping
+// entries without executedRecordMargin went unnoticed, and the record
+// never went back.
 func TestRecordModel(t *testing.T) {
 	seeds := 16
 	if testing.Short() {
 		seeds = 4
 	}
-	ran, replays := 0, 0
-	for seed := range seeds {
-		t.Run(fmt.Sprint(seed), func(t *testing.T) {
-			r, p := runRecordModel(t, uint64(seed), 200)
-			ran, replays = ran+r, replays+p
-		})
-	}
-	// Not vacuous: requests ran, and ids that ran were replayed.
-	if ran < seeds || replays < seeds {
-		t.Fatalf("the model ran %d requests and replayed %d: it tests too little", ran, replays)
+	for _, rollbacks := range []bool{false, true} {
+		ran, replays := 0, 0
+		for seed := range seeds {
+			t.Run(fmt.Sprintf("rollbacks=%v/%d", rollbacks, seed), func(t *testing.T) {
+				r, p := runRecordModel(t, uint64(seed), 300, rollbacks)
+				ran, replays = ran+r, replays+p
+			})
+		}
+		// Not vacuous: requests ran, and ids that ran were replayed.
+		if ran < seeds || replays < seeds {
+			t.Fatalf("rollbacks=%v: the model ran %d requests and replayed %d: it tests too little", rollbacks, ran, replays)
+		}
 	}
 }
 
@@ -529,14 +738,28 @@ type modelRequest struct {
 	runs       int
 }
 
-func runRecordModel(t *testing.T, seed uint64, steps int) (ran, replays int) {
+func runRecordModel(t *testing.T, seed uint64, steps int, rollbacks bool) (ran, replays int) {
 	rng := rand.New(rand.NewPCG(seed, 0x5eed))
 	dir := filepath.Join(privateTempDir(t), "commands")
-	server := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	// trueNow only moves forward; kube-apiserver's clock is trueNow plus
+	// serverOff, which steps within [-maxBack, 0].
+	trueNow := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	serverOff, maxBack := time.Duration(0), 59*time.Minute
+	if rollbacks {
+		maxBack = 4*time.Minute + 30*time.Second
+	}
+	server := func() time.Time { return trueNow.Add(serverOff) }
 	offset := time.Duration(0) // the switch's clock minus kube-apiserver's
-	rec := newExecutedRecord(dir)
+	// A switchlet starts with a new record object, at started.
+	started := trueNow.Add(-24 * time.Hour)
+	newRecord := func() *executedRecord {
+		r := newExecutedRecord(dir)
+		r.elapsed = func() time.Duration { return trueNow.Sub(started) }
+		return r
+	}
+	rec := newRecord()
 	generation := 0 // of the record: a lost record starts a new one
-	if _, err := rec.Create(server.Add(-24 * time.Hour)); err != nil {
+	if _, err := rec.Create(server().Add(-24 * time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	faults := 0
@@ -548,9 +771,10 @@ func runRecordModel(t *testing.T, seed uint64, steps int) (ran, replays int) {
 		return nil
 	}
 	rec.writeFault = fault
+	var snapshot []byte // an older copy of the record
 	var reqs []*modelRequest
 	issue := func() *modelRequest {
-		issuer := server.Add(time.Duration(rng.IntN(61)-30) * time.Second).Truncate(time.Second)
+		issuer := server().Add(time.Duration(rng.IntN(61)-30) * time.Second).Truncate(time.Second)
 		validity := time.Duration(1+rng.IntN(3600)) * time.Second
 		m := &modelRequest{recordedIn: -1, req: api.SwitchCommandRequest{ID: fmt.Sprintf("r%d", len(reqs)), Command: api.SwitchCommandReboot,
 			IssuedAt: &metav1.Time{Time: issuer}, NotAfter: &metav1.Time{Time: issuer.Add(validity)}}}
@@ -561,24 +785,24 @@ func runRecordModel(t *testing.T, seed uint64, steps int) (ran, replays int) {
 	// and SyncCommand), with kube-apiserver's clock read without delay.
 	attempt := func(m *modelRequest) {
 		req := &m.req
-		switchNow := server.Add(offset)
-		if e, err := rec.Lookup(req.ID); e != nil || (err != nil && !errors.Is(err, errRecordMissing)) {
+		switchNow := server().Add(offset)
+		if e, err := rec.Lookup(req.ID); e != nil || (err != nil && !errors.Is(err, errRecordMissing) && !errors.Is(err, errRecordBehind)) {
 			return
 		}
-		if switchcommand.CheckValidity(req, switchNow) != nil || switchcommand.CheckServerClock(req, switchNow, server, time.Second) != nil {
+		if switchcommand.CheckValidity(req, switchNow) != nil || switchcommand.CheckServerClock(req, switchNow, server(), time.Second) != nil {
 			return
 		}
-		if _, err := rec.admits(req, server); err != nil {
+		if _, err := rec.admits(req, server()); err != nil {
 			return
 		}
-		if err := rec.Add(entryFor(req, "uid", "boot", switchNow), server); err != nil {
+		if err := rec.Add(entryFor(req, "uid", "boot", switchNow), server()); err != nil {
 			return
 		}
 		m.recordedIn = generation
 		m.runs++
 		ran++
 		if m.runs > 1 {
-			t.Fatalf("seed %d: Reboot %s ran twice (server %s, switch clock offset %s)", seed, req.ID, server, offset)
+			t.Fatalf("seed %d: Reboot %s ran twice (server %s, offset %s, switch clock offset %s)", seed, req.ID, server(), serverOff, offset)
 		}
 	}
 	fill := func() {
@@ -592,7 +816,7 @@ func runRecordModel(t *testing.T, seed uint64, steps int) (ran, replays int) {
 			return
 		}
 		for i := 0; len(f.Entries) < maxExecutedRecords; i++ {
-			n := server.Add(time.Duration(rng.IntN(7200)-3600) * time.Second)
+			n := server().Add(time.Duration(rng.IntN(7200)-3600) * time.Second)
 			f.Entries = append(f.Entries, executedEntry{ID: fmt.Sprintf("fill-%d-%d", generation, len(f.Entries)), Command: api.SwitchCommandReboot,
 				IssuedAt: n.Add(-time.Minute), NotAfter: n, StartedAt: n.Add(offset)})
 		}
@@ -601,41 +825,100 @@ func runRecordModel(t *testing.T, seed uint64, steps int) (ran, replays int) {
 		_ = rec.store(d, f)
 		rec.writeFault = saved
 	}
+	rollBack := func() {
+		if snapshot == nil {
+			return
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, executedRecordFile), snapshot, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		generation++
+	}
 	for step := range steps {
 		switch op := rng.IntN(100); {
-		case op < 30:
+		case op < 28:
 			attempt(issue())
-		case op < 50 && len(reqs) > 0:
+		case op < 46 && len(reqs) > 0:
 			if m := reqs[rng.IntN(len(reqs))]; m.runs > 0 {
 				replays++
 				attempt(m) // a replay
 			}
-		case op < 58:
+		case op < 52:
 			_, _ = rec.Lookup(fmt.Sprintf("r%d", rng.IntN(len(reqs)+1)))
-			_ = rec.Usable(server.Add(offset)) // must not write, whatever the time
-		case op < 64:
-			// The switchlet restarts.
-			rec = newExecutedRecord(dir)
+			_ = rec.Usable(server().Add(offset)) // must not write, whatever the time
+		case op < 62:
+			// The switchlet restarts (also with a reboot); with rollbacks,
+			// half of the time its record comes back as an older copy.
+			started = trueNow
+			if rollbacks && rng.IntN(2) == 0 {
+				rollBack()
+			}
+			rec = newRecord()
 			rec.writeFault = fault
-		case op < 72:
+		case op < 68:
 			offset += time.Duration(rng.IntN(13)-6) * time.Hour
-		case op < 78:
+		case op < 73:
 			offset = time.Duration(rng.IntN(5)-2) * time.Second // NTP
-		case op < 81:
+		case op < 76:
 			fill()
-		case op < 86:
+		case op < 80:
 			faults = 1 + rng.IntN(3)
-		case op < 87:
+		case op < 81:
 			// The record is lost; the next admission creates a new one.
 			if err := os.RemoveAll(dir); err != nil {
 				t.Fatal(err)
 			}
 			generation++
+		case op < 84:
+			if b, err := os.ReadFile(filepath.Join(dir, executedRecordFile)); err == nil {
+				snapshot = b
+			}
+		case op < 86:
+			// An older copy is restored while the switchlet runs.
+			if rollbacks {
+				rollBack()
+			}
+		case op < 90:
+			// kube-apiserver's clock steps, back or forth, within the
+			// tolerance.
+			serverOff = -time.Duration(rng.Int64N(int64(maxBack)))
+		case op < 93:
+			// The edge of eviction: the record is full, kube-apiserver's
+			// clock passes the notAfter of an id that ran (by less than
+			// the tolerance), new requests make room, and the clock steps
+			// back before that notAfter: the id is replayed.
+			var m *modelRequest
+			for _, r := range reqs {
+				if r.runs > 0 && r.recordedIn == generation && r.req.NotAfter.After(server()) {
+					m = r
+					break
+				}
+			}
+			if m == nil {
+				break
+			}
+			fill()
+			serverOff = 0
+			gap := time.Duration(1+rng.Int64N(int64(maxBack/time.Second)-30)) * time.Second
+			if t := m.req.NotAfter.Add(gap); t.After(trueNow) {
+				trueNow = t
+			}
+			for range 8 {
+				attempt(issue())
+			}
+			if back := trueNow.Sub(m.req.NotAfter.Time) + 10*time.Second; back <= maxBack {
+				serverOff = -back
+				replays++
+				attempt(m)
+			}
 		default:
-			server = server.Add(time.Duration(rng.IntN(7200)) * time.Second)
+			trueNow = trueNow.Add(time.Duration(rng.IntN(7200)) * time.Second)
 		}
 		for _, m := range reqs {
-			if m.recordedIn != generation || server.After(m.req.NotAfter.Add(time.Second)) {
+			if m.recordedIn != generation || server().After(m.req.NotAfter.Add(time.Second)) {
 				continue
 			}
 			if e, err := rec.Lookup(m.req.ID); e == nil && err == nil {
