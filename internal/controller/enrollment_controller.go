@@ -29,6 +29,12 @@ const (
 	windowReasonExpired         = "Expired"
 	windowReasonMissingIdentity = enrollment.ReasonMissingIdentity
 	conflictReasonNewWindow     = "NewWindow"
+
+	// windowClockSkew is how far in the future a recorded window may have
+	// opened. The manager's replicas record windows with their own clocks;
+	// a leader that took over from one whose clock ran ahead must not take
+	// the window that one opened a moment ago for a forgery.
+	windowClockSkew = time.Minute
 )
 
 // EnrollmentReconciler opens a provisioning window whenever a Switch's
@@ -122,6 +128,14 @@ func (r *EnrollmentReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			return ctrl.Result{}, err
 		}
 		rec = adopted
+	} else if bounded, changed := r.boundedWindow(ctx, sw, rec, "the window annotation", now); changed {
+		// The annotation is metadata: anyone who can write the Switch can
+		// write it, and could record a window of any length or one that
+		// opens later. It gets the bounds of a window opened now.
+		if err := r.recordWindow(ctx, sw, bounded); err != nil {
+			return ctrl.Result{}, err
+		}
+		rec = bounded
 	}
 
 	var restored *api.SwitchEnrollmentStatus
@@ -184,10 +198,11 @@ func (r *EnrollmentReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 //   - Without an annotation at all, status alone, as written before the
 //     annotation existed. This keeps an enrollment that is in progress
 //     across the upgrade going. Anyone who can write switches/status can
-//     write it, so it gains nothing over a window opened now: a window that
-//     opens later than now is refused and recorded as closed, and an
-//     adopted one ends no later than its own expiry and its opening plus
-//     the window length.
+//     write it, so it gains nothing over a window opened now
+//     (boundedWindow): a window that opens later than now is refused and
+//     recorded as closed, and an adopted one ends no later than its own
+//     expiry and its opening plus the window length. A window the
+//     annotation records gets the same bounds.
 //
 // annotated is the window the annotation records for another spec, or nil.
 func (r *EnrollmentReconciler) unrecordedWindow(ctx context.Context, sw *api.Switch, annotated *enrollment.WindowRecord, now time.Time) (rec enrollment.WindowRecord, found bool, err error) {
@@ -221,9 +236,21 @@ func (r *EnrollmentReconciler) unrecordedWindow(ctx context.Context, sw *api.Swi
 		rec.ExpiresAt = st.WindowExpiresAt.UTC()
 	}
 
-	if rec.OpenedAt.After(now) {
-		// No version of the controller opens a window in the future.
-		refused := enrollment.NewWindowRecord(sw, now, 0)
+	rec, _ = r.boundedWindow(ctx, sw, rec, source, now)
+	logf.FromContext(ctx).Info("Recording a provisioning window the window annotation did not record",
+		"source", source, "openedAt", rec.OpenedAt, "expiresAt", rec.ExpiresAt)
+	return rec, true, nil
+}
+
+// boundedWindow applies the bounds of a window opened now to a window read
+// from a source anyone with the right write access could have written: it
+// opens no later than now (give or take windowClockSkew), and it ends no
+// later than its opening plus the window length. A window that opens later
+// is refused, and recorded as closed; no version of the controller opens a
+// window in the future. changed reports whether the result differs from
+// rec.
+func (r *EnrollmentReconciler) boundedWindow(ctx context.Context, sw *api.Switch, rec enrollment.WindowRecord, source string, now time.Time) (bounded enrollment.WindowRecord, changed bool) {
+	if rec.OpenedAt.After(now.Add(windowClockSkew)) {
 		logf.FromContext(ctx).Info("Refusing a provisioning window that opens in the future; recording it as closed",
 			"source", source, "openedAt", rec.OpenedAt, "expiresAt", rec.ExpiresAt)
 		if r.Recorder != nil {
@@ -231,14 +258,21 @@ func (r *EnrollmentReconciler) unrecordedWindow(ctx context.Context, sw *api.Swi
 				"Refused the provisioning window that %s reports opened at %s, in the future; it is recorded as closed. Set spec.enrollment.reopenWindow to a new value to open a window",
 				source, rec.OpenedAt.Format(time.RFC3339))
 		}
-		return refused, true, nil
+		return enrollment.NewWindowRecord(sw, now, 0), true
 	}
-	if limit := rec.OpenedAt.Add(r.window()); rec.ExpiresAt.After(limit) {
-		rec.ExpiresAt = limit
+	limit := rec.OpenedAt.Add(r.window())
+	if !rec.ExpiresAt.After(limit) {
+		return rec, false
 	}
-	logf.FromContext(ctx).Info("Recording a provisioning window the window annotation did not record",
-		"source", source, "openedAt", rec.OpenedAt, "expiresAt", rec.ExpiresAt)
-	return rec, true, nil
+	logf.FromContext(ctx).Info("Shortening a provisioning window that lasts longer than --provisioning-window",
+		"source", source, "openedAt", rec.OpenedAt, "expiresAt", rec.ExpiresAt, "limit", limit)
+	if r.Recorder != nil {
+		r.Recorder.Eventf(sw, nil, corev1.EventTypeWarning, "ProvisioningWindowShortened", "RecordProvisioningWindow",
+			"The provisioning window that %s reports opened at %s and ends at %s, later than its opening plus the window length; it ends at %s",
+			source, rec.OpenedAt.Format(time.RFC3339), rec.ExpiresAt.Format(time.RFC3339), limit.Format(time.RFC3339))
+	}
+	rec.ExpiresAt = limit
+	return rec, true
 }
 
 // legacyWindowCurrent reports whether status alone describes a window for

@@ -596,6 +596,65 @@ var _ = Describe("Switch enrollment", Ordered, func() {
 		Expect(spent.do(http.MethodGet, "/ztp", nil).Body.String()).NotTo(ContainSubstring(enrollment.BootstrapPath))
 	})
 
+	It("bounds a window recorded in the annotation like one opened now", func() {
+		// The annotation is metadata: anyone who can write the Switch can
+		// write it, together with a status that reports it.
+		forge := func(name string, opened, expires time.Time) {
+			GinkgoHelper()
+			sw := getSwitch(name)
+			rec := enrollment.WindowRecord{ProvisioningGeneration: sw.Spec.ProvisioningGeneration, OpenedAt: opened.UTC(), ExpiresAt: expires.UTC()}
+			rec.Annotate(sw)
+			Expect(k8sClient.Update(ctx, sw)).To(Succeed())
+			sw.Status.Enrollment = rec.Status()
+			Expect(k8sClient.Status().Update(ctx, sw)).To(Succeed())
+		}
+
+		// A window that lasts ten years ends at its opening plus the window
+		// length.
+		long := newEnrollingSwitch("enroll-leaf-longrec", "192.0.2.56", "")
+		reconcile(long.name)
+		forge(long.name, now, now.Add(10*365*24*time.Hour))
+		reconcile(long.name)
+		got := getSwitch(long.name)
+		Expect(got.Status.Enrollment.WindowExpiresAt.Unix()).To(Equal(now.Add(enrollment.DefaultWindow).Unix()))
+		rec, ok := enrollment.RecordedWindow(got)
+		Expect(ok).To(BeTrue())
+		Expect(rec.ExpiresAt.Unix()).To(Equal(now.Add(enrollment.DefaultWindow).Unix()))
+		Expect(recorder.has(long.name, "ProvisioningWindowShortened")).To(BeTrue())
+		Expect(enrollment.WindowOpen(got, now)).To(BeTrue())
+		later := now.Add(365 * 24 * time.Hour)
+		now = later
+		reconcile(long.name)
+		Expect(enrollment.WindowOpen(getSwitch(long.name), later)).To(BeFalse())
+		now = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+		// A window that opens in the future is refused and recorded as
+		// closed, also when the switch is still within it later on.
+		future := newEnrollingSwitch("enroll-leaf-futurerec", "192.0.2.57", "")
+		reconcile(future.name)
+		forge(future.name, now.Add(24*time.Hour), now.Add(24*time.Hour+enrollment.DefaultWindow))
+		reconcile(future.name)
+		got = getSwitch(future.name)
+		Expect(recorder.has(future.name, "ProvisioningWindowRefused")).To(BeTrue())
+		Expect(enrollment.WindowOpen(got, now)).To(BeFalse())
+		Expect(enrollment.WindowOpen(got, now.Add(24*time.Hour+time.Minute))).To(BeFalse())
+		Expect(got.Status.Enrollment.WindowExpiresAt.Time).NotTo(BeTemporally(">", now))
+		Expect(meta.FindStatusCondition(got.Status.Conditions, api.SwitchConditionProvisioningWindowOpen).Reason).To(Equal("Expired"))
+		Expect(future.do(http.MethodGet, "/ztp", nil).Body.String()).NotTo(ContainSubstring(enrollment.BootstrapPath))
+
+		// A window the controller recorded a moment ago on a replica whose
+		// clock runs ahead is kept as it is.
+		skewed := newEnrollingSwitch("enroll-leaf-skewrec", "192.0.2.58", "")
+		reconcile(skewed.name)
+		forge(skewed.name, now.Add(20*time.Second), now.Add(20*time.Second+enrollment.DefaultWindow))
+		reconcile(skewed.name)
+		got = getSwitch(skewed.name)
+		Expect(got.Status.Enrollment.WindowOpenedAt.Unix()).To(Equal(now.Add(20 * time.Second).Unix()))
+		Expect(got.Status.Enrollment.WindowExpiresAt.Unix()).To(Equal(now.Add(20 * time.Second).Add(enrollment.DefaultWindow).Unix()))
+		Expect(recorder.has(skewed.name, "ProvisioningWindowRefused")).To(BeFalse())
+		Expect(recorder.has(skewed.name, "ProvisioningWindowShortened")).To(BeFalse())
+	})
+
 	It("opens a new window on a spec change even when a join token Secret of an earlier window was left behind", func() {
 		s := newEnrollingSwitch("enroll-leaf-stalesecret", "192.0.2.45", "")
 		tokenKey := client.ObjectKey{Namespace: enrollment.DefaultNamespace, Name: s.name}
