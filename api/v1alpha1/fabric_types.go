@@ -67,8 +67,10 @@ const (
 	FabricRolloutReasonSettling = "Settling"
 	// FabricRolloutReasonBlocked pauses a rollout whose next switches cannot
 	// be released because their MLAG peer, or another spine, has not
-	// applied its revision or rolled it back. It clears when that switch
-	// converges or leaves the fabric.
+	// applied its revision or rolled it back, and no newer revision is
+	// pending for it. It clears when that switch applies its revision, when
+	// a newer revision is compiled for it (that switch is then released
+	// first), or when it leaves the fabric or the SwitchMLAG is removed.
 	FabricRolloutReasonBlocked = "Blocked"
 	// FabricRolloutReasonDisabled is the reason of phase Inactive.
 	FabricRolloutReasonDisabled = "StagedRolloutDisabled"
@@ -232,11 +234,20 @@ type FabricRolloutStatus struct {
 	PendingSwitches int32 `json:"pendingSwitches,omitempty"`
 
 	// Failed lists switches that rolled back the revision they were
-	// released with, until the switch's revision changes.
+	// released with, until the switch's revision changes or the switch
+	// leaves the fabric. It is also the record of failures already
+	// reported: a failure not listed here pauses the rollout (with
+	// pauseOnFailure). It lists at most 500 failures; failedNotListed counts
+	// the others.
 	// +optional
 	// +listType=atomic
-	// +kubebuilder:validation:MaxItems=5000
+	// +kubebuilder:validation:MaxItems=500
 	Failed []FabricRolloutRelease `json:"failed,omitempty"`
+	// FailedNotListed counts the switches that rolled back the revision
+	// they were released with and do not fit into failed. The rollout
+	// pauses (with pauseOnFailure) when this count grows.
+	// +optional
+	FailedNotListed int32 `json:"failedNotListed,omitempty"`
 	// Stalled lists switches that were sent a revision and have not applied
 	// it, and that the rollout does not wait for: those of a batch that
 	// passed the progress deadline or was paused as Superseded, those an
