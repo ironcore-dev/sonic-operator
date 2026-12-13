@@ -166,7 +166,7 @@ func CheckValidity(r *api.SwitchCommandRequest, now time.Time) error {
 		return nil
 	}
 	if r.IssuedAt.Sub(now) > ClockSkew {
-		return fmt.Errorf("%w: issuedAt %s lies more than %s after the switch's clock (%s); the request did not run. Check the clocks of the switch and of the issuer",
+		return fmt.Errorf("%w: issuedAt %s lies more than %s after the switch's clock (%s); the request did not run. Fix the clock of the switch or of the issuer (NTP) and issue it again with a new id",
 			ErrNotYetValid, stamp(r.IssuedAt.Time), ClockSkew, stamp(now))
 	}
 	if now.After(r.NotAfter.Time) {
@@ -182,8 +182,8 @@ var ErrClockMismatch = errors.New("the switch's clock disagrees with kube-apiser
 
 // CheckServerClock checks a destructive request against kube-apiserver's
 // clock, serverNow, read at switchNow on the switch's clock within
-// uncertainty (the round trip and the one-second resolution of the HTTP
-// Date header). CheckValidity trusts the switch's clock alone, and a switch
+// uncertainty (half the round trip and the one-second resolution of the
+// HTTP Date header). CheckValidity trusts the switch's clock alone, and a switch
 // whose clock is behind would start a request that really expired; issuedAt
 // is set by the issuer and bounds nothing on its own. The clocks must agree
 // within ClockSkew, and the request must be valid on kube-apiserver's clock
@@ -201,13 +201,27 @@ func CheckServerClock(r *api.SwitchCommandRequest, switchNow, serverNow time.Tim
 			ErrExpired, stamp(serverNow), stamp(r.NotAfter.Time))
 	}
 	if r.IssuedAt.Sub(serverNow) > ClockSkew+uncertainty {
-		return fmt.Errorf("%w: issuedAt %s lies more than %s after kube-apiserver's clock (%s); the request did not run. Check the issuer's clock",
+		return fmt.Errorf("%w: issuedAt %s lies more than %s after kube-apiserver's clock (%s); the request did not run. Fix the issuer's clock (NTP) and issue it again with a new id",
 			ErrNotYetValid, stamp(r.IssuedAt.Time), ClockSkew, stamp(serverNow))
 	}
 	return nil
 }
 
 func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339) }
+
+// RunningGrace is how long after a request's run time limit its switch is
+// expected to have reported it (see ReportDue): enough for a Reboot to take
+// the switch down and for the switch to boot and report it.
+const RunningGrace = 15 * time.Minute
+
+// ReportDue is when a request that its switch started at start should have
+// been reported: start plus its timeout plus RunningGrace. A request still
+// Running after that is stuck: its switchlet finishes it as interrupted if
+// it is alive and gave up its result, and kubectl sonic cancel --abandon
+// removes it from the SwitchCommand.
+func ReportDue(r *api.SwitchCommandRequest, start time.Time) time.Time {
+	return start.Add(Timeout(r) + RunningGrace)
+}
 
 // Timeout returns the request's timeout.
 func Timeout(r *api.SwitchCommandRequest) time.Duration {
