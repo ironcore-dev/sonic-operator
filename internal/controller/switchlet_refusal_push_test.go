@@ -197,6 +197,38 @@ func TestArtifactWriteRefusedBySwitchlet(t *testing.T) {
 // refusedWithResultAgent refuses every network write as a switchlet does,
 // but also returns a fully verified result with the refusal. That result is
 // not evidence: the write was refused before any handler ran.
+// docs/usage/switchlet.md: for the host kinds, what they read from the
+// switch before the refused write stays in their status. EnsureHost's empty
+// answer to a refused write must not replace the GetHost observation; Ready
+// stays False.
+func TestHostWriteRefusedBySwitchletKeepsObservation(t *testing.T) {
+	t.Parallel()
+	scheme := runtime.NewScheme()
+	_ = api.AddToScheme(scheme)
+	obj := &api.SwitchManagement{ObjectMeta: metav1.ObjectMeta{Name: "mgmt", UID: "owner", Generation: 1}, Spec: api.SwitchManagementSpec{NetworkResourceSpec: api.NetworkResourceSpec{SwitchRef: api.NetworkSwitchReference{Name: "sw"}, ManagementPolicy: api.NetworkManagementPolicyManage}, Addresses: []api.ManagementAddress{{Prefix: "10.0.0.11/24", Gateway: "10.0.0.1"}}}}
+	sw := &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: "sw", UID: "switch-uid"}, Spec: api.SwitchSpec{MacAddress: "00:11:22:33:44:55", Management: api.Management{Host: "10.0.0.11", Port: "50051"}}}
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(obj, sw).WithObjects(obj, sw).Build()
+	verified := host.Result{ConfigurationVerified: true, RuntimeVerified: true, PersistenceVerified: true, GatewayVerified: true, Recovery: "Confirmed"}
+	r := &HostReconciler{Client: kube, APIReader: kube, Kind: "Management", AllowHostConfig: true, NewAgentClient: func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error) {
+		return &hostControllerFake{get: func(_ int, q host.Request) (host.Result, error) {
+			v := verified
+			v.Owner = q.Owner
+			return v, nil
+		}, ensure: func(int, host.Request) (host.Result, error) {
+			return host.Result{}, fmt.Errorf("%w: %w", host.ErrNative, switchletRefusalError())
+		}}, nil
+	}}
+	result, err := reconcileUntilWrite(t, func() (ctrl.Result, error) {
+		return r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+	})
+	got := &api.SwitchManagement{}
+	_ = kube.Get(t.Context(), client.ObjectKeyFromObject(obj), got)
+	expectRefusal(t, result, err, got.Status.Conditions, "Ready")
+	if !got.Status.ConfigurationVerified || !got.Status.RuntimeVerified || !got.Status.PersistenceVerified || !got.Status.GatewayVerified || got.Status.Recovery != "Confirmed" {
+		t.Fatalf("the observation read before the refused write was dropped: %+v", got.Status)
+	}
+}
+
 type refusedWithResultAgent struct{ *networkTestAgent }
 
 func (a refusedWithResultAgent) EnsureNetworkResource(_ context.Context, req *agent.NetworkRequest) (*agent.NetworkResult, error) {
