@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -110,7 +111,7 @@ func issue(ctx context.Context, c client.Client, namespace string, sw *api.Switc
 		return nil, fmt.Errorf("SwitchCommand %s/%s is not controlled by the current Switch %s (UID %s); the switch does not serve it. Delete it, and it is created again on the next command", namespace, switchName, switchName, sw.UID)
 	}
 	if p := cmd.Spec.Request; p != nil && !finished(cmd, p.ID) {
-		return nil, fmt.Errorf("%w: request %s (%s) on %s is %s; wait for it, or remove it with kubectl sonic cancel", ErrPending, p.ID, p.Command, switchName, phaseOf(cmd, p.ID))
+		return nil, fmt.Errorf("%w: request %s (%s) on %s is %s; %s", ErrPending, p.ID, p.Command, switchName, phaseOf(cmd, p.ID), pendingHint(cmd, switchName, time.Now()))
 	}
 	cmd.Spec.Request = &req
 	// The update carries the resourceVersion that was read, so a request
@@ -124,20 +125,77 @@ func issue(ctx context.Context, c client.Client, namespace string, sw *api.Switc
 	return cmd, nil
 }
 
+// pendingHint says what can be done about the unfinished request of cmd:
+// remove it if the switch has not started it, or wait for a started one,
+// and abandon it once it is overdue (see Abandon).
+func pendingHint(cmd *api.SwitchCommand, switchName string, now time.Time) string {
+	p := cmd.Spec.Request
+	if cmd.Status.RequestID != p.ID {
+		hint := fmt.Sprintf("the switch has not started it: kubectl sonic cancel %s removes it, and it never runs then", switchName)
+		if p.NotAfter != nil {
+			hint += fmt.Sprintf(", or wait until %s, after which the switch refuses it as Expired", p.NotAfter.UTC().Format(time.RFC3339))
+		}
+		return hint
+	}
+	return fmt.Sprintf("the switch started it: wait for its result (kubectl sonic result %s). %s", switchName, abandonHint(cmd, switchName, now))
+}
+
+// abandonHint says when kubectl sonic cancel --abandon removes the started
+// request of cmd.
+func abandonHint(cmd *api.SwitchCommand, switchName string, now time.Time) string {
+	what := fmt.Sprintf("kubectl sonic cancel %s --abandon deletes it from the SwitchCommand without stopping it", switchName)
+	due, ok := abandonDue(cmd)
+	switch {
+	case !ok:
+		return "If the switch never reports it, " + what
+	case now.Before(due):
+		return fmt.Sprintf("If the switch has not reported it by %s, %s", due.UTC().Format(time.RFC3339), what)
+	}
+	return fmt.Sprintf("The switch should have reported it by %s: %s", due.UTC().Format(time.RFC3339), what)
+}
+
+// abandonDue is when the started request of cmd may be abandoned: when its
+// switch should have reported it (switchcommand.ReportDue). ok is false
+// without a start time in status.
+func abandonDue(cmd *api.SwitchCommand) (time.Time, bool) {
+	if cmd.Status.StartTime == nil {
+		return time.Time{}, false
+	}
+	return switchcommand.ReportDue(cmd.Spec.Request, cmd.Status.StartTime.Time), true
+}
+
 // Cancellation is what Cancel found and did.
 type Cancellation struct {
 	// ID is the request in spec.request; empty when there was none.
 	ID string
+	// Command is its command.
+	Command api.SwitchCommandName
 	// Removed is set when Cancel removed it.
 	Removed bool
+	// Abandoned is set when Abandon removed a request the switch started
+	// and has not finished.
+	Abandoned bool
 	// Phase is the request's phase as the switch reported it; empty when
 	// the switch had not started it.
 	Phase api.SwitchCommandPhase
+	// StartTime is when the switch started it, if it did.
+	StartTime *metav1.Time
+	// hint says what can be done about a request that was not removed.
+	hint string
 }
 
 // ErrAlreadyRunning is returned by Cancel for a request the switch already
 // started and has not finished: it cannot be cancelled and runs to its end.
 var ErrAlreadyRunning = errors.New("the switch already started the request; it cannot be cancelled and runs to its end")
+
+// ErrNotOverdue is returned by Abandon for a started request that its
+// switch may still report.
+var ErrNotOverdue = errors.New("the switch may still report the request")
+
+// AnnotationAbandoned on a SwitchCommand records the last request that
+// kubectl sonic cancel --abandon removed while the switch had started it and
+// not reported it. The API audit log records who did. The switch ignores it.
+const AnnotationAbandoned = "sonic.k8c.io/abandoned-request"
 
 // Cancel removes the pending request if the switch has not started it, so
 // that it never runs, or if the switch has finished it. A request the switch
@@ -146,6 +204,27 @@ var ErrAlreadyRunning = errors.New("the switch already started the request; it c
 // read, so a request the switch starts in between is never reported as
 // cancelled.
 func Cancel(ctx context.Context, c client.Client, namespace, switchName string) (Cancellation, error) {
+	return cancel(ctx, c, namespace, switchName, time.Time{}, false)
+}
+
+// Abandon is Cancel that also removes a request the switch started and has
+// not reported by switchcommand.ReportDue (or that has no start time in
+// status): for a switch that does not come back after a Reboot, a result
+// the switch gave up, a Switch that is gone, or a switch that does not
+// serve the SwitchCommand. It does not stop the request: the switch may
+// still be running it, or may have run it. It records the request in the
+// annotation AnnotationAbandoned, in the same update, which carries the
+// resourceVersion that was read. A request that is not overdue yet is left
+// in place, and Abandon returns ErrNotOverdue.
+//
+// At most once still holds: the switch's record refuses the id of a Reboot
+// it started, kube-apiserver refuses a new request with the id status
+// reports, and a new command gets a new id.
+func Abandon(ctx context.Context, c client.Client, namespace, switchName string, now time.Time) (Cancellation, error) {
+	return cancel(ctx, c, namespace, switchName, now, true)
+}
+
+func cancel(ctx context.Context, c client.Client, namespace, switchName string, now time.Time, abandon bool) (Cancellation, error) {
 	var res Cancellation
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		res = Cancellation{}
@@ -156,11 +235,23 @@ func Cancel(ctx context.Context, c client.Client, namespace, switchName string) 
 		if cmd.Spec.Request == nil {
 			return nil
 		}
-		res.ID = cmd.Spec.Request.ID
+		res.ID, res.Command = cmd.Spec.Request.ID, cmd.Spec.Request.Command
 		if cmd.Status.RequestID == res.ID {
-			res.Phase = cmd.Status.Phase
+			res.Phase, res.StartTime = cmd.Status.Phase, cmd.Status.StartTime
 			if !api.SwitchCommandTerminal(cmd.Status.Phase) {
-				return nil
+				if !abandon {
+					res.hint = abandonHint(cmd, switchName, time.Now())
+					return nil
+				}
+				if due, ok := abandonDue(cmd); ok && now.Before(due) {
+					res.hint = fmt.Sprintf("it can be abandoned from %s, when the switch should have reported it", due.UTC().Format(time.RFC3339))
+					return nil
+				}
+				if cmd.Annotations == nil {
+					cmd.Annotations = map[string]string{}
+				}
+				cmd.Annotations[AnnotationAbandoned] = abandonRecord(cmd, now)
+				res.Abandoned = true
 			}
 		}
 		cmd.Spec.Request = nil
@@ -174,9 +265,28 @@ func Cancel(ctx context.Context, c client.Client, namespace, switchName string) 
 		return res, err
 	}
 	if res.ID != "" && !res.Removed {
-		return res, fmt.Errorf("%w: request %s on %s is %s", ErrAlreadyRunning, res.ID, switchName, dash(string(res.Phase)))
+		if abandon {
+			return res, fmt.Errorf("%w: request %s (%s) on %s is %s; %s", ErrNotOverdue, res.ID, res.Command, switchName, dash(string(res.Phase)), res.hint)
+		}
+		return res, fmt.Errorf("%w: request %s on %s is %s. %s", ErrAlreadyRunning, res.ID, switchName, dash(string(res.Phase)), res.hint)
 	}
 	return res, nil
+}
+
+// abandonRecord is the value of AnnotationAbandoned for the started request
+// of cmd, abandoned at now.
+func abandonRecord(cmd *api.SwitchCommand, now time.Time) string {
+	started := "-"
+	if t := cmd.Status.StartTime; t != nil {
+		started = t.UTC().Format(time.RFC3339)
+	}
+	return fmt.Sprintf("%s %s %s since %s, abandoned at %s", cmd.Spec.Request.ID, cmd.Spec.Request.Command, dash(string(cmd.Status.Phase)), started, now.UTC().Format(time.RFC3339))
+}
+
+// abandonedID is the id of the request AnnotationAbandoned names, or "".
+func abandonedID(cmd *api.SwitchCommand) string {
+	id, _, _ := strings.Cut(cmd.Annotations[AnnotationAbandoned], " ")
+	return id
 }
 
 // Withdrawal is what Withdraw did with a request.

@@ -194,6 +194,13 @@ func (e *commandEnv) startWith(c Commander, a Applier) (sl *Switchlet, stop func
 // startConfig is startWith with a change to the switchlet's Config.
 func (e *commandEnv) startConfig(c Commander, a Applier, mod func(*Config)) (sl *Switchlet, stop func()) {
 	e.t.Helper()
+	return e.startPrepared(c, a, mod, nil)
+}
+
+// startPrepared is startConfig with a change to the switchlet before its
+// command loop starts.
+func (e *commandEnv) startPrepared(c Commander, a Applier, mod func(*Config), pre func(*Switchlet)) (sl *Switchlet, stop func()) {
+	e.t.Helper()
 	cfg := Config{Endpoint: e.ep, Credentials: e.creds, Name: "leaf", Username: e.user, Applier: a, Commander: c,
 		MinBackoff: 50 * time.Millisecond, MaxBackoff: 200 * time.Millisecond, RequestTimeout: 5 * time.Second, MaxCommandOutput: 16, CommandRecordDir: e.record, Logf: e.t.Logf}
 	if mod != nil {
@@ -202,6 +209,9 @@ func (e *commandEnv) startConfig(c Commander, a Applier, mod func(*Config)) (sl 
 	s, err := New(cfg)
 	if err != nil {
 		e.t.Fatal(err)
+	}
+	if pre != nil {
+		pre(s)
 	}
 	ctx, cancel := context.WithCancel(e.t.Context())
 	done := make(chan struct{})
@@ -403,9 +413,13 @@ func valid(r api.SwitchCommandRequest) api.SwitchCommandRequest {
 }
 
 // A Reboot found running after a restart of the switchlet is reported as
-// succeeded when the switch runs in another boot than the one recorded when
-// the request started, and as interrupted without that evidence, whatever
-// the wall clock says. It is never run again.
+// succeeded when the switch runs in another boot than the one the switch's
+// record holds for it, and as interrupted without that evidence, whatever
+// the wall clock and status.bootID say. It is never run again.
+//
+// Before, case b1 had no record entry and relied on status.bootID; the
+// record entry is written before every reboot, so a Reboot without one never
+// ran (see TestRebootWithoutRecordEntryIsNotReportedRebooted).
 func TestRebootFoundRunningAfterRestart(t *testing.T) {
 	e := newCommandEnv(t)
 	if err := e.admin.Create(t.Context(), &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "leaf", OwnerReferences: owner(switchUID)}}); err != nil {
@@ -414,26 +428,41 @@ func TestRebootFoundRunningAfterRestart(t *testing.T) {
 	start := time.Now().Add(-time.Minute).Truncate(time.Second)
 	const bootA, bootB = "6f1c3c1e-0000-4000-8000-00000000000a", "6f1c3c1e-0000-4000-8000-00000000000b"
 	for _, tc := range []struct {
-		id       string
-		cmd      api.SwitchCommandName
+		id  string
+		cmd api.SwitchCommandName
+		// recorded is the boot ID of the switch's record entry; noEntry
+		// leaves the request out of the record.
 		recorded string
+		noEntry  bool
 		boot     string
 		phase    api.SwitchCommandPhase
 		want     string
+		message  string
 	}{
-		// The switch runs in another boot: the reboot happened.
-		{"b1", api.SwitchCommandReboot, bootA, bootB, api.SwitchCommandSucceeded, api.SwitchCommandReasonRebooted},
+		// The switch runs in another boot than the recorded one: the reboot
+		// happened.
+		{id: "b1", cmd: api.SwitchCommandReboot, recorded: bootA, boot: bootB, phase: api.SwitchCommandSucceeded, want: api.SwitchCommandReasonRebooted, message: "runs in boot " + bootB},
+		// No record entry: the switch never started the reboot, whatever
+		// status.bootID says.
+		{id: "b1-unrecorded", cmd: api.SwitchCommandReboot, noEntry: true, boot: bootB, phase: api.SwitchCommandFailed, want: api.SwitchCommandReasonInterrupted, message: "never started it"},
 		// The same boot: only the switchlet restarted, even if a step of
 		// the wall clock moved the boot time after the start time.
-		{"b2", api.SwitchCommandReboot, bootA, bootA, api.SwitchCommandFailed, api.SwitchCommandReasonInterrupted},
+		{id: "b2", cmd: api.SwitchCommandReboot, recorded: bootA, boot: bootA, phase: api.SwitchCommandFailed, want: api.SwitchCommandReasonInterrupted},
 		// No boot ID was recorded: no evidence.
-		{"b3", api.SwitchCommandReboot, "", bootB, api.SwitchCommandFailed, api.SwitchCommandReasonInterrupted},
+		{id: "b3", cmd: api.SwitchCommandReboot, recorded: "", boot: bootB, phase: api.SwitchCommandFailed, want: api.SwitchCommandReasonInterrupted},
 		// The boot ID cannot be read: no evidence.
-		{"b4", api.SwitchCommandReboot, bootA, "", api.SwitchCommandFailed, api.SwitchCommandReasonInterrupted},
+		{id: "b4", cmd: api.SwitchCommandReboot, recorded: bootA, boot: "", phase: api.SwitchCommandFailed, want: api.SwitchCommandReasonInterrupted},
 		// Another command is interrupted whatever the boot.
-		{"b5", api.SwitchCommandShowVersion, bootA, bootB, api.SwitchCommandFailed, api.SwitchCommandReasonInterrupted},
+		{id: "b5", cmd: api.SwitchCommandShowVersion, recorded: bootA, boot: bootB, phase: api.SwitchCommandFailed, want: api.SwitchCommandReasonInterrupted},
 	} {
-		e.setRunning(valid(api.SwitchCommandRequest{ID: tc.id, Command: tc.cmd}), start, tc.recorded)
+		r := valid(api.SwitchCommandRequest{ID: tc.id, Command: tc.cmd})
+		if tc.cmd == api.SwitchCommandReboot && !tc.noEntry {
+			if err := newExecutedRecord(e.record).Add(entryFor(&r, "", tc.recorded, start), start); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// status.bootID always claims bootA: it is not evidence.
+		e.setRunning(r, start, bootA)
 		fc := &fakeCommander{boot: tc.boot}
 		stop := e.start(fc)
 		st := e.waitFor(tc.id)
@@ -441,12 +470,60 @@ func TestRebootFoundRunningAfterRestart(t *testing.T) {
 		if st.Phase != tc.phase || st.Reason != tc.want || st.StartTime == nil || !st.StartTime.Time.Equal(start) {
 			t.Fatalf("%s: %+v", tc.id, st)
 		}
-		if tc.want == api.SwitchCommandReasonRebooted && !strings.Contains(st.Message, "runs in boot "+bootB) {
+		if !strings.Contains(st.Message, tc.message) {
 			t.Fatalf("%s: message %q", tc.id, st.Message)
 		}
 		if got := fc.runs(); len(got) != 0 {
 			t.Fatalf("%s ran again: %v", tc.id, got)
 		}
+	}
+}
+
+// A Reboot the switch never started (no entry in its record, the record
+// usable) but whose status says Running with another boot ID -- a stop of
+// the switchlet between the Running write and the record followed by any
+// reboot, or a status written by someone else -- is not reported as
+// Rebooted: the record proves it never ran. The id is recorded then, so it
+// never runs later either. A record that cannot be read does not report a
+// reboot either.
+func TestRebootWithoutRecordEntryIsNotReportedRebooted(t *testing.T) {
+	e := newCommandEnv(t)
+	if err := e.admin.Create(t.Context(), &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "leaf", OwnerReferences: owner(switchUID)}}); err != nil {
+		t.Fatal(err)
+	}
+	// A usable record without the request.
+	now := time.Now()
+	if err := newExecutedRecord(e.record).Add(executedEntry{ID: "other", KeepUntil: now.Add(time.Hour)}, now); err != nil {
+		t.Fatal(err)
+	}
+	r := valid(api.SwitchCommandRequest{ID: "never-ran", Command: api.SwitchCommandReboot})
+	e.setRunning(r, now.Add(-time.Minute), "boot-a")
+	fc := &fakeCommander{boot: "boot-b"}
+	stop := e.start(fc)
+	st := e.waitFor("never-ran")
+	stop()
+	if st.Phase != api.SwitchCommandFailed || st.Reason != api.SwitchCommandReasonInterrupted || !strings.Contains(st.Message, "never started it") || len(fc.runs()) != 0 {
+		t.Fatalf("a Reboot absent from the switch's record: runs %v, %s/%s: %s", fc.runs(), st.Phase, st.Reason, st.Message)
+	}
+	if ran, err := newExecutedRecord(e.record).Lookup("never-ran", time.Now()); err != nil || ran == nil {
+		t.Fatalf("the id was not recorded: %+v %v", ran, err)
+	}
+
+	// A record that cannot be read: no claim either way.
+	corrupt := filepath.Join(t.TempDir(), "corrupt")
+	if err := os.Mkdir(corrupt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corrupt, executedRecordFile), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r2 := valid(api.SwitchCommandRequest{ID: "unknown", Command: api.SwitchCommandReboot})
+	e.setRunning(r2, now.Add(-time.Minute), "boot-a")
+	fc2 := &fakeCommander{boot: "boot-b"}
+	e.startConfig(fc2, nopApplier{}, func(c *Config) { c.CommandRecordDir = corrupt })
+	st = e.waitFor("unknown")
+	if st.Phase != api.SwitchCommandFailed || st.Reason != api.SwitchCommandReasonInterrupted || !strings.Contains(st.Message, "could not be read") || len(fc2.runs()) != 0 {
+		t.Fatalf("a Reboot with an unreadable record: runs %v, %s/%s: %s", fc2.runs(), st.Phase, st.Reason, st.Message)
 	}
 }
 
@@ -917,14 +994,26 @@ func TestRebootRefusedWithoutUsableRecord(t *testing.T) {
 	if err := os.Chmod(open, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for i, dir := range []string{"", open, corrupt, full} {
+	dirs := []string{"", open, corrupt, full}
+	if os.Geteuid() != 0 {
+		// A record that can be read but not written.
+		readOnly := private(t)
+		if err := os.Chmod(readOnly, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(readOnly, 0o700) })
+		dirs = append(dirs, readOnly)
+	}
+	for i, dir := range dirs {
 		fc := &fakeCommander{boot: "boot-a"}
 		_, stop := e.startConfig(fc, nopApplier{}, func(c *Config) { c.CommandRecordDir = dir })
 		id := fmt.Sprintf("rec-%d", i)
 		if err := e.issue(valid(api.SwitchCommandRequest{ID: id, Command: api.SwitchCommandReboot})); err != nil {
 			t.Fatal(err)
 		}
-		if st := e.waitFor(id); st.Phase != api.SwitchCommandRefused || st.Reason != api.SwitchCommandReasonRecordUnavailable {
+		// Refused before it was written as Running: the boot ID is
+		// written with Running only.
+		if st := e.waitFor(id); st.Phase != api.SwitchCommandRefused || st.Reason != api.SwitchCommandReasonRecordUnavailable || st.BootID != "" {
 			t.Fatalf("%q: %+v", dir, st)
 		}
 		read := fmt.Sprintf("read-%d", i)
@@ -962,5 +1051,123 @@ func TestRebootRefusedWhenSwitchClockDisagrees(t *testing.T) {
 	}
 	if st.Phase != api.SwitchCommandRefused || st.Reason != api.SwitchCommandReasonClockMismatch || !strings.Contains(st.Message, "kube-apiserver") {
 		t.Fatalf("late: %+v", st)
+	}
+}
+
+// A request this switchlet handled but whose result it gave up (see
+// flushPendingResult) stays Running in status. Long after it was due
+// (switchcommand.ReportDue) the switchlet finishes it as interrupted, so
+// that it does not block the switch's SwitchCommand for good; before that it
+// is left alone. It is never run again.
+func TestStuckRunningRequestIsFinishedBySwitchlet(t *testing.T) {
+	e := newCommandEnv(t)
+	r := api.SwitchCommandRequest{ID: "stuck", Command: api.SwitchCommandShowVersion, TimeoutSeconds: 1}
+	if err := e.admin.Create(t.Context(), &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "leaf", OwnerReferences: owner(switchUID)}}); err != nil {
+		t.Fatal(err)
+	}
+	handled := func(id string) func(*Switchlet) {
+		return func(s *Switchlet) { s.commands.handled.uid, s.commands.handled.id = e.get().UID, id }
+	}
+	// Not due yet: left Running.
+	e.setRunning(r, time.Now().Add(-time.Minute), "boot-a")
+	fc := &fakeCommander{boot: "boot-a"}
+	_, stop := e.startPrepared(fc, nopApplier{}, nil, handled("stuck"))
+	time.Sleep(2 * time.Second)
+	stop()
+	if st := e.get().Status; st.Phase != api.SwitchCommandRunning {
+		t.Fatalf("finished before it was due: %+v", st)
+	}
+	// Long overdue: finished as interrupted.
+	c := e.get()
+	old := metav1.NewTime(time.Now().Add(-switchcommand.RunningGrace - time.Minute).Truncate(time.Second))
+	c.Status.StartTime = &old
+	if err := e.admin.Status().Update(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	e.startPrepared(fc, nopApplier{}, nil, handled("stuck"))
+	st := e.waitFor("stuck")
+	if st.Phase != api.SwitchCommandFailed || st.Reason != api.SwitchCommandReasonInterrupted || !strings.Contains(st.Message, "gave it up") || !st.StartTime.Equal(&old) {
+		t.Fatalf("stuck: %+v", st)
+	}
+	if got := fc.runs(); len(got) != 0 {
+		t.Fatalf("ran: %v", got)
+	}
+}
+
+// The result of a started request is written only over a status of that
+// request: if someone wrote the status of another request in between, the
+// late result is dropped rather than written over it.
+func TestLateResultDoesNotReplaceAnotherRequestsStatus(t *testing.T) {
+	e := newCommandEnv(t)
+	if err := e.admin.Create(t.Context(), &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "leaf", OwnerReferences: owner(switchUID)},
+		Spec: api.SwitchCommandSpec{Request: &api.SwitchCommandRequest{ID: "slow", Command: api.SwitchCommandShowInterfaces}}}); err != nil {
+		t.Fatal(err)
+	}
+	fc := &fakeCommander{block: map[api.SwitchCommandName]time.Duration{api.SwitchCommandShowInterfaces: 2 * time.Second}}
+	dropped := make(chan struct{})
+	var once sync.Once
+	e.startConfig(fc, nopApplier{}, func(c *Config) {
+		c.Logf = func(format string, args ...any) {
+			t.Logf(format, args...)
+			if strings.Contains(format, "dropping the result") {
+				once.Do(func() { close(dropped) })
+			}
+		}
+	})
+	deadline := time.Now().Add(20 * time.Second)
+	for len(fc.runs()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("slow did not start")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	c := e.get()
+	now := metav1.Now()
+	c.Status = api.SwitchCommandStatus{RequestID: "other", Command: api.SwitchCommandShowVersion, Phase: api.SwitchCommandSucceeded, Reason: api.SwitchCommandReasonCompleted, StartTime: &now, CompletionTime: &now}
+	if err := e.admin.Status().Update(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-dropped:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the late result was not dropped")
+	}
+	if st := e.get().Status; st.RequestID != "other" || st.Phase != api.SwitchCommandSucceeded {
+		t.Fatalf("the late result of slow replaced the status of another request: %+v", st)
+	}
+}
+
+// A request removed from spec while it runs (kubectl sonic cancel
+// --abandon) runs to its end once; its result names its own id, and the
+// next request runs after it.
+func TestRequestRemovedWhileRunning(t *testing.T) {
+	e := newCommandEnv(t)
+	if err := e.admin.Create(t.Context(), &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "leaf", OwnerReferences: owner(switchUID)},
+		Spec: api.SwitchCommandSpec{Request: &api.SwitchCommandRequest{ID: "slow", Command: api.SwitchCommandShowInterfaces}}}); err != nil {
+		t.Fatal(err)
+	}
+	fc := &fakeCommander{block: map[api.SwitchCommandName]time.Duration{api.SwitchCommandShowInterfaces: 2 * time.Second}}
+	e.start(fc)
+	deadline := time.Now().Add(20 * time.Second)
+	for e.get().Status.Phase != api.SwitchCommandRunning {
+		if time.Now().After(deadline) {
+			t.Fatal("slow did not start")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	c := e.get()
+	c.Spec.Request = nil
+	c.Annotations = map[string]string{"sonic.k8c.io/abandoned-request": "slow"}
+	if err := e.admin.Update(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.issue(api.SwitchCommandRequest{ID: "next", Command: api.SwitchCommandShowVersion}); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.waitFor("next"); st.Phase != api.SwitchCommandSucceeded {
+		t.Fatalf("next: %+v", st)
+	}
+	if got := fc.runs(); strings.Join(got, ",") != "slow,next" {
+		t.Fatalf("runs: %v", got)
 	}
 }

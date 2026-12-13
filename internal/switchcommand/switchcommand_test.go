@@ -291,7 +291,30 @@ func TestCheckServerClock(t *testing.T) {
 	}
 	future := &api.SwitchCommandRequest{ID: "r", Command: api.SwitchCommandReboot,
 		IssuedAt: &metav1.Time{Time: server.Add(10 * time.Minute)}, NotAfter: &metav1.Time{Time: server.Add(15 * time.Minute)}}
-	if err := CheckServerClock(future, server, server, time.Second); !errors.Is(err, ErrNotYetValid) {
+	if err := CheckServerClock(future, server, server, time.Second); !errors.Is(err, ErrNotYetValid) || !strings.Contains(err.Error(), "issue it again with a new id") {
 		t.Fatalf("issued in the future of the server: %v", err)
+	}
+}
+
+// A NotYetValid refusal tells the operator to issue the request again, like
+// ClockMismatch and Expired do: the refused id never runs.
+func TestNotYetValidSaysIssueAgain(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	r := &api.SwitchCommandRequest{ID: "r", Command: api.SwitchCommandReboot,
+		IssuedAt: ptr(metav1.NewTime(now.Add(10 * time.Minute))), NotAfter: ptr(metav1.NewTime(now.Add(15 * time.Minute)))}
+	if err := CheckValidity(r, now); !errors.Is(err, ErrNotYetValid) || !strings.Contains(err.Error(), "issue it again with a new id") {
+		t.Fatalf("%v", err)
+	}
+}
+
+// A request is due to be reported its timeout plus RunningGrace after it
+// started.
+func TestReportDue(t *testing.T) {
+	start := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	if got := ReportDue(&api.SwitchCommandRequest{TimeoutSeconds: 60}, start); !got.Equal(start.Add(time.Minute + RunningGrace)) {
+		t.Fatal(got)
+	}
+	if got := ReportDue(&api.SwitchCommandRequest{}, start); !got.Equal(start.Add(DefaultTimeout + RunningGrace)) {
+		t.Fatal(got)
 	}
 }

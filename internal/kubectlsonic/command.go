@@ -41,11 +41,14 @@ type Options struct {
 	// PollInterval is how often a command's status is read. Default 1s.
 	PollInterval time.Duration
 	Out          io.Writer
-	// Terminal is set when Out is a terminal: control characters in a
-	// command's output are escaped then; everything else is always escaped.
-	// Default: whether Out is an *os.File on a terminal.
+	// Terminal is set when Out is a terminal. Default: whether Out is an
+	// *os.File on a terminal.
 	Terminal *bool
-	Now      func() time.Time
+	// RawOutput (--raw-output) passes a command's output (status.output)
+	// on as the switch reported it, when Out is not a terminal; everything
+	// else, and that output without it or on a terminal, is escaped.
+	RawOutput bool
+	Now       func() time.Time
 }
 
 func (o *Options) terminal() bool {
@@ -103,6 +106,8 @@ did. The plugin never connects to a switch.`,
 	root.PersistentFlags().StringVar(&o.Kubeconfig, "kubeconfig", "", "Path to the kubeconfig file")
 	root.PersistentFlags().StringVar(&o.Context, "context", "", "The kubeconfig context to use")
 	root.PersistentFlags().StringVarP(&o.Namespace, "namespace", "n", o.Namespace, "Namespace of the SwitchConfigs and SwitchCommands")
+	root.PersistentFlags().BoolVar(&o.RawOutput, "raw-output", o.RawOutput,
+		"Print a command's output as the switch reported it, control characters included, when standard output is not a terminal (by default it is escaped like everything else)")
 	root.SetOut(o.out())
 	root.AddCommand(statusCommand(o), diffCommand(o), runCommand(o), showCommand(o), rebootCommand(o), resultCommand(o), cancelCommand(o))
 	// Every error a command returns embeds what it read from the cluster;
@@ -120,8 +125,8 @@ func (o *Options) out() io.Writer {
 	return &escapingWriter{w: o.rawOut()}
 }
 
-// rawOut is Out without escaping, only for a command's output to something
-// other than a terminal.
+// rawOut is Out without escaping, only for a command's output with
+// --raw-output to something other than a terminal.
 func (o *Options) rawOut() io.Writer {
 	if o.Out == nil {
 		return io.Discard
@@ -224,14 +229,14 @@ func (o *Options) execute(ctx context.Context, switchName string, req api.Switch
 }
 
 // printResult prints a finished request and returns an error unless it
-// succeeded. The output is passed on as the switch reported it to
-// something other than a terminal, and escaped on a terminal; everything
-// else is always escaped.
+// succeeded. The output is passed on as the switch reported it only with
+// --raw-output to something other than a terminal; otherwise, and
+// everything else always, it is escaped.
 func (o *Options) printResult(switchName string, st *api.SwitchCommandStatus) error {
 	out := o.out()
 	if st.Output != "" {
 		w := out
-		if !o.terminal() {
+		if o.RawOutput && !o.terminal() {
 			w = o.rawOut()
 		}
 		_, _ = fmt.Fprint(w, st.Output)
@@ -451,21 +456,48 @@ func resultCommand(o *Options) *cobra.Command {
 }
 
 func cancelCommand(o *Options) *cobra.Command {
-	return &cobra.Command{
-		Use:   "cancel SWITCH",
+	var abandon bool
+	cmd := &cobra.Command{
+		Use:   "cancel SWITCH [--abandon]",
 		Short: "Remove the pending request before the switch starts it; a request the switch is running cannot be cancelled (exit 2)",
-		Args:  cobra.ExactArgs(1),
+		Long: `Remove the pending request of the switch's SwitchCommand if the switch has
+not started it (it never runs then), or if the switch finished it. A request
+the switch started and has not finished cannot be cancelled: cancel leaves it
+in place and exits with 2.
+
+--abandon also removes a started request that the switch has not reported by
+the time it should have (its start time plus its timeout plus 15 minutes):
+for a switch that does not come back after a reboot, a result the switch gave
+up, a Switch that is gone, or a switch that does not serve the SwitchCommand.
+It does not stop the request; it may still be running, or may have run. It
+records the request in the annotation ` + AnnotationAbandoned + `. The switch
+never runs a Reboot id it started again, and a new command gets a new id.`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := o.client()
 			if err != nil {
 				return err
 			}
-			res, err := Cancel(cmd.Context(), c, o.Namespace, args[0])
+			var res Cancellation
+			if abandon {
+				res, err = Abandon(cmd.Context(), c, o.Namespace, args[0], o.Now())
+			} else {
+				res, err = Cancel(cmd.Context(), c, o.Namespace, args[0])
+			}
 			switch {
 			case err != nil:
 				return err
 			case res.ID == "":
 				_, _ = fmt.Fprintf(o.out(), "%s has no pending request\n", args[0])
+			case res.Abandoned:
+				started := "at an unknown time"
+				if res.StartTime != nil {
+					started = "at " + res.StartTime.UTC().Format(time.RFC3339)
+				}
+				_, _ = fmt.Fprintf(o.out(), "WARNING: request %s (%s) on %s was abandoned: the switch started it %s and has not reported it. "+
+					"It was removed from the SwitchCommand but NOT stopped: it may still be running, or may have run (a Reboot may have rebooted the switch). "+
+					"The switch does not run this id again; a new command gets a new id. Annotation %s records it\n",
+					res.ID, res.Command, args[0], started, AnnotationAbandoned)
 			case res.Phase == "":
 				_, _ = fmt.Fprintf(o.out(), "request %s removed from %s before the switch started it; it never runs\n", res.ID, args[0])
 			default:
@@ -474,4 +506,6 @@ func cancelCommand(o *Options) *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&abandon, "abandon", false, "Also remove a request the switch started and has not reported by its start time plus its timeout plus 15m; it is not stopped")
+	return cmd
 }

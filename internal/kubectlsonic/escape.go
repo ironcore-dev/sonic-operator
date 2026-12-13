@@ -21,9 +21,10 @@ import (
 // standard output is an escapingWriter (see Options.out), and every error a
 // command returns is escaped (see escapedError); main escapes what it
 // prints to stderr as well. The one exception is a command's output
-// (status.output) printed to something other than a terminal, which is
-// passed on as the switch reported it, for programs that read it (see
-// Options.rawOut). --raw prints JSON whose strings have every control
+// (status.output) printed with --raw-output to something other than a
+// terminal, which is passed on as the switch reported it, for programs that
+// read it (see Options.rawOut); whoever opts in must not pass it on to a
+// terminal (less -R, tee). --raw prints JSON whose strings have every control
 // character escaped by the encoder (see escapeJSON).
 
 // EscapeControl escapes the control characters of s other than newline and

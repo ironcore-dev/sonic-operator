@@ -31,6 +31,15 @@ REMOTE_TXN_DIR="/var/lib/sonic-operator-txn"
 # ${REMOTE_HOST_JOURNAL_DIR}, so that both use the same journals. It is
 # created and mounted always.
 REMOTE_HOST_JOURNAL_DIR="/var/lib/sonic-operator-host-journal"
+# The switchlet's state: its credentials (--switchlet-credentials-dir,
+# default /var/lib/sonic-operator/switchlet) and the record of the Reboot
+# requests it started (--switchlet-command-record-dir, default
+# /var/lib/sonic-operator/switchlet-commands). Both must survive a reboot and
+# a replacement of the agent container, so they live on the host, mounted at
+# the same path. Without the mount the record would be lost with the
+# container on every redeploy, and a Reboot id could run again within its
+# validity.
+REMOTE_STATE_DIR="/var/lib/sonic-operator"
 
 # Extra agent flags. The default lets the operator write network configuration;
 # set AGENT_ARGS="" for a read-only agent.
@@ -96,13 +105,13 @@ for h in "${SWITCH_IPS[@]}"; do
   # Install the TLS material root-only; the agent rejects anything laxer.
   tar -C "${TLS_DIR}" -cf - ca.crt server.crt server.key |
     sshpass -p 'admin' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "admin@${h}" \
-      "sudo install -d -m 0700 -o root -g root ${REMOTE_TLS_DIR} ${REMOTE_JOURNAL_DIR} ${REMOTE_TXN_DIR} ${REMOTE_HOST_JOURNAL_DIR} && sudo tar -C ${REMOTE_TLS_DIR} --no-same-owner -xf - && sudo sh -c 'chown root:root ${REMOTE_TLS_DIR}/* && chmod 0600 ${REMOTE_TLS_DIR}/*'"
+      "sudo install -d -m 0700 -o root -g root ${REMOTE_TLS_DIR} ${REMOTE_JOURNAL_DIR} ${REMOTE_TXN_DIR} ${REMOTE_HOST_JOURNAL_DIR} ${REMOTE_STATE_DIR} && sudo tar -C ${REMOTE_TLS_DIR} --no-same-owner -xf - && sudo sh -c 'chown root:root ${REMOTE_TLS_DIR}/* && chmod 0600 ${REMOTE_TLS_DIR}/*'"
 
   # Execute remote commands to load image and restart container.
   # Pass variables as arguments to the remote script for safety and clarity.
   # ssh joins its arguments into one remote command line, so each argument is
   # quoted; otherwise AGENT_ARGS would be split into separate arguments.
-  sshpass -p 'admin' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "admin@${h}" "bash -s -- $(printf '%q ' "${CONTAINER_NAME}" "${IMAGE_SPEC}" "${REMOTE_TLS_DIR}" "${REMOTE_JOURNAL_DIR}" "${AGENT_ARGS}" "${REMOTE_TXN_DIR}" "${REMOTE_HOST_JOURNAL_DIR}")" <<'EOF'
+  sshpass -p 'admin' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "admin@${h}" "bash -s -- $(printf '%q ' "${CONTAINER_NAME}" "${IMAGE_SPEC}" "${REMOTE_TLS_DIR}" "${REMOTE_JOURNAL_DIR}" "${AGENT_ARGS}" "${REMOTE_TXN_DIR}" "${REMOTE_HOST_JOURNAL_DIR}" "${REMOTE_STATE_DIR}")" <<'EOF'
     set -eux
 
     REMOTE_CONTAINER_NAME="$1"
@@ -112,6 +121,7 @@ for h in "${SWITCH_IPS[@]}"; do
     AGENT_ARGS="$5"
     TXN_DIR="$6"
     HOST_JOURNAL_DIR="$7"
+    STATE_DIR="$8"
 
     echo "Loading docker image on remote host..."
     docker load < /tmp/image.tar
@@ -135,6 +145,7 @@ for h in "${SWITCH_IPS[@]}"; do
       -v "${JOURNAL_DIR}:${JOURNAL_DIR}:rw" \
       -v "${TXN_DIR}:${TXN_DIR}:rw" \
       -v "${HOST_JOURNAL_DIR}:${HOST_JOURNAL_DIR}:rw" \
+      -v "${STATE_DIR}:${STATE_DIR}:rw" \
       "${REMOTE_IMAGE_SPEC}" \
       -port 57400 \
       -bind-address 0.0.0.0 \

@@ -27,7 +27,7 @@ import (
 
 var (
 	switchletCommands      = flag.Bool("switchlet-commands", false, "In switchlet mode, run the pending request of this switch's SwitchCommand and write the result to its status. Only the fixed allowlist runs; Reboot also needs the write ceiling group reboot")
-	switchletCommandRecord = flag.String("switchlet-command-record-dir", "/var/lib/sonic-operator/switchlet-commands", "Private (0700) directory, on storage that survives a reboot, of the switch's record of the Reboot requests it started: an id it holds never runs again. Without a usable record no Reboot runs")
+	switchletCommandRecord = flag.String("switchlet-command-record-dir", "/var/lib/sonic-operator/switchlet-commands", "Private (0700) directory of the switch's record of the Reboot requests it started: an id it holds never runs again. Created with its missing parents; it must be on host storage that survives a reboot and a replacement of the agent (mount it from the host in a container). Without a usable record no Reboot runs")
 	switchletCommandOutput = flag.Int("switchlet-command-output-bytes", 64*1024, "Output kept of one SwitchCommand request, at most 262144 bytes; the rest is counted and cut")
 )
 

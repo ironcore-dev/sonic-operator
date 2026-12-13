@@ -67,8 +67,8 @@ func FleetStatus(ctx context.Context, c client.Reader, namespace string, out io.
 	_, _ = fmt.Fprintln(w, "SWITCH\tSTATE\tDELIVERY\tCONNECTED\tCONFIG\tAPPLIED\tFAILED\tCONFIGURED\tCOMMAND")
 	for _, name := range slices.Sorted(maps.Keys(views)) {
 		v := views[name]
-		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", name, v.state(), v.delivery(), v.connected(), v.configGeneration(),
-			v.applied(), v.failed(), v.configured(), v.lastCommand())
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", cells(name, v.state(), v.delivery(), v.connected(), v.configGeneration(),
+			v.applied(), v.failed(), v.configured(), v.lastCommand())...)
 	}
 	return w.Flush()
 }
@@ -102,7 +102,7 @@ func SwitchStatus(ctx context.Context, c client.Reader, namespace, name string, 
 		return fmt.Errorf("switch %s not found: no Switch, SwitchConfig or SwitchCommand of that name", name)
 	}
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	row := func(k, val string) { _, _ = fmt.Fprintf(w, "%s:\t%s\n", k, val) }
+	row := func(k, val string) { _, _ = fmt.Fprintf(w, "%s:\t%s\n", k, cell(val)) }
 	row("Switch", name)
 	if v.sw != nil {
 		row("State", v.state())
@@ -134,6 +134,9 @@ func SwitchStatus(ctx context.Context, c client.Reader, namespace, name string, 
 		if st := v.command.Status; st.RequestID != "" {
 			row("Last command", fmt.Sprintf("%s %s: %s %s", st.RequestID, st.Command, st.Phase, st.Reason))
 		}
+		if a := v.command.Annotations[AnnotationAbandoned]; a != "" {
+			row("Abandoned request", a)
+		}
 	}
 	if err := w.Flush(); err != nil {
 		return err
@@ -155,9 +158,30 @@ func printConditions(out io.Writer, title string, conditions []metav1.Condition)
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	_, _ = fmt.Fprintln(w, "  TYPE\tSTATUS\tREASON\tGENERATION\tMESSAGE")
 	for _, c := range conditions {
-		_, _ = fmt.Fprintf(w, "  %s\t%s\t%s\t%d\t%s\n", c.Type, c.Status, c.Reason, c.ObservedGeneration, oneLine(c.Message, 120))
+		_, _ = fmt.Fprintf(w, "  %s\t%s\t%s\t%s\t%s\n", cells(c.Type, string(c.Status), c.Reason, fmt.Sprint(c.ObservedGeneration), oneLine(c.Message, 120))...)
 	}
 	_ = w.Flush()
+}
+
+// cell returns s for one cell of a table, escaped before it reaches
+// tabwriter: EscapeControl escapes the control characters, among them the
+// ones tabwriter acts on (vertical tab, form feed, carriage return), and a
+// byte that is not UTF-8, such as tabwriter's escape byte 0xff; cell also
+// escapes tab and newline, which EscapeControl keeps, so that a value from
+// the cluster can add neither a column nor a row. The only real tabs and
+// newlines of a table are the ones the plugin writes between cells.
+func cell(s string) string {
+	return cellEscaper.Replace(EscapeControl(s))
+}
+
+var cellEscaper = strings.NewReplacer("\t", `\t`, "\n", `\n`)
+
+func cells(values ...string) []any {
+	out := make([]any, len(values))
+	for i, v := range values {
+		out[i] = cell(v)
+	}
+	return out
 }
 
 func oneLine(s string, n int) string {
@@ -249,6 +273,9 @@ func (v *switchView) lastCommand() string {
 		return fmt.Sprintf("%s %s", r.Command, phaseOf(v.command, r.ID))
 	}
 	if st := v.command.Status; st.RequestID != "" {
+		if v.command.Spec.Request == nil && !api.SwitchCommandTerminal(st.Phase) && abandonedID(v.command) == st.RequestID {
+			return fmt.Sprintf("%s %s (abandoned)", st.Command, st.Phase)
+		}
 		return fmt.Sprintf("%s %s", st.Command, st.Phase)
 	}
 	return "-"

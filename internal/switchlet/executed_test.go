@@ -4,6 +4,7 @@ package switchlet
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,5 +91,146 @@ func TestFitCommandStatus(t *testing.T) {
 	ok := api.SwitchCommandStatus{Message: "fine", BootID: "6f1c3c1e-0000-4000-8000-00000000000a", ExecutedBy: "switch:leaf:t:1"}
 	if got := fitCommandStatus(ok); got != ok {
 		t.Fatalf("changed a status that fits: %+v", got)
+	}
+}
+
+func rebootRequest(now time.Time) *api.SwitchCommandRequest {
+	return &api.SwitchCommandRequest{ID: "boot-1", Command: api.SwitchCommandReboot,
+		IssuedAt: &metav1.Time{Time: now.Add(-time.Minute)}, NotAfter: &metav1.Time{Time: now.Add(4 * time.Minute)}}
+}
+
+// The record directory is created with its missing parents, as the flag
+// help and the docs say: on a switch without /var/lib/sonic-operator a
+// Reboot is not refused for it. Every created component is private.
+func TestExecutedRecordCreatesMissingParents(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "sonic-operator", "switchlet-commands")
+	now := time.Now()
+	r := newExecutedRecord(dir)
+	if err := r.Usable(now); err != nil {
+		t.Fatalf("record with a missing parent directory is unusable: %v", err)
+	}
+	if err := r.Add(entryFor(rebootRequest(now), "uid", "boot-a", now), now); err != nil {
+		t.Fatalf("record with a missing parent directory is unusable: %v", err)
+	}
+	for _, p := range []string{filepath.Join(base, "sonic-operator"), dir} {
+		if info, err := os.Lstat(p); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+			t.Fatalf("%s: %v %v", p, info, err)
+		}
+	}
+}
+
+// The path to the record is refused when a component is a symbolic link,
+// a parent others can write to (without the sticky bit), or a component
+// owned by another user; the directory itself must be 0700 and the
+// agent's, and so must the record file.
+func TestExecutedRecordPathIsChecked(t *testing.T) {
+	now := time.Now()
+	base := t.TempDir()
+
+	real := filepath.Join(base, "real")
+	if err := os.Mkdir(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	open := filepath.Join(base, "open")
+	if err := os.Mkdir(open, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(open, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	sticky := filepath.Join(base, "sticky")
+	if err := os.Mkdir(sticky, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sticky, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		dir  string
+		want string
+	}{
+		{filepath.Join(link, "commands"), "symbolic link"},
+		{link, "symbolic link"},
+		{filepath.Join(open, "commands"), "can be written by everyone"},
+	} {
+		if err := newExecutedRecord(tc.dir).Usable(now); !errors.Is(err, ErrRecordUnavailable) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v", tc.dir, err)
+		}
+	}
+	if err := newExecutedRecord(filepath.Join(sticky, "commands")).Usable(now); err != nil {
+		t.Errorf("below a sticky directory: %v", err)
+	}
+
+	// Owned by another user: the directory, then the record file.
+	dir := filepath.Join(base, "mine")
+	r := newExecutedRecord(dir)
+	if err := r.Add(entryFor(rebootRequest(now), "uid", "boot-a", now), now); err != nil {
+		t.Fatal(err)
+	}
+	orig := processUID
+	t.Cleanup(func() { processUID = orig })
+	other := orig() + 1
+	processUID = func() uint32 { return other }
+	if _, err := r.Lookup("boot-1", now); !errors.Is(err, ErrRecordUnavailable) || !strings.Contains(err.Error(), fmt.Sprintf("(uid %d)", other)) {
+		t.Fatalf("a directory of another user: %v", err)
+	}
+	processUID = orig
+	// A record file of another user in the agent's directory.
+	if os.Geteuid() == 0 {
+		if err := os.Chown(filepath.Join(dir, executedRecordFile), 65534, 65534); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Lookup("boot-1", now); !errors.Is(err, ErrRecordUnavailable) {
+			t.Fatalf("a record file of another user: %v", err)
+		}
+		return
+	}
+	if _, err := readRecordFile(filepath.Join(dir, executedRecordFile)); err != nil {
+		t.Fatal(err)
+	}
+	processUID = func() uint32 { return other }
+	if _, err := readRecordFile(filepath.Join(dir, executedRecordFile)); err == nil || !strings.Contains(err.Error(), "owned by the agent's user") {
+		t.Fatalf("a record file of another user: %v", err)
+	}
+}
+
+// A full record or one that cannot be written is found unusable before the
+// request is written as Running.
+func TestExecutedRecordUsable(t *testing.T) {
+	now := time.Now()
+	dir := filepath.Join(t.TempDir(), "commands")
+	r := newExecutedRecord(dir)
+	if err := r.Usable(now); err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Usable(now); !errors.Is(err, ErrRecordUnavailable) {
+			t.Fatalf("read-only directory: %v", err)
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range maxExecutedRecords {
+		req := rebootRequest(now)
+		req.ID = fmt.Sprintf("old-%d", i)
+		if err := r.Add(entryFor(req, "", "", now), now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.Usable(now); !errors.Is(err, ErrRecordUnavailable) || !strings.Contains(err.Error(), "the most it keeps") {
+		t.Fatalf("full record: %v", err)
+	}
+	// An id it holds is refused with errAlreadyRecorded.
+	if err := r.Add(entryFor(&api.SwitchCommandRequest{ID: "old-1", Command: api.SwitchCommandReboot}, "", "", now), now); !errors.Is(err, errAlreadyRecorded) {
+		t.Fatalf("recorded id: %v", err)
 	}
 }

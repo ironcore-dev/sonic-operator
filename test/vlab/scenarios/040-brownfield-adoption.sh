@@ -87,6 +87,7 @@ docker run -d --user 0 --name "${name}" --entrypoint /switch-agent-server --netw
   -v /var/lib/sonic-operator-network:/var/lib/sonic-operator-network:rw \
   -v /var/lib/sonic-operator-txn:/var/lib/sonic-operator-txn:rw \
   -v /var/lib/sonic-operator-host-journal:/var/lib/sonic-operator-host-journal:rw \
+  -v /var/lib/sonic-operator:/var/lib/sonic-operator:rw \
   "${image}" -port 57400 -bind-address 0.0.0.0 \
   -tls-cert-file "${tls}/server.crt" -tls-key-file "${tls}/server.key" -tls-client-ca-file "${tls}/ca.crt" \
   "$@" >/dev/null
