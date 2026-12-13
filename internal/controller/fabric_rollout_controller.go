@@ -239,10 +239,15 @@ func releaseNames(list []api.FabricRolloutRelease) []string {
 	return names
 }
 
+// reasonDeliveryChanged is the earlier name of
+// FabricRolloutReasonOutOfOrderApply. A status a previous manager paused
+// with it stays paused until an operator resumes.
+const reasonDeliveryChanged = "DeliveryChanged"
+
 func stickyPause(st *api.FabricRolloutStatus) bool {
 	return st.Phase == api.FabricRolloutPaused && (st.Reason == api.FabricRolloutReasonFailed ||
 		st.Reason == api.FabricRolloutReasonDeadlineExceeded || st.Reason == api.FabricRolloutReasonSuperseded ||
-		st.Reason == api.FabricRolloutReasonOutOfOrderApply)
+		st.Reason == api.FabricRolloutReasonOutOfOrderApply || st.Reason == reasonDeliveryChanged)
 }
 
 // addStalled lists a switch as stalled if the list has room.

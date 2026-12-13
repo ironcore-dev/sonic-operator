@@ -531,3 +531,19 @@ func TestRolloutDecisionWritesOnlyTheReleasedRevision(t *testing.T) {
 		})
 	}
 }
+
+// A status paused by a previous manager with the reason's earlier name,
+// DeliveryChanged, stays paused until an operator resumes.
+func TestRolloutKeepsAPauseWithTheEarlierReasonName(t *testing.T) {
+	f := newStepFixture(t, api.FabricRollout{})
+	f.converged("a", nil)
+	f.pending("a", "R1")
+	prev := &api.FabricRolloutStatus{Phase: api.FabricRolloutPaused, Reason: reasonDeliveryChanged, Message: "paused by an earlier manager"}
+	if st := f.step(prev); st.Phase != api.FabricRolloutPaused || st.Reason != reasonDeliveryChanged || len(st.Batch) != 0 {
+		t.Fatalf("want the pause kept, got %v %s/%s: %s", releaseNames(st.Batch), st.Phase, st.Reason, st.Message)
+	}
+	f.in.spec.Resume = "1"
+	if st := f.step(prev); !inBatch(st, "a") {
+		t.Fatalf("want the resume to continue, got %v %s/%s: %s", releaseNames(st.Batch), st.Phase, st.Reason, st.Message)
+	}
+}
