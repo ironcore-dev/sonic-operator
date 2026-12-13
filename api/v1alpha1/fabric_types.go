@@ -204,16 +204,11 @@ type FabricRolloutRelease struct {
 	// +required
 	// +kubebuilder:validation:MaxLength=64
 	Revision string `json:"revision"`
-	// SwitchGeneration is, in the batch, the Switch's metadata.generation
-	// when the revision was released; 0 when it is not known. A change of
-	// the Switch's spec, such as spec.configDelivery, while it is released
-	// is seen by it.
-	// +optional
-	SwitchGeneration int64 `json:"switchGeneration,omitempty"`
-	// Switchlet is set, in the batch, when the switch was delivered by its
-	// switchlet when the revision was released. The manager can tell that a
-	// revision was never sent only for a switch it delivered by push since
-	// the release.
+	// Switchlet is set, in the batch, when the Switch's spec.configDelivery
+	// was Switchlet when the revision was released, or at any rollout step
+	// since. A switchlet applies whatever its SwitchConfig carries, so the
+	// manager can tell that a revision was never applied only for a switch
+	// whose spec.configDelivery was Push throughout.
 	// +optional
 	Switchlet bool `json:"switchlet,omitempty"`
 }

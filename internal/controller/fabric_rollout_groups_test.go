@@ -355,7 +355,7 @@ func TestRolloutReleasesARepairAheadOfItsStageOnlyOnceCompiled(t *testing.T) {
 
 	// Compiled against the current inputs, the repair goes first.
 	f.pending("leaf-1b", "Fix")
-	if st = f.step(st); !slices.Equal(st.Batch, []api.FabricRolloutRelease{{Switch: "leaf-1b", Revision: unitRevision("Fix"), SwitchGeneration: 1}}) {
+	if st = f.step(st); !slices.Equal(st.Batch, []api.FabricRolloutRelease{{Switch: "leaf-1b", Revision: unitRevision("Fix")}}) {
 		t.Fatalf("want batch [leaf-1b] with its current revision once compiled, got %v (%s/%s: %s)", st.Batch, st.Phase, st.Reason, st.Message)
 	}
 }

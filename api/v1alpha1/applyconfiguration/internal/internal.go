@@ -327,9 +327,6 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: switch
       type:
         scalar: string
-    - name: switchGeneration
-      type:
-        scalar: numeric
     - name: switchlet
       type:
         scalar: boolean

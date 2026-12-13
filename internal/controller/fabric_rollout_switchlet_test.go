@@ -43,7 +43,8 @@ func TestRolloutWaitsForASwitchletSwitchWhoseRevisionIsSuperseded(t *testing.T) 
 			prev := &api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing, BatchNumber: 1,
 				Batch: []api.FabricRolloutRelease{{Switch: "s", Revision: unitRevision("R1")}}, BatchStartedAt: &metav1.Time{Time: f.in.now}}
 			st := f.step(prev)
-			if !slices.Equal(st.Batch, prev.Batch) {
+			want := []api.FabricRolloutRelease{{Switch: "s", Revision: unitRevision("R1"), Switchlet: true}}
+			if !slices.Equal(st.Batch, want) {
 				t.Fatalf("want the switchlet switch s to stay the only release until it converges, got %v (%s/%s: %s)", releaseNames(st.Batch), st.Phase, st.Reason, st.Message)
 			}
 			if st.Phase != api.FabricRolloutProgressing {
@@ -253,19 +254,28 @@ func TestRolloutTracksASwitchWhoseDeliveryChangesToSwitchlet(t *testing.T) {
 // changes to Push the manager has not sent R1, but the switchlet may still
 // be applying it: the switch stays in its batch instead of leaving it as
 // never sent. The same holds when the switch was delivered by push at the
-// release and its spec changed since (it may have been Switchlet in
-// between).
+// release and a rollout step saw it as Switchlet since, and when the
+// manager flag --enable-switchlet-delivery is toggled by a restart (which
+// changes no generation).
 func TestRolloutWaitsForASwitchWhoseDeliveryChangesToPush(t *testing.T) {
-	enableSwitchletDelivery(t, true)
 	for _, tc := range []struct {
 		name  string
 		start api.ConfigDelivery
+		// flips are applied one per step, each followed by a step.
 		flips []api.ConfigDelivery
+		// flag is the manager's --enable-switchlet-delivery at each step
+		// after the release (true when empty).
+		flag []bool
 	}{
-		{"switchlet to push", api.ConfigDeliverySwitchlet, []api.ConfigDelivery{api.ConfigDeliveryPush}},
-		{"push to switchlet and back", api.ConfigDeliveryPush, []api.ConfigDelivery{api.ConfigDeliverySwitchlet, api.ConfigDeliveryPush}},
+		{name: "switchlet to push", start: api.ConfigDeliverySwitchlet, flips: []api.ConfigDelivery{api.ConfigDeliveryPush}},
+		{name: "push to switchlet and back", start: api.ConfigDeliveryPush, flips: []api.ConfigDelivery{api.ConfigDeliverySwitchlet, api.ConfigDeliveryPush}},
+		{name: "flag toggled by restarts", start: api.ConfigDeliverySwitchlet, flag: []bool{false, true, false}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			enableSwitchletDelivery(t, true)
+			if len(tc.flag) > 0 {
+				enableSwitchletDelivery(t, false)
+			}
 			f := newStepFixture(t, api.FabricRollout{})
 			f.converged("s", nil)
 			f.converged("t", nil)
@@ -276,16 +286,24 @@ func TestRolloutWaitsForASwitchWhoseDeliveryChangesToPush(t *testing.T) {
 				t.Fatalf("setup: want batch [s], got %v", releaseNames(st.Batch))
 			}
 			f.written("s", "R1", false)
-			for _, d := range tc.flips {
-				f.flipDelivery("s", d)
-			}
 			f.pending("s", "R2")
 			f.pending("t", "R2")
-			if st = f.step(st); !inBatch(st, "s") || !containsRelease(st.Batch, "s", unitRevision("R1")) {
-				t.Fatalf("want s to stay in its batch while its switchlet may apply R1, got %v (%s/%s: %s)", releaseNames(st.Batch), st.Phase, st.Reason, st.Message)
+			check := func() {
+				t.Helper()
+				if st = f.step(st); !inBatch(st, "s") || !containsRelease(st.Batch, "s", unitRevision("R1")) {
+					t.Fatalf("want s to stay in its batch while its switchlet may apply R1, got %v (%s/%s: %s)", releaseNames(st.Batch), st.Phase, st.Reason, st.Message)
+				}
+				if inBatch(st, "t") {
+					t.Fatalf("released t while s may still apply R1 (batchSize 1): %v", releaseNames(st.Batch))
+				}
 			}
-			if inBatch(st, "t") {
-				t.Fatalf("released t while s may still apply R1 (batchSize 1): %v", releaseNames(st.Batch))
+			for _, d := range tc.flips {
+				f.flipDelivery("s", d)
+				check()
+			}
+			for _, on := range tc.flag {
+				enableSwitchletDelivery(t, on)
+				check()
 			}
 		})
 	}
@@ -304,7 +322,7 @@ func TestRolloutListsAJoinThatDoesNotFitTheBatchAsStalled(t *testing.T) {
 		n := fmt.Sprintf("in-%03d", i)
 		f.converged(n, nil)
 		f.pending(n, "R1")
-		prev.Batch = append(prev.Batch, api.FabricRolloutRelease{Switch: n, Revision: unitRevision("R1"), SwitchGeneration: 1})
+		prev.Batch = append(prev.Batch, api.FabricRolloutRelease{Switch: n, Revision: unitRevision("R1")})
 	}
 	// One switch whose push-written R1 was never sent and was superseded,
 	// and whose delivery now changes to Switchlet.
@@ -318,5 +336,36 @@ func TestRolloutListsAJoinThatDoesNotFitTheBatchAsStalled(t *testing.T) {
 	}
 	if !slices.Contains(st.Stalled, "x") || inBatch(st, "x") {
 		t.Fatalf("want x listed as stalled, got stalled %v (%s/%s: %s)", st.Stalled, st.Phase, st.Reason, st.Message)
+	}
+}
+
+// An edit of a push switch's spec that does not touch spec.configDelivery
+// (here spec.management.host, which the manager's own host controller
+// patches) bumps the Switch's metadata.generation. A released revision that
+// was written, never sent and superseded still leaves its batch: nothing
+// sends it (the compiler holds the newer revision), and waiting for it
+// would only end at the progress deadline with a pause.
+func TestRolloutLetsAnUnsentSupersededReleaseLeaveAfterAnUnrelatedSpecEdit(t *testing.T) {
+	f := newStepFixture(t, api.FabricRollout{})
+	f.converged("s", nil)
+	f.converged("t", nil)
+	f.pending("s", "R1")
+	st := f.step(&api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing})
+	if len(st.Batch) != 1 || st.Batch[0].Switch != "s" {
+		t.Fatalf("setup: want batch [s], got %v", releaseNames(st.Batch))
+	}
+	f.written("s", "R1", false) // written, never sent (push delivery)
+	f.pending("s", "R2")        // superseded
+	f.pending("t", "R2")
+	// Unrelated spec edit; delivery stays Push.
+	f.in.members["s"].Spec.Management.Host = "10.0.0.9"
+	f.in.members["s"].Generation++
+
+	st = f.step(st)
+	if inBatch(st, "s") && containsRelease(st.Batch, "s", unitRevision("R1")) {
+		// Show where this ends: the deadline.
+		f.in.now = f.in.now.Add(f.in.deadline() + 1)
+		st2 := f.step(st)
+		t.Fatalf("push switch s (delivery never changed) keeps an unsent, superseded R1 in its batch after an unrelated spec edit; nothing sends R1, so the batch only ends at the deadline: %s/%s: %s", st2.Phase, st2.Reason, st2.Message)
 	}
 }

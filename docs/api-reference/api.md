@@ -526,8 +526,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `switch` _string_ | Switch is the name of the Switch. |  | MaxLength: 253 <br /> |
 | `revision` _string_ | Revision is the SwitchConfig revision (see Switch<br />status.switchConfigRevision). |  | MaxLength: 64 <br /> |
-| `switchGeneration` _integer_ | SwitchGeneration is, in the batch, the Switch's metadata.generation<br />when the revision was released; 0 when it is not known. A change of<br />the Switch's spec, such as spec.configDelivery, while it is released<br />is seen by it. |  |  |
-| `switchlet` _boolean_ | Switchlet is set, in the batch, when the switch was delivered by its<br />switchlet when the revision was released. The manager can tell that a<br />revision was never sent only for a switch it delivered by push since<br />the release. |  |  |
+| `switchlet` _boolean_ | Switchlet is set, in the batch, when the Switch's spec.configDelivery<br />was Switchlet when the revision was released, or at any rollout step<br />since. A switchlet applies whatever its SwitchConfig carries, so the<br />manager can tell that a revision was never applied only for a switch<br />whose spec.configDelivery was Push throughout. |  |  |
 
 
 #### FabricRolloutStage

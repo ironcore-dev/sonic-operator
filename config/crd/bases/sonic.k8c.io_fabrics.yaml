@@ -300,20 +300,13 @@ spec:
                           description: Switch is the name of the Switch.
                           maxLength: 253
                           type: string
-                        switchGeneration:
-                          description: |-
-                            SwitchGeneration is, in the batch, the Switch's metadata.generation
-                            when the revision was released; 0 when it is not known. A change of
-                            the Switch's spec, such as spec.configDelivery, while it is released
-                            is seen by it.
-                          format: int64
-                          type: integer
                         switchlet:
                           description: |-
-                            Switchlet is set, in the batch, when the switch was delivered by its
-                            switchlet when the revision was released. The manager can tell that a
-                            revision was never sent only for a switch it delivered by push since
-                            the release.
+                            Switchlet is set, in the batch, when the Switch's spec.configDelivery
+                            was Switchlet when the revision was released, or at any rollout step
+                            since. A switchlet applies whatever its SwitchConfig carries, so the
+                            manager can tell that a revision was never applied only for a switch
+                            whose spec.configDelivery was Push throughout.
                           type: boolean
                       required:
                       - revision
@@ -353,20 +346,13 @@ spec:
                           description: Switch is the name of the Switch.
                           maxLength: 253
                           type: string
-                        switchGeneration:
-                          description: |-
-                            SwitchGeneration is, in the batch, the Switch's metadata.generation
-                            when the revision was released; 0 when it is not known. A change of
-                            the Switch's spec, such as spec.configDelivery, while it is released
-                            is seen by it.
-                          format: int64
-                          type: integer
                         switchlet:
                           description: |-
-                            Switchlet is set, in the batch, when the switch was delivered by its
-                            switchlet when the revision was released. The manager can tell that a
-                            revision was never sent only for a switch it delivered by push since
-                            the release.
+                            Switchlet is set, in the batch, when the Switch's spec.configDelivery
+                            was Switchlet when the revision was released, or at any rollout step
+                            since. A switchlet applies whatever its SwitchConfig carries, so the
+                            manager can tell that a revision was never applied only for a switch
+                            whose spec.configDelivery was Push throughout.
                           type: boolean
                       required:
                       - revision

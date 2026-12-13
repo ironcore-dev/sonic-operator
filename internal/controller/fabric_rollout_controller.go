@@ -214,18 +214,21 @@ func containsRelease(list []api.FabricRolloutRelease, sw, revision string) bool 
 	return slices.ContainsFunc(list, func(r api.FabricRolloutRelease) bool { return r.Switch == sw && r.Revision == revision })
 }
 
-// pushedSinceRelease reports whether the manager delivered the switch of
-// release r by push from the release until now, so that a generation it
-// never sent was sent by nobody. A switch delivered by its switchlet at the
-// release, or whose spec changed since (spec.configDelivery may have been
-// Switchlet in between), may be applying a generation that the manager
-// never sent. A release recorded without the Switch's generation (by an
-// older manager) is judged by the switch's current delivery, as before.
+// pushedSinceRelease reports whether the switch of release r was delivered
+// by push from the release until now, so that a generation the manager
+// never sent (see switchConfigSent) was applied by nobody. A switchlet
+// applies whatever its SwitchConfig carries and reports it only once it
+// confirmed it, so the generation may be applying when spec.configDelivery
+// asks for Switchlet now, asked for it at the release, or asked for it at
+// any rollout step since (r.Switchlet records the last two, see
+// evaluateBatch). The spec is read without the manager flag
+// --enable-switchlet-delivery: the flag changes what the manager does, not
+// what runs on the switch, and a restart that toggles it changes no
+// generation. A change of the spec that no rollout step observed (to
+// Switchlet and back between two steps) is not seen; other spec changes,
+// such as spec.management.host, do not matter.
 func (in *rolloutInput) pushedSinceRelease(sw *api.Switch, r api.FabricRolloutRelease) bool {
-	if !in.pushes(sw) || r.Switchlet {
-		return false
-	}
-	return r.SwitchGeneration == 0 || r.SwitchGeneration == sw.Generation
+	return in.pushes(sw) && !sw.UsesSwitchlet() && !r.Switchlet
 }
 
 func releaseNames(list []api.FabricRolloutRelease) []string {
@@ -640,7 +643,7 @@ func (in *rolloutInput) joinDeliveryChanges(st *api.FabricRolloutStatus, names [
 			// the switch as stalled, or counts it.
 			continue
 		}
-		st.Batch = append(st.Batch, api.FabricRolloutRelease{Switch: name, Revision: sw.Status.SwitchConfigRevision, SwitchGeneration: sw.Generation, Switchlet: true})
+		st.Batch = append(st.Batch, api.FabricRolloutRelease{Switch: name, Revision: sw.Status.SwitchConfigRevision, Switchlet: true})
 		joined = append(joined, name)
 	}
 	if len(joined) == 0 {
@@ -752,6 +755,9 @@ func (in *rolloutInput) evaluateBatch(st *api.FabricRolloutStatus) ([]string, []
 		if sw == nil {
 			continue // deleted or left the fabric
 		}
+		// Remembered until the switch leaves the batch: its switchlet may
+		// apply the released generation from now on.
+		r.Switchlet = r.Switchlet || sw.UsesSwitchlet()
 		state := releaseState(sw, in.configs[r.Switch], r.Revision, in.fabric)
 		if state == memberWaiting && in.pushes(sw) && supersededWritten(sw, in.configs[r.Switch], r.Revision, in.fabric) {
 			switch {
@@ -996,8 +1002,7 @@ func selectBatch(in rolloutInput, st *api.FabricRolloutStatus, candidates []stri
 		}
 		picked[c] = true
 		sw := in.members[c]
-		batch = append(batch, api.FabricRolloutRelease{Switch: c, Revision: pendingRevision(sw, in.fabric),
-			SwitchGeneration: sw.Generation, Switchlet: switchutil.DeliveredBySwitchlet(sw)})
+		batch = append(batch, api.FabricRolloutRelease{Switch: c, Revision: pendingRevision(sw, in.fabric), Switchlet: sw.UsesSwitchlet()})
 	}
 	waited := map[string]bool{}
 	for _, w := range waits {
