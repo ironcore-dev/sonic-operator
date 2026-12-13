@@ -418,3 +418,60 @@ func TestConditionMessageCutKeepsRunes(t *testing.T) {
 		t.Fatalf("%q", got)
 	}
 }
+
+// Two different values never print alike on one line: a backslash is
+// escaped too, so that the text \x1b does not print like an ESC byte, the
+// text \n not like a newline, and the text \u202e not like the bidi
+// control. An error escaped by a command is not escaped again.
+//
+// Before, a backslash was printed as it is.
+func TestEscapeLineIsInjective(t *testing.T) {
+	for _, p := range [][2]string{
+		{"\x1b[31m", `\x1b[31m`},
+		{"a\nb", `a\nb`},
+		{"\u202e", `\u202e`},
+		{"\U000e0100", `\U000e0100`},
+		{"\U000e0100", "\ue010" + "0"},
+		{`a\`, `a\\`},
+	} {
+		if EscapeLine(p[0]) == EscapeLine(p[1]) {
+			t.Errorf("%q and %q both print as %q", p[0], p[1], EscapeLine(p[0]))
+		}
+	}
+	if got := EscapeLine(`C:\dir` + "\x1b"); got != `C:\\dir\x1b` {
+		t.Fatalf("EscapeLine: %q", got)
+	}
+	err := escapeError(errors.New(`bad \x1b` + "\x1b"))
+	if got := ErrorLine(escapeError(err)); got != `bad \\x1b\x1b` {
+		t.Fatalf("an escaped error was escaped again: %q", got)
+	}
+	// Multi-line output keeps its backslashes.
+	if got := EscapeControl(`a\b` + "\n"); got != "a\\b\n" {
+		t.Fatalf("EscapeControl: %q", got)
+	}
+}
+
+// Characters that print as nothing or as a plain space are escaped, also
+// outside category Cf, so that two different names do not print alike:
+// Hangul fillers (Lo), the combining grapheme joiner and variation
+// selectors (Mn), the braille pattern blank (So), and spaces other than the
+// space itself (Zs). --raw keeps valid JSON for them.
+//
+// Before, only category Cf was escaped.
+func TestInvisibleCharactersAreEscaped(t *testing.T) {
+	for _, r := range []rune{'\u3164', '\u115f', '\u1160', '\uffa0', '\u034f', '\ufe0f', '\U000e0100', '\u2800', '\u00a0', '\u2002', '\u3000', '\u202f'} {
+		s := "leaf" + string(r)
+		if EscapeLine(s) == s || EscapeControl(s) == s {
+			t.Errorf("U+%04X is printed as is: %q looks like %q", r, s, "leaf")
+		}
+		raw, _ := json.Marshal(map[string]string{"name": s})
+		out, err := escapeJSON(raw)
+		var back map[string]string
+		if err != nil || json.Unmarshal(out, &back) != nil || back["name"] != s || strings.ContainsRune(string(out), r) {
+			t.Errorf("U+%04X in --raw: %s %v", r, out, err)
+		}
+	}
+	if s := "leaf one"; EscapeLine(s) != s {
+		t.Fatalf("a space was escaped: %q", EscapeLine(s))
+	}
+}

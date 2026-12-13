@@ -27,9 +27,16 @@ import (
 
 var (
 	switchletCommands      = flag.Bool("switchlet-commands", false, "In switchlet mode, run the pending request of this switch's SwitchCommand and write the result to its status. Only the fixed allowlist runs; Reboot also needs the write ceiling group reboot")
-	switchletCommandRecord = flag.String("switchlet-command-record-dir", "/var/lib/sonic-operator/switchlet-commands", "Private (0700) directory of the switch's record of the Reboot requests it started: an id it holds never runs again. Created with its missing parents; no parent may be writable by its group or others unless sticky. It must be on host storage that survives a reboot and a replacement of the agent (mount it from the host in a container); a new record refuses every Reboot issued before it was created. Without a usable record no Reboot runs")
+	switchletCommandRecord = flag.String("switchlet-command-record-dir", DefaultSwitchletCommandRecordDir, "Private (0700) directory of the switch's record of the Reboot requests it started: an id it holds never runs again. Created with its missing parents; no parent may be writable by its group or others unless sticky. It must be on host storage that survives a reboot, a replacement of the agent (mount it from the host in a container) and a change of the SONiC image: /host, not /var/lib, which is in the per-image overlay. A new record refuses every Reboot issued before it was created plus an hour; a record that comes back older with a boot is covered by refusing every Reboot issued before the boot. Without a usable record no Reboot runs")
 	switchletCommandOutput = flag.Int("switchlet-command-output-bytes", 64*1024, "Output kept of one SwitchCommand request, at most 262144 bytes; the rest is counted and cut")
 )
+
+// DefaultSwitchletCommandRecordDir is the default record directory: on
+// SONiC's /host, the partition that holds every installed image, so that
+// it is the same record whichever image boots. /var/lib is in the overlay
+// of one image: after an upgrade or a fallback to another image it holds
+// another, older record, or none.
+const DefaultSwitchletCommandRecordDir = "/host/sonic-operator-switchlet-commands"
 
 // switchletCommander runs SwitchCommand requests through the agent's own
 // read handlers, a fixed argv for the exec commands, and SONiC's host

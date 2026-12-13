@@ -5,11 +5,11 @@ package kubectlsonic
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -35,19 +35,21 @@ import (
 // tab, and bytes that are not UTF-8, so that what a switch reports cannot
 // drive the terminal it is shown on: C0 and C1 controls (escape sequences,
 // carriage returns that overwrite a line, the 8-bit CSI), Unicode bidi
-// controls, the line and paragraph separators, and the other invisible
-// format characters (Unicode category Cf: zero-width space and joiners,
-// word joiner, byte order mark, soft hyphen), which make two different
-// values print alike. It is for multi-line text: a command's output.
+// controls, the line and paragraph separators, and the characters that
+// print as nothing or as a plain space (see isControl). It is for
+// multi-line text: a command's output. A backslash in it is kept, so that
+// output stays readable: a literal "\x1b" in a command's output prints like
+// an escaped ESC.
 func EscapeControl(s string) string { return escape(s, false) }
 
-// EscapeLine is EscapeControl that also escapes newline and tab: for every
-// value printed on one line (a name, a reason, a message, an error), so
-// that it can add no line and no column to what the plugin prints.
+// EscapeLine is EscapeControl that also escapes newline, tab and backslash
+// (as \n, \t and \\): for every value printed on one line (a name, a
+// reason, a message, an error), so that it can add no line and no column
+// to what the plugin prints, and two different values never print alike.
 func EscapeLine(s string) string { return escape(s, true) }
 
 func escape(s string, line bool) string {
-	special := func(r rune) bool { return isControl(r) || (line && (r == '\n' || r == '\t')) }
+	special := func(r rune) bool { return isControl(r) || (line && (r == '\n' || r == '\t' || r == '\\')) }
 	if utf8.ValidString(s) && !strings.ContainsFunc(s, special) {
 		return s
 	}
@@ -70,10 +72,14 @@ func escapeNext(b *strings.Builder, s string, line bool) int {
 		b.WriteString(`\n`)
 	case line && r == '\t':
 		b.WriteString(`\t`)
+	case line && r == '\\':
+		b.WriteString(`\\`)
 	case !isControl(r):
 		b.WriteString(s[:size])
 	case r < 0x80:
 		fmt.Fprintf(b, "\\x%02x", r)
+	case r > 0xffff:
+		fmt.Fprintf(b, "\\U%08x", r)
 	default:
 		fmt.Fprintf(b, "\\u%04x", r)
 	}
@@ -100,9 +106,19 @@ func EscapeLineCut(s string, n int) string {
 	return b.String() + "..."
 }
 
+// isControl reports whether r is escaped: a control character other than
+// newline and tab (C0, C1), a bidi control, the line and paragraph
+// separators, and every character that prints as nothing or as a plain
+// space, so that two different values do not print alike: the format
+// characters (category Cf: zero-width space and joiners, word joiner, byte
+// order mark, soft hyphen), the other default-ignorable code points
+// (Hangul fillers, combining grapheme joiner, variation selectors), the
+// space separators other than the space itself (no-break, en, em, thin,
+// ideographic and other spaces) and the braille pattern blank.
 func isControl(r rune) bool {
 	return r != '\n' && r != '\t' && (unicode.IsControl(r) || r == '\u2028' || r == '\u2029' ||
-		unicode.In(r, unicode.Bidi_Control) || unicode.Is(unicode.Cf, r))
+		unicode.In(r, unicode.Bidi_Control, unicode.Cf, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector) ||
+		(unicode.Is(unicode.Zs, r) && r != ' ') || r == '\u2800')
 }
 
 // escapingWriter escapes what is written to it with EscapeControl. A rune
@@ -137,15 +153,23 @@ type escapedError struct{ err error }
 func (e escapedError) Error() string { return EscapeLine(e.err.Error()) }
 func (e escapedError) Unwrap() error { return e.err }
 
+// escapeError returns err escaped to one line. An error that is escaped
+// already is returned as it is: EscapeLine escapes the backslashes of its
+// own escapes again, so it is applied once.
 func escapeError(err error) error {
 	if err == nil {
 		return nil
 	}
-	var done escapedError
-	if errors.As(err, &done) && done.err == err {
+	if _, done := err.(escapedError); done {
 		return err
 	}
 	return escapedError{err}
+}
+
+// ErrorLine returns the text of err escaped to one line (see EscapeLine),
+// escaped once also when the plugin's command escaped it already.
+func ErrorLine(err error) string {
+	return escapeError(err).Error()
 }
 
 // escapeJSON returns raw, which must be JSON, indented, with every control
@@ -163,7 +187,13 @@ func escapeJSON(raw []byte) ([]byte, error) {
 	}
 	var b bytes.Buffer
 	for _, r := range indented.String() {
-		if r != '\n' && isControl(r) {
+		if r != '\n' && r != ' ' && isControl(r) {
+			// JSON escapes a character beyond U+FFFF as its UTF-16
+			// surrogate pair.
+			if r1, r2 := utf16.EncodeRune(r); r1 != unicode.ReplacementChar {
+				fmt.Fprintf(&b, "\\u%04x\\u%04x", r1, r2)
+				continue
+			}
 			fmt.Fprintf(&b, "\\u%04x", r)
 			continue
 		}

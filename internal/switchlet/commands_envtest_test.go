@@ -153,9 +153,10 @@ func newCommandEnv(t *testing.T) *commandEnv {
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(uc.CAData)
 	// The switch's record exists, as it does from the switchlet's first
-	// start on: a new record refuses Reboots issued before it.
+	// start on, since long enough: a new record refuses Reboots issued
+	// before it plus freshRecordMargin.
 	record := filepath.Join(privateTempDir(t), "commands")
-	initRecord(t, record)
+	initRecordSince(t, record, time.Now().Add(-24*time.Hour))
 	return &commandEnv{t: t, env: env, cfg: cfg, admin: admin, ep: Endpoint{Server: uc.Host, CA: pool}, creds: creds, user: username,
 		record: record}
 }
@@ -208,7 +209,8 @@ func (e *commandEnv) startConfig(c Commander, a Applier, mod func(*Config)) (sl 
 func (e *commandEnv) startPrepared(c Commander, a Applier, mod func(*Config), pre func(*Switchlet)) (sl *Switchlet, stop func()) {
 	e.t.Helper()
 	cfg := Config{Endpoint: e.ep, Credentials: e.creds, Name: "leaf", Username: e.user, Applier: a, Commander: c,
-		MinBackoff: 50 * time.Millisecond, MaxBackoff: 200 * time.Millisecond, RequestTimeout: 5 * time.Second, MaxCommandOutput: 16, CommandRecordDir: e.record, Logf: e.t.Logf}
+		MinBackoff: 50 * time.Millisecond, MaxBackoff: 200 * time.Millisecond, RequestTimeout: 5 * time.Second, MaxCommandOutput: 16, CommandRecordDir: e.record, Logf: e.t.Logf,
+		Elapsed: aDayUp}
 	if mod != nil {
 		mod(&cfg)
 	}
@@ -1114,7 +1116,8 @@ func TestStuckRunningRequestIsFinishedBySwitchlet(t *testing.T) {
 func (e *commandEnv) syncedSwitchlet(c Commander, mod func(*Config)) *Switchlet {
 	e.t.Helper()
 	cfg := Config{Endpoint: e.ep, Credentials: e.creds, Name: "leaf", Username: e.user, Applier: nopApplier{}, Commander: c,
-		MinBackoff: 50 * time.Millisecond, MaxBackoff: 200 * time.Millisecond, RequestTimeout: 5 * time.Second, MaxCommandOutput: 16, CommandRecordDir: e.record, Logf: e.t.Logf}
+		MinBackoff: 50 * time.Millisecond, MaxBackoff: 200 * time.Millisecond, RequestTimeout: 5 * time.Second, MaxCommandOutput: 16, CommandRecordDir: e.record, Logf: e.t.Logf,
+		Elapsed: aDayUp}
 	if mod != nil {
 		mod(&cfg)
 	}
@@ -1423,6 +1426,11 @@ func TestNewRecordRefusesEarlierReboots(t *testing.T) {
 	}
 }
 
+// aDayUp makes a switchlet look as if it started a day ago: a Reboot
+// issued before it started plus startMargin is refused, and the tests
+// issue theirs right after they start it.
+func aDayUp() time.Duration { return 24 * time.Hour }
+
 // initRecordSince replaces the record in dir by an empty one created at
 // since.
 func initRecordSince(t *testing.T, dir string, since time.Time) {
@@ -1457,5 +1465,107 @@ func TestStatusWriteTimeIsRecordedByKubeAPIServer(t *testing.T) {
 	}
 	if d := time.Since(written); d < 0 || d > time.Minute || st.StartTime.After(time.Now().Add(-time.Hour)) {
 		t.Fatalf("status write recorded at %v (startTime %v): %+v", written, st.StartTime, c.ManagedFields)
+	}
+}
+
+// A Reboot request found Running without an entry in the switch's record
+// (status written by anyone who may write switchcommands/status: the
+// switch's own identity, a cluster admin) is recorded as never started,
+// with issuedAt and notAfter unchecked. Such entries, and entries issued
+// so far ahead that the switch cannot have admitted them (an earlier
+// release recorded them like started ones), are dropped first from a full
+// record: a legitimate Reboot still runs. Its forged times cannot fill the
+// record for good.
+//
+// Before, with issuedAt in 2100 (the CRD only bounds notAfter - issuedAt),
+// such entries were never dropped, and once 256 were recorded every Reboot
+// was refused "full" until someone edited the file on the switch.
+func TestForgedRunningRebootsDoNotFillRecord(t *testing.T) {
+	e := newCommandEnv(t)
+	if err := e.admin.Create(t.Context(), &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "leaf", OwnerReferences: owner(switchUID)}}); err != nil {
+		t.Fatal(err)
+	}
+	far := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+	forged := func(i int) api.SwitchCommandRequest {
+		return api.SwitchCommandRequest{ID: fmt.Sprintf("forged-%d", i), Command: api.SwitchCommandReboot,
+			IssuedAt: ptrTo(metav1.NewTime(far)), NotAfter: ptrTo(metav1.NewTime(far.Add(time.Hour)))}
+	}
+	// 255 entries as an earlier release recorded them (entryFor, the
+	// switch's clock).
+	rec := newExecutedRecord(e.record)
+	for i := range maxExecutedRecords - 1 {
+		r := forged(i)
+		if err := rec.Add(entryFor(&r, "", "", time.Now()), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The 256th through the switchlet: status written Running by someone
+	// other than the switchlet.
+	r := forged(maxExecutedRecords - 1)
+	e.setRunning(r, time.Now(), "boot-a")
+	fc := &fakeCommander{boot: "boot-a"}
+	stop := e.start(fc)
+	st := e.waitFor(r.ID)
+	stop()
+	got, err := rec.Lookup(r.ID)
+	if err != nil || got == nil || !got.NeverStarted {
+		t.Fatalf("the forged request was not recorded as never started: %+v %v (%+v)", got, err, st)
+	}
+	if len(fc.runs()) != 0 || st.Reason != api.SwitchCommandReasonInterrupted {
+		t.Fatalf("the forged request: runs %v, %+v", fc.runs(), st)
+	}
+
+	// A legitimate Reboot, any time before 2100.
+	ok := valid(api.SwitchCommandRequest{ID: "legit", Command: api.SwitchCommandReboot})
+	if err := e.issue(ok); err != nil {
+		t.Fatal(err)
+	}
+	fc2 := &fakeCommander{boot: "boot-a"}
+	e.start(fc2)
+	st = e.waitFor("legit")
+	if st.Phase != api.SwitchCommandSucceeded || strings.Join(fc2.runs(), ",") != "legit" {
+		t.Fatalf("a legitimate Reboot is refused because forged, never-validated entries can never be dropped: %s/%s: %s", st.Phase, st.Reason, st.Message)
+	}
+	if e, err := newExecutedRecord(e.record).Lookup("legit"); err != nil || e == nil {
+		t.Fatalf("the legitimate Reboot was not recorded: %+v %v", e, err)
+	}
+}
+
+// A Reboot issued before the switchlet started is refused, and one found
+// Running without an entry is then not claimed to be never started: across
+// processes, a record that came back older may lack it.
+func TestRebootIssuedBeforeSwitchletStartIsRefused(t *testing.T) {
+	e := newCommandEnv(t)
+	if err := e.admin.Create(t.Context(), &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "leaf", OwnerReferences: owner(switchUID)}}); err != nil {
+		t.Fatal(err)
+	}
+	// The switchlet started a minute ago; the request was issued before.
+	upAMinute := func() time.Duration { return time.Minute }
+	r := valid(api.SwitchCommandRequest{ID: "before-start", Command: api.SwitchCommandReboot})
+	r.IssuedAt = ptrTo(metav1.NewTime(time.Now().Add(-2 * time.Minute).Truncate(time.Second)))
+	e.setRunning(r, time.Now().Add(-2*time.Minute), "boot-a")
+	fc := &fakeCommander{boot: "boot-b"}
+	_, stop := e.startConfig(fc, nopApplier{}, func(c *Config) { c.Elapsed = upAMinute })
+	st := e.waitFor(r.ID)
+	stop()
+	if st.Reason != api.SwitchCommandReasonInterrupted || strings.Contains(st.Message, "never started") || len(fc.runs()) != 0 {
+		t.Fatalf("a Reboot found Running, issued before the switchlet started: runs %v, %+v", fc.runs(), st)
+	}
+	if got, err := newExecutedRecord(e.record).Lookup(r.ID); err != nil || got != nil {
+		t.Fatalf("a Reboot the record cannot vouch for was recorded: %+v %v", got, err)
+	}
+	// Re-created within its validity: refused.
+	if err := e.admin.Delete(t.Context(), e.get()); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.admin.Create(t.Context(), &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "leaf", OwnerReferences: owner(switchUID)},
+		Spec: api.SwitchCommandSpec{Request: &r}}); err != nil {
+		t.Fatal(err)
+	}
+	fc2 := &fakeCommander{boot: "boot-b"}
+	e.startConfig(fc2, nopApplier{}, func(c *Config) { c.Elapsed = upAMinute })
+	st = e.waitFor(r.ID)
+	if st.Phase != api.SwitchCommandRefused || st.Reason != api.SwitchCommandReasonRecordUnavailable || !strings.Contains(st.Message, "switchlet started") || len(fc2.runs()) != 0 {
+		t.Fatalf("a Reboot issued before the switchlet started: runs %v, %+v", fc2.runs(), st)
 	}
 }
