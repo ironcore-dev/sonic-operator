@@ -21,6 +21,14 @@ type FabricRolloutReleaseApplyConfiguration struct {
 	// manager can tell that a revision was never applied only for a switch
 	// whose spec.configDelivery was Push throughout.
 	Switchlet *bool `json:"switchlet,omitempty"`
+	// SwitchGeneration is the Switch's metadata.generation at the release,
+	// as an earlier build recorded it in the batch. It is kept in the schema
+	// only so that the first rollout step of this build can read it (the
+	// API server drops fields its schema does not know, also on read): a
+	// release whose Switch changed since is converted to switchlet, as the
+	// earlier build kept such a release in its batch, and the field is
+	// cleared. This build never sets it.
+	SwitchGeneration *int64 `json:"switchGeneration,omitempty"`
 }
 
 // FabricRolloutReleaseApplyConfiguration constructs a declarative configuration of the FabricRolloutRelease type for use with
@@ -50,5 +58,13 @@ func (b *FabricRolloutReleaseApplyConfiguration) WithRevision(value string) *Fab
 // If called multiple times, the Switchlet field is set to the value of the last call.
 func (b *FabricRolloutReleaseApplyConfiguration) WithSwitchlet(value bool) *FabricRolloutReleaseApplyConfiguration {
 	b.Switchlet = &value
+	return b
+}
+
+// WithSwitchGeneration sets the SwitchGeneration field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the SwitchGeneration field is set to the value of the last call.
+func (b *FabricRolloutReleaseApplyConfiguration) WithSwitchGeneration(value int64) *FabricRolloutReleaseApplyConfiguration {
+	b.SwitchGeneration = &value
 	return b
 }

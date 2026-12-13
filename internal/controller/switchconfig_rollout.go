@@ -309,7 +309,10 @@ func (r *SwitchConfigReconciler) deactivateRollout(ctx context.Context, name str
 
 // enqueueFabricSwitches maps Fabric events to the switches the compiler
 // must revisit: every member when the Fabric appears, disappears or its spec
-// changes, and the members of the released batch otherwise.
+// changes, and otherwise the members of the released batch and the stalled
+// switches, before and after the change: a switch listed as stalled, or no
+// longer listed, may now be sent, or held, a written generation that was
+// never sent.
 func (r *SwitchConfigReconciler) enqueueFabricSwitches() handler.EventHandler {
 	members := func(ctx context.Context, fabric string, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 		list := &api.SwitchList{}
@@ -328,6 +331,9 @@ func (r *SwitchConfigReconciler) enqueueFabricSwitches() handler.EventHandler {
 		for _, rel := range f.Status.Rollout.Batch {
 			q.Add(reconcile.Request{NamespacedName: client.ObjectKey{Name: rel.Switch}})
 		}
+		for _, name := range f.Status.Rollout.Stalled {
+			q.Add(reconcile.Request{NamespacedName: client.ObjectKey{Name: name}})
+		}
 	}
 	return handler.Funcs{
 		CreateFunc: func(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
@@ -342,6 +348,7 @@ func (r *SwitchConfigReconciler) enqueueFabricSwitches() handler.EventHandler {
 				members(ctx, e.ObjectNew.GetName(), q)
 				return
 			}
+			batch(e.ObjectOld, q)
 			batch(e.ObjectNew, q)
 		},
 	}

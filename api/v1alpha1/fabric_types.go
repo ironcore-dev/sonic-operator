@@ -80,6 +80,13 @@ const (
 	// converged, or while it takes the batch past batchSize. Resume
 	// continues.
 	FabricRolloutReasonOutOfOrderApply = "OutOfOrderApply"
+	// FabricRolloutReasonDeliveryChanged is the earlier name of
+	// FabricRolloutReasonOutOfOrderApply. A rollout a previous manager
+	// paused with it stays paused until an operator resumes.
+	//
+	// Deprecated: the manager no longer sets it; use
+	// FabricRolloutReasonOutOfOrderApply.
+	FabricRolloutReasonDeliveryChanged = "DeliveryChanged"
 	// FabricRolloutReasonDisabled is the reason of phase Inactive.
 	FabricRolloutReasonDisabled = "StagedRolloutDisabled"
 )
@@ -213,6 +220,15 @@ type FabricRolloutRelease struct {
 	// whose spec.configDelivery was Push throughout.
 	// +optional
 	Switchlet bool `json:"switchlet,omitempty"`
+	// SwitchGeneration is the Switch's metadata.generation at the release,
+	// as an earlier build recorded it in the batch. It is kept in the schema
+	// only so that the first rollout step of this build can read it (the
+	// API server drops fields its schema does not know, also on read): a
+	// release whose Switch changed since is converted to switchlet, as the
+	// earlier build kept such a release in its batch, and the field is
+	// cleared. This build never sets it.
+	// +optional
+	SwitchGeneration int64 `json:"switchGeneration,omitempty"`
 }
 
 // FabricRolloutStatus is the state of a Fabric's staged rollout. It is all
