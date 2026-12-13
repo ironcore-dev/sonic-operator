@@ -198,9 +198,9 @@ func TestHostileClusterStringsAreEscapedEverywhere(t *testing.T) {
 	}
 	diffReply := func(id string) api.SwitchCommandStatus {
 		return api.SwitchCommandStatus{RequestID: id, Command: api.SwitchCommandDiff, Phase: api.SwitchCommandSucceeded, Message: hostile,
-			Output: `{"switchConfig":"` + jsonString(hostile) + `","entries":[{"source":"` + jsonString(hostile) + `","kind":"` + jsonString(hostile) + `","state":"Drifted","message":"` + jsonString(hostile) +
-				`","desired":{"` + jsonString(hostile) + `":"` + jsonString(hostile) + `"},"observed":{"` + jsonString(hostile) + `":1}},{"source":"b","state":"` + jsonString(hostile) +
-				`"}],"extraClaims":["` + jsonString(hostile) + `"],"notTranslated":"` + jsonString(hostile) + `"}`}
+			Output: `{"switchConfig":"` + hostileJSON + `","entries":[{"source":"` + hostileJSON + `","kind":"` + hostileJSON + `","state":"Drifted","message":"` + hostileJSON +
+				`","desired":{"` + hostileJSON + `":"` + hostileJSON + `"},"observed":{"` + hostileJSON + `":1}},{"source":"b","state":"` + hostileJSON +
+				`"}],"extraClaims":["` + hostileJSON + `"],"notTranslated":"` + hostileJSON + `"}`}
 	}
 	for _, terminal := range []bool{true, false} {
 		output := hostile
@@ -246,10 +246,11 @@ func TestHostileClusterStringsAreEscapedEverywhere(t *testing.T) {
 	}
 }
 
-func jsonString(s string) string {
-	b, _ := json.Marshal(s)
+// hostileJSON is hostile as the inside of a JSON string.
+var hostileJSON = func() string {
+	b, _ := json.Marshal(hostile)
 	return string(b[1 : len(b)-1])
-}
+}()
 
 // cancel removes a request the switch has not started, and one it
 // finished, and says which; a request the switch is running cannot be
