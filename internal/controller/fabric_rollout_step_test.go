@@ -51,7 +51,7 @@ func (f *stepFixture) converged(name string, labels map[string]string) {
 	for k, v := range labels {
 		l[k] = v
 	}
-	sw := &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: l}}
+	sw := &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: l, Generation: 1}}
 	sw.Status.SwitchConfigRevision = unitRevision("Old")
 	f.in.members[name] = sw
 	sc := &api.SwitchConfig{ObjectMeta: metav1.ObjectMeta{Name: name, Generation: 2}, Spec: unitSpec("Old")}

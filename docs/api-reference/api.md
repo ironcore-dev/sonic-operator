@@ -526,6 +526,8 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `switch` _string_ | Switch is the name of the Switch. |  | MaxLength: 253 <br /> |
 | `revision` _string_ | Revision is the SwitchConfig revision (see Switch<br />status.switchConfigRevision). |  | MaxLength: 64 <br /> |
+| `switchGeneration` _integer_ | SwitchGeneration is, in the batch, the Switch's metadata.generation<br />when the revision was released; 0 when it is not known. A change of<br />the Switch's spec, such as spec.configDelivery, while it is released<br />is seen by it. |  |  |
+| `switchlet` _boolean_ | Switchlet is set, in the batch, when the switch was delivered by its<br />switchlet when the revision was released. The manager can tell that a<br />revision was never sent only for a switch it delivered by push since<br />the release. |  |  |
 
 
 #### FabricRolloutStage
@@ -566,8 +568,9 @@ _Appears in:_
 | `batchNumber` _integer_ | BatchNumber counts the batches released by this Fabric. |  |  |
 | `batchStartedAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#time-v1-meta)_ | BatchStartedAt is when the current batch was released, or resumed. |  |  |
 | `pendingSwitches` _integer_ | PendingSwitches counts the switches that wait for a newer revision. |  |  |
-| `failed` _[FabricRolloutRelease](#fabricrolloutrelease) array_ | Failed lists switches that rolled back the revision they were<br />released with, until the switch's revision changes or the switch<br />leaves the fabric. It is also the record of failures already<br />reported: a failure not listed here pauses the rollout (with<br />pauseOnFailure). It lists at most 500 failures; failedNotListed counts<br />the others. |  | MaxItems: 500 <br /> |
-| `failedNotListed` _integer_ | FailedNotListed counts the switches that rolled back the revision<br />they were released with and do not fit into failed. The rollout<br />pauses (with pauseOnFailure) when this count grows. |  |  |
+| `failed` _[FabricRolloutRelease](#fabricrolloutrelease) array_ | Failed lists switches that rolled back the revision they were<br />released with, until the switch's revision changes or the switch<br />leaves the fabric. With failedNotListedDigest it is also the record of<br />failures already reported: a failure recorded in neither pauses the<br />rollout (with pauseOnFailure). It lists at most 500 failures;<br />failedNotListed counts the others. |  | MaxItems: 500 <br /> |
+| `failedNotListed` _integer_ | FailedNotListed counts the switches that rolled back the revision<br />they were released with and do not fit into failed. |  |  |
+| `failedNotListedDigest` _string_ | FailedNotListedDigest is a digest of the failures counted in<br />failedNotListed (switch and revision of each). The rollout pauses<br />(with pauseOnFailure) when the failures not listed in failed differ<br />from those it recorded here, and moves a counted failure into failed<br />without pausing again while they do not. |  | MaxLength: 64 <br /> |
 | `stalled` _string array_ | Stalled lists switches that were sent a revision and have not applied<br />it, and that the rollout does not wait for: those of a batch that<br />passed the progress deadline or was paused as Superseded, those an<br />abort took out of the batch, and any other switch whose written<br />revision (other than its first) has not converged. A resume keeps<br />them here; a switch leaves the list when it applies its revision, rolls<br />it back (it is then listed in failed), is released again or leaves the<br />fabric. It lists at most 500 switches; stalledNotListed counts the<br />others. |  | MaxItems: 500 <br /> |
 | `stalledNotListed` _integer_ | StalledNotListed counts the stalled switches that do not fit into<br />stalled. |  |  |
 | `aborted` _boolean_ | Aborted is set by a new spec.rollout.abort value and cleared by a new<br />spec.rollout.resume value. While it is set no revision is released. |  |  |

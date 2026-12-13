@@ -5,6 +5,7 @@ package controller
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -138,5 +139,153 @@ func TestRolloutStepReaderReadsAnObjectOnce(t *testing.T) {
 	}
 	if counter.gets != 2 {
 		t.Fatalf("want 2 reads, one per object, got %d", counter.gets)
+	}
+}
+
+// flipDelivery plays a change of the switch's spec.configDelivery.
+func (f *stepFixture) flipDelivery(name string, delivery api.ConfigDelivery) {
+	sw := f.in.members[name]
+	sw.Spec.ConfigDelivery = delivery
+	sw.Generation++
+}
+
+// supersededUnsent plays a push switch whose released R1 was written, never
+// sent, and superseded by R2: it leaves its batch. The rollout is paused
+// (spec.rollout.paused) so that R2 is not released at once.
+func supersededUnsent(t *testing.T, f *stepFixture, name string) *api.FabricRolloutStatus {
+	t.Helper()
+	f.pending(name, "R1")
+	st := f.step(&api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing})
+	if len(st.Batch) != 1 || !containsRelease(st.Batch, name, unitRevision("R1")) {
+		t.Fatalf("setup: want batch [%s], got %v (%s)", name, releaseNames(st.Batch), st.Message)
+	}
+	f.written(name, "R1", false)
+	f.pending(name, "R2")
+	f.in.spec.Paused = true
+	if st = f.step(st); inBatch(st, name) {
+		t.Fatalf("setup: a push switch whose released revision was never sent leaves the batch when it is superseded: %v", releaseNames(st.Batch))
+	}
+	return st
+}
+
+// Push to Switchlet: a push switch whose released revision was written and
+// never sent left its batch when a newer revision superseded it. Once its
+// delivery changes to Switchlet, the switchlet applies the written
+// generation, although no batch lists it. The rollout tracks it as in
+// flight: in the batch (counting toward batchSize, holding back its MLAG
+// peer and the spines, under the progress deadline) until it converged.
+func TestRolloutTracksASwitchWhoseDeliveryChangesToSwitchlet(t *testing.T) {
+	enableSwitchletDelivery(t, true)
+	f := newStepFixture(t, api.FabricRollout{})
+	f.converged("s", nil)
+	f.converged("t", nil)
+	st := supersededUnsent(t, f, "s")
+	f.pending("t", "R2")
+
+	f.flipDelivery("s", api.ConfigDeliverySwitchlet)
+	st = f.step(st)
+	if len(st.Batch) != 1 || !containsRelease(st.Batch, "s", unitRevision("R1")) || !st.Batch[0].Switchlet {
+		t.Fatalf("want s tracked alone in the batch with the generation its switchlet applies (R1), got %v (%s/%s: %s)", st.Batch, st.Phase, st.Reason, st.Message)
+	}
+	if st.BatchStartedAt == nil {
+		t.Fatalf("want a started batch, got %s/%s: %s", st.Phase, st.Reason, st.Message)
+	}
+	// Nothing else is released while s applies R1 (batchSize 1).
+	f.in.spec.Paused = false
+	if st = f.step(st); len(st.Batch) != 1 || st.Batch[0].Switch != "s" {
+		t.Fatalf("want s to stay the only switch in flight, got %v", releaseNames(st.Batch))
+	}
+	f.applied("s")
+	if st = f.step(st); inBatch(st, "s") && containsRelease(st.Batch, "s", unitRevision("R1")) {
+		t.Fatalf("s converged on R1 and leaves the batch: %v", st.Batch)
+	}
+
+	// Its MLAG peer not converged: the rollout pauses and says what to do.
+	g := newStepFixture(t, api.FabricRollout{})
+	g.converged("p", nil)
+	g.converged("s", nil)
+	g.mlag("p", "s")
+	st = supersededUnsent(t, g, "s")
+	g.written("p", "R0", true) // sent, not applied, nothing newer pending
+	st.Stalled = []string{"p"}
+	g.flipDelivery("s", api.ConfigDeliverySwitchlet)
+	st = g.step(st)
+	if st.Phase != api.FabricRolloutPaused || st.Reason != api.FabricRolloutReasonDeliveryChanged {
+		t.Fatalf("want Paused/%s, got %s/%s: %s", api.FabricRolloutReasonDeliveryChanged, st.Phase, st.Reason, st.Message)
+	}
+	for _, want := range []string{"s", "MLAG peer p of s is stalled", "resume"} {
+		if !strings.Contains(st.Message, want) {
+			t.Fatalf("the message must contain %q: %s", want, st.Message)
+		}
+	}
+	if !inBatch(st, "s") {
+		t.Fatalf("want s tracked in the batch, got %v", st.Batch)
+	}
+	g.in.spec.Paused, g.in.spec.Resume = false, "1"
+	if st = g.step(st); st.Phase == api.FabricRolloutPaused || !inBatch(st, "s") {
+		t.Fatalf("want the resume to continue while s stays tracked, got %v %s/%s: %s", releaseNames(st.Batch), st.Phase, st.Reason, st.Message)
+	}
+
+	// While the rollout is aborted, the switch is listed as stalled instead.
+	h := newStepFixture(t, api.FabricRollout{})
+	h.converged("u", nil)
+	st = supersededUnsent(t, h, "u")
+	h.in.spec.Abort = "stop"
+	st = h.step(st)
+	h.flipDelivery("u", api.ConfigDeliverySwitchlet)
+	if st = h.step(st); len(st.Batch) != 0 || !slices.Contains(st.Stalled, "u") {
+		t.Fatalf("want u listed as stalled while aborted, got batch %v stalled %v (%s)", releaseNames(st.Batch), st.Stalled, st.Message)
+	}
+
+	// The same switch still delivered by push is not in flight: nothing
+	// sends the written generation.
+	k := newStepFixture(t, api.FabricRollout{})
+	k.converged("s", nil)
+	st = supersededUnsent(t, k, "s")
+	if st = k.step(st); len(st.Stalled) != 0 || (inBatch(st, "s") && containsRelease(st.Batch, "s", unitRevision("R1"))) {
+		t.Fatalf("a push switch with an unsent generation is not tracked as in flight: batch %v stalled %v", st.Batch, st.Stalled)
+	}
+}
+
+// Switchlet to Push: a switchlet switch was released R1, which its
+// switchlet has not confirmed yet, and R2 supersedes it. After its delivery
+// changes to Push the manager has not sent R1, but the switchlet may still
+// be applying it: the switch stays in its batch instead of leaving it as
+// never sent. The same holds when the switch was delivered by push at the
+// release and its spec changed since (it may have been Switchlet in
+// between).
+func TestRolloutWaitsForASwitchWhoseDeliveryChangesToPush(t *testing.T) {
+	enableSwitchletDelivery(t, true)
+	for _, tc := range []struct {
+		name  string
+		start api.ConfigDelivery
+		flips []api.ConfigDelivery
+	}{
+		{"switchlet to push", api.ConfigDeliverySwitchlet, []api.ConfigDelivery{api.ConfigDeliveryPush}},
+		{"push to switchlet and back", api.ConfigDeliveryPush, []api.ConfigDelivery{api.ConfigDeliverySwitchlet, api.ConfigDeliveryPush}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStepFixture(t, api.FabricRollout{})
+			f.converged("s", nil)
+			f.converged("t", nil)
+			f.in.members["s"].Spec.ConfigDelivery = tc.start
+			f.pending("s", "R1")
+			st := f.step(&api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing})
+			if len(st.Batch) != 1 || st.Batch[0].Switch != "s" {
+				t.Fatalf("setup: want batch [s], got %v", releaseNames(st.Batch))
+			}
+			f.written("s", "R1", false)
+			for _, d := range tc.flips {
+				f.flipDelivery("s", d)
+			}
+			f.pending("s", "R2")
+			f.pending("t", "R2")
+			if st = f.step(st); !inBatch(st, "s") || !containsRelease(st.Batch, "s", unitRevision("R1")) {
+				t.Fatalf("want s to stay in its batch while its switchlet may apply R1, got %v (%s/%s: %s)", releaseNames(st.Batch), st.Phase, st.Reason, st.Message)
+			}
+			if inBatch(st, "t") {
+				t.Fatalf("released t while s may still apply R1 (batchSize 1): %v", releaseNames(st.Batch))
+			}
+		})
 	}
 }

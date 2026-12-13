@@ -172,7 +172,8 @@ var _ = Describe("Fabric staged rollout with SwitchConfig delivery", func() {
 		step(f)
 		st := fabricRollout(f)
 		Expect(st.Phase).To(Equal(api.FabricRolloutProgressing))
-		Expect(st.Batch).To(Equal([]api.FabricRolloutRelease{{Switch: names[0], Revision: getSwitch(names[0]).Status.PendingSwitchConfig.Revision}}),
+		Expect(releaseNames(st.Batch)).To(Equal([]string{names[0]}), "the newest revision starts again at the first switch")
+		Expect(containsRelease(st.Batch, names[0], getSwitch(names[0]).Status.PendingSwitchConfig.Revision)).To(BeTrue(),
 			"the unsent revision leaves the batch and the newest one starts again at the first switch")
 		Expect(vrfs(names[1])).NotTo(ContainElement("VrfOne"))
 

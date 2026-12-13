@@ -15,6 +15,16 @@ type FabricRolloutReleaseApplyConfiguration struct {
 	// Revision is the SwitchConfig revision (see Switch
 	// status.switchConfigRevision).
 	Revision *string `json:"revision,omitempty"`
+	// SwitchGeneration is, in the batch, the Switch's metadata.generation
+	// when the revision was released; 0 when it is not known. A change of
+	// the Switch's spec, such as spec.configDelivery, while it is released
+	// is seen by it.
+	SwitchGeneration *int64 `json:"switchGeneration,omitempty"`
+	// Switchlet is set, in the batch, when the switch was delivered by its
+	// switchlet when the revision was released. The manager can tell that a
+	// revision was never sent only for a switch it delivered by push since
+	// the release.
+	Switchlet *bool `json:"switchlet,omitempty"`
 }
 
 // FabricRolloutReleaseApplyConfiguration constructs a declarative configuration of the FabricRolloutRelease type for use with
@@ -36,5 +46,21 @@ func (b *FabricRolloutReleaseApplyConfiguration) WithSwitch(value string) *Fabri
 // If called multiple times, the Revision field is set to the value of the last call.
 func (b *FabricRolloutReleaseApplyConfiguration) WithRevision(value string) *FabricRolloutReleaseApplyConfiguration {
 	b.Revision = &value
+	return b
+}
+
+// WithSwitchGeneration sets the SwitchGeneration field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the SwitchGeneration field is set to the value of the last call.
+func (b *FabricRolloutReleaseApplyConfiguration) WithSwitchGeneration(value int64) *FabricRolloutReleaseApplyConfiguration {
+	b.SwitchGeneration = &value
+	return b
+}
+
+// WithSwitchlet sets the Switchlet field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Switchlet field is set to the value of the last call.
+func (b *FabricRolloutReleaseApplyConfiguration) WithSwitchlet(value bool) *FabricRolloutReleaseApplyConfiguration {
+	b.Switchlet = &value
 	return b
 }
