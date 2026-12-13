@@ -1224,6 +1224,127 @@ var _ = Describe("Switch API access", Ordered, func() {
 		Expect(c2.Update(ctx, lease)).To(Succeed())
 	})
 
+	// enrolledSwitch creates a Switch that is enrolled at generation 1,
+	// without going through enrollment.
+	enrolledSwitch := func(name, mac string) *api.Switch {
+		GinkgoHelper()
+		sw := &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: api.SwitchSpec{
+			MacAddress: mac, SerialNumber: "SN-" + name, ProvisioningGeneration: 1}}
+		Expect(k8sClient.Create(ctx, sw)).To(Succeed())
+		sw.Status.EnrolledProvisioningGeneration = 1
+		Expect(k8sClient.Status().Update(ctx, sw)).To(Succeed())
+		return sw
+	}
+
+	It("hands the Lease to a re-created Switch whatever the earlier switch wrote to it", func() {
+		const name = "access-lease-hold"
+		sw1 := enrolledSwitch(name, "AA:BB:CC:00:09:01")
+		Expect(access.Grant(ctx, sw1)).To(Succeed())
+
+		// A compromised switch holds get and update on its own Lease. Without
+		// switch_policy.yaml (not applied in this suite) it can add a
+		// finalizer, labels and annotations.
+		sc, _ := switchClient(name, sw1.UID, 1)
+		lease := &coordinationv1.Lease{}
+		Expect(sc.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: name}, lease)).To(Succeed())
+		lease.Finalizers = []string{"example.com/hold"}
+		lease.Labels["example.com/extra"] = "x"
+		lease.Annotations = map[string]string{"example.com/note": "x"}
+		Expect(sc.Update(ctx, lease)).To(Succeed())
+
+		// The Switch is deleted. envtest runs no garbage collector; the test
+		// deletes the Lease as it would, and the finalizer keeps it.
+		Expect(k8sClient.Delete(ctx, sw1)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, lease)).To(Succeed())
+		Expect(access.Revoke(ctx, name, "")).To(Succeed())
+
+		sw2 := enrolledSwitch(name, "AA:BB:CC:00:09:01")
+		Expect(access.Grant(ctx, sw2)).To(Succeed(), "the approver's grant for the re-created Switch")
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: name}, lease)).To(Succeed())
+		Expect(lease.DeletionTimestamp).To(BeNil())
+		Expect(lease.Finalizers).To(BeEmpty())
+		Expect(lease.Annotations).To(BeEmpty())
+		Expect(lease.Labels).To(Equal(switchAccessLabels(name)))
+		Expect(metav1.GetControllerOf(lease)).To(HaveField("UID", sw2.UID))
+		Expect(lease.Spec.HolderIdentity).To(BeNil())
+
+		// A Lease of the current Switch that carries metadata the controller
+		// did not write is reset as well, while its spec is kept.
+		sc2, _ := switchClient(name, sw2.UID, 1)
+		Expect(sc2.Get(ctx, client.ObjectKeyFromObject(lease), lease)).To(Succeed())
+		holder := api.SwitchIdentityUsername(name, sw2.UID, 1)
+		lease.Spec.HolderIdentity = &holder
+		lease.Finalizers = []string{"example.com/hold"}
+		Expect(sc2.Update(ctx, lease)).To(Succeed())
+		Expect(access.Grant(ctx, sw2)).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lease), lease)).To(Succeed())
+		Expect(lease.Finalizers).To(BeEmpty())
+		Expect(lease.Spec.HolderIdentity).To(HaveValue(Equal(holder)))
+
+		Expect(k8sClient.Delete(ctx, sw2)).To(Succeed())
+		Expect(access.Revoke(ctx, name, "")).To(Succeed())
+		Expect(k8sClient.Delete(ctx, lease)).To(Succeed())
+	})
+
+	It("repairs drift of every per-switch object whatever annotations, labels or finalizers someone added", func() {
+		const name = "access-annotated"
+		sw := enrolledSwitch(name, "AA:BB:CC:00:09:03")
+		Expect(access.Grant(ctx, sw)).To(Succeed())
+		ns := api.SwitchConfigNamespace
+		renewal := switchRenewalRBACName(name)
+		// An administrator annotates the objects (kubectl annotate, or
+		// kubectl apply's last-applied-configuration), adds a label and a
+		// finalizer, and changes what they grant.
+		tamper := func(obj client.Object, mutate func()) {
+			GinkgoHelper()
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj)).To(Succeed())
+			obj.SetAnnotations(map[string]string{"example.com/note": "x", "kubectl.kubernetes.io/last-applied-configuration": "{}"})
+			labels := obj.GetLabels()
+			labels["example.com/extra"] = "x"
+			obj.SetLabels(labels)
+			obj.SetFinalizers([]string{"example.com/hold"})
+			mutate()
+			Expect(k8sClient.Update(ctx, obj)).To(Succeed())
+		}
+		role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}}
+		tamper(role, func() { role.Rules = role.Rules[:5] })
+		rb := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}}
+		tamper(rb, func() { rb.Subjects = append(rb.Subjects, rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "switch:" + name + ":x:2"}) })
+		cr := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: renewal}}
+		tamper(cr, func() { cr.Rules[0].Verbs = []string{"get"} })
+		crb := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: renewal}}
+		tamper(crb, func() { crb.Subjects = nil })
+
+		Expect(access.Grant(ctx, sw)).To(Succeed(), "drift repair")
+		for _, obj := range []client.Object{role, rb, cr, crb} {
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj)).To(Succeed())
+			Expect(obj.GetAnnotations()).To(BeEmpty(), "%T", obj)
+			Expect(obj.GetFinalizers()).To(BeEmpty(), "%T", obj)
+			Expect(obj.GetLabels()).To(Equal(switchAccessLabels(name)), "%T", obj)
+		}
+		Expect(role.Rules).To(Equal(switchRules(name)))
+		Expect(rb.Subjects).To(HaveLen(1))
+		Expect(cr.Rules).To(Equal(renewalRules(name)))
+		Expect(crb.Subjects).To(HaveLen(1))
+
+		// Annotations alone are drift too, and a finalizer cannot keep a
+		// binding, or the access it grants, past revocation.
+		tamper(rb, func() {})
+		tamper(crb, func() {})
+		Expect(access.Grant(ctx, sw)).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rb), rb)).To(Succeed())
+		Expect(rb.GetAnnotations()).To(BeEmpty())
+		tamper(rb, func() {})
+		tamper(crb, func() {})
+		Expect(k8sClient.Delete(ctx, sw)).To(Succeed())
+		Expect(access.Revoke(ctx, name, "")).To(Succeed())
+		for _, obj := range []client.Object{role, rb, cr, crb} {
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj)).To(Satisfy(apierrors.IsNotFound), "%T", obj)
+		}
+		lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}}
+		Expect(k8sClient.Delete(ctx, lease)).To(Succeed())
+	})
+
 	It("classifies switch requests into the switch flow schema", func() {
 		fs := &flowcontrolv1.FlowSchema{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "sonic-operator-switches"}, fs)).To(Succeed())

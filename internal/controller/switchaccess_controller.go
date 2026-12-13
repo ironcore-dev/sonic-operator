@@ -5,6 +5,8 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	certificatesv1 "k8s.io/api/certificates/v1"
@@ -153,12 +155,16 @@ func (r *SwitchAccessReconciler) clusterObjectMeta(sw *api.Switch) metav1.Object
 	return m
 }
 
+func switchAccessLabels(name string) map[string]string {
+	return map[string]string{
+		switchAccessLabelSwitch: name, switchAccessLabelComponent: switchAccessComponent, labelManagedBy: managedBySonicOperator,
+	}
+}
+
 func (r *SwitchAccessReconciler) objectMeta(sw *api.Switch) metav1.ObjectMeta {
 	return metav1.ObjectMeta{
 		Name: sw.Name, Namespace: r.namespace(),
-		Labels: map[string]string{
-			switchAccessLabelSwitch: sw.Name, switchAccessLabelComponent: switchAccessComponent, labelManagedBy: managedBySonicOperator,
-		},
+		Labels: switchAccessLabels(sw.Name),
 		OwnerReferences: []metav1.OwnerReference{{
 			APIVersion: api.GroupVersion.String(), Kind: "Switch", Name: sw.Name, UID: sw.UID,
 			Controller: ptrTo(true),
@@ -178,6 +184,29 @@ func ownedBy(obj client.Object, name string, uid string) bool {
 	}
 	ref := metav1.GetControllerOf(obj)
 	return ref != nil && ref.Kind == "Switch" && ref.APIVersion == api.GroupVersion.String() && string(ref.UID) == uid
+}
+
+// conforms reports whether an object's metadata is exactly what this
+// controller writes: the labels and owner of want, no annotations and no
+// finalizers. approver_rbac_policy.yaml admits the approver's writes only in
+// that shape.
+func conforms(obj client.Object, want metav1.ObjectMeta) bool {
+	return len(obj.GetAnnotations()) == 0 && len(obj.GetFinalizers()) == 0 &&
+		maps.Equal(obj.GetLabels(), want.Labels) &&
+		equality.Semantic.DeepEqual(obj.GetOwnerReferences(), want.OwnerReferences)
+}
+
+// conform resets an object's metadata to exactly what this controller
+// writes. Every update the controller makes goes through it: an annotation,
+// a label or a finalizer that someone else added (kubectl annotate, kubectl
+// apply's last-applied-configuration, or a switch on its own Lease) would
+// otherwise be kept in the write, approver_rbac_policy.yaml would refuse it,
+// and drift repair or the hand-over of a Lease would fail for good.
+func conform(obj client.Object, want metav1.ObjectMeta) {
+	obj.SetLabels(maps.Clone(want.Labels))
+	obj.SetAnnotations(nil)
+	obj.SetFinalizers(nil)
+	obj.SetOwnerReferences(slices.Clone(want.OwnerReferences))
 }
 
 // Grant writes the Lease, the Role and then the RoleBinding of an enrolled
@@ -220,10 +249,11 @@ func (r *SwitchAccessReconciler) ensureClusterRole(ctx context.Context, sw *api.
 			return err
 		}
 		return r.Create(ctx, desired)
-	case equality.Semantic.DeepEqual(current.Rules, desired.Rules) && current.AggregationRule == nil:
+	case equality.Semantic.DeepEqual(current.Rules, desired.Rules) && current.AggregationRule == nil && conforms(current, desired.ObjectMeta):
 		return nil
 	}
 	current.Rules, current.AggregationRule = desired.Rules, nil
+	conform(current, desired.ObjectMeta)
 	return r.Update(ctx, current)
 }
 
@@ -250,10 +280,11 @@ func (r *SwitchAccessReconciler) ensureClusterRoleBinding(ctx context.Context, s
 			return err
 		}
 		return r.Create(ctx, desired)
-	case equality.Semantic.DeepEqual(current.Subjects, desired.Subjects):
+	case equality.Semantic.DeepEqual(current.Subjects, desired.Subjects) && conforms(current, desired.ObjectMeta):
 		return nil
 	}
 	current.Subjects = desired.Subjects
+	conform(current, desired.ObjectMeta)
 	return r.Update(ctx, current)
 }
 
@@ -270,36 +301,59 @@ func retryAlreadyExists(ensure func() error) error {
 }
 
 func (r *SwitchAccessReconciler) ensureLease(ctx context.Context, sw *api.Switch) error {
+	desired := &coordinationv1.Lease{ObjectMeta: r.objectMeta(sw)}
 	lease := &coordinationv1.Lease{}
-	err := r.reader().Get(ctx, client.ObjectKey{Namespace: r.namespace(), Name: sw.Name}, lease)
+	err := r.reader().Get(ctx, client.ObjectKeyFromObject(desired), lease)
 	switch {
 	case apierrors.IsNotFound(err):
-		lease = &coordinationv1.Lease{ObjectMeta: r.objectMeta(sw)}
-		return client.IgnoreAlreadyExists(r.Create(ctx, lease))
+		return client.IgnoreAlreadyExists(r.Create(ctx, desired))
 	case err != nil:
 		return err
 	case ownedBy(lease, sw.Name, string(sw.UID)):
-		return nil
+		// The switch writes spec and the annotation
+		// sonic.k8c.io/client-certificate-not-after; anything else in the
+		// metadata is not the controller's or the switchlet's, and a
+		// finalizer would keep the Lease past the Switch. config/switch-access
+		// confines what a switch may write (switch_policy.yaml); a Lease
+		// written before that, or by someone else, is reset. The annotation
+		// goes too, because the approver may write none; the switchlet
+		// writes it again with its next renewal.
+		if len(lease.Finalizers) == 0 && maps.Equal(lease.Labels, desired.Labels) &&
+			equality.Semantic.DeepEqual(lease.OwnerReferences, desired.OwnerReferences) {
+			return nil
+		}
+		logf.FromContext(ctx).Info("Lease of the switch carries metadata the controller did not write; resetting it",
+			"lease", client.ObjectKeyFromObject(lease), "finalizers", lease.Finalizers)
 	case ownedBy(lease, sw.Name, ""):
 		// Left over from an earlier Switch of the same name. Garbage
 		// collection would delete it once it sees that owner is gone, and
 		// leave this switch without a Lease until the next resync. The
 		// Lease is handed to the current Switch instead, which garbage
 		// collection checks before it deletes, and the earlier holder's
-		// record is cleared, also the annotations its switchlet wrote
-		// (sonic.k8c.io/client-certificate-not-after): they describe the
-		// earlier holder, and approver_rbac_policy.yaml admits an approver
-		// write only without annotations. The update is conditional on the
-		// version read.
-		lease.OwnerReferences = r.objectMeta(sw).OwnerReferences
-		lease.Annotations = nil
+		// record is cleared: its spec, the annotations its switchlet wrote
+		// (sonic.k8c.io/client-certificate-not-after), which describe the
+		// earlier holder, and any finalizer or label someone added, which
+		// approver_rbac_policy.yaml would refuse in the write. Nothing the
+		// earlier switch could write to its Lease survives the hand-over.
 		lease.Spec = coordinationv1.LeaseSpec{}
-		return r.Update(ctx, lease)
 	default:
 		// The switch is granted update on it either way; the manager does
 		// not take over a Lease it did not create.
 		logf.FromContext(ctx).Info("Lease of the switch exists and is not controlled by the Switch; leaving it alone",
 			"lease", client.ObjectKeyFromObject(lease))
+		return nil
+	}
+	deleting := !lease.DeletionTimestamp.IsZero()
+	conform(lease, desired.ObjectMeta)
+	// Conditional on the version read.
+	if err := r.Update(ctx, lease); err != nil {
+		return err
+	}
+	if deleting {
+		// The Lease had been deleted (garbage collection after the earlier
+		// Switch went away, for example) and a finalizer kept it; without
+		// finalizers it is gone now. The switch gets a new one.
+		return client.IgnoreAlreadyExists(r.Create(ctx, desired))
 	}
 	return nil
 }
@@ -322,10 +376,11 @@ func (r *SwitchAccessReconciler) ensureRole(ctx context.Context, sw *api.Switch)
 			return err
 		}
 		return r.Create(ctx, desired)
-	case equality.Semantic.DeepEqual(current.Rules, desired.Rules):
+	case equality.Semantic.DeepEqual(current.Rules, desired.Rules) && conforms(current, desired.ObjectMeta):
 		return nil
 	}
 	current.Rules = desired.Rules
+	conform(current, desired.ObjectMeta)
 	return r.Update(ctx, current)
 }
 
@@ -354,10 +409,11 @@ func (r *SwitchAccessReconciler) ensureRoleBinding(ctx context.Context, sw *api.
 			return err
 		}
 		return r.Create(ctx, desired)
-	case equality.Semantic.DeepEqual(current.Subjects, desired.Subjects):
+	case equality.Semantic.DeepEqual(current.Subjects, desired.Subjects) && conforms(current, desired.ObjectMeta):
 		return nil
 	}
 	current.Subjects = desired.Subjects
+	conform(current, desired.ObjectMeta)
 	return r.Update(ctx, current)
 }
 
@@ -433,8 +489,26 @@ func subjectNames(subjects []rbacv1.Subject) []string {
 	return out
 }
 
-// deleteExact deletes exactly the object that was read.
+// deleteExact deletes exactly the object that was read. A finalizer someone
+// else put on it would keep it after the delete, and with a binding the
+// access it grants, so finalizers are removed first, in an update of the
+// shape approver_rbac_policy.yaml admits. obj carries the per-switch labels
+// (ownedBy).
 func (r *SwitchAccessReconciler) deleteExact(ctx context.Context, obj client.Object) error {
+	if len(obj.GetFinalizers()) > 0 {
+		obj.SetFinalizers(nil)
+		obj.SetAnnotations(nil)
+		obj.SetLabels(switchAccessLabels(obj.GetLabels()[switchAccessLabelSwitch]))
+		var owners []metav1.OwnerReference
+		if ref := metav1.GetControllerOf(obj); ref != nil {
+			ref.BlockOwnerDeletion = nil
+			owners = []metav1.OwnerReference{*ref}
+		}
+		obj.SetOwnerReferences(owners)
+		if err := r.Update(ctx, obj); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+	}
 	uid, rv := obj.GetUID(), obj.GetResourceVersion()
 	err := r.Delete(ctx, obj, client.Preconditions{UID: &uid, ResourceVersion: &rv})
 	return client.IgnoreNotFound(err)
