@@ -53,8 +53,9 @@ With the flag, for a `Switchlet` switch the manager:
   `Pending` while the Lease is missing or was never renewed (the switch has
   not enrolled yet), while the manager has not watched the Lease long
   enough to tell (`LeaseObserving`) and while it has never been able to read
-  it (`LeaseUnreadable`), and `Failed` once the Lease lapsed or
-  the certificate expired. Whether a generation was applied is reported by
+  it (`LeaseUnreadable`), and `Failed` once the Lease lapsed, the
+  certificate expired, or the manager's own reads of the Lease failed for
+  longer than a lease duration (`LeaseReadFailed`). Whether a generation was applied is reported by
   the SwitchConfig and `status.appliedSwitchConfigGeneration`, not by the
   state, as under push;
 - sets the `SwitchletConnected` condition from the switch's Lease:
@@ -64,9 +65,10 @@ With the flag, for a `Switchlet` switch the manager:
   | `LeaseRenewed` | The manager saw the switchlet renew its Lease within the last lease duration. |
   | `LeaseObserving` | The manager has read the Lease but not yet seen it renewed: after a manager restart or leader change, for about one renew interval (10 seconds). Status `Unknown`, state `Pending`. |
   | `LeaseMissing` | The Lease does not exist. The switch has not enrolled yet. |
-  | `LeaseUnreadable` | The manager cannot read the Lease (for example `forbidden`, or a timeout) and has not read it successfully before. Status `Unknown`, state `Pending`. The message carries the error. |
+  | `LeaseUnreadable` | The manager cannot read the Lease (for example `forbidden`, or a timeout) and has not read it successfully before. Status `Unknown`, state `Pending`. The message carries the error and since when, by the manager's clock, the reads fail. |
   | `LeaseNeverRenewed` | The approver created the Lease, but the switchlet has not renewed it yet. |
-  | `LeaseExpired` | The manager saw no renewal for a whole lease duration. The switchlet is down or cannot reach kube-apiserver. It keeps its last applied configuration. |
+  | `LeaseExpired` | The manager read the Lease and saw no renewal for a whole lease duration. The switchlet is down or cannot reach kube-apiserver. It keeps its last applied configuration. |
+  | `LeaseReadFailed` | The manager's own reads of the Lease have failed since before the lease duration after the last renewal it saw ran out, so it can neither confirm the switchlet connected nor see that it stopped renewing. Status `False`, state `Failed`: the switch is not reported connected, but the message names the manager's failing reads, with the error and since when, not the switch, as the cause. |
   | `CertificateExpired` | The client certificate expired. Set `spec.enrollment.reopenWindow` to a new value and run ZTP on the switch again while the window is open; see [Re-enrollment after expiry](#re-enrollment-after-expiry). |
 
   The switchlet writes `renewTime` from the switch's clock, which may be
@@ -90,11 +92,20 @@ With the flag, for a `Switchlet` switch the manager:
   A failed read of the Lease (a timeout, kube-apiserver unavailable, a
   `forbidden`) is no evidence either way and does not drop the record. The
   condition keeps what the manager saw before, judged by its own clock, and
-  its message adds the error of the failed read: a switch that renewed
-  stays `LeaseRenewed` until a whole lease duration passed since the last
-  renewal the manager saw, and a dead switch still reaches `LeaseExpired`
-  then, however often reads fail in between. A failed read is retried after
-  1 second, doubling up to 30 seconds while reads keep failing.
+  its message adds the error and since when, by the manager's clock, the
+  reads fail: a switch that renewed stays `LeaseRenewed` until a whole
+  lease duration passed since the last renewal the manager saw. If the
+  reads fail past that point, the switch is no longer reported connected:
+  `LeaseReadFailed` if the reads began to fail before the lease would have
+  lapsed (the manager could not look), `LeaseExpired` if a successful read
+  already showed the lapse. A failed read is retried after about 2 seconds
+  (shortened by up to a quarter at random, so that the reads of many
+  switches do not stay in step), doubling up to 30 seconds while reads keep
+  failing. A read that kube-apiserver throttled (`429` with `Retry-After`,
+  for example from API Priority and Fairness) is not retried before the
+  server asked, at most 5 minutes later. The condition message does not
+  carry the time of each read, and the manager writes the Switch status only
+  when it changed, so failing reads do not cost a status write each.
 
 The manager reads Leases in `sonic-switches` with the Role
 `sonic-operator-switchconfig-compiler` from `config/switchconfig`
@@ -199,14 +210,27 @@ and tries again every five minutes instead of with error backoff:
 - the per-kind network objects (`SwitchVRF` and so on), on `Ready` and the
   other conditions, also for a refused recovery;
 - SwitchConfig delivery: `Applied` on every object of the refused
-  generation, and the SwitchConfig's `Configured` condition names them; the
-  generation is not reported as an unknown or pending outcome, and
-  `status.attemptedGeneration` is left where it was before the refused
-  send: the switch never tried to apply it. The slow retry applies to the
-  refused round only; the next round that is not refused retries with the
-  ordinary backoff;
+  generation, and the SwitchConfig's `Configured`, `Running` and
+  `Persisted` conditions are `False` with reason `SwitchletRefusesPush`.
+  The refusal fails the round as a whole, also a delivery that carries
+  only the generation's ownership claims (for the deletes of objects the
+  generation dropped): the generation is not reported applied, no
+  `appliedGeneration` is recorded, the switch's acceptance of the ownership
+  is not recorded, and the generation is not reported as an unknown or
+  pending outcome. `status.attemptedGeneration` goes back to where it was
+  before the refused send: the switch never tried to apply it. The manager
+  records it before every send (so that a send whose outcome is lost still
+  counts as attempted) and keeps the value it replaced in
+  `status.attemptedGenerationBeforeSend` until a send's outcome is
+  recorded, so the next refused round restores it also after a failed
+  status write or a manager restart between the two writes. A send that a
+  push agent answered, and an `attemptedGeneration` the switchlet wrote
+  itself, are not taken back by a later refusal. The slow retry applies to
+  the refused round only; the next round that is not refused retries with
+  the ordinary backoff;
 - `SwitchInterface` (`AdminPersistenceReady`), `SwitchVLAN` (additive and
-  authoritative, `Ready` and `Synced`), `SwitchPortBreakout` (which is not
+  authoritative, `Ready` and `Synced`, also for the delete and the release
+  of an authoritative VLAN, whose finalizer stays), `SwitchPortBreakout` (which is not
   left `Pending`), the host kinds (`SwitchManagement` and `SwitchSystem`)
   and `SwitchArtifact`, on `Ready` and their other conditions. What they
   read from the switch before the refused write stays in their status.

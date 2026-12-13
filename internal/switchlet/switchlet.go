@@ -743,13 +743,16 @@ func (s *Switchlet) heartbeat(ctx context.Context) {
 // read. Refused with 401 or 403, kube-apiserver does not accept the
 // credential; answered, it does, also when the update that follows is
 // refused (an admission policy, a Role not granted yet).
+//
+// The evidence is recorded before refused wakes rotation: a rotation woken
+// by this refusal must find it, or it would not re-enroll as another Switch
+// object until its next identity interval.
 func (s *Switchlet) leaseRenewed(err error) {
 	if err == nil {
 		s.identityAccepted()
 		return
 	}
 	s.cfg.Logf("renewing Lease %s/%s: %v", s.cfg.Namespace, s.cfg.Name, err)
-	s.refused(err)
 	var read *leaseReadError
 	switch {
 	case errors.As(err, &read) && (apierrors.IsUnauthorized(err) || apierrors.IsForbidden(err)):
@@ -758,6 +761,7 @@ func (s *Switchlet) leaseRenewed(err error) {
 		// The GET was answered: the credential is accepted.
 		s.identityAccepted()
 	}
+	s.refused(err)
 }
 
 // leaseReadError is a failed GET of the switch's own Lease.

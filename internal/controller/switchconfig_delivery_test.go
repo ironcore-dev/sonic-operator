@@ -43,7 +43,9 @@ type switchConfigTestAgent struct {
 
 func (a *switchConfigTestAgent) ApplySwitchConfig(_ context.Context, d *agent.SwitchConfigDelivery) ([]agent.SwitchConfigEntryResult, error) {
 	a.deliveries = append(a.deliveries, *d)
-	var out []agent.SwitchConfigEntryResult
+	// Like the agent client: an answered delivery has a result slice, also
+	// one without entries (a delivery of the ownership only).
+	out := make([]agent.SwitchConfigEntryResult, 0, len(d.Entries))
 	failed := false
 	for _, e := range d.Entries {
 		if e.Source == a.failSource {
@@ -1200,4 +1202,221 @@ func TestSwitchConfigDeliveryRefusalNotKeptByAFailedRound(t *testing.T) {
 	if got := d.retryAfter("leaf", 1, report.applied, report.switchletRefused); got != switchConfigDeliveryRetry {
 		t.Fatalf("an ordinary failure after a refused round waits %s, want %s", got, switchConfigDeliveryRetry)
 	}
+}
+
+// getLeafConfig reads the fixture's SwitchConfig.
+func getLeafConfig(t *testing.T, c client.Client) *api.SwitchConfig {
+	t.Helper()
+	sc := &api.SwitchConfig{}
+	if err := c.Get(t.Context(), client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: "leaf"}, sc); err != nil {
+		t.Fatal(err)
+	}
+	return sc
+}
+
+// expectNotApplied checks a round that must not report its generation as
+// applied: no applied report, no appliedGeneration, no condition True.
+func expectNotApplied(t *testing.T, report *deliveryReport, sc *api.SwitchConfig, reason string) {
+	t.Helper()
+	if report.applied || sc.Status.AppliedGeneration == sc.Generation {
+		t.Fatalf("reported applied: report.applied=%t status %+v", report.applied, sc.Status)
+	}
+	for _, typ := range []string{api.SwitchConfigConditionConfigured, api.SwitchConfigConditionRunning, api.SwitchConfigConditionPersisted} {
+		c := meta.FindStatusCondition(sc.Status.Conditions, typ)
+		if c == nil || c.Status == metav1.ConditionTrue || (reason != "" && c.Reason != reason) {
+			t.Fatalf("%s: %+v, want not True with reason %q", typ, c, reason)
+		}
+	}
+}
+
+// An ownership-only delivery (no staged entries, only the claims that tell
+// the switch what it may delete) that a switchlet refuses fails the round:
+// the switch deleted nothing. It is not reported applied, records no
+// accepted ownership, restores attemptedGeneration and retries slowly.
+func TestSwitchConfigDeliveryOwnershipOnlyRefusalIsNotApplied(t *testing.T) {
+	t.Parallel()
+	d, a, c, _, _, _ := deliveryRefusalFixture(t)
+	d.Ownership = true
+	sc := getLeafConfig(t, c)
+	// The generation dropped every delivered object (the last SwitchVRF was
+	// deleted): only the ownership claims are sent, for the deletes.
+	report, err := d.deliver(t.Context(), sc, nil, compileResult{Outcomes: map[string]compileOutcome{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a.deliveries) != 1 || a.deliveries[0].Ownership == nil || len(a.deliveries[0].Entries) != 0 {
+		t.Fatalf("expected exactly one ownership-only send, got %+v", a.deliveries)
+	}
+	if !report.switchletRefused {
+		t.Fatalf("the refusal is not reported: %+v", report)
+	}
+	sc = getLeafConfig(t, c)
+	expectNotApplied(t, report, sc, networkReasonSwitchletRefusesPush)
+	if sc.Status.AttemptedGeneration != 0 || sc.Status.AttemptedGenerationBeforeSend != nil {
+		t.Fatalf("the refused generation is recorded as attempted: %+v", sc.Status)
+	}
+	if !d.sendOwnershipOnly(sc) {
+		t.Fatal("the refused ownership is recorded as accepted")
+	}
+	if got := d.retryAfter("leaf", sc.Generation, report.applied, report.switchletRefused); got != switchletRefusalRetry {
+		t.Fatalf("retry after %s, want %s", got, switchletRefusalRetry)
+	}
+}
+
+// A round of the ownership only, or one that sends nothing although it
+// owes the generation's deletes, is applied only once the switch accepted
+// the ownership: not after an unknown outcome, a missing Switch, or claims
+// that could not be listed.
+func TestSwitchConfigDeliveryOwnershipOnlyRoundIsNotAppliedWithoutTheSwitchsAnswer(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, d *SwitchConfigDelivery, a *reportTestAgent, c client.Client)
+		sends int
+	}{
+		{"unknown outcome", func(_ *testing.T, _ *SwitchConfigDelivery, a *reportTestAgent, _ client.Client) {
+			a.err = grpcstatus.Error(codes.Unavailable, "connection reset")
+		}, 1},
+		{"unconfirmed", func(_ *testing.T, _ *SwitchConfigDelivery, a *reportTestAgent, _ client.Client) {
+			a.err = &agentclient.SwitchConfigStatusError{Code: agenterrors.CONFIRMATION_REQUIRED, Message: "confirm over a new connection"}
+		}, 1},
+		{"generation failed", func(_ *testing.T, _ *SwitchConfigDelivery, a *reportTestAgent, _ client.Client) {
+			a.err = &agentclient.SwitchConfigStatusError{Code: 2, Message: "delete failed"}
+		}, 1},
+		{"switch missing", func(t *testing.T, _ *SwitchConfigDelivery, _ *reportTestAgent, c client.Client) {
+			if err := c.Delete(t.Context(), &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: "leaf"}}); err != nil {
+				t.Fatal(err)
+			}
+		}, 0},
+		{"claims not listed", func(_ *testing.T, d *SwitchConfigDelivery, _ *reportTestAgent, c client.Client) {
+			d.Network.APIReader = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+				return errors.New("list refused")
+			}})
+		}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d, a, c, _, _, _ := deliveryRefusalFixture(t)
+			d.Ownership, a.err = true, nil
+			tc.setup(t, d, a, c)
+			report, err := d.deliver(t.Context(), getLeafConfig(t, c), nil, compileResult{Outcomes: map[string]compileOutcome{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(a.deliveries) != tc.sends {
+				t.Fatalf("%d sends, want %d", len(a.deliveries), tc.sends)
+			}
+			sc := getLeafConfig(t, c)
+			expectNotApplied(t, report, sc, "")
+			if !d.sendOwnershipOnly(sc) {
+				t.Fatal("the ownership is recorded as accepted")
+			}
+		})
+	}
+	// The same round, answered: applied.
+	d, a, c, _, _, _ := deliveryRefusalFixture(t)
+	d.Ownership, a.err = true, nil
+	report, err := d.deliver(t.Context(), getLeafConfig(t, c), nil, compileResult{Outcomes: map[string]compileOutcome{}})
+	if err != nil || !report.applied || getLeafConfig(t, c).Status.AppliedGeneration != 1 {
+		t.Fatalf("an answered ownership-only round: err %v applied %t", err, report != nil && report.applied)
+	}
+}
+
+// The restore of attemptedGeneration after a refused round does not rely
+// on the value read at the start of the round. If the final status write
+// of the refused round fails, the next refused round still restores it:
+// the refused generation is not reported as attempted for good.
+func TestSwitchConfigDeliveryRefusedRoundRestoresAfterAFailedStatusWrite(t *testing.T) {
+	t.Parallel()
+	d, a, c, sources, result, failFinal := deliveryRefusalFixture(t)
+	*failFinal = true
+	if _, err := deliverRound(t, d, a, c, sources, result); err == nil {
+		t.Fatal("the injected status write failure was not returned")
+	}
+	if sc := getLeafConfig(t, c); sc.Status.AttemptedGeneration != 1 {
+		t.Fatalf("the send was not recorded before it was made: %+v", sc.Status)
+	}
+	// The status write works again; the agent still refuses as switchlet.
+	*failFinal = false
+	report, err := deliverRound(t, d, a, c, sources, result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.switchletRefused {
+		t.Fatalf("second round not refused: %+v", report)
+	}
+	sc := getLeafConfig(t, c)
+	if sc.Status.AttemptedGeneration != 0 || sc.Status.AttemptedGenerationBeforeSend != nil {
+		t.Fatalf("after %d refused sends the refused generation stays recorded as attempted: %+v", len(a.deliveries), sc.Status)
+	}
+	expectNotApplied(t, report, sc, networkReasonSwitchletRefusesPush)
+}
+
+// A manager that stopped between the write before a send and the write of
+// its outcome left attemptedGeneration at the generation it sent. The next
+// round's send is refused as switchlet: the refusal restores it from the
+// value recorded before that send.
+func TestSwitchConfigDeliveryRefusedRoundRestoresAfterAStopBetweenWrites(t *testing.T) {
+	t.Parallel()
+	d, a, c, sources, result, _ := deliveryRefusalFixture(t)
+	// An earlier generation was applied; the write before the send of
+	// generation 1 recorded the send, and the manager stopped.
+	sc := getLeafConfig(t, c)
+	if err := d.writeStatus(t.Context(), sc, func(st *api.SwitchConfigStatus) { recordSend(st, sc.Generation) }); err != nil {
+		t.Fatal(err)
+	}
+	if sc = getLeafConfig(t, c); sc.Status.AttemptedGeneration != 1 || sc.Status.AttemptedGenerationBeforeSend == nil || *sc.Status.AttemptedGenerationBeforeSend != 0 {
+		t.Fatalf("the send is not recorded: %+v", sc.Status)
+	}
+	report, err := deliverRound(t, d, a, c, sources, result)
+	if err != nil || !report.switchletRefused {
+		t.Fatalf("err %v report %+v", err, report)
+	}
+	if sc = getLeafConfig(t, c); sc.Status.AttemptedGeneration != 0 || sc.Status.AttemptedGenerationBeforeSend != nil {
+		t.Fatalf("the refused generation stays recorded as attempted: %+v", sc.Status)
+	}
+}
+
+// What was attempted stays attempted: a send of the generation that a
+// non-switchlet agent answered (here with an unknown outcome), and a
+// generation the switchlet recorded itself, are not taken back by a later
+// refusal of the same generation.
+func TestSwitchConfigDeliveryRefusalKeepsWhatWasAttempted(t *testing.T) {
+	t.Parallel()
+	t.Run("answered push", func(t *testing.T) {
+		t.Parallel()
+		d, a, c, sources, result, _ := deliveryRefusalFixture(t)
+		refusal := a.err
+		a.err = grpcstatus.Error(codes.Unavailable, "connection reset")
+		if _, err := deliverRound(t, d, a, c, sources, result); err != nil {
+			t.Fatal(err)
+		}
+		if sc := getLeafConfig(t, c); sc.Status.AttemptedGeneration != 1 || sc.Status.AttemptedGenerationBeforeSend != nil {
+			t.Fatalf("an answered send: %+v", sc.Status)
+		}
+		// The agent was restarted as switchlet.
+		a.err = refusal
+		report, err := deliverRound(t, d, a, c, sources, result)
+		if err != nil || !report.switchletRefused {
+			t.Fatalf("err %v report %+v", err, report)
+		}
+		if sc := getLeafConfig(t, c); sc.Status.AttemptedGeneration != 1 {
+			t.Fatalf("a refusal took back a send that reached the switch: %+v", sc.Status)
+		}
+	})
+	t.Run("written by the switchlet", func(t *testing.T) {
+		t.Parallel()
+		d, a, c, sources, result, _ := deliveryRefusalFixture(t)
+		sc := getLeafConfig(t, c)
+		if err := d.writeStatus(t.Context(), sc, func(st *api.SwitchConfigStatus) { st.AttemptedGeneration = sc.Generation }); err != nil {
+			t.Fatal(err)
+		}
+		report, err := deliverRound(t, d, a, c, sources, result)
+		if err != nil || !report.switchletRefused {
+			t.Fatalf("err %v report %+v", err, report)
+		}
+		if sc := getLeafConfig(t, c); sc.Status.AttemptedGeneration != 1 {
+			t.Fatalf("a refusal took back what the switchlet recorded: %+v", sc.Status)
+		}
+	})
 }

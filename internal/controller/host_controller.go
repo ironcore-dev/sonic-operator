@@ -171,10 +171,18 @@ func (r *HostReconciler) Reconcile(ctx context.Context, key ctrl.Request) (resul
 	if err = fresh(); err != nil {
 		return result, err
 	}
-	observed, err = nc.EnsureHost(ctx, q)
+	ensured, err := nc.EnsureHost(ctx, q)
 	if err != nil {
+		if _, refusal := switchletRefused(common.SwitchRef.Name, err); refusal {
+			// Nothing was written: what GetHost read before the refused
+			// write is still the switch's state and stays in the status.
+			// Ready stays False (managed is not set).
+			return result, err
+		}
+		observed = ensured
 		return result, err
 	}
+	observed = ensured
 	if observed.Recovery == "Pending" {
 		// The first transport must close before obtaining native readback and
 		// confirmation on a newly authenticated connection at the desired address.

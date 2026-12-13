@@ -197,11 +197,56 @@ func TestArtifactWriteRefusedBySwitchlet(t *testing.T) {
 // refusedWithResultAgent refuses every network write as a switchlet does,
 // but also returns a fully verified result with the refusal. That result is
 // not evidence: the write was refused before any handler ran.
+// docs/usage/switchlet.md: for the host kinds, what they read from the
+// switch before the refused write stays in their status. EnsureHost's empty
+// answer to a refused write must not replace the GetHost observation; Ready
+// stays False.
+func TestHostWriteRefusedBySwitchletKeepsObservation(t *testing.T) {
+	t.Parallel()
+	scheme := runtime.NewScheme()
+	_ = api.AddToScheme(scheme)
+	obj := &api.SwitchManagement{ObjectMeta: metav1.ObjectMeta{Name: "mgmt", UID: "owner", Generation: 1}, Spec: api.SwitchManagementSpec{NetworkResourceSpec: api.NetworkResourceSpec{SwitchRef: api.NetworkSwitchReference{Name: "sw"}, ManagementPolicy: api.NetworkManagementPolicyManage}, Addresses: []api.ManagementAddress{{Prefix: "10.0.0.11/24", Gateway: "10.0.0.1"}}}}
+	sw := &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: "sw", UID: "switch-uid"}, Spec: api.SwitchSpec{MacAddress: "00:11:22:33:44:55", Management: api.Management{Host: "10.0.0.11", Port: "50051"}}}
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(obj, sw).WithObjects(obj, sw).Build()
+	verified := host.Result{ConfigurationVerified: true, RuntimeVerified: true, PersistenceVerified: true, GatewayVerified: true, Recovery: "Confirmed"}
+	r := &HostReconciler{Client: kube, APIReader: kube, Kind: "Management", AllowHostConfig: true, NewAgentClient: func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error) {
+		return &hostControllerFake{get: func(_ int, q host.Request) (host.Result, error) {
+			v := verified
+			v.Owner = q.Owner
+			return v, nil
+		}, ensure: func(int, host.Request) (host.Result, error) {
+			return host.Result{}, fmt.Errorf("%w: %w", host.ErrNative, switchletRefusalError())
+		}}, nil
+	}}
+	result, err := reconcileUntilWrite(t, func() (ctrl.Result, error) {
+		return r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+	})
+	got := &api.SwitchManagement{}
+	_ = kube.Get(t.Context(), client.ObjectKeyFromObject(obj), got)
+	expectRefusal(t, result, err, got.Status.Conditions, "Ready")
+	if !got.Status.ConfigurationVerified || !got.Status.RuntimeVerified || !got.Status.PersistenceVerified || !got.Status.GatewayVerified || got.Status.Recovery != "Confirmed" {
+		t.Fatalf("the observation read before the refused write was dropped: %+v", got.Status)
+	}
+}
+
 type refusedWithResultAgent struct{ *networkTestAgent }
 
 func (a refusedWithResultAgent) EnsureNetworkResource(_ context.Context, req *agent.NetworkRequest) (*agent.NetworkResult, error) {
 	a.requests = append(a.requests, *req)
 	return &agent.NetworkResult{Exists: true, ConfigurationVerified: true, RuntimeVerified: true, PersistenceVerified: true, Observed: json.RawMessage(`{"configured":true}`)}, switchletRefusalError()
+}
+
+// refusalOutcome is what TestSwitchletRefusalNeverReady checks of one refused
+// write.
+type refusalOutcome struct {
+	result     ctrl.Result
+	err        error
+	writes     int
+	conditions []metav1.Condition
+	// notTrue are the conditions that only a successful write may set
+	// True.
+	notTrue []string
+	check   func(t *testing.T)
 }
 
 // A refused write confirms nothing. Every controller that handles a
@@ -211,21 +256,11 @@ func (a refusedWithResultAgent) EnsureNetworkResource(_ context.Context, req *ag
 // confirmed generation.
 func TestSwitchletRefusalNeverReady(t *testing.T) {
 	t.Parallel()
-	type outcome struct {
-		result     ctrl.Result
-		err        error
-		writes     int
-		conditions []metav1.Condition
-		// notTrue are the conditions that only a successful write may
-		// set True.
-		notTrue []string
-		check   func(t *testing.T)
-	}
 	for _, tc := range []struct {
 		name string
-		run  func(t *testing.T) outcome
+		run  func(t *testing.T) refusalOutcome
 	}{
-		{"SwitchPortBreakout adoption", func(t *testing.T) outcome {
+		{"SwitchPortBreakout adoption", func(t *testing.T) refusalOutcome {
 			b, _, a, c, r := breakoutFixture(t)
 			// The port is already in the desired mode: an adopt-only write.
 			a.current = a.response
@@ -235,13 +270,13 @@ func TestSwitchletRefusalNeverReady(t *testing.T) {
 				return r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(b)})
 			})
 			got := getBreakout(t, c, b)
-			return outcome{result, err, len(a.requests), got.Status.Conditions, []string{"Ready"}, func(t *testing.T) {
+			return refusalOutcome{result, err, len(a.requests), got.Status.Conditions, []string{"Ready"}, func(t *testing.T) {
 				if got.Status.Pending {
 					t.Fatalf("nothing was written, nothing is pending: %+v", got.Status)
 				}
 			}}
 		}},
-		{"SwitchInterface admin state", func(t *testing.T) outcome {
+		{"SwitchInterface admin state", func(t *testing.T) refusalOutcome {
 			s, i, a, scheme := adoptionFixture(t)
 			i.Annotations = map[string]string{manageAdminAnnotation: "true"}
 			// Live and saved admin state already match the declaration.
@@ -254,13 +289,13 @@ func TestSwitchletRefusalNeverReady(t *testing.T) {
 			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(i)})
 			got := &api.SwitchInterface{}
 			_ = c.Get(t.Context(), client.ObjectKeyFromObject(i), got)
-			return outcome{result, err, len(a.writes), got.Status.Conditions, []string{"AdminPersistenceReady"}, func(t *testing.T) {
+			return refusalOutcome{result, err, len(a.writes), got.Status.Conditions, []string{"AdminPersistenceReady"}, func(t *testing.T) {
 				if got.Status.State == api.SwitchInterfaceStateReady {
 					t.Fatalf("state %q after a refused write", got.Status.State)
 				}
 			}}
 		}},
-		{"SwitchVLAN additive", func(t *testing.T) outcome {
+		{"SwitchVLAN additive", func(t *testing.T) refusalOutcome {
 			v, a, scheme := vlanFixture(t)
 			a.current = a.response
 			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(v).WithObjects(v).Build()
@@ -269,9 +304,9 @@ func TestSwitchletRefusalNeverReady(t *testing.T) {
 			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(v)})
 			got := &api.SwitchVLAN{}
 			_ = c.Get(t.Context(), client.ObjectKeyFromObject(v), got)
-			return outcome{result, err, len(a.writes), got.Status.Conditions, []string{"Ready", "Synced"}, nil}
+			return refusalOutcome{result, err, len(a.writes), got.Status.Conditions, []string{"Ready", "Synced"}, nil}
 		}},
-		{"SwitchVLAN authoritative adoption", func(t *testing.T) outcome {
+		{"SwitchVLAN authoritative adoption", func(t *testing.T) refusalOutcome {
 			v, _, a, c, r := authorityFixture(t)
 			// The VLAN already holds exactly the desired membership and its
 			// digest is approved for adoption.
@@ -282,13 +317,13 @@ func TestSwitchletRefusalNeverReady(t *testing.T) {
 				return r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(v)})
 			})
 			got := getAuthorityVLAN(t, c, v)
-			return outcome{result, err, len(a.requests), got.Status.Conditions, []string{"Ready", "Synced"}, func(t *testing.T) {
+			return refusalOutcome{result, err, len(a.requests), got.Status.Conditions, []string{"Ready", "Synced"}, func(t *testing.T) {
 				if got.Status.OwnerID != "" {
 					t.Fatalf("ownership recorded after a refused adoption: %q", got.Status.OwnerID)
 				}
 			}}
 		}},
-		{"SwitchManagement", func(t *testing.T) outcome {
+		{"SwitchManagement", func(t *testing.T) refusalOutcome {
 			scheme := runtime.NewScheme()
 			_ = api.AddToScheme(scheme)
 			obj := &api.SwitchManagement{ObjectMeta: metav1.ObjectMeta{Name: "mgmt", UID: "owner", Generation: 1}, Spec: api.SwitchManagementSpec{NetworkResourceSpec: api.NetworkResourceSpec{SwitchRef: api.NetworkSwitchReference{Name: "sw"}, ManagementPolicy: api.NetworkManagementPolicyManage}, Addresses: []api.ManagementAddress{{Prefix: "10.0.0.11/24", Gateway: "10.0.0.1"}}}}
@@ -311,9 +346,9 @@ func TestSwitchletRefusalNeverReady(t *testing.T) {
 			})
 			got := &api.SwitchManagement{}
 			_ = kube.Get(t.Context(), client.ObjectKeyFromObject(obj), got)
-			return outcome{result, err, ensures, got.Status.Conditions, []string{"Ready"}, nil}
+			return refusalOutcome{result, err, ensures, got.Status.Conditions, []string{"Ready"}, nil}
 		}},
-		{"SwitchArtifact", func(t *testing.T) outcome {
+		{"SwitchArtifact", func(t *testing.T) refusalOutcome {
 			c, obj, _, _, _ := artifactFreshnessFixture(t)
 			calls := []string{}
 			r := &ArtifactReconciler{Client: c, APIReader: c, AllowArtifacts: true, NewClient: func(context.Context, client.Reader, *api.Switch) (artifactRPC, io.Closer, error) {
@@ -330,13 +365,13 @@ func TestSwitchletRefusalNeverReady(t *testing.T) {
 			}
 			got := &api.SwitchArtifact{}
 			_ = c.Get(t.Context(), req.NamespacedName, got)
-			return outcome{result, err, len(calls), got.Status.Conditions, []string{"Ready"}, func(t *testing.T) {
+			return refusalOutcome{result, err, len(calls), got.Status.Conditions, []string{"Ready"}, func(t *testing.T) {
 				if got.Status.ConfirmedGeneration != 0 {
 					t.Fatalf("confirmed generation %d recorded after a refused write", got.Status.ConfirmedGeneration)
 				}
 			}}
 		}},
-		{"network kind", func(t *testing.T) outcome {
+		{"network kind", func(t *testing.T) refusalOutcome {
 			obj, _, base, c, r := networkFixture(t, "VRF", `{"name":"VrfBlue"}`)
 			// Configured and running, only the save is not proven: the
 			// write is needed for persistence alone.
@@ -350,7 +385,114 @@ func TestSwitchletRefusalNeverReady(t *testing.T) {
 			})
 			_ = c.Get(t.Context(), client.ObjectKeyFromObject(obj), obj)
 			_, status, _ := networkFields(obj)
-			return outcome{result, err, len(base.requests), status.Conditions, []string{"Ready", "Synced", "PersistenceReady"}, nil}
+			return refusalOutcome{result, err, len(base.requests), status.Conditions, []string{"Ready", "Synced", "PersistenceReady"}, nil}
+		}},
+		{"network kind recovery", func(t *testing.T) refusalOutcome {
+			obj, _, a, c, r := networkFixture(t, "VRF", `{"name":"VrfBlue"}`)
+			// Configured and running, only the save is not proven.
+			a.current = &agent.NetworkResult{Exists: true, ConfigurationVerified: true, RuntimeVerified: true, Observed: json.RawMessage(`{"configured":true}`)}
+			// A refused write leaves its recorded request; its recovery is
+			// refused too.
+			a.writeErr = switchletRefusalError()
+			if _, err := reconcileUntilWrite(t, func() (ctrl.Result, error) {
+				return r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			a.recoverErr = switchletRefusalError()
+			before := len(a.recoveries)
+			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+			_ = c.Get(t.Context(), client.ObjectKeyFromObject(obj), obj)
+			_, status, _ := networkFields(obj)
+			return refusalOutcome{result, err, len(a.recoveries) - before, status.Conditions, []string{"Ready", "Synced"}, nil}
+		}},
+		{"SwitchVLAN authority delete", func(t *testing.T) refusalOutcome {
+			v, _, a, c, r := authorityFixture(t)
+			acquireAuthority(t, r, v, a)
+			got := getAuthorityVLAN(t, c, v)
+			got.Spec.DeletionPolicy = api.VLANDeletionPolicyDelete
+			if err := c.Update(t.Context(), got); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Delete(t.Context(), got); err != nil {
+				t.Fatal(err)
+			}
+			a.reconcileErr = switchletRefusalError()
+			before := len(a.requests)
+			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(v)})
+			got = getAuthorityVLAN(t, c, v)
+			return refusalOutcome{result, err, len(a.requests) - before, got.Status.Conditions, []string{"Ready", "Synced"}, func(t *testing.T) {
+				if len(got.Finalizers) != 1 || len(a.releases) != 0 {
+					t.Fatalf("finalizers %v releases %d after a refused delete", got.Finalizers, len(a.releases))
+				}
+			}}
+		}},
+		{"SwitchVLAN authority release", func(t *testing.T) refusalOutcome {
+			v, _, a, c, r := authorityFixture(t)
+			acquireAuthority(t, r, v, a)
+			got := getAuthorityVLAN(t, c, v)
+			got.Spec.DeletionPolicy = api.VLANDeletionPolicyOrphan
+			if err := c.Update(t.Context(), got); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Delete(t.Context(), got); err != nil {
+				t.Fatal(err)
+			}
+			a.releaseErr = switchletRefusalError()
+			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(v)})
+			got = getAuthorityVLAN(t, c, v)
+			return refusalOutcome{result, err, len(a.releases), got.Status.Conditions, []string{"Ready", "Synced"}, func(t *testing.T) {
+				if len(got.Finalizers) != 1 {
+					t.Fatalf("finalizer removed after a refused release: %v", got.Finalizers)
+				}
+			}}
+		}},
+		{"SwitchConfig generation", func(t *testing.T) refusalOutcome {
+			d, a, c, sources, result, _ := deliveryRefusalFixture(t)
+			report, err := deliverRound(t, d, a, c, sources, result)
+			sc := getLeafConfig(t, c)
+			return switchConfigRefusalOutcome(t, d, report, err, len(a.deliveries), sc, func(t *testing.T) {
+				state, _ := report.source(sourceID("VRF", sources[0].Obj.GetName()))
+				if state.applied || state.reason != networkReasonSwitchletRefusesPush {
+					t.Fatalf("the refused object is reported %+v", state)
+				}
+			})
+		}},
+		{"SwitchConfig deletes of dropped objects", func(t *testing.T) refusalOutcome {
+			d, a, c, _, _, _ := deliveryRefusalFixture(t)
+			d.Ownership = true
+			report, err := d.deliver(t.Context(), getLeafConfig(t, c), nil, compileResult{Outcomes: map[string]compileOutcome{}})
+			sc := getLeafConfig(t, c)
+			return switchConfigRefusalOutcome(t, d, report, err, len(a.deliveries), sc, func(t *testing.T) {
+				if len(a.deliveries[0].Entries) != 0 || a.deliveries[0].Ownership == nil || !d.sendOwnershipOnly(sc) {
+					t.Fatalf("not an ownership-only send, or its ownership recorded as accepted: %+v", a.deliveries)
+				}
+			})
+		}},
+		{"SwitchConfig ownership confirmation", func(t *testing.T) refusalOutcome {
+			d, a, c, _, _, _ := deliveryRefusalFixture(t)
+			d.Ownership = true
+			// The generation was applied by a push agent.
+			refusal := a.err
+			a.err = nil
+			if report, err := d.deliver(t.Context(), getLeafConfig(t, c), nil, compileResult{Outcomes: map[string]compileOutcome{}}); err != nil || !report.applied {
+				t.Fatalf("setup: %v", err)
+			}
+			// The operator confirms the generation's ownership; the agent
+			// now runs as switchlet.
+			sc := getLeafConfig(t, c)
+			sc.Annotations = map[string]string{switchConfigConfirmOwnershipAnnotation: "1"}
+			if err := c.Update(t.Context(), sc); err != nil {
+				t.Fatal(err)
+			}
+			a.err = refusal
+			report, err := d.deliver(t.Context(), getLeafConfig(t, c), nil, compileResult{Outcomes: map[string]compileOutcome{}})
+			sc = getLeafConfig(t, c)
+			return switchConfigRefusalOutcome(t, d, report, err, len(a.deliveries)-1, sc, func(t *testing.T) {
+				if !d.sendOwnershipOnly(sc) {
+					t.Fatal("the refused confirmation is recorded as accepted")
+				}
+			})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -423,3 +565,23 @@ var _ = Describe("SwitchConfig delivery to a switchlet", func() {
 		Expect(configured.Message).NotTo(ContainSubstring(appliedReasonOutcomeUnknown))
 	})
 })
+
+// switchConfigRefusalOutcome is the outcome of a refused SwitchConfig
+// delivery round for TestSwitchletRefusalNeverReady: the reconciler's
+// requeue is the delivery's retry, and the refused round records no
+// attempted generation of its own.
+func switchConfigRefusalOutcome(t *testing.T, d *SwitchConfigDelivery, report *deliveryReport, err error, sends int, sc *api.SwitchConfig, check func(t *testing.T)) refusalOutcome {
+	t.Helper()
+	if err != nil {
+		return refusalOutcome{err: err}
+	}
+	result := ctrl.Result{RequeueAfter: d.retryAfter(sc.Name, sc.Generation, report.applied, report.switchletRefused)}
+	return refusalOutcome{result, nil, sends, sc.Status.Conditions, []string{api.SwitchConfigConditionConfigured, api.SwitchConfigConditionRunning, api.SwitchConfigConditionPersisted}, func(t *testing.T) {
+		if report.applied || sc.Status.AttemptedGenerationBeforeSend != nil {
+			t.Fatalf("report applied %t, status %+v", report.applied, sc.Status)
+		}
+		if check != nil {
+			check(t)
+		}
+	}}
+}

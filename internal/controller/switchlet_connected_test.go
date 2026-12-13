@@ -5,7 +5,10 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +23,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
@@ -425,16 +429,25 @@ func TestSwitchletLeaseUnreadable(t *testing.T) {
 	denied := apierrors.NewForbidden(schema.GroupResource{Group: "coordination.k8s.io", Resource: "leases"}, "leaf", errors.New("RBAC: access denied"))
 	failing := true
 	r := &failingReader{Reader: f.c, err: denied, fail: func() bool { return failing }}
+	// No jitter: the backoff itself.
+	f.leases.jitter = func() float64 { return 0 }
 	var waits []time.Duration
+	var messages []string
 	for i := range 3 {
 		c, requeue := f.leases.condition(t.Context(), r, "ns", "leaf", now.Add(time.Duration(i)*time.Second))
 		if c.Status != metav1.ConditionUnknown || c.Reason != switchletReasonUnreadable || switchletState(c) != api.SwitchStatePending || !strings.Contains(c.Message, "forbidden") {
 			t.Fatalf("%+v", c)
 		}
 		waits = append(waits, requeue)
+		messages = append(messages, c.Message)
 	}
-	if waits[0] != time.Second || waits[1] != 2*time.Second || waits[2] != 4*time.Second {
+	if waits[0] != switchletReadRetry || waits[1] != 2*switchletReadRetry || waits[2] != 4*switchletReadRetry {
 		t.Fatalf("backoff %v", waits)
+	}
+	// The message says since when the reads fail, and stays the same while
+	// they keep failing.
+	if !strings.Contains(messages[0], "since "+now.Format(time.RFC3339)) || messages[1] != messages[0] || messages[2] != messages[0] {
+		t.Fatalf("messages %q", messages)
 	}
 	failing = false
 	if c, requeue := f.leases.condition(t.Context(), r, "ns", "leaf", now.Add(10*time.Second)); c.Reason != switchletReasonObserving || requeue > switchletHeartbeatCheck {
@@ -455,5 +468,181 @@ func TestSwitchletLeaseUnreadable(t *testing.T) {
 	f.leases.mu.Unlock()
 	if kept {
 		t.Fatal("the record of a Lease that does not exist is kept")
+	}
+}
+
+// A Lease read throttled by API Priority and Fairness (429 with Retry-After)
+// is not retried before the server asked, both for a Lease never read and
+// for one with a record; throttling must not turn into more load.
+func TestSwitchletLeaseReadThrottledHonoursRetryAfter(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	throttled := apierrors.NewTooManyRequests("the server has received too many requests and has asked us to try again later", 20)
+
+	f := newLeaseFixture(t, ptr.To(now), "")
+	failing := false
+	r := &failingReader{Reader: f.c, err: throttled, fail: func() bool { return failing }}
+	// A healthy record first.
+	f.leases.condition(t.Context(), r, "ns", "leaf", now)
+	f.renew(now.Add(10 * time.Second))
+	_, healthy := f.leases.condition(t.Context(), r, "ns", "leaf", now.Add(10*time.Second))
+	failing = true
+	_, requeue := f.leases.condition(t.Context(), r, "ns", "leaf", now.Add(10*time.Second+healthy))
+	if requeue < 20*time.Second {
+		t.Fatalf("throttled read (Retry-After 20s) retried after %s; a healthy read waited %s", requeue, healthy)
+	}
+
+	never := newLeaseFixture(t, ptr.To(now), "")
+	r = &failingReader{Reader: never.c, err: throttled, fail: func() bool { return true }}
+	if _, requeue := never.leases.condition(t.Context(), r, "ns", "leaf", now); requeue < 20*time.Second {
+		t.Fatalf("throttled first read (Retry-After 20s) retried after %s", requeue)
+	}
+}
+
+// The first retry of a failed read waits at least three quarters of
+// switchletReadRetry, jittered, and never more than switchletReadRetry.
+func TestSwitchletLeaseReadRetryJitter(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	for _, j := range []float64{0, 0.5, 0.999} {
+		f := newLeaseFixture(t, ptr.To(now), "")
+		f.leases.jitter = func() float64 { return j }
+		r := &failingReader{Reader: f.c, err: errors.New("context deadline exceeded"), fail: func() bool { return true }}
+		_, requeue := f.leases.condition(t.Context(), r, "ns", "leaf", now)
+		if requeue < switchletReadRetry*3/4 || requeue > switchletReadRetry {
+			t.Fatalf("jitter %v: first retry after %s", j, requeue)
+		}
+	}
+}
+
+// Concurrent reconciles of different switches share the record maps; run
+// with -race.
+func TestSwitchletLeaseRecordConcurrentReconciles(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	f := newLeaseFixture(t, ptr.To(now), "")
+	var n atomic.Int32
+	r := &failingReader{Reader: f.c, err: apierrors.NewTimeoutError("timeout", 1), fail: func() bool { return n.Add(1)%2 == 0 }}
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 200 {
+				name := "leaf"
+				if g%2 == 1 {
+					name = fmt.Sprintf("other-%d", g)
+				}
+				f.leases.condition(t.Context(), r, "ns", name, now.Add(time.Duration(i)*time.Second))
+				if i%50 == 0 {
+					f.leases.forget("ns", name)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// Consecutive failed Lease reads write the Switch status once: the
+// condition does not change with every failed read (the time of the read
+// is not in the message), and an unchanged status is not written.
+func TestSwitchletLeaseFailedReadsWriteStatusOnce(t *testing.T) {
+	enableSwitchletDelivery(t, true)
+	for _, tc := range []struct {
+		name string
+		// healthy reads before the reads fail.
+		healthy int
+	}{{"never read", 0}, {"renewing", 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			_ = clientgoscheme.AddToScheme(scheme)
+			_ = api.AddToScheme(scheme)
+			now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+			s := &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: "leaf", UID: "switch-uid", Finalizers: []string{api.SwitchFinalizer}},
+				Spec: api.SwitchSpec{ConfigDelivery: api.ConfigDeliverySwitchlet}, Status: api.SwitchStatus{State: api.SwitchStateReady}}
+			lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "leaf"},
+				Spec: coordinationv1.LeaseSpec{RenewTime: ptr.To(metav1.NewMicroTime(now)), LeaseDurationSeconds: ptr.To(int32(40))}}
+			writes := 0
+			base := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(s).WithObjects(s, lease).Build()
+			c := interceptor.NewClient(base, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, o client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if _, ok := o.(*api.Switch); ok {
+					writes++
+				}
+				return cl.SubResource(sub).Patch(ctx, o, patch, opts...)
+			}})
+			failing := false
+			r := SwitchReconciler{Client: c, Scheme: scheme, Now: func() time.Time { return now },
+				APIReader: &failingReader{Reader: c, err: apierrors.NewTimeoutError("request timed out", 1), fail: func() bool { return failing }}}
+			reconcile := func() time.Duration {
+				t.Helper()
+				result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(s)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return result.RequeueAfter
+			}
+			for range tc.healthy {
+				now = now.Add(reconcile())
+				_ = c.Get(t.Context(), client.ObjectKeyFromObject(lease), lease)
+				lease.Spec.RenewTime = ptr.To(metav1.NewMicroTime(now))
+				_ = c.Update(t.Context(), lease)
+			}
+			failing = true
+			before := writes
+			// Failed reads, within a lease duration of the last renewal the
+			// manager saw.
+			for range 5 {
+				reconcile()
+				now = now.Add(time.Second)
+			}
+			if got := writes - before; got != 1 {
+				t.Fatalf("%d status writes for 5 consecutive failed reads, want 1", got)
+			}
+		})
+	}
+}
+
+// While the manager's own reads of the Lease fail, a switch whose last seen
+// renewal is a lease duration old is no longer reported connected, but the
+// condition says that the manager could not read the Lease; it does not
+// call the switch down. A lapse the manager saw on successful reads stays
+// LeaseExpired when later reads fail.
+func TestSwitchletLeaseReadFailuresDoNotBlameTheSwitch(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	f := newLeaseFixture(t, ptr.To(now), "")
+	failing := false
+	r := &failingReader{Reader: f.c, err: apierrors.NewServiceUnavailable("etcd leader changed"), fail: func() bool { return failing }}
+	f.leases.condition(t.Context(), r, "ns", "leaf", now)
+	f.renew(now.Add(10 * time.Second))
+	if c, _ := f.leases.condition(t.Context(), r, "ns", "leaf", now.Add(10*time.Second)); c.Reason != switchletReasonRenewing {
+		t.Fatalf("%+v", c)
+	}
+	failing = true
+	c, _ := f.leases.condition(t.Context(), r, "ns", "leaf", now.Add(20*time.Second))
+	if c.Reason != switchletReasonRenewing {
+		t.Fatalf("within the lease duration: %+v", c)
+	}
+	c, _ = f.leases.condition(t.Context(), r, "ns", "leaf", now.Add(60*time.Second))
+	if c.Status == metav1.ConditionTrue || c.Reason != switchletReasonLeaseReadFailed || switchletState(c) != api.SwitchStateFailed {
+		t.Fatalf("after a lease duration of failed reads: %+v", c)
+	}
+	if !strings.Contains(c.Message, "could not read Lease") || !strings.Contains(c.Message, "since "+now.Add(20*time.Second).Format(time.RFC3339)) || strings.Contains(c.Message, "is down or cannot reach") {
+		t.Fatalf("the message blames the switch or does not say since when the reads fail: %s", c.Message)
+	}
+
+	// A lapse seen on successful reads.
+	g := newLeaseFixture(t, ptr.To(now), "")
+	failing = false
+	r = &failingReader{Reader: g.c, err: apierrors.NewServiceUnavailable("etcd leader changed"), fail: func() bool { return failing }}
+	g.leases.condition(t.Context(), r, "ns", "leaf", now)
+	g.renew(now.Add(10 * time.Second))
+	g.leases.condition(t.Context(), r, "ns", "leaf", now.Add(10*time.Second))
+	if c, _ := g.leases.condition(t.Context(), r, "ns", "leaf", now.Add(60*time.Second)); c.Reason != switchletReasonLeaseExpired {
+		t.Fatalf("%+v", c)
+	}
+	failing = true
+	if c, _ := g.leases.condition(t.Context(), r, "ns", "leaf", now.Add(70*time.Second)); c.Reason != switchletReasonLeaseExpired || !strings.Contains(c.Message, "have failed since") {
+		t.Fatalf("a lapse the manager saw: %+v", c)
 	}
 }
