@@ -400,3 +400,45 @@ func TestRolloutReportsAFailureDuringADeliveryChangedPause(t *testing.T) {
 		t.Fatalf("z's rollback was never reported as a failure, yet the resume for DeliveryChanged acknowledged it: %s/%s: %s", st.Phase, st.Reason, st.Message)
 	}
 }
+
+// A switch whose switchlet starts applying a generation while its MLAG
+// peer is unsettled is reported also when the rollout is already paused
+// for another reason (here the peer's failure): the report is added to
+// that pause's message, which the resume acknowledges. After the resume
+// the MLAG rule holds on its own: nothing else is released while the
+// switch is in flight, and its newer revision is not released while its
+// peer is rolled back without a fix.
+func TestRolloutReportsADeliveryChangeConflictDuringAnotherPause(t *testing.T) {
+	enableSwitchletDelivery(t, true)
+	f := newStepFixture(t, api.FabricRollout{})
+	f.converged("p", nil)
+	f.converged("s", nil)
+	f.mlag("p", "s")
+	st := supersededUnsent(t, f, "s") // s: R1 written, never sent, R2 held; rollout manually paused
+	// p rolls back a revision written to it (e.g. raced release): Failed pause.
+	f.written("p", "R0", true)
+	f.failed("p")
+	st = f.step(st)
+	if st.Reason != api.FabricRolloutReasonFailed {
+		t.Fatalf("setup: want Paused/Failed for p, got %s/%s: %s", st.Phase, st.Reason, st.Message)
+	}
+	f.flipDelivery("s", api.ConfigDeliverySwitchlet)
+	st = f.step(st)
+	if !inBatch(st, "s") {
+		t.Fatalf("setup: s should be tracked in the batch, got %v", releaseNames(st.Batch))
+	}
+	seen := strings.Contains(st.Message, "configDelivery")
+	f.in.spec.Paused, f.in.spec.Resume = false, "1"
+	st = f.step(st)
+	seen = seen || st.Reason == api.FabricRolloutReasonDeliveryChanged || strings.Contains(st.Message, "configDelivery")
+	if !seen {
+		t.Fatalf("s's switchlet applies R1 while its MLAG peer p is rolled back, but the rollout never reported it (DeliveryChanged suppressed by the Failed pause, and the resume for p continued): %s/%s: %s", st.Phase, st.Reason, st.Message)
+	}
+	if len(st.Batch) != 1 || st.Batch[0].Switch != "s" {
+		t.Fatalf("after the resume, want only s in flight, got %v", releaseNames(st.Batch))
+	}
+	f.applied("s")
+	if st = f.step(st); inBatch(st, "s") || inBatch(st, "p") {
+		t.Fatalf("s's newer revision must wait while its MLAG peer p is rolled back without a fix, got batch %v (%s/%s: %s)", releaseNames(st.Batch), st.Phase, st.Reason, st.Message)
+	}
+}

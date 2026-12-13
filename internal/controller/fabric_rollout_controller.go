@@ -704,11 +704,19 @@ func (in *rolloutInput) joinDeliveryChanges(st *api.FabricRolloutStatus, names [
 			}
 		}
 	}
-	if len(conflicts) > 0 && !stickyPause(st) {
-		st.Phase, st.Reason = api.FabricRolloutPaused, api.FabricRolloutReasonDeliveryChanged
-		st.Message = fmt.Sprintf("Batch %d: the spec.configDelivery of %s changed to Switchlet while its SwitchConfig carried a generation the manager never sent, and its switchlet applies that generation now, outside the order of the rollout, while %s. The rollout tracks %s in batch %d and releases nothing else meanwhile; check these switches, then resume the rollout to continue",
-			st.BatchNumber, summarizeIDs(joined), strings.Join(conflicts, "; "), summarizeIDs(joined), st.BatchNumber)
+	if len(conflicts) == 0 {
+		return joined
 	}
+	report := fmt.Sprintf("the spec.configDelivery of %s changed to Switchlet while its SwitchConfig carried a generation the manager never sent, and its switchlet applies that generation now, outside the order of the rollout, while %s. The rollout tracks %s in batch %d and releases nothing else meanwhile; check these switches",
+		summarizeIDs(joined), strings.Join(conflicts, "; "), summarizeIDs(joined), st.BatchNumber)
+	if stickyPause(st) {
+		// Already paused until a resume: the resume acknowledges this as
+		// well, so the pause's message reports it.
+		noteWhilePaused(st, "While paused, "+report+"; the resume acknowledges this as well")
+		return joined
+	}
+	st.Phase, st.Reason = api.FabricRolloutPaused, api.FabricRolloutReasonDeliveryChanged
+	st.Message = fmt.Sprintf("Batch %d: %s, then resume the rollout to continue", st.BatchNumber, report)
 	return joined
 }
 
