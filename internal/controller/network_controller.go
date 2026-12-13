@@ -221,6 +221,9 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 	status.Observed.Raw = nil
 	status.Observed.Object = nil
 	observed := false
+	// refusedWrite: a switchlet refused the write. Nothing was written and
+	// nothing was confirmed.
+	refusedWrite := false
 	reason, message := "ObservationFailed", "Network observation could not be verified"
 	defer func() {
 		if retErr != nil {
@@ -230,8 +233,8 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 			name     string
 			verified bool
 		}{
-			{"Ready", status.Exists && status.ConfigurationVerified && status.RuntimeVerified && status.PersistenceVerified},
-			{"Synced", status.ConfigurationVerified && status.PersistenceVerified},
+			{"Ready", !refusedWrite && status.Exists && status.ConfigurationVerified && status.RuntimeVerified && status.PersistenceVerified},
+			{"Synced", !refusedWrite && status.ConfigurationVerified && status.PersistenceVerified},
 			{"ConfigurationReady", status.ConfigurationVerified}, {"RuntimeReady", status.RuntimeVerified}, {"PersistenceReady", status.PersistenceVerified},
 		} {
 			state := metav1.ConditionUnknown
@@ -471,13 +474,16 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 	response, err := nc.EnsureNetworkResource(writeCtx, desired)
 	cancel()
 	if err != nil {
-		if response != nil && observeNetwork(status, response) == nil {
-			observed = true
-		}
 		if agenterrors.IsSwitchletRefusal(err) {
-			// Refused before any handler ran: the outcome is known.
+			// Refused before any handler ran: the outcome is known and
+			// nothing was written. Whatever came with the refusal is not
+			// evidence, and the refused write confirmed nothing.
+			refusedWrite = true
 			reason, message = networkReasonSwitchletRefusesPush, switchletRefusalMessage(sw.Name, err)
 			return ctrl.Result{RequeueAfter: switchletRefusalRetry}, nil
+		}
+		if response != nil && observeNetwork(status, response) == nil {
+			observed = true
 		}
 		reason = "WriteOutcomeUnknown"
 		return result, fmt.Errorf("ensure network resource (outcome may be pending): %w", err)
