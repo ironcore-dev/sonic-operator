@@ -647,9 +647,11 @@ func (in *rolloutInput) countFailures(st *api.FabricRolloutStatus, names []strin
 // switchlet applies whatever its SwitchConfig carries, so such a switch is
 // changing; the state arises when spec.configDelivery changes to Switchlet
 // while the SwitchConfig carries a generation the manager's push delivery
-// never sent (it left its batch as superseded). In the batch it counts
-// toward batchSize, holds back its MLAG peer and the other spines, and
-// passes the progress deadline like any release. While the rollout is
+// never sent (it left its batch as superseded). In the batch it keeps
+// further batches back until it converged, holds back its MLAG peer and the
+// other spines, and passes the progress deadline like any release; it
+// cannot be kept out of flight, so when it takes the batch past batchSize
+// the rollout pauses with reason DeliveryChanged and says so. While the rollout is
 // aborted, or when the batch already lists maxBatchListed switches, it is
 // listed as stalled instead (see trackUnconverged), which holds back its
 // MLAG peer and the other spines as well. When
@@ -703,6 +705,11 @@ func (in *rolloutInput) joinDeliveryChanges(st *api.FabricRolloutStatus, names [
 				}
 			}
 		}
+	}
+	if n := len(st.Batch); n > in.batchSize() {
+		// The switchlet applies the generation on its own: the rollout
+		// cannot keep the switch out of flight, only say so.
+		conflicts = append(conflicts, fmt.Sprintf("batch %d now has %d switches in flight, more than batchSize %d", st.BatchNumber, n, in.batchSize()))
 	}
 	if len(conflicts) == 0 {
 		return joined

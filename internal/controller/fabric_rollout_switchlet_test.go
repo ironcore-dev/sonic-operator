@@ -442,3 +442,26 @@ func TestRolloutReportsADeliveryChangeConflictDuringAnotherPause(t *testing.T) {
 		t.Fatalf("s's newer revision must wait while its MLAG peer p is rolled back without a fix, got batch %v (%s/%s: %s)", releaseNames(st.Batch), st.Phase, st.Reason, st.Message)
 	}
 }
+
+// A switch that joins a batch which already holds batchSize switches takes
+// it past batchSize: its switchlet applies the generation on its own, so
+// the rollout cannot prevent it, but it pauses and says so.
+func TestRolloutPausesWhenAJoinTakesTheBatchPastBatchSize(t *testing.T) {
+	enableSwitchletDelivery(t, true)
+	f := newStepFixture(t, api.FabricRollout{})
+	f.converged("a", nil)
+	f.converged("x", nil)
+	f.pending("a", "R1")
+	f.written("x", "R1", false)
+	f.pending("x", "R2")
+	prev := &api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing, BatchNumber: 1, BatchStartedAt: &metav1.Time{Time: f.in.now},
+		Batch: []api.FabricRolloutRelease{{Switch: "a", Revision: unitRevision("R1")}}}
+	f.flipDelivery("x", api.ConfigDeliverySwitchlet)
+	st := f.step(prev)
+	if len(st.Batch) > f.in.batchSize() && st.Phase != api.FabricRolloutPaused {
+		t.Fatalf("%d switches in flight with batchSize %d and no pause or notice: %v %s/%s: %s", len(st.Batch), f.in.batchSize(), releaseNames(st.Batch), st.Phase, st.Reason, st.Message)
+	}
+	if !strings.Contains(st.Message, "2 switches in flight, more than batchSize 1") {
+		t.Fatalf("want the message to say that the batch exceeds batchSize: %s", st.Message)
+	}
+}
