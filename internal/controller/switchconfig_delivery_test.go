@@ -14,6 +14,8 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
@@ -24,6 +26,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 )
@@ -1009,20 +1013,20 @@ func TestSwitchConfigDeliveryRetryBackoff(t *testing.T) {
 	d := &SwitchConfigDelivery{}
 	want := []time.Duration{15 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 5 * time.Minute, 5 * time.Minute}
 	for i, w := range want {
-		if got := d.retryAfter("leaf", 3, false); got != w {
+		if got := d.retryAfter("leaf", 3, false, false); got != w {
 			t.Fatalf("round %d: got %v, want %v", i+1, got, w)
 		}
 	}
-	if got := d.retryAfter("other", 3, false); got != switchConfigDeliveryRetry {
+	if got := d.retryAfter("other", 3, false, false); got != switchConfigDeliveryRetry {
 		t.Fatalf("backoff leaked to another switch: %v", got)
 	}
-	if got := d.retryAfter("leaf", 4, false); got != switchConfigDeliveryRetry {
+	if got := d.retryAfter("leaf", 4, false, false); got != switchConfigDeliveryRetry {
 		t.Fatalf("new generation must restart the backoff: %v", got)
 	}
-	if got := d.retryAfter("leaf", 4, true); got != 0 {
+	if got := d.retryAfter("leaf", 4, true, false); got != 0 {
 		t.Fatalf("applied generation must not retry: %v", got)
 	}
-	if got := d.retryAfter("leaf", 4, false); got != switchConfigDeliveryRetry {
+	if got := d.retryAfter("leaf", 4, false, false); got != switchConfigDeliveryRetry {
 		t.Fatalf("backoff must restart after an applied round: %v", got)
 	}
 }
@@ -1070,5 +1074,130 @@ func TestSwitchConfigConfirmOwnershipRetriggers(t *testing.T) {
 	}
 	if update(func(n *api.SwitchConfig) { n.Status.AppliedGeneration = 3 }) {
 		t.Fatal("status retriggers the delivery")
+	}
+}
+
+// The switchlet's refusal is a property of the round that was refused: a
+// later round that applies, or that fails for another reason, retries with
+// the ordinary backoff.
+func TestSwitchConfigDeliveryRefusalIsPerRound(t *testing.T) {
+	t.Parallel()
+	d := &SwitchConfigDelivery{}
+	if got := d.retryAfter("leaf", 1, false, true); got != switchletRefusalRetry {
+		t.Fatalf("refused round: %s, want %s", got, switchletRefusalRetry)
+	}
+	// The operator switched the agent back to push and the round applied.
+	if got := d.retryAfter("leaf", 2, true, false); got != 0 {
+		t.Fatalf("applied round: %s", got)
+	}
+	if got := d.retryAfter("leaf", 3, false, false); got != switchConfigDeliveryRetry {
+		t.Fatalf("an ordinary failure after a successful round waits %s, want %s", got, switchConfigDeliveryRetry)
+	}
+	// A refusal of an ownership-only send for a generation that is
+	// already applied does not delay anything either.
+	if got := d.retryAfter("leaf", 4, true, true); got != 0 {
+		t.Fatalf("applied generation: %s", got)
+	}
+	if got := d.retryAfter("leaf", 5, false, false); got != switchConfigDeliveryRetry {
+		t.Fatalf("an ordinary failure after an applied, refused round waits %s, want %s", got, switchConfigDeliveryRetry)
+	}
+}
+
+// deliveryRefusalFixture is one VRF of switch leaf, compiled into generation
+// 1 of its SwitchConfig, delivered to an agent that refuses as switchlet.
+// failFinal makes every SwitchConfig status write after the first send fail.
+func deliveryRefusalFixture(t *testing.T) (d *SwitchConfigDelivery, a *reportTestAgent, c client.Client, sources []compileSource, result compileResult, failFinal *bool) {
+	t.Helper()
+	obj, sw, base, network, _ := networkFixture(t, "VRF", `{"name":"VrfBlue"}`)
+	sc := &api.SwitchConfig{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "leaf", UID: "sc-uid", Generation: 1}}
+	fc := fake.NewClientBuilder().WithScheme(network.Scheme()).WithStatusSubresource(obj, sc).WithObjects(obj, sw, sc).Build()
+	a = &reportTestAgent{switchConfigTestAgent: &switchConfigTestAgent{networkTestAgent: base}, err: switchletRefusalError()}
+	failFinal = new(bool)
+	c = interceptor.NewClient(fc, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, o client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+		if _, ok := o.(*api.SwitchConfig); ok && *failFinal && len(a.deliveries) > 0 {
+			return errors.New("injected status write failure")
+		}
+		return cl.SubResource(sub).Patch(ctx, o, patch, opts...)
+	}})
+	d = &SwitchConfigDelivery{ConfirmInterval: time.Millisecond, Network: NetworkReconciler{Client: c, APIReader: c, AllowNetworkConfig: true,
+		NewAgentClient: func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error) {
+			return a, nil
+		}}}
+	sources = []compileSource{{Kind: "VRF", Obj: obj}}
+	result = compileResult{Outcomes: map[string]compileOutcome{sourceID("VRF", obj.GetName()): {Compiled: true}}}
+	return d, a, c, sources, result, failFinal
+}
+
+// deliverRound runs delivery rounds of the current SwitchConfig until one
+// sends, as the reconciler does after binding.
+func deliverRound(t *testing.T, d *SwitchConfigDelivery, a *reportTestAgent, c client.Client, sources []compileSource, result compileResult) (*deliveryReport, error) {
+	t.Helper()
+	sent := len(a.deliveries)
+	for range 5 {
+		sc := &api.SwitchConfig{}
+		if err := c.Get(t.Context(), client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: "leaf"}, sc); err != nil {
+			t.Fatal(err)
+		}
+		// Each round reads the source objects again, as the compiler does.
+		for _, s := range sources {
+			if err := c.Get(t.Context(), client.ObjectKeyFromObject(s.Obj), s.Obj); err != nil {
+				t.Fatal(err)
+			}
+		}
+		report, err := d.deliver(t.Context(), sc, sources, result)
+		if err != nil || len(a.deliveries) > sent {
+			return report, err
+		}
+	}
+	t.Fatal("no round sent the generation")
+	return nil, nil
+}
+
+// A refused round restores attemptedGeneration: the switch never tried to
+// apply the generation. The round reports the refusal for its retry.
+func TestSwitchConfigDeliveryRefusedRoundAttemptsNothing(t *testing.T) {
+	t.Parallel()
+	d, a, c, sources, result, _ := deliveryRefusalFixture(t)
+	report, err := deliverRound(t, d, a, c, sources, result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.switchletRefused || report.applied {
+		t.Fatalf("report: refused %t applied %t", report.switchletRefused, report.applied)
+	}
+	if got := d.retryAfter("leaf", 1, report.applied, report.switchletRefused); got != switchletRefusalRetry {
+		t.Fatalf("retry %s", got)
+	}
+	sc := &api.SwitchConfig{}
+	if err := c.Get(t.Context(), client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: "leaf"}, sc); err != nil {
+		t.Fatal(err)
+	}
+	if sc.Status.AttemptedGeneration != 0 || sc.Status.AppliedGeneration != 0 {
+		t.Fatalf("a refused generation is recorded as attempted or applied: %+v", sc.Status)
+	}
+}
+
+// A refused round whose final status write fails leaves nothing behind that
+// makes a later, ordinary failure wait the slow switchlet retry.
+func TestSwitchConfigDeliveryRefusalNotKeptByAFailedRound(t *testing.T) {
+	t.Parallel()
+	d, a, c, sources, result, failFinal := deliveryRefusalFixture(t)
+	*failFinal = true
+	if _, err := deliverRound(t, d, a, c, sources, result); err == nil {
+		t.Fatal("the injected status write failure was not returned")
+	}
+	// The operator switched the agent back to push; the next round fails
+	// for another reason.
+	*failFinal = false
+	a.err = grpcstatus.Error(codes.Unavailable, "connection reset")
+	report, err := deliverRound(t, d, a, c, sources, result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.switchletRefused || report.applied {
+		t.Fatalf("report: refused %t applied %t", report.switchletRefused, report.applied)
+	}
+	if got := d.retryAfter("leaf", 1, report.applied, report.switchletRefused); got != switchConfigDeliveryRetry {
+		t.Fatalf("an ordinary failure after a refused round waits %s, want %s", got, switchConfigDeliveryRetry)
 	}
 }

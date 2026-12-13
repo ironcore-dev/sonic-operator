@@ -10,9 +10,11 @@ import (
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -310,5 +312,148 @@ func TestSwitchletLeaseRecreated(t *testing.T) {
 	}
 	if cond, _ := f.at(now.Add(20 * time.Second)); cond.Reason != switchletReasonObserving {
 		t.Fatalf("recreated Lease: %+v", cond)
+	}
+}
+
+// failingReader fails a read of the Lease while fail says so, as a
+// transient error (timeout) or an RBAC denial would.
+type failingReader struct {
+	client.Reader
+	err  error
+	fail func() bool
+}
+
+func (f *failingReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if f.fail() {
+		return f.err
+	}
+	return f.Reader.Get(ctx, key, obj, opts...)
+}
+
+// One failed read of the Lease of a switchlet that renews every 10 seconds
+// is no evidence that the switch is gone: the switch stays connected and is
+// never reported Pending ("not enrolled yet"), and the read is retried soon.
+func TestSwitchletLeaseReadErrorKeepsRecord(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	f := newLeaseFixture(t, ptr.To(now), "")
+	failNext := false
+	r := &failingReader{Reader: f.c, err: errors.New("context deadline exceeded"), fail: func() bool {
+		defer func() { failNext = false }()
+		return failNext
+	}}
+	var states []string
+	at := now
+	for i := range 8 {
+		failNext = i == 3
+		c, requeue := f.leases.condition(t.Context(), r, "ns", "leaf", at)
+		states = append(states, string(switchletState(c))+"/"+c.Reason+"@"+at.Sub(now).String())
+		if i == 3 {
+			if requeue > 2*time.Second {
+				t.Fatalf("a failed read is retried after %s, want soon", requeue)
+			}
+			if !strings.Contains(c.Message, "context deadline exceeded") {
+				t.Fatalf("the failed read is not reported: %+v", c)
+			}
+		}
+		// The switchlet renews every 10s regardless.
+		next := at.Add(requeue)
+		for rt := at.Add(10 * time.Second); !rt.After(next); rt = rt.Add(10 * time.Second) {
+			f.renew(rt)
+		}
+		at = next
+	}
+	for _, s := range states[2:] {
+		if !strings.HasPrefix(s, string(api.SwitchStateReady)+"/") {
+			t.Fatalf("a renewing switch was not reported Ready throughout one failed read: %v", states)
+		}
+	}
+}
+
+// A dead switch still lapses on the manager's clock while reads of its Lease
+// fail intermittently, and a lapsed switch is not reported Pending again by
+// a failed read.
+func TestSwitchletLeaseDeadSwitchLapsesWhileReadsFail(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	f := newLeaseFixture(t, ptr.To(now), "")
+	reads := 0
+	r := &failingReader{Reader: f.c, err: errors.New("etcdserver: request timed out"), fail: func() bool {
+		reads++
+		// Every second read after the renewal fails.
+		return reads > 2 && reads%2 == 1
+	}}
+	f.leases.condition(t.Context(), r, "ns", "leaf", now)
+	lastRenewal := now.Add(10 * time.Second)
+	f.renew(lastRenewal)
+	c, requeue := f.leases.condition(t.Context(), r, "ns", "leaf", lastRenewal)
+	if c.Reason != switchletReasonRenewing {
+		t.Fatalf("%+v", c)
+	}
+	// The switchlet stops renewing.
+	at := lastRenewal
+	lapsed := time.Time{}
+	for at.Before(lastRenewal.Add(5 * time.Minute)) {
+		at = at.Add(requeue)
+		c, requeue = f.leases.condition(t.Context(), r, "ns", "leaf", at)
+		state := switchletState(c)
+		if !lapsed.IsZero() && (state != api.SwitchStateFailed || c.Reason != switchletReasonLeaseExpired) {
+			t.Fatalf("a lapsed switch was reported %s/%s at %s: %s", state, c.Reason, at.Sub(lastRenewal), c.Message)
+		}
+		if lapsed.IsZero() && c.Reason == switchletReasonLeaseExpired {
+			lapsed = at
+		}
+		if lapsed.IsZero() && state != api.SwitchStateReady {
+			t.Fatalf("reported %s/%s at %s before the lease duration passed", state, c.Reason, at.Sub(lastRenewal))
+		}
+	}
+	if lapsed.IsZero() || lapsed.Sub(lastRenewal) > 40*time.Second+switchletHeartbeatCheck {
+		t.Fatalf("lapse reported at %s after the last renewal, want within a lease duration plus a read interval (reads %d)", lapsed.Sub(lastRenewal), reads)
+	}
+	if reads < 6 {
+		t.Fatalf("only %d reads; the test did not exercise failing reads", reads)
+	}
+}
+
+// A Lease the manager has never read and cannot read is reported as
+// unreadable, not as missing, retried with backoff, and a Lease that does
+// not exist drops the record.
+func TestSwitchletLeaseUnreadable(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	f := newLeaseFixture(t, ptr.To(now), "")
+	denied := apierrors.NewForbidden(schema.GroupResource{Group: "coordination.k8s.io", Resource: "leases"}, "leaf", errors.New("RBAC: access denied"))
+	failing := true
+	r := &failingReader{Reader: f.c, err: denied, fail: func() bool { return failing }}
+	var waits []time.Duration
+	for i := range 3 {
+		c, requeue := f.leases.condition(t.Context(), r, "ns", "leaf", now.Add(time.Duration(i)*time.Second))
+		if c.Status != metav1.ConditionUnknown || c.Reason != switchletReasonUnreadable || switchletState(c) != api.SwitchStatePending || !strings.Contains(c.Message, "forbidden") {
+			t.Fatalf("%+v", c)
+		}
+		waits = append(waits, requeue)
+	}
+	if waits[0] != time.Second || waits[1] != 2*time.Second || waits[2] != 4*time.Second {
+		t.Fatalf("backoff %v", waits)
+	}
+	failing = false
+	if c, requeue := f.leases.condition(t.Context(), r, "ns", "leaf", now.Add(10*time.Second)); c.Reason != switchletReasonObserving || requeue > switchletHeartbeatCheck {
+		t.Fatalf("after a successful read: %+v", c)
+	}
+	f.renew(now.Add(20 * time.Second))
+	if c, _ := f.leases.condition(t.Context(), r, "ns", "leaf", now.Add(20*time.Second)); c.Reason != switchletReasonRenewing {
+		t.Fatalf("%+v", c)
+	}
+	l := &coordinationv1.Lease{}
+	_ = f.c.Get(t.Context(), client.ObjectKey{Namespace: "ns", Name: "leaf"}, l)
+	_ = f.c.Delete(t.Context(), l)
+	if c, _ := f.leases.condition(t.Context(), r, "ns", "leaf", now.Add(25*time.Second)); c.Reason != switchletReasonNoLease || switchletState(c) != api.SwitchStatePending {
+		t.Fatalf("deleted Lease: %+v", c)
+	}
+	f.leases.mu.Lock()
+	_, kept := f.leases.seen[leaseKey("ns", "leaf")]
+	f.leases.mu.Unlock()
+	if kept {
+		t.Fatal("the record of a Lease that does not exist is kept")
 	}
 }

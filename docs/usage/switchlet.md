@@ -51,8 +51,9 @@ With the flag, for a `Switchlet` switch the manager:
 - sets `status.state` from the `SwitchletConnected` condition below, whatever
   the state was under push: `Ready` while the switchlet renews its Lease,
   `Pending` while the Lease is missing or was never renewed (the switch has
-  not enrolled yet) and while the manager has not watched the Lease long
-  enough to tell (`LeaseObserving`), and `Failed` once the Lease lapsed or
+  not enrolled yet), while the manager has not watched the Lease long
+  enough to tell (`LeaseObserving`) and while it has never been able to read
+  it (`LeaseUnreadable`), and `Failed` once the Lease lapsed or
   the certificate expired. Whether a generation was applied is reported by
   the SwitchConfig and `status.appliedSwitchConfigGeneration`, not by the
   state, as under push;
@@ -62,7 +63,8 @@ With the flag, for a `Switchlet` switch the manager:
   |--------|---------|
   | `LeaseRenewed` | The manager saw the switchlet renew its Lease within the last lease duration. |
   | `LeaseObserving` | The manager has read the Lease but not yet seen it renewed: after a manager restart or leader change, for about one renew interval (10 seconds). Status `Unknown`, state `Pending`. |
-  | `LeaseMissing` | The Lease does not exist or cannot be read. The switch has not enrolled yet. |
+  | `LeaseMissing` | The Lease does not exist. The switch has not enrolled yet. |
+  | `LeaseUnreadable` | The manager cannot read the Lease (for example `forbidden`, or a timeout) and has not read it successfully before. Status `Unknown`, state `Pending`. The message carries the error. |
   | `LeaseNeverRenewed` | The approver created the Lease, but the switchlet has not renewed it yet. |
   | `LeaseExpired` | The manager saw no renewal for a whole lease duration. The switchlet is down or cannot reach kube-apiserver. It keeps its last applied configuration. |
   | `CertificateExpired` | The client certificate expired. Set `spec.enrollment.reopenWindow` to a new value and run ZTP on the switch again while the window is open; see [Re-enrollment after expiry](#re-enrollment-after-expiry). |
@@ -82,13 +84,23 @@ With the flag, for a `Switchlet` switch the manager:
   that restarts, or a replica that becomes leader, starts with
   `LeaseObserving` and never reports a switch connected or lapsed before it
   has seen a renewal or waited a whole lease duration. The record of a
-  Switch is dropped when the Switch is deleted or no longer delivered by
-  its switchlet.
+  Switch is dropped when the Switch is deleted, no longer delivered by
+  its switchlet, or its Lease does not exist.
+
+  A failed read of the Lease (a timeout, kube-apiserver unavailable, a
+  `forbidden`) is no evidence either way and does not drop the record. The
+  condition keeps what the manager saw before, judged by its own clock, and
+  its message adds the error of the failed read: a switch that renewed
+  stays `LeaseRenewed` until a whole lease duration passed since the last
+  renewal the manager saw, and a dead switch still reaches `LeaseExpired`
+  then, however often reads fail in between. A failed read is retried after
+  1 second, doubling up to 30 seconds while reads keep failing.
 
 The manager reads Leases in `sonic-switches` with the Role
 `sonic-operator-switchconfig-compiler` from `config/switchconfig`
 (`get` only), so apply `config/switchconfig` for a Switchlet switch. Without
-it every Switchlet switch reports `LeaseMissing` with a `forbidden` message.
+it every Switchlet switch reports `LeaseUnreadable` with a `forbidden`
+message.
 
 Per-kind objects (`SwitchVRF`, `SwitchVLAN`, `SwitchInterface` and so on)
 of a `Switchlet` switch are not written: the manager does not dial the
@@ -188,12 +200,25 @@ and tries again every five minutes instead of with error backoff:
   other conditions, also for a refused recovery;
 - SwitchConfig delivery: `Applied` on every object of the refused
   generation, and the SwitchConfig's `Configured` condition names them; the
-  generation is not reported as an unknown or pending outcome;
+  generation is not reported as an unknown or pending outcome, and
+  `status.attemptedGeneration` is left where it was before the refused
+  send: the switch never tried to apply it. The slow retry applies to the
+  refused round only; the next round that is not refused retries with the
+  ordinary backoff;
 - `SwitchInterface` (`AdminPersistenceReady`), `SwitchVLAN` (additive and
   authoritative, `Ready` and `Synced`), `SwitchPortBreakout` (which is not
   left `Pending`), the host kinds (`SwitchManagement` and `SwitchSystem`)
   and `SwitchArtifact`, on `Ready` and their other conditions. What they
   read from the switch before the refused write stays in their status.
+
+A refused write confirms nothing. `Ready` and `Synced` are never `True`
+after a refused write, also when what the controller read before the
+write already matches the declaration: for example a `SwitchPortBreakout`
+whose port is already in the desired mode stays `Ready` `False` with
+reason `SwitchletRefusesPush`, because only the agent's answer to the
+adopt-only write confirms the adoption. No confirmed or owned state
+(`ownerID`, `confirmedGeneration`, `appliedGeneration`) is recorded from a
+refused write.
 Set `spec.configDelivery: Switchlet` and run the manager with
 `--enable-switchlet-delivery`, or run the agent without `--switchlet`.
 
@@ -385,8 +410,21 @@ from the Switch object's UID:
 - another object of the same name (the Switch was deleted and created
   again) cannot be ordered against the certificate's identity. The
   switchlet keeps its certificate while kube-apiserver accepts it and
-  re-enrolls once kube-apiserver refuses it with `401` or `403`;
+  re-enrolls once kube-apiserver refuses it (see below);
 - a bootstrap for another switch name is logged and needs an agent restart.
+
+kube-apiserver refuses the certificate when it answers any request with
+`401 Unauthorized`, or when it answers the heartbeat's read of the
+switch's own Lease with `401` or `403`. RBAC grants that read to every
+enrolled identity (the per-switch Role), and no admission policy sees a
+read, so a `403` there means the identity was revoked. A `403` (or `422`)
+on any other request is not taken as a refused certificate: the admission
+policies in `config/switch-access/switch_policy.yaml` deny a write of a
+valid identity this way, and so does RBAC for a Role the approver has not
+created yet. Once the Lease read is answered again, the certificate counts
+as accepted, also when the Lease update that follows is denied. One
+refusal counts for three renew intervals (at least 30 seconds); the
+heartbeat renews the evidence every 10 seconds while the refusal lasts.
 
 One re-enrollment attempt while the certificate is still valid is bounded
 (2 minutes). If it fails, for example because the join token is spent or
@@ -399,6 +437,21 @@ applied generation, so nothing is applied again or reverted. From then on
 the switchlet renews its Lease and requests renewals as the new identity.
 This needs `--switchlet-renew-certificate` (default `true`), like
 re-enrollment after expiry.
+
+At agent start the switchlet enrolls before it starts when the bootstrap
+names a newer provisioning generation than its certificate (or another
+Switch object, with `--switchlet-renew-certificate=false`), although the
+certificate is still valid: the newer generation revoked it. It does not
+start until that enrollment succeeds: it applies no configuration and
+does not renew its Lease, and the switch keeps its last applied
+configuration. Every failed attempt is logged with its error, and at the
+first failure and then every 5 minutes the agent logs
+`switchlet: not starting: ...` with both identities and what to do. If the
+join token in the bootstrap is spent or its window closed, open a new
+window for the new identity (`spec.enrollment.reopenWindow`, or
+`spec.provisioningGeneration`) and run ZTP on the switch again; the
+switchlet reads the rewritten bootstrap on its next attempt (every minute
+once the token was refused).
 
 ## Known gaps
 

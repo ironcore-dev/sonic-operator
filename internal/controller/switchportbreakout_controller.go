@@ -66,7 +66,8 @@ func (r *SwitchPortBreakoutReconciler) Reconcile(ctx context.Context, req ctrl.R
 	b.Status.Mode, b.Status.Children, b.Status.SupportedModes = "", nil, nil
 	b.Status.Message = ""
 	defer func() {
-		if refused, ok := switchletRefused(b.Spec.SwitchRef.Name, retErr); ok {
+		refused, isRefusal := switchletRefused(b.Spec.SwitchRef.Name, retErr)
+		if isRefusal {
 			// A definite refusal, not an error: retried slowly.
 			retErr, result = nil, ctrl.Result{RequeueAfter: switchletRefusalRetry}
 			reason, message = networkReasonSwitchletRefusesPush, truncateMessage(refused)
@@ -82,7 +83,10 @@ func (r *SwitchPortBreakoutReconciler) Reconcile(ctx context.Context, req ctrl.R
 			name     string
 			verified bool
 		}{
-			{"Ready", retErr == nil && b.Status.ConfigurationVerified && b.Status.RuntimeVerified && b.Status.PersistenceVerified && !b.Status.Pending},
+			// A refused write confirmed nothing: an adoption is confirmed
+			// only by the agent's answer to it, never by the observation
+			// before it.
+			{"Ready", !isRefusal && retErr == nil && b.Status.ConfigurationVerified && b.Status.RuntimeVerified && b.Status.PersistenceVerified && !b.Status.Pending},
 			{"ConfigurationReady", b.Status.ConfigurationVerified}, {"RuntimeReady", b.Status.RuntimeVerified},
 			{"PersistenceReady", b.Status.PersistenceVerified}, {"Progressing", b.Status.Pending},
 		} {
