@@ -292,9 +292,134 @@ func TestControlCharactersAreEscaped(t *testing.T) {
 	if strings.ContainsRune(out, 0x1b) || !strings.Contains(out, `out\x1b[31mred`) || err == nil || strings.ContainsRune(err.Error(), 0x1b) || !strings.Contains(err.Error(), `bad\x1b]0;owned\x07`) {
 		t.Fatalf("terminal: %q %v", out, err)
 	}
+	// Not a terminal: escaped too, unless --raw-output asks for the output
+	// as the switch reported it.
 	out, _ = plugin(t.Context(), c, time.Now(), false, "result", "leaf")
+	if strings.ContainsRune(out, 0x1b) || !strings.Contains(out, `out\x1b[31mred`) {
+		t.Fatalf("not a terminal, without --raw-output: %q", out)
+	}
+	out, _ = plugin(t.Context(), c, time.Now(), false, "result", "leaf", "--raw-output")
 	if !strings.Contains(out, "out\x1b[31mred") {
-		t.Fatalf("not a terminal: the output is passed on as it is: %q", out)
+		t.Fatalf("not a terminal, --raw-output: the output is passed on as it is: %q", out)
+	}
+	out, _ = plugin(t.Context(), c, time.Now(), true, "result", "leaf", "--raw-output")
+	if strings.ContainsRune(out, 0x1b) {
+		t.Fatalf("a terminal, --raw-output: %q", out)
+	}
+}
+
+// Values from the cluster cannot add a column or a row to a table: tab,
+// newline and the other characters tabwriter acts on are escaped in every
+// cell of kubectl sonic status, before tabwriter sees them.
+func TestStatusCellsCannotShiftColumns(t *testing.T) {
+	sw := leaf()
+	sw.Status.State = api.SwitchState("Ready\tFAKE\tFAKE")
+	sw.Status.SKU = "sku\nForged: row"
+	sw.Status.Conditions = []metav1.Condition{{Type: "Ready\tX", Status: metav1.ConditionTrue, Reason: "R\v\f\r\xffY", Message: "m"}}
+	other := &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: "spine", UID: "uid-spine"}}
+	other.Status.State = api.SwitchState("Ready\nfake-switch\tReady\tPush")
+	c := fakeClient(t, sw, other)
+	out, err := plugin(t.Context(), c, time.Now(), true, "status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if len(lines) != 3 || strings.Contains(out, "\t") {
+		t.Fatalf("rows: %q", out)
+	}
+	for _, l := range lines[1:] {
+		if f := strings.Fields(l); len(f) != 9 {
+			t.Fatalf("a value from the cluster shifted the columns: %q", l)
+		}
+	}
+	if !strings.Contains(lines[1], `Ready\tFAKE\tFAKE`) {
+		t.Fatalf("the state is not shown escaped: %q", lines[1])
+	}
+	out, err = plugin(t.Context(), c, time.Now(), true, "status", "leaf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "\t") || strings.Contains(out, "\nForged: row") || strings.ContainsAny(out, "\v\f\r") || strings.Contains(out, "\xff") {
+		t.Fatalf("switch status: %q", out)
+	}
+	if !strings.Contains(out, `sku\nForged: row`) || !strings.Contains(out, `Ready\tX`) {
+		t.Fatalf("switch status does not show the values escaped: %q", out)
+	}
+}
+
+// A request the switch started and never reports (the switch did not come
+// back after a reboot, it gave up the result, the Switch is gone) has a way
+// out: cancel refuses it truthfully and says how and when it can be
+// abandoned; issue says the same; cancel --abandon refuses before the
+// request is overdue, and after that removes it without claiming to stop
+// it, records that in an annotation, and a new request with a new id can be
+// issued. A request the switch has not started is pointed to plain cancel.
+func TestStuckRunningRequestHasAWayOut(t *testing.T) {
+	started := time.Now().Add(-time.Minute).Truncate(time.Second)
+	start := metav1.NewTime(started)
+	cmd := &api.SwitchCommand{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "leaf",
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Switch", Name: "leaf", UID: "uid-leaf", Controller: ptr(true)}}},
+		Spec:   api.SwitchCommandSpec{Request: &api.SwitchCommandRequest{ID: "r1", Command: api.SwitchCommandReboot, TimeoutSeconds: 30}},
+		Status: api.SwitchCommandStatus{RequestID: "r1", Command: api.SwitchCommandReboot, Phase: api.SwitchCommandRunning, StartTime: &start}}
+	c := fakeClient(t, leaf(), cmd)
+	due := started.Add(30*time.Second + switchcommand.RunningGrace).UTC().Format(time.RFC3339)
+
+	_, cerr := plugin(t.Context(), c, time.Now(), true, "cancel", "leaf")
+	_, ierr := Issue(t.Context(), c, ns, "leaf", api.SwitchCommandRequest{ID: "r2", Command: api.SwitchCommandShowVersion})
+	if !errors.Is(cerr, ErrAlreadyRunning) || !errors.Is(ierr, ErrPending) {
+		t.Fatalf("cancel: %v\nissue: %v", cerr, ierr)
+	}
+	for _, err := range []error{cerr, ierr} {
+		if !strings.Contains(err.Error(), "kubectl sonic cancel leaf --abandon") || !strings.Contains(err.Error(), due) || !strings.Contains(err.Error(), "without stopping it") {
+			t.Fatalf("no way out offered: %v", err)
+		}
+	}
+	if !strings.Contains(ierr.Error(), "wait for its result") || strings.Contains(ierr.Error(), "kubectl sonic cancel leaf removes it") {
+		t.Fatalf("issue points to a command that refuses: %v", ierr)
+	}
+
+	// Not overdue: refused, left in place.
+	out, err := plugin(t.Context(), c, time.Now(), true, "cancel", "leaf", "--abandon")
+	if !errors.Is(err, ErrNotOverdue) || !strings.Contains(err.Error(), due) || pending(t, c) == nil {
+		t.Fatalf("abandon before due: %q %v", out, err)
+	}
+	// Overdue: removed with a warning and recorded.
+	later := started.Add(30*time.Second + switchcommand.RunningGrace + time.Second)
+	out, err = plugin(t.Context(), c, later, true, "cancel", "leaf", "--abandon")
+	if err != nil || !strings.Contains(out, "WARNING") || !strings.Contains(out, "NOT stopped") || !strings.Contains(out, "may have run") || pending(t, c) != nil {
+		t.Fatalf("abandon after due: %q %v", out, err)
+	}
+	got := &api.SwitchCommand{}
+	if err := c.Get(t.Context(), client.ObjectKey{Namespace: ns, Name: "leaf"}, got); err != nil {
+		t.Fatal(err)
+	}
+	if a := got.Annotations[AnnotationAbandoned]; !strings.HasPrefix(a, "r1 Reboot Running since ") || !strings.Contains(a, "abandoned at "+later.UTC().Format(time.RFC3339)) {
+		t.Fatalf("annotation: %q", a)
+	}
+	if got.Status.RequestID != "r1" || got.Status.Phase != api.SwitchCommandRunning {
+		t.Fatalf("abandon wrote status: %+v", got.Status)
+	}
+	out, err = plugin(t.Context(), c, time.Now(), true, "status")
+	if err != nil || !strings.Contains(out, "Reboot Running (abandoned)") {
+		t.Fatalf("status after abandon: %q %v", out, err)
+	}
+	out, err = plugin(t.Context(), c, time.Now(), true, "status", "leaf")
+	if err != nil || !strings.Contains(out, "Abandoned request:") {
+		t.Fatalf("status leaf after abandon: %q %v", out, err)
+	}
+	// A new request with a new id can be issued now.
+	if _, err := Issue(t.Context(), c, ns, "leaf", api.SwitchCommandRequest{ID: "r2", Command: api.SwitchCommandShowVersion}); err != nil {
+		t.Fatalf("issue after abandon: %v", err)
+	}
+	// A request the switch has not started: issue points to plain cancel.
+	_, ierr = Issue(t.Context(), c, ns, "leaf", api.SwitchCommandRequest{ID: "r3", Command: api.SwitchCommandShowVersion})
+	if !errors.Is(ierr, ErrPending) || !strings.Contains(ierr.Error(), "has not started it: kubectl sonic cancel leaf removes it") {
+		t.Fatalf("not started: %v", ierr)
+	}
+	// Abandon of a request the switch has not started is a plain cancel.
+	out, err = plugin(t.Context(), c, time.Now(), true, "cancel", "leaf", "--abandon")
+	if err != nil || !strings.Contains(out, "before the switch started it; it never runs") {
+		t.Fatalf("abandon of a request not started: %q %v", out, err)
 	}
 }
 

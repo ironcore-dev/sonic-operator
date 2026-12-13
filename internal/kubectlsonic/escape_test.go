@@ -304,3 +304,18 @@ func TestCancelReportsTruthfully(t *testing.T) {
 		t.Fatalf("finished: %q %v", out, err)
 	}
 }
+
+// A newline in a reported diff value cannot print a line of its own.
+func TestDiffValueNewlineCannotForgeLines(t *testing.T) {
+	rep, err := ParseDiff(`{"switchConfig":"leaf","generation":1,"appliedGeneration":1,"entries":[{"source":"VRF/a","state":"Drifted","desired":{"vni":"1"},"observed":{"vni":"2\nInSync   VRF/forged\n0 in sync, 0 drifted, 0 missing, 0 errors, 0 extra"}}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	PrintDiff(&out, rep)
+	for _, l := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(l, "InSync   VRF/forged") {
+			t.Fatalf("a reported value printed a line of its own: %q", l)
+		}
+	}
+}
