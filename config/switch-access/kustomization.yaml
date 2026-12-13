@@ -1,6 +1,9 @@
 # Switch API access (--enable-csr-approver): the CSR approver and the
 # per-switch RBAC controller in a Deployment of their own, under their own
-# ServiceAccount; the switch group's CSR create for renewal; and the flow
+# ServiceAccount; the switch group's CSR create for renewal and the
+# admission policies that confine what a switch may write (switch_policy.yaml:
+# only its own renewal request, and on its Lease only what the switchlet
+# writes); and the flow
 # schema and priority level that cap API load from switches. Apply it after
 # config/switchconfig, which creates the sonic-switches namespace, and
 # config/enrollment, which creates sonic-enrollment, next to config/default:
@@ -20,6 +23,7 @@ resources:
 - approver_role.yaml
 - approver_role_binding.yaml
 - approver_rbac_policy.yaml
+- switch_policy.yaml
 - approver_enrollment_role.yaml
 - approver_leader_election_role.yaml
 - access_role.yaml

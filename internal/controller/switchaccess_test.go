@@ -1309,7 +1309,9 @@ var _ = Describe("Switch API access", Ordered, func() {
 		role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}}
 		tamper(role, func() { role.Rules = role.Rules[:5] })
 		rb := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}}
-		tamper(rb, func() { rb.Subjects = append(rb.Subjects, rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "switch:" + name + ":x:2"}) })
+		tamper(rb, func() {
+			rb.Subjects = append(rb.Subjects, rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "switch:" + name + ":x:2"})
+		})
 		cr := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: renewal}}
 		tamper(cr, func() { cr.Rules[0].Verbs = []string{"get"} })
 		crb := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: renewal}}
