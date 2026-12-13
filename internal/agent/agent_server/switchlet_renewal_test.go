@@ -251,6 +251,7 @@ func newAccessEnv(t *testing.T) *accessEnv {
 		"config/switch-access/approver_role.yaml", "config/switch-access/access_role.yaml",
 		"config/switch-access/approver_enrollment_role.yaml", "config/switch-access/switch_role.yaml",
 		"config/switch-access/switch_role_binding.yaml", "config/switch-access/approver_rbac_policy.yaml",
+		"config/switch-access/switch_policy.yaml",
 	} {
 		for _, doc := range manifests(t, path) {
 			kind := &metav1.TypeMeta{}
@@ -307,6 +308,45 @@ func newAccessEnv(t *testing.T) *accessEnv {
 			return false
 		}
 		return strings.Contains(err.Error(), "sonic-operator-csr-approver-rbac")
+	})
+
+	// And the policies on a switch's own writes: a switch may not create a
+	// renewal request under another switch's name. The switchlet under test
+	// then renews its Lease and its certificate with both in force.
+	probeName := api.SwitchIdentityUsername("policy-probe", "00000000-0000-0000-0000-000000000000", 1)
+	probeIdentity, err := env.AddUser(envtest.User{Name: probeName, Groups: []string{api.SwitchIdentityGroup}}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, err := client.New(probeIdentity.Config(), client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: probeName, Organization: []string{api.SwitchIdentityGroup}},
+	}, probeKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the switch's admission policy on renewal requests is in force", func() bool {
+		squat := &certificatesv1.CertificateSigningRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: enrollment.RenewalCSRName("another-switch")},
+			Spec: certificatesv1.CertificateSigningRequestSpec{
+				Request:    pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: probeDER}),
+				SignerName: certificatesv1.KubeAPIServerClientSignerName,
+				Usages:     []certificatesv1.KeyUsage{certificatesv1.UsageDigitalSignature, certificatesv1.UsageClientAuth},
+			},
+		}
+		err := probe.Create(ctx, squat)
+		if err == nil {
+			_ = admin.Delete(ctx, squat)
+			return false
+		}
+		return strings.Contains(err.Error(), "sonic-operator-switch-csr")
 	})
 
 	// The approver process: the CSR approver and the switch access
@@ -566,7 +606,8 @@ func TestApproverHandsOverAnAnnotatedLease(t *testing.T) {
 
 	// The switch renews its Lease with its own identity, as the
 	// switchlet's heartbeat does, with the certificate-expiry annotation.
-	user, err := e.env.AddUser(envtest.User{Name: api.SwitchIdentityUsername(name, first.UID, 1), Groups: []string{api.SwitchIdentityGroup}}, e.cfg)
+	username := api.SwitchIdentityUsername(name, first.UID, 1)
+	user, err := e.env.AddUser(envtest.User{Name: username, Groups: []string{api.SwitchIdentityGroup}}, e.cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -579,7 +620,9 @@ func TestApproverHandsOverAnAnnotatedLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	l.Annotations = map[string]string{api.LeaseAnnotationClientCertificateNotAfter: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)}
-	l.Spec.HolderIdentity = ptr.To(user.Config().Username)
+	// The holder is the switch's user name, as the switchlet writes it and
+	// as the policy on a switch's Lease writes requires.
+	l.Spec.HolderIdentity = ptr.To(username)
 	if err := switchClient.Update(ctx, l); err != nil {
 		t.Fatalf("the switch's own Lease write: %v", err)
 	}
