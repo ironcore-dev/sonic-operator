@@ -405,6 +405,59 @@ func TestUnknownTokenIsNoConflict(t *testing.T) {
 	}
 }
 
+// A genuine token presented with a serial number or MAC address that does
+// not match is counted; after maxBindingMismatches the window's token is not
+// redeemed any more, also not with the right binding or after a reissue,
+// and the conflict is reported. Fewer mismatches leave it redeemable.
+func TestBindingMismatchesInvalidateTheToken(t *testing.T) {
+	wrong := func(f *fixture, token string) *EnrollRequest {
+		req := f.request(t, token)
+		req.SerialNumber = "SN-guess"
+		return req
+	}
+	f := newFixture(t)
+	token := f.issue(t)
+	for range maxBindingMismatches - 1 {
+		if _, _, err := f.server.Redeem(context.Background(), wrong(f, token)); status(err) != http.StatusForbidden {
+			t.Fatalf("binding mismatch: %v", err)
+		}
+	}
+	if f.conflictSet(t) {
+		t.Fatal("EnrollmentConflict set below the mismatch limit")
+	}
+	if _, code, err := f.server.Redeem(context.Background(), f.request(t, token)); err != nil || code != http.StatusCreated {
+		t.Fatalf("redeeming with the right binding below the limit: %d %v", code, err)
+	}
+
+	f = newFixture(t)
+	before := conflictCount()
+	token = f.issue(t)
+	for range maxBindingMismatches - 1 {
+		if _, _, err := f.server.Redeem(context.Background(), wrong(f, token)); status(err) != http.StatusForbidden {
+			t.Fatalf("binding mismatch: %v", err)
+		}
+	}
+	// A reissue within the window keeps the count.
+	token = f.issue(t)
+	if _, _, err := f.server.Redeem(context.Background(), wrong(f, token)); status(err) != http.StatusForbidden {
+		t.Fatalf("binding mismatch: %v", err)
+	}
+	if !f.conflictSet(t) || conflictCount() == before {
+		t.Error("reaching the mismatch limit was not reported as a conflict")
+	}
+	if _, _, err := f.server.Redeem(context.Background(), f.request(t, token)); status(err) != http.StatusConflict {
+		t.Fatalf("redeeming with the right binding after %d mismatches: %v", maxBindingMismatches, err)
+	}
+	token = f.issue(t)
+	if _, _, err := f.server.Redeem(context.Background(), f.request(t, token)); status(err) != http.StatusConflict {
+		t.Fatalf("redeeming a reissued token after %d mismatches: %v", maxBindingMismatches, err)
+	}
+	csrs := &certificatesv1.CertificateSigningRequestList{}
+	if err := f.c.List(context.Background(), csrs); err != nil || len(csrs.Items) != 0 {
+		t.Fatalf("%d CertificateSigningRequests created, want 0 (%v)", len(csrs.Items), err)
+	}
+}
+
 func TestReissueIsBounded(t *testing.T) {
 	f := newFixture(t)
 	for range maxSupersededTokens + 1 {
