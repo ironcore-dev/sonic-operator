@@ -131,11 +131,31 @@ func (r *randomRollout) compilerActs(delay bool) {
 		}
 		vrf := r.vrfOf(rel.Revision)
 		send := !sw.UsesSwitchlet() && !(delay && r.rnd.IntN(3) == 0)
-		r.written(rel.Switch, vrf, false)
+		if switchConfigRevision(&r.in.configs[rel.Switch].Spec) == rel.Revision {
+			// A held generation that was written and never sent: the
+			// compiler writes no new generation, it only clears the held
+			// revision (and the delivery sends the current one).
+			sw.Status.PendingSwitchConfig = nil
+		} else {
+			r.written(rel.Switch, vrf, false)
+		}
 		if send {
 			r.send(rel.Switch, !(delay && r.rnd.IntN(2) == 0))
 		}
 		r.trace = append(r.trace, fmt.Sprintf("compiler writes %s %s (sent %t)", rel.Switch, vrf, send))
+	}
+	// A written generation the push delivery never sent is staged like a
+	// change (see rolloutDecision): unless the batch lists it, or the
+	// rollout lists the switch as stalled and is not aborted, the compiler
+	// holds it.
+	for _, n := range r.names {
+		sw, sc := r.in.members[n], r.in.configs[n]
+		if sw == nil || sw.UsesSwitchlet() || sc.Generation <= 1 || pendingRevision(sw, stepFabric) != "" || !r.in.unconverged(n) ||
+			switchConfigSent(sc) || containsRelease(r.st.Batch, n, sw.Status.SwitchConfigRevision) || (!r.st.Aborted && slices.Contains(r.st.Stalled, n)) {
+			continue
+		}
+		sw.Status.PendingSwitchConfig = &api.PendingSwitchConfig{Revision: sw.Status.SwitchConfigRevision, Fabric: stepFabric, Since: metav1.Time{Time: r.in.now}}
+		r.trace = append(r.trace, "compiler holds the unsent generation of "+n)
 	}
 }
 
