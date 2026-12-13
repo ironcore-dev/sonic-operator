@@ -72,6 +72,12 @@ const (
 	// a newer revision is compiled for it (that switch is then released
 	// first), or when it leaves the fabric or the SwitchMLAG is removed.
 	FabricRolloutReasonBlocked = "Blocked"
+	// FabricRolloutReasonDeliveryChanged pauses a rollout when a switch's
+	// spec.configDelivery changed to Switchlet while its SwitchConfig carried
+	// a generation that was never sent, and its switchlet now applies it
+	// while another member of its MLAG pair or another spine has not
+	// converged. Resume continues.
+	FabricRolloutReasonDeliveryChanged = "DeliveryChanged"
 	// FabricRolloutReasonDisabled is the reason of phase Inactive.
 	FabricRolloutReasonDisabled = "StagedRolloutDisabled"
 )
@@ -198,6 +204,18 @@ type FabricRolloutRelease struct {
 	// +required
 	// +kubebuilder:validation:MaxLength=64
 	Revision string `json:"revision"`
+	// SwitchGeneration is, in the batch, the Switch's metadata.generation
+	// when the revision was released; 0 when it is not known. A change of
+	// the Switch's spec, such as spec.configDelivery, while it is released
+	// is seen by it.
+	// +optional
+	SwitchGeneration int64 `json:"switchGeneration,omitempty"`
+	// Switchlet is set, in the batch, when the switch was delivered by its
+	// switchlet when the revision was released. The manager can tell that a
+	// revision was never sent only for a switch it delivered by push since
+	// the release.
+	// +optional
+	Switchlet bool `json:"switchlet,omitempty"`
 }
 
 // FabricRolloutStatus is the state of a Fabric's staged rollout. It is all
@@ -235,19 +253,26 @@ type FabricRolloutStatus struct {
 
 	// Failed lists switches that rolled back the revision they were
 	// released with, until the switch's revision changes or the switch
-	// leaves the fabric. It is also the record of failures already
-	// reported: a failure not listed here pauses the rollout (with
-	// pauseOnFailure). It lists at most 500 failures; failedNotListed counts
-	// the others.
+	// leaves the fabric. With failedNotListedDigest it is also the record of
+	// failures already reported: a failure recorded in neither pauses the
+	// rollout (with pauseOnFailure). It lists at most 500 failures;
+	// failedNotListed counts the others.
 	// +optional
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=500
 	Failed []FabricRolloutRelease `json:"failed,omitempty"`
 	// FailedNotListed counts the switches that rolled back the revision
-	// they were released with and do not fit into failed. The rollout
-	// pauses (with pauseOnFailure) when this count grows.
+	// they were released with and do not fit into failed.
 	// +optional
 	FailedNotListed int32 `json:"failedNotListed,omitempty"`
+	// FailedNotListedDigest is a digest of the failures counted in
+	// failedNotListed (switch and revision of each). The rollout pauses
+	// (with pauseOnFailure) when the failures not listed in failed differ
+	// from those it recorded here, and moves a counted failure into failed
+	// without pausing again while they do not.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	FailedNotListedDigest string `json:"failedNotListedDigest,omitempty"`
 	// Stalled lists switches that were sent a revision and have not applied
 	// it, and that the rollout does not wait for: those of a batch that
 	// passed the progress deadline or was paused as Superseded, those an

@@ -327,6 +327,12 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: switch
       type:
         scalar: string
+    - name: switchGeneration
+      type:
+        scalar: numeric
+    - name: switchlet
+      type:
+        scalar: boolean
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.FabricRolloutStage
   map:
     fields:
@@ -363,6 +369,9 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: failedNotListed
       type:
         scalar: numeric
+    - name: failedNotListedDigest
+      type:
+        scalar: string
     - name: message
       type:
         scalar: string

@@ -67,7 +67,7 @@ func TestRolloutReleasesTheUnsettledMLAGPeerOfAnEarlierStageFirst(t *testing.T) 
 			f.pending("leaf-1a", "Fix")
 			f.pending("leaf-1b", "Fix")
 			st := f.stepUntilBatch(prev)
-			if !slices.Equal(st.Batch, []api.FabricRolloutRelease{{Switch: "leaf-1b", Revision: unitRevision("Fix")}}) {
+			if len(st.Batch) != 1 || !containsRelease(st.Batch, "leaf-1b", unitRevision("Fix")) {
 				t.Fatalf("want the unsettled peer leaf-1b released alone first, got %v", releaseNames(st.Batch))
 			}
 
@@ -323,5 +323,112 @@ func TestRolloutReportsAFailedSwitchAgainWhenItRejoins(t *testing.T) {
 	f.in.members["a"], f.in.configs["a"] = sw, sc
 	if st = f.step(st); st.Phase != api.FabricRolloutPaused || st.Reason != api.FabricRolloutReasonFailed {
 		t.Fatalf("want Paused/Failed when a switch rejoins with a rolled-back revision, got %s/%s: %s", st.Phase, st.Reason, st.Message)
+	}
+}
+
+// A repair released ahead of its stage passes the compile gate like its
+// stage: canary leaf-1a and the later-stage leaf-1b are an MLAG pair,
+// leaf-1b rolled back R1 and a revision is pending for both, but leaf-1b's
+// inputs changed again (the operator reverted the bad change) and the
+// compiler has not compiled it since. Its pending revision is stale, so the
+// rollout waits for the compiler and names leaf-1b, and releases neither
+// leaf-1b's stale revision nor anything of its group meanwhile.
+func TestRolloutReleasesARepairAheadOfItsStageOnlyOnceCompiled(t *testing.T) {
+	f := newStepFixture(t, api.FabricRollout{BatchSize: 2, Stages: []api.FabricRolloutStage{canaryStage}})
+	f.converged("leaf-1a", map[string]string{"canary": "true"})
+	f.converged("leaf-1b", nil)
+	f.mlag("leaf-1a", "leaf-1b")
+	f.written("leaf-1b", "R1", true)
+	f.failed("leaf-1b")
+	prev := &api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing,
+		Failed: []api.FabricRolloutRelease{{Switch: "leaf-1b", Revision: unitRevision("R1")}}}
+	f.pending("leaf-1a", "Fix")
+	f.pending("leaf-1b", "R1plusX")
+	f.changedInputs("leaf-1b") // its inputs changed again; not compiled yet
+	st := f.step(prev)
+	if len(st.Batch) != 0 {
+		t.Fatalf("released %v while leaf-1b's held revision was compiled from outdated inputs (compile gate skipped): %s/%s: %s", releaseNames(st.Batch), st.Phase, st.Reason, st.Message)
+	}
+	if st.Phase != api.FabricRolloutProgressing || st.Reason != api.FabricRolloutReasonWaitingForCompile || !strings.Contains(st.Message, "leaf-1b") {
+		t.Fatalf("want Progressing/%s naming leaf-1b, got %s/%s: %s", api.FabricRolloutReasonWaitingForCompile, st.Phase, st.Reason, st.Message)
+	}
+
+	// Compiled against the current inputs, the repair goes first.
+	f.pending("leaf-1b", "Fix")
+	if st = f.step(st); !slices.Equal(st.Batch, []api.FabricRolloutRelease{{Switch: "leaf-1b", Revision: unitRevision("Fix"), SwitchGeneration: 1}}) {
+		t.Fatalf("want batch [leaf-1b] with its current revision once compiled, got %v (%s/%s: %s)", st.Batch, st.Phase, st.Reason, st.Message)
+	}
+}
+
+// When a switch waits for an unsettled peer whose own release is blocked
+// elsewhere, the message says so, instead of saying that the peer's newer
+// revision is released first.
+func TestRolloutBlockedMessageNamesAPeerWhoseReleaseIsBlockedToo(t *testing.T) {
+	spine := map[string]string{"role": "spine"}
+	f := newStepFixture(t, api.FabricRollout{BatchSize: 2, Stages: []api.FabricRolloutStage{canaryStage},
+		SpineSelector: &metav1.LabelSelector{MatchLabels: spine}})
+	f.converged("a", map[string]string{"canary": "true"})
+	f.converged("b", spine)
+	f.converged("c", spine)
+	f.mlag("a", "b")
+	f.written("b", "R1", true)
+	f.failed("b")
+	f.written("c", "R1", true) // sent, not applied, no fix pending
+	prev := &api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing, Stalled: []string{"c"},
+		Failed: []api.FabricRolloutRelease{{Switch: "b", Revision: unitRevision("R1")}}}
+	f.pending("a", "Fix")
+	f.pending("b", "Fix")
+	st := f.step(prev)
+	if len(st.Batch) != 0 || st.Reason != api.FabricRolloutReasonBlocked {
+		t.Fatalf("want no batch and reason %s, got %v %s/%s: %s", api.FabricRolloutReasonBlocked, releaseNames(st.Batch), st.Phase, st.Reason, st.Message)
+	}
+	if strings.Contains(st.Message, "is released first") {
+		t.Fatalf("the message says b's revision is released first, but b's release is blocked: %s", st.Message)
+	}
+	for _, want := range []string{"a (MLAG peer b rolled back its revision; its newer revision must be released first, and its release waits as well, see b)", "b (spine c is stalled, and no newer revision is pending for it)"} {
+		if !strings.Contains(st.Message, want) {
+			t.Fatalf("the message must contain %q: %s", want, st.Message)
+		}
+	}
+}
+
+// Three spines in three stages, two of which rolled back: the repairs go
+// first, one spine at a time, then the canary spine, then the rest.
+func TestRolloutRepairsSpinesAcrossThreeStagesOneAtATime(t *testing.T) {
+	spine := map[string]string{"role": "spine"}
+	f := newStepFixture(t, api.FabricRollout{BatchSize: 5,
+		Stages:        []api.FabricRolloutStage{canaryStage, {Name: "mid", Selector: metav1.LabelSelector{MatchLabels: map[string]string{"mid": "true"}}}},
+		SpineSelector: &metav1.LabelSelector{MatchLabels: spine}})
+	f.converged("spine-1", map[string]string{"canary": "true", "role": "spine"})
+	f.converged("spine-2", map[string]string{"mid": "true", "role": "spine"})
+	f.converged("spine-3", spine)
+	f.converged("leaf-1", map[string]string{"canary": "true"})
+	f.converged("leaf-9", nil)
+	prev := &api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing}
+	for _, s := range []string{"spine-3", "spine-2"} {
+		f.written(s, "R1", true)
+		f.failed(s)
+		prev.Failed = append(prev.Failed, api.FabricRolloutRelease{Switch: s, Revision: unitRevision("R1")})
+	}
+	for _, s := range []string{"spine-1", "spine-2", "spine-3", "leaf-1", "leaf-9"} {
+		f.pending(s, "Fix")
+	}
+	var order [][]string
+	st := prev
+	for range 6 {
+		st = f.step(st)
+		if len(st.Batch) == 0 {
+			order = append(order, []string{string(st.Phase)})
+			continue
+		}
+		order = append(order, releaseNames(st.Batch))
+		for _, r := range st.Batch {
+			f.written(r.Switch, "Fix", true)
+			f.applied(r.Switch)
+		}
+	}
+	want := [][]string{{"spine-2", "leaf-1"}, {"spine-3"}, {"spine-1"}, {"leaf-9"}, {string(api.FabricRolloutComplete)}, {string(api.FabricRolloutComplete)}}
+	if !slices.EqualFunc(order, want, slices.Equal) {
+		t.Fatalf("want order %v, got %v", want, order)
 	}
 }

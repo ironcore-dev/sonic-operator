@@ -300,6 +300,21 @@ spec:
                           description: Switch is the name of the Switch.
                           maxLength: 253
                           type: string
+                        switchGeneration:
+                          description: |-
+                            SwitchGeneration is, in the batch, the Switch's metadata.generation
+                            when the revision was released; 0 when it is not known. A change of
+                            the Switch's spec, such as spec.configDelivery, while it is released
+                            is seen by it.
+                          format: int64
+                          type: integer
+                        switchlet:
+                          description: |-
+                            Switchlet is set, in the batch, when the switch was delivered by its
+                            switchlet when the revision was released. The manager can tell that a
+                            revision was never sent only for a switch it delivered by push since
+                            the release.
+                          type: boolean
                       required:
                       - revision
                       - switch
@@ -320,10 +335,10 @@ spec:
                     description: |-
                       Failed lists switches that rolled back the revision they were
                       released with, until the switch's revision changes or the switch
-                      leaves the fabric. It is also the record of failures already
-                      reported: a failure not listed here pauses the rollout (with
-                      pauseOnFailure). It lists at most 500 failures; failedNotListed counts
-                      the others.
+                      leaves the fabric. With failedNotListedDigest it is also the record of
+                      failures already reported: a failure recorded in neither pauses the
+                      rollout (with pauseOnFailure). It lists at most 500 failures;
+                      failedNotListed counts the others.
                     items:
                       description: FabricRolloutRelease names one switch and one revision
                         of its SwitchConfig.
@@ -338,6 +353,21 @@ spec:
                           description: Switch is the name of the Switch.
                           maxLength: 253
                           type: string
+                        switchGeneration:
+                          description: |-
+                            SwitchGeneration is, in the batch, the Switch's metadata.generation
+                            when the revision was released; 0 when it is not known. A change of
+                            the Switch's spec, such as spec.configDelivery, while it is released
+                            is seen by it.
+                          format: int64
+                          type: integer
+                        switchlet:
+                          description: |-
+                            Switchlet is set, in the batch, when the switch was delivered by its
+                            switchlet when the revision was released. The manager can tell that a
+                            revision was never sent only for a switch it delivered by push since
+                            the release.
+                          type: boolean
                       required:
                       - revision
                       - switch
@@ -348,10 +378,18 @@ spec:
                   failedNotListed:
                     description: |-
                       FailedNotListed counts the switches that rolled back the revision
-                      they were released with and do not fit into failed. The rollout
-                      pauses (with pauseOnFailure) when this count grows.
+                      they were released with and do not fit into failed.
                     format: int32
                     type: integer
+                  failedNotListedDigest:
+                    description: |-
+                      FailedNotListedDigest is a digest of the failures counted in
+                      failedNotListed (switch and revision of each). The rollout pauses
+                      (with pauseOnFailure) when the failures not listed in failed differ
+                      from those it recorded here, and moves a counted failure into failed
+                      without pausing again while they do not.
+                    maxLength: 64
+                    type: string
                   message:
                     description: Message describes the phase for humans.
                     type: string

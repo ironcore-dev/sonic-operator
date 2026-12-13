@@ -36,15 +36,20 @@ type FabricRolloutStatusApplyConfiguration struct {
 	PendingSwitches *int32 `json:"pendingSwitches,omitempty"`
 	// Failed lists switches that rolled back the revision they were
 	// released with, until the switch's revision changes or the switch
-	// leaves the fabric. It is also the record of failures already
-	// reported: a failure not listed here pauses the rollout (with
-	// pauseOnFailure). It lists at most 500 failures; failedNotListed counts
-	// the others.
+	// leaves the fabric. With failedNotListedDigest it is also the record of
+	// failures already reported: a failure recorded in neither pauses the
+	// rollout (with pauseOnFailure). It lists at most 500 failures;
+	// failedNotListed counts the others.
 	Failed []FabricRolloutReleaseApplyConfiguration `json:"failed,omitempty"`
 	// FailedNotListed counts the switches that rolled back the revision
-	// they were released with and do not fit into failed. The rollout
-	// pauses (with pauseOnFailure) when this count grows.
+	// they were released with and do not fit into failed.
 	FailedNotListed *int32 `json:"failedNotListed,omitempty"`
+	// FailedNotListedDigest is a digest of the failures counted in
+	// failedNotListed (switch and revision of each). The rollout pauses
+	// (with pauseOnFailure) when the failures not listed in failed differ
+	// from those it recorded here, and moves a counted failure into failed
+	// without pausing again while they do not.
+	FailedNotListedDigest *string `json:"failedNotListedDigest,omitempty"`
 	// Stalled lists switches that were sent a revision and have not applied
 	// it, and that the rollout does not wait for: those of a batch that
 	// passed the progress deadline or was paused as Superseded, those an
@@ -152,6 +157,14 @@ func (b *FabricRolloutStatusApplyConfiguration) WithFailed(values ...*FabricRoll
 // If called multiple times, the FailedNotListed field is set to the value of the last call.
 func (b *FabricRolloutStatusApplyConfiguration) WithFailedNotListed(value int32) *FabricRolloutStatusApplyConfiguration {
 	b.FailedNotListed = &value
+	return b
+}
+
+// WithFailedNotListedDigest sets the FailedNotListedDigest field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the FailedNotListedDigest field is set to the value of the last call.
+func (b *FabricRolloutStatusApplyConfiguration) WithFailedNotListedDigest(value string) *FabricRolloutStatusApplyConfiguration {
+	b.FailedNotListedDigest = &value
 	return b
 }
 

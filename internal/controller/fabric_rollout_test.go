@@ -279,6 +279,63 @@ var _ = Describe("Fabric staged rollout", func() {
 		Expect(batch(f)).To(Equal([]string{leaf}))
 	})
 
+	It("releases a repair ahead of its stage only once the compiler compiled it against its current inputs", func() {
+		const f = "ro-repair-lag"
+		canary, peer := f+"-a", f+"-b"
+		newFabric(f, api.FabricRollout{BatchSize: 2, Stages: []api.FabricRolloutStage{
+			{Name: "canary", Selector: metav1.LabelSelector{MatchLabels: map[string]string{"canary": "true"}}},
+		}})
+		newSwitch(canary, f, map[string]string{"canary": "true"})
+		newSwitch(peer, f, nil)
+		Expect(k8sClient.Create(ctx, &api.SwitchMLAG{ObjectMeta: metav1.ObjectMeta{Name: f + "-mlag"}, Spec: api.SwitchMLAGSpec{
+			NetworkResourceSpec: api.NetworkResourceSpec{SwitchRef: api.NetworkSwitchReference{Name: canary}},
+			DomainID:            1, PeerSwitchRef: api.NetworkSwitchReference{Name: peer},
+			LocalAddress: "10.0.0.1", PeerAddress: "10.0.0.2", PeerLink: "PortChannel1", Members: []api.MLAGPortChannel{"PortChannel2"},
+		}})).To(Succeed())
+		converge(f, canary, peer)
+
+		By("rolling out a bad change that the canary applies and its later-stage peer rolls back")
+		change("Bad", canary, peer)
+		compile(canary, peer)
+		step(f)
+		Expect(batch(f)).To(Equal([]string{canary}))
+		compile(canary)
+		apply(canary)
+		step(f)
+		Expect(batch(f)).To(Equal([]string{peer}))
+		compile(peer)
+		fail(peer)
+		step(f)
+		Expect(fabricRollout(f).Reason).To(Equal(api.FabricRolloutReasonFailed))
+		updateRollout(f, func(r *api.FabricRollout) { r.Resume = "1" })
+		step(f)
+
+		By("compiling a fix for both, then reverting the peer's bad change without compiling it")
+		change("Fix", canary, peer)
+		compile(canary, peer)
+		stale := getSwitch(peer).Status.PendingSwitchConfig
+		Expect(stale).NotTo(BeNil())
+		Expect(k8sClient.Delete(ctx, &api.SwitchVRF{ObjectMeta: metav1.ObjectMeta{Name: peer + "-bad"}})).To(Succeed())
+		step(f)
+		st := fabricRollout(f)
+		Expect(st.Batch).To(BeEmpty(), "the peer's held revision still carries the reverted change")
+		Expect(st.Reason).To(Equal(api.FabricRolloutReasonWaitingForCompile))
+		Expect(st.Message).To(ContainSubstring(peer))
+
+		By("releasing the repair once the compiler compiled it")
+		compile(peer)
+		fresh := getSwitch(peer).Status.PendingSwitchConfig
+		Expect(fresh).NotTo(BeNil())
+		Expect(fresh.Revision).NotTo(Equal(stale.Revision))
+		step(f)
+		st = fabricRollout(f)
+		Expect(releaseNames(st.Batch)).To(Equal([]string{peer}))
+		Expect(containsRelease(st.Batch, peer, fresh.Revision)).To(BeTrue())
+		compile(peer)
+		Expect(vrfs(peer)).To(ContainElement("VrfFix"))
+		Expect(vrfs(peer)).NotTo(ContainElement("VrfBad"))
+	})
+
 	It("sends no written revision after an abort, even to a switch the abort lists as stalled", func() {
 		const f = "ro-abort-unsent"
 		sws := []string{f + "-a", f + "-b"}
