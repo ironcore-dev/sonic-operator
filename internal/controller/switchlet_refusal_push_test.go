@@ -415,6 +415,7 @@ var _ = Describe("SwitchConfig delivery to a switchlet", func() {
 		sc := &api.SwitchConfig{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: name}, sc)).To(Succeed())
 		Expect(sc.Status.AppliedGeneration).To(BeZero())
+		Expect(sc.Status.AttemptedGeneration).To(BeZero(), "the switch never tried to apply a refused generation")
 		configured := meta.FindStatusCondition(sc.Status.Conditions, api.SwitchConfigConditionConfigured)
 		Expect(configured).NotTo(BeNil())
 		Expect(configured.Status).To(Equal(metav1.ConditionFalse))
