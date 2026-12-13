@@ -403,8 +403,8 @@ func stepRollout(in rolloutInput, prev *api.FabricRolloutStatus) (*api.FabricRol
 	}
 	in.operatorActions(st)
 	waiting, blocked := in.evaluateBatch(st)
-	failedNow, unlisted, changed := in.recordFailures(st, names, prevFailures)
-	in.pauseForFailures(st, failedNow, unlisted, changed)
+	failedNow, unlisted, unknown := in.recordFailures(st, names, prevFailures)
+	in.pauseForFailures(st, failedNow, unlisted, unknown)
 	joined := in.joinOutOfOrderApplies(st, names)
 	waiting = append(waiting, joined...)
 	if len(blocked) > 0 && !stickyPause(st) {
@@ -521,9 +521,9 @@ func (in *rolloutInput) failures(names []string) []api.FabricRolloutRelease {
 
 // recordFailures lists the members' failures in status.rollout.failed as
 // far as it has room, and returns the listed ones that were not reported
-// before, how many others were not reported before and do not fit, and
-// whether the failures that were not listed changed (then every one of them
-// is taken as not reported before).
+// before, how many others were not reported before and do not fit, and,
+// when the failures that were not listed cannot be told from those reported
+// before (then every one of them is taken as not reported before), why.
 //
 // A listed failure is known by its entry. The failures that do not fit are
 // known by the number and digest of the set recorded in the previous step:
@@ -534,21 +534,24 @@ func (in *rolloutInput) failures(names []string) []api.FabricRolloutRelease {
 // than by a release (a counted switch whose newer revision is released is
 // listed with the batch, see countFailures): it leaves the fabric or loses
 // its SwitchConfig. The rollout then cannot tell new failures among them
-// from those already reported, and reports them all.
-func (in *rolloutInput) recordFailures(st *api.FabricRolloutStatus, names []string, prev failureRecord) ([]string, int, bool) {
+// from those already reported, and reports them all. A status written
+// before the digest existed is treated the same way once: see below.
+func (in *rolloutInput) recordFailures(st *api.FabricRolloutStatus, names []string, prev failureRecord) ([]string, int, string) {
 	var rest []api.FabricRolloutRelease
 	for _, f := range in.failures(names) {
 		if !prev.listed[f] && !slices.Contains(st.Failed, f) {
 			rest = append(rest, f)
 		}
 	}
-	var reported bool
+	// Without a digest, nothing was counted, or the status was written by a
+	// manager that recorded only the number of the failures not listed. A
+	// number says nothing about which switches they are: a counted failure
+	// that ended and a new one in the same step keep it unchanged. So every
+	// such failure is reported (once: the digest is written with this step),
+	// unless there is none.
+	reported := len(rest) == 0
 	if prev.notListedDigest != "" {
 		reported = failedDigest(rest) == prev.notListedDigest
-	} else {
-		// Nothing counted, or a status written before the digest: then, as
-		// before it, a count that did not grow has no new failure.
-		reported = len(rest) <= int(prev.notListed)
 	}
 	known := func(f api.FabricRolloutRelease) bool { return prev.listed[f] || (reported && slices.Contains(rest, f)) }
 	unlisted := 0
@@ -563,7 +566,15 @@ func (in *rolloutInput) recordFailures(st *api.FabricRolloutStatus, names []stri
 			failedNow = append(failedNow, f.Switch)
 		}
 	}
-	return failedNow, unlisted, !reported && (prev.notListed > 0 || prev.notListedDigest != "")
+	var why string
+	switch {
+	case reported:
+	case prev.notListedDigest != "":
+		why = "The failures not listed in status.rollout.failed are no longer those reported before (a new failure did not fit into the list, or a switch with a counted failure left the fabric), so the rollout cannot tell the new ones among them"
+	case prev.notListed > 0:
+		why = "The status counted failures not listed in status.rollout.failed without failedNotListedDigest (written by an older manager), so the rollout cannot tell which of them were reported before"
+	}
+	return failedNow, unlisted, why
 }
 
 // pauseForFailures pauses the rollout, with pauseOnFailure, for the
@@ -572,7 +583,7 @@ func (in *rolloutInput) recordFailures(st *api.FabricRolloutStatus, names []stri
 // that pause's message instead: they count as reported from this step on,
 // and the resume that ends the pause acknowledges them, so the message
 // must have named them.
-func (in *rolloutInput) pauseForFailures(st *api.FabricRolloutStatus, failedNow []string, unlisted int, changed bool) {
+func (in *rolloutInput) pauseForFailures(st *api.FabricRolloutStatus, failedNow []string, unlisted int, unknown string) {
 	if (len(failedNow) == 0 && unlisted == 0) || !in.pauseOnFailure() || st.Aborted {
 		return
 	}
@@ -584,8 +595,8 @@ func (in *rolloutInput) pauseForFailures(st *api.FabricRolloutStatus, failedNow 
 		failed = fmt.Sprintf("%d switches not listed in status.rollout.failed", unlisted)
 	}
 	why := ""
-	if changed {
-		why = fmt.Sprintf(". The failures not listed in status.rollout.failed are no longer those reported before (a new failure did not fit into the list, or a switch with a counted failure left the fabric), so the rollout cannot tell the new ones among them and reports all %d", len(failedNow)+unlisted)
+	if unknown != "" {
+		why = fmt.Sprintf(". %s, and reports all %d", unknown, len(failedNow)+unlisted)
 	}
 	if stickyPause(st) {
 		noteWhilePaused(st, fmt.Sprintf("While paused, %s rolled back the revision written for them%s; the resume acknowledges this as well", failed, why))

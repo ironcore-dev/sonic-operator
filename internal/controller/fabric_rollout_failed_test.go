@@ -230,3 +230,38 @@ func TestRolloutReportsAFailureDuringAStickyPause(t *testing.T) {
 		})
 	}
 }
+
+// A status written before failedNotListedDigest existed counts the failures
+// not listed only by number. When a counted failure leaves the fabric and a
+// new one appears in the same step, the number stays the same; the new
+// failure must still pause the rollout. Without the digest the rollout
+// cannot tell, so it reports every failure not listed once, and writes the
+// digest with that step.
+func TestRolloutReportsFailuresCountedWithoutADigestOnce(t *testing.T) {
+	f := failedFabric(t, maxFailedListed+1)
+	prev := &api.FabricRolloutStatus{Phase: api.FabricRolloutDegraded, Reason: api.FabricRolloutReasonUnconverged, FailedNotListed: 1}
+	for i := range maxFailedListed {
+		prev.Failed = append(prev.Failed, api.FabricRolloutRelease{Switch: fmt.Sprintf("leaf-%04d", i), Revision: unitRevision("R1")})
+	}
+	counted := fmt.Sprintf("leaf-%04d", maxFailedListed)
+	delete(f.in.members, counted)
+	delete(f.in.configs, counted)
+	f.converged("new", nil)
+	f.written("new", "R1", true)
+	f.failed("new")
+	st := f.step(prev)
+	if st.Phase != api.FabricRolloutPaused {
+		t.Fatalf("a new failure (switch new) did not pause the rollout: %s/%s: %s", st.Phase, st.Reason, st.Message)
+	}
+	if st.FailedNotListedDigest == "" || !strings.Contains(st.Message, "without failedNotListedDigest") {
+		t.Fatalf("want the digest written and the message to say why every failure is reported, got digest %q: %s", st.FailedNotListedDigest, st.Message)
+	}
+	// Once resumed, the digest knows the counted failures: no second pause.
+	f.in.spec.Resume = "1"
+	if st = f.step(st); st.Phase == api.FabricRolloutPaused {
+		t.Fatalf("want no pause after the resume, got %s/%s: %s", st.Phase, st.Reason, st.Message)
+	}
+	if st = f.step(st); st.Phase == api.FabricRolloutPaused {
+		t.Fatalf("want no pause in the next step, got %s/%s: %s", st.Phase, st.Reason, st.Message)
+	}
+}

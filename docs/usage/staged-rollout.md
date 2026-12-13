@@ -114,6 +114,7 @@ So no two members of a pair, and no two spines, change at the same time; a membe
 ## Upgrading
 
 - A `Fabric` status written by a manager whose `status.rollout.failed` held more than 500 entries is cut down by the first rollout step of the new manager; the failures cut were reported before, so they are counted without pausing the rollout.
+- A `Fabric` status written by a manager that recorded `status.rollout.failedNotListed` without `status.rollout.failedNotListedDigest` says how many failures were not listed, not which. The first rollout step of the new manager that finds any failure neither listed nor reported before therefore reports every failure not listed (with `pauseOnFailure` it pauses once, and says why) and writes the digest; from then on the digest decides as described under *Large fabrics*. Without this a counted failure that ended and a new one in the same step would keep the number unchanged and hide the new failure.
 - On an API server without CRD validation ratcheting (it is on by default from Kubernetes 1.30), such a stored `Fabric` may refuse writes to its spec (for example `spec.rollout.resume`) until the manager's first status write has cut the list down.
 
 ## Turning staged rollout off
