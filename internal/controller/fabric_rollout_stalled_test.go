@@ -210,3 +210,25 @@ func TestRolloutJoinsASwitchWhoseAgentRefusedAPushAsSwitchlet(t *testing.T) {
 			releaseNames(st.Batch), st.Stalled, st.Phase, st.Reason, st.Message)
 	}
 }
+
+// A stalled switchlet switch whose written generation has not converged is
+// changing although a newer revision is held for it: its switchlet applies
+// whatever the SwitchConfig carries. Its MLAG peer is not released as a
+// repair next to it, whatever the name order.
+func TestRolloutDoesNotReleaseThePeerOfAStalledSwitchletSwitch(t *testing.T) {
+	enableSwitchletDelivery(t, true)
+	f := newStepFixture(t, api.FabricRollout{})
+	f.converged("a", nil)
+	f.converged("b", nil)
+	f.mlag("a", "b")
+	f.written("a", "R1", true)
+	f.failed("a")
+	f.pending("a", "R2") // a rolled back; its repair is pending
+	f.in.members["b"].Spec.ConfigDelivery = api.ConfigDeliverySwitchlet
+	f.written("b", "R1", false) // b's switchlet applies R1
+	f.pending("b", "R2")
+	st := f.step(&api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing, Stalled: []string{"b"}, Failed: []api.FabricRolloutRelease{{Switch: "a", Revision: unitRevision("R1")}}})
+	if inBatch(st, "a") {
+		t.Fatalf("a is released while its MLAG peer b's switchlet applies a generation: batch %v (%s/%s: %s)", releaseNames(st.Batch), st.Phase, st.Reason, st.Message)
+	}
+}

@@ -808,12 +808,13 @@ func (in *rolloutInput) joinOutOfOrderApplies(st *api.FabricRolloutStatus, names
 			continue
 		}
 		if slices.Contains(st.Stalled, name) {
-			// A stalled switch is tracked already. It joins only when its
-			// switchlet may have started on a generation nobody sent (its
-			// delivery changed while it was stalled) while another member
-			// of its group is in the batch: they change at the same time,
-			// and in the batch it is reported once.
-			if switchConfigSent(sc) || !in.peerInBatch(st, names, name) || len(st.Batch) >= maxBatchListed {
+			// A stalled switch is tracked already. It joins only when a
+			// switchlet applies its generation while another member of its
+			// group is in the batch: gate releases no member next to such a
+			// switch, so its switchlet started since (its delivery changed
+			// while it was stalled, or it rejoined). They change at the same
+			// time, and in the batch it is reported once.
+			if !in.peerInBatch(st, names, name) || len(st.Batch) >= maxBatchListed {
 				continue
 			}
 			st.Stalled = slices.DeleteFunc(st.Stalled, func(n string) bool { return n == name })
@@ -1126,6 +1127,9 @@ func (in *rolloutInput) groupsOf(name string, spines []string, isSpine func(stri
 //   - when every unsettled member has a newer revision pending, only the
 //     first of them in name order goes: the repair comes first and one at a
 //     time.
+//   - an unsettled member a switchlet applies (see switchletApplies) counts as
+//     one without a newer revision pending until it converged or rolled
+//     back: its switchlet applies its generation whatever is held.
 //
 // It returns whether c may go; if not, the unsettled member that must be
 // released before c, if any, and why c waits ("" when c merely waits for
@@ -1144,6 +1148,11 @@ func (in *rolloutInput) gate(st *api.FabricRolloutStatus, c string, groups []rel
 		for _, u := range unsettled {
 			if pendingRevision(in.members[u], in.fabric) == "" || inBatch(st, u) {
 				return false, "", fmt.Sprintf("%s (%s %s %s, and no newer revision is pending for it)", c, g.kind, u, in.unsettled(st, u))
+			}
+			// A switchlet applies whatever the SwitchConfig carries,
+			// whatever is held: the member is changing until it converged.
+			if u != c && !switchConfigFailed(in.configs[u]) && in.switchletApplies(in.members[u], in.configs[u]) {
+				return false, "", fmt.Sprintf("%s (%s %s %s, and its switchlet applies it although a newer revision is pending)", c, g.kind, u, in.unsettled(st, u))
 			}
 		}
 		if len(unsettled) > 0 && unsettled[0] != c {

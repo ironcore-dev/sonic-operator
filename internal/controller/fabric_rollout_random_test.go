@@ -63,6 +63,9 @@ type randomRollout struct {
 	// although nothing delivers it any more (a switchlet that was replaced
 	// by a push agent while it applied it).
 	applying map[string]int64
+	// hidden holds the generation an unseen switchlet (see unseen) was
+	// applying when it was replaced by a push agent.
+	hidden map[string]int64
 }
 
 func (r *randomRollout) fail(format string, args ...any) {
@@ -111,7 +114,10 @@ func (r *randomRollout) changing(name string) bool {
 // report replaced it). The docs state this limit.
 func (r *randomRollout) unseen(name string) bool {
 	sw := r.in.members[name]
-	return sw != nil && r.changing(name) && r.agentSwitchlet[name] && !sw.UsesSwitchlet() && !refusesPush(r.in.configs[name])
+	if sw == nil || !r.changing(name) {
+		return false
+	}
+	return r.hidden[name] == r.in.configs[name].Generation || (r.agentSwitchlet[name] && !sw.UsesSwitchlet() && !refusesPush(r.in.configs[name]))
 }
 
 // compile holds a new revision for the switch, as the compiler does for a
@@ -325,6 +331,9 @@ func (r *randomRollout) event() string {
 func (r *randomRollout) setAgent(name string, switchlet bool) {
 	if r.agentSwitchlet[name] && !switchlet && r.changing(name) {
 		r.applying[name] = r.in.configs[name].Generation
+		if r.unseen(name) {
+			r.hidden[name] = r.in.configs[name].Generation
+		}
 	}
 	r.agentSwitchlet[name] = switchlet
 }
@@ -508,7 +517,7 @@ func newRandomRollout(t *testing.T, seed uint64) *randomRollout {
 	r := &randomRollout{stepFixture: newStepFixture(t, spec), rnd: rnd, st: &api.FabricRolloutStatus{}, gone: map[string][2]any{},
 		reported: map[[2]string]bool{}, unchecked: map[[2]string]bool{}, failedAt: map[api.FabricRolloutRelease]bool{},
 		named: map[api.FabricRolloutRelease]bool{}, overReported: map[int64]bool{},
-		agentSwitchlet: map[string]bool{}, sending: map[string]int64{}, lost: map[string]int64{}, applying: map[string]int64{}}
+		agentSwitchlet: map[string]bool{}, sending: map[string]int64{}, lost: map[string]int64{}, applying: map[string]int64{}, hidden: map[string]int64{}}
 	n := 3 + rnd.IntN(6)
 	var spines []string
 	for i := range n {
