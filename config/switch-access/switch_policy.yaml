@@ -113,6 +113,12 @@ spec:
   - name: switch
     expression: "'sonic-operator:switches' in request.userInfo.groups"
   variables:
+  # A switch identity has exactly four parts,
+  # switch:<switch>:<tag>:<generation> (api.SwitchIdentityUsername); every
+  # other user name gets no switch name and is refused. The planned
+  # container identities (docs/design/container-identities.md) add a fifth,
+  # switch:<switch>:<tag>:<generation>:<container>: extend this policy with
+  # that work, or their requests are refused here.
   - name: parts
     expression: "request.userInfo.username.split(':')"
   - name: switchName

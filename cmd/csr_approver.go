@@ -53,7 +53,9 @@ func runCSRApprover(cfg *rest.Config, metrics metricsserver.Options, probeAddr s
 	if err != nil {
 		return err
 	}
-	access := &controller.SwitchAccessReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader()}
+	access := &controller.SwitchAccessReconciler{
+		Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Recorder: mgr.GetEventRecorder("sonic-switch-access"),
+	}
 	if err := access.SetupWithManager(mgr); err != nil {
 		return err
 	}

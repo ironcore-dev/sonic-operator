@@ -4,17 +4,24 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	certificatesv1 "k8s.io/api/certificates/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -63,7 +70,15 @@ type SwitchAccessReconciler struct {
 	APIReader client.Reader
 	// Namespace holds the per-switch objects. Defaults to sonic-switches.
 	Namespace string
+	// Recorder emits events on Switches and on per-switch objects that
+	// revocation could not remove. Optional.
+	Recorder events.EventRecorder
 }
+
+// ReasonAccessRevocationIncomplete is the reason of the event, and of the
+// condition api.SwitchConditionAccessRevocationIncomplete, when revoking a
+// switch's access left a per-switch object behind.
+const ReasonAccessRevocationIncomplete = "AccessRevocationIncomplete"
 
 // Roles, RoleBindings and Leases are written in sonic-switches only, by the
 // Role in config/switch-access; it also holds every permission the per-switch
@@ -102,15 +117,60 @@ func (r *SwitchAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 	if !switchEnrolled(sw) {
-		if err := r.Revoke(ctx, sw.Name, string(sw.UID)); err != nil {
-			return ctrl.Result{}, err
+		revokeErr := r.Revoke(ctx, sw.Name, string(sw.UID))
+		if err := r.reportRevocation(ctx, sw, revokeErr); err != nil {
+			return ctrl.Result{}, errors.Join(revokeErr, err)
+		}
+		if revokeErr != nil {
+			return ctrl.Result{}, revokeErr
 		}
 		return ctrl.Result{RequeueAfter: switchAccessResync}, nil
 	}
 	if err := r.Grant(ctx, sw); err != nil {
 		return ctrl.Result{}, err
 	}
+	if err := r.reportRevocation(ctx, sw, nil); err != nil {
+		return ctrl.Result{}, err
+	}
 	return ctrl.Result{RequeueAfter: switchAccessResync}, nil
+}
+
+// reportRevocation sets the condition AccessRevocationIncomplete on the
+// Switch while revoking an earlier identity's access left objects behind
+// (revokeErr), with an event, and removes it once nothing is left.
+func (r *SwitchAccessReconciler) reportRevocation(ctx context.Context, sw *api.Switch, revokeErr error) error {
+	if revokeErr != nil && r.Recorder != nil {
+		r.Recorder.Eventf(sw, nil, corev1.EventTypeWarning, ReasonAccessRevocationIncomplete, "RevokeSwitchAccess",
+			"Revoking the access of earlier identities of the switch left objects behind: %v", revokeErr)
+	}
+	if revokeErr == nil && meta.FindStatusCondition(sw.Status.Conditions, api.SwitchConditionAccessRevocationIncomplete) == nil {
+		return nil
+	}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &api.Switch{}
+		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(sw), current); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if current.UID != sw.UID {
+			return nil
+		}
+		original := current.DeepCopy()
+		changed := false
+		if revokeErr != nil {
+			changed = meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
+				Type: api.SwitchConditionAccessRevocationIncomplete, Status: metav1.ConditionTrue,
+				Reason: ReasonAccessRevocationIncomplete, ObservedGeneration: current.Generation,
+				Message: "Per-switch RBAC objects could not be removed; the switch's earlier identities may keep access through them until they are: " +
+					revokeErr.Error(),
+			})
+		} else {
+			changed = meta.RemoveStatusCondition(&current.Status.Conditions, api.SwitchConditionAccessRevocationIncomplete)
+		}
+		if !changed {
+			return nil
+		}
+		return r.Status().Patch(ctx, current, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))
+	})
 }
 
 // switchRules are the per-switch Role's rules
@@ -241,11 +301,12 @@ func (r *SwitchAccessReconciler) ensureClusterRole(ctx context.Context, sw *api.
 		return r.Create(ctx, desired)
 	case err != nil:
 		return err
-	case !ownedBy(current, sw.Name, string(sw.UID)):
-		if !ownedBy(current, sw.Name, "") {
-			return fmt.Errorf("clusterrole %s exists and is not controlled by Switch %s; refusing to take it over", current.Name, sw.Name)
-		}
-		if err := r.deleteExact(ctx, current); err != nil {
+	case !ownedBy(current, sw.Name, ""):
+		return fmt.Errorf("clusterrole %s exists and is not controlled by Switch %s; refusing to take it over", current.Name, sw.Name)
+	case !ownedBy(current, sw.Name, string(sw.UID)) || !current.DeletionTimestamp.IsZero():
+		// Left over from an earlier Switch of the same name, or held by a
+		// finalizer after a deletion; an update would only remove it.
+		if err := r.deleteExact(ctx, current, desired.OwnerReferences[0]); err != nil {
 			return err
 		}
 		return r.Create(ctx, desired)
@@ -275,8 +336,8 @@ func (r *SwitchAccessReconciler) ensureClusterRoleBinding(ctx context.Context, s
 		return err
 	case !ownedBy(current, sw.Name, string(sw.UID)) && !ownedBy(current, sw.Name, ""):
 		return fmt.Errorf("clusterrolebinding %s exists and is not controlled by Switch %s; refusing to take it over", current.Name, sw.Name)
-	case !ownedBy(current, sw.Name, string(sw.UID)) || current.RoleRef != desired.RoleRef:
-		if err := r.deleteExact(ctx, current); err != nil {
+	case !ownedBy(current, sw.Name, string(sw.UID)) || current.RoleRef != desired.RoleRef || !current.DeletionTimestamp.IsZero():
+		if err := r.deleteExact(ctx, current, desired.OwnerReferences[0]); err != nil {
 			return err
 		}
 		return r.Create(ctx, desired)
@@ -303,6 +364,9 @@ func retryAlreadyExists(ensure func() error) error {
 func (r *SwitchAccessReconciler) ensureLease(ctx context.Context, sw *api.Switch) error {
 	desired := &coordinationv1.Lease{ObjectMeta: r.objectMeta(sw)}
 	lease := &coordinationv1.Lease{}
+	// keep is the switchlet's certificate annotation, kept on a Lease the
+	// current Switch owns; at the hand-over it goes with the earlier holder.
+	keep := ""
 	err := r.reader().Get(ctx, client.ObjectKeyFromObject(desired), lease)
 	switch {
 	case apierrors.IsNotFound(err):
@@ -315,15 +379,17 @@ func (r *SwitchAccessReconciler) ensureLease(ctx context.Context, sw *api.Switch
 		// metadata is not the controller's or the switchlet's, and a
 		// finalizer would keep the Lease past the Switch. config/switch-access
 		// confines what a switch may write (switch_policy.yaml); a Lease
-		// written before that, or by someone else, is reset. The annotation
-		// goes too, because the approver may write none; the switchlet
-		// writes it again with its next renewal.
+		// written before that, or by someone else, is reset. The switchlet's
+		// annotation is kept as it is: approver_rbac_policy.yaml admits it
+		// in an update of a Lease only unchanged.
+		keep = lease.Annotations[api.LeaseAnnotationClientCertificateNotAfter]
 		if len(lease.Finalizers) == 0 && maps.Equal(lease.Labels, desired.Labels) &&
-			equality.Semantic.DeepEqual(lease.OwnerReferences, desired.OwnerReferences) {
+			equality.Semantic.DeepEqual(lease.OwnerReferences, desired.OwnerReferences) &&
+			maps.Equal(lease.Annotations, leaseAnnotations(keep)) {
 			return nil
 		}
 		logf.FromContext(ctx).Info("Lease of the switch carries metadata the controller did not write; resetting it",
-			"lease", client.ObjectKeyFromObject(lease), "finalizers", lease.Finalizers)
+			"lease", client.ObjectKeyFromObject(lease), "finalizers", lease.Finalizers, "annotations", slices.Sorted(maps.Keys(lease.Annotations)))
 	case ownedBy(lease, sw.Name, ""):
 		// Left over from an earlier Switch of the same name. Garbage
 		// collection would delete it once it sees that owner is gone, and
@@ -345,6 +411,9 @@ func (r *SwitchAccessReconciler) ensureLease(ctx context.Context, sw *api.Switch
 	}
 	deleting := !lease.DeletionTimestamp.IsZero()
 	conform(lease, desired.ObjectMeta)
+	if !deleting {
+		lease.Annotations = leaseAnnotations(keep)
+	}
 	// Conditional on the version read.
 	if err := r.Update(ctx, lease); err != nil {
 		return err
@@ -358,6 +427,15 @@ func (r *SwitchAccessReconciler) ensureLease(ctx context.Context, sw *api.Switch
 	return nil
 }
 
+// leaseAnnotations are the annotations of a Lease the controller writes:
+// none, or the switchlet's certificate annotation with the value it has.
+func leaseAnnotations(notAfter string) map[string]string {
+	if notAfter == "" {
+		return nil
+	}
+	return map[string]string{api.LeaseAnnotationClientCertificateNotAfter: notAfter}
+}
+
 func (r *SwitchAccessReconciler) ensureRole(ctx context.Context, sw *api.Switch) error {
 	desired := &rbacv1.Role{ObjectMeta: r.objectMeta(sw), Rules: switchRules(sw.Name)}
 	current := &rbacv1.Role{}
@@ -367,12 +445,12 @@ func (r *SwitchAccessReconciler) ensureRole(ctx context.Context, sw *api.Switch)
 		return r.Create(ctx, desired)
 	case err != nil:
 		return err
-	case !ownedBy(current, sw.Name, string(sw.UID)):
-		if !ownedBy(current, sw.Name, "") {
-			return fmt.Errorf("role %s/%s exists and is not controlled by Switch %s; refusing to take it over", current.Namespace, current.Name, sw.Name)
-		}
-		// Left over from an earlier Switch of the same name.
-		if err := r.deleteExact(ctx, current); err != nil {
+	case !ownedBy(current, sw.Name, ""):
+		return fmt.Errorf("role %s/%s exists and is not controlled by Switch %s; refusing to take it over", current.Namespace, current.Name, sw.Name)
+	case !ownedBy(current, sw.Name, string(sw.UID)) || !current.DeletionTimestamp.IsZero():
+		// Left over from an earlier Switch of the same name, or held by a
+		// finalizer after a deletion; an update would only remove it.
+		if err := r.deleteExact(ctx, current, desired.OwnerReferences[0]); err != nil {
 			return err
 		}
 		return r.Create(ctx, desired)
@@ -402,10 +480,11 @@ func (r *SwitchAccessReconciler) ensureRoleBinding(ctx context.Context, sw *api.
 		return err
 	case !ownedBy(current, sw.Name, string(sw.UID)) && !ownedBy(current, sw.Name, ""):
 		return fmt.Errorf("rolebinding %s/%s exists and is not controlled by Switch %s; refusing to take it over", current.Namespace, current.Name, sw.Name)
-	case !ownedBy(current, sw.Name, string(sw.UID)) || current.RoleRef != desired.RoleRef:
-		// Left over from an earlier Switch of the same name, or a different
-		// roleRef, which is immutable.
-		if err := r.deleteExact(ctx, current); err != nil {
+	case !ownedBy(current, sw.Name, string(sw.UID)) || current.RoleRef != desired.RoleRef || !current.DeletionTimestamp.IsZero():
+		// Left over from an earlier Switch of the same name, a different
+		// roleRef, which is immutable, or held by a finalizer after a
+		// deletion.
+		if err := r.deleteExact(ctx, current, desired.OwnerReferences[0]); err != nil {
 			return err
 		}
 		return r.Create(ctx, desired)
@@ -417,68 +496,81 @@ func (r *SwitchAccessReconciler) ensureRoleBinding(ctx context.Context, sw *api.
 	return r.Update(ctx, current)
 }
 
-// Revoke deletes the switch's RoleBinding and ClusterRoleBinding and then
-// its Role and ClusterRole. Deleting the RoleBinding denies every new
-// request of the switch's identity at once. uid,
-// when set, is the UID of the Switch the objects must be controlled by; it
-// is empty when the Switch is already gone. The Lease stays; the next
-// enrolled identity of the same switch uses it.
+// Revoke takes the access of every identity of the switch away: it deletes
+// the switch's RoleBinding and ClusterRoleBinding and then its Role and
+// ClusterRole. Each step is tried whatever happened in the others, so that
+// the access is ineffective as soon as either half of a grant is gone: a
+// binding that a finalizer keeps, for example, grants nothing once its Role
+// is deleted. The errors of all steps are returned together, and an object
+// that could not be removed is reported by an event on it. uid, when set,
+// is the UID of the current Switch; it is empty when the Switch is already
+// gone. The Lease stays; the next enrolled identity of the same switch uses
+// it.
 func (r *SwitchAccessReconciler) Revoke(ctx context.Context, name string, uid string) error {
-	binding := &rbacv1.RoleBinding{}
-	err := r.reader().Get(ctx, client.ObjectKey{Namespace: r.namespace(), Name: name}, binding)
-	switch {
-	case apierrors.IsNotFound(err):
-	case err != nil:
-		return err
-	case ownedBy(binding, name, uid):
-		if err := r.deleteExact(ctx, binding); err != nil {
-			return err
+	ns := r.namespace()
+	return errors.Join(
+		r.revokeObject(ctx, &rbacv1.RoleBinding{}, client.ObjectKey{Namespace: ns, Name: name}, name, uid),
+		r.revokeObject(ctx, &rbacv1.ClusterRoleBinding{}, client.ObjectKey{Name: switchRenewalRBACName(name)}, name, uid),
+		r.revokeObject(ctx, &rbacv1.Role{}, client.ObjectKey{Namespace: ns, Name: name}, name, uid),
+		r.revokeObject(ctx, &rbacv1.ClusterRole{}, client.ObjectKey{Name: switchRenewalRBACName(name)}, name, uid),
+	)
+}
+
+// revokeObject deletes one per-switch object of switch name, of the current
+// Switch or of an earlier one with the same name. An object without the
+// per-switch labels is not the controller's and is left alone.
+func (r *SwitchAccessReconciler) revokeObject(ctx context.Context, obj client.Object, key client.ObjectKey, name, uid string) error {
+	kind := strings.TrimPrefix(fmt.Sprintf("%T", obj), "*v1.")
+	if err := r.reader().Get(ctx, key, obj); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
 		}
-		logf.FromContext(ctx).Info("Revoked switch API access", "switch", name, "user", subjectNames(binding.Subjects))
-	case ownedBy(binding, name, ""):
-		// A binding of an earlier Switch with the same name. Its Role is
-		// removed below as well.
-		if err := r.deleteExact(ctx, binding); err != nil {
-			return err
-		}
-	default:
-		logf.FromContext(ctx).Info("RoleBinding named after the switch is not controlled by it; leaving it alone",
-			"rolebinding", client.ObjectKeyFromObject(binding))
+		return fmt.Errorf("reading %s %s of switch %q: %w", kind, key, name, err)
 	}
-	clusterBinding := &rbacv1.ClusterRoleBinding{}
-	err = r.reader().Get(ctx, client.ObjectKey{Name: switchRenewalRBACName(name)}, clusterBinding)
-	switch {
-	case apierrors.IsNotFound(err):
-	case err != nil:
-		return err
-	case ownedBy(clusterBinding, name, ""):
-		// Of this Switch or of an earlier one with the same name.
-		if err := r.deleteExact(ctx, clusterBinding); err != nil {
-			return err
-		}
-	default:
-		logf.FromContext(ctx).Info("ClusterRoleBinding named after the switch's renewal request is not controlled by it; leaving it alone",
-			"clusterrolebinding", clusterBinding.Name)
-	}
-	role := &rbacv1.Role{}
-	err = r.reader().Get(ctx, client.ObjectKey{Namespace: r.namespace(), Name: name}, role)
-	switch {
-	case apierrors.IsNotFound(err):
-	case err != nil:
-		return err
-	case ownedBy(role, name, ""):
-		if err := r.deleteExact(ctx, role); err != nil {
-			return err
-		}
-	}
-	clusterRole := &rbacv1.ClusterRole{}
-	if err := r.reader().Get(ctx, client.ObjectKey{Name: switchRenewalRBACName(name)}, clusterRole); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	if !ownedBy(clusterRole, name, "") {
+	if !ownedBy(obj, name, "") {
+		logf.FromContext(ctx).Info(kind+" named after the switch is not controlled by it; leaving it alone", "switch", name, "object", key)
 		return nil
 	}
-	return r.deleteExact(ctx, clusterRole)
+	var subjects []rbacv1.Subject
+	switch b := obj.(type) {
+	case *rbacv1.RoleBinding:
+		subjects = b.Subjects
+	case *rbacv1.ClusterRoleBinding:
+		subjects = b.Subjects
+	}
+	if err := r.deleteExact(ctx, obj, revokedOwner(obj, name, uid)); err != nil {
+		if r.Recorder != nil {
+			r.Recorder.Eventf(obj, nil, corev1.EventTypeWarning, ReasonAccessRevocationIncomplete, "RevokeSwitchAccess",
+				"Could not remove this %s of switch %s while revoking the switch's access: %v", kind, name, err)
+		}
+		return fmt.Errorf("revoking %s %s of switch %q: %w", kind, key, name, err)
+	}
+	if subjects != nil {
+		logf.FromContext(ctx).Info("Revoked switch API access", "switch", name, "object", key, "user", subjectNames(subjects))
+	}
+	return nil
+}
+
+// goneSwitchUID is the owner UID written into a per-switch object while it
+// is removed when neither the object nor the caller names the Switch's UID
+// (the Switch is gone and the object lost its owner reference).
+// approver_rbac_policy.yaml does not check the UID; no Switch has this one,
+// so garbage collection, too, would delete an object that kept it.
+const goneSwitchUID = types.UID("00000000-0000-0000-0000-000000000000")
+
+// revokedOwner is the owner reference of a per-switch object of switch name
+// in the shape approver_rbac_policy.yaml admits: the object's own reference
+// to that Switch if it has one, otherwise one to the Switch with UID uid.
+func revokedOwner(obj client.Object, name, uid string) metav1.OwnerReference {
+	if ref := metav1.GetControllerOf(obj); ref != nil && ref.APIVersion == api.GroupVersion.String() && ref.Kind == "Switch" && ref.Name == name {
+		ref.BlockOwnerDeletion = nil
+		return *ref
+	}
+	owner := types.UID(uid)
+	if owner == "" {
+		owner = goneSwitchUID
+	}
+	return metav1.OwnerReference{APIVersion: api.GroupVersion.String(), Kind: "Switch", Name: name, UID: owner, Controller: ptrTo(true)}
 }
 
 func subjectNames(subjects []rbacv1.Subject) []string {
@@ -489,29 +581,71 @@ func subjectNames(subjects []rbacv1.Subject) []string {
 	return out
 }
 
-// deleteExact deletes exactly the object that was read. A finalizer someone
-// else put on it would keep it after the delete, and with a binding the
-// access it grants, so finalizers are removed first, in an update of the
-// shape approver_rbac_policy.yaml admits. obj carries the per-switch labels
-// (ownedBy).
-func (r *SwitchAccessReconciler) deleteExact(ctx context.Context, obj client.Object) error {
-	if len(obj.GetFinalizers()) > 0 {
-		obj.SetFinalizers(nil)
-		obj.SetAnnotations(nil)
-		obj.SetLabels(switchAccessLabels(obj.GetLabels()[switchAccessLabelSwitch]))
-		var owners []metav1.OwnerReference
-		if ref := metav1.GetControllerOf(obj); ref != nil {
-			ref.BlockOwnerDeletion = nil
-			owners = []metav1.OwnerReference{*ref}
-		}
-		obj.SetOwnerReferences(owners)
-		if err := r.Update(ctx, obj); err != nil {
-			return client.IgnoreNotFound(err)
-		}
+// revokedSubject is the subject a per-switch binding carries while it is
+// removed: a user of the switch's name that no switch certificate has, as
+// switch identities have four colon-separated parts
+// (api.SwitchIdentityUsername) and switch_policy.yaml admits no other.
+func revokedSubject(name string) rbacv1.Subject {
+	return rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "switch:" + name + ":revoked"}
+}
+
+// neutralise sets what a per-switch object grants to the harmless content
+// approver_rbac_policy.yaml admits: the per-switch rules of its own name for
+// a Role or ClusterRole, which grant nothing without a binding, and
+// revokedSubject for a binding. roleRef is immutable and stays.
+func neutralise(obj client.Object, name string) {
+	switch o := obj.(type) {
+	case *rbacv1.Role:
+		o.Rules = switchRules(name)
+	case *rbacv1.ClusterRole:
+		o.Rules, o.AggregationRule = renewalRules(name), nil
+	case *rbacv1.RoleBinding:
+		o.Subjects = []rbacv1.Subject{revokedSubject(name)}
+	case *rbacv1.ClusterRoleBinding:
+		o.Subjects = []rbacv1.Subject{revokedSubject(name)}
 	}
+}
+
+// deleteExact deletes exactly the object that was read, a per-switch object
+// (ownedBy). The delete needs only the per-switch labels
+// (approver_rbac_policy.yaml), so it is sent first, whatever else changed on
+// the object. A finalizer someone else put on it keeps it after the delete,
+// and with a binding the access it grants, so the finalizer is then removed
+// in an update that writes the whole object in the one shape the policy
+// admits: the per-switch labels, owner, no annotations, no finalizers, and
+// the neutral content (neutralise). An update of anything less, keeping an
+// added subject, rule or owner, would be refused. The object is being
+// deleted, so it is gone as soon as the update removes its last finalizer.
+func (r *SwitchAccessReconciler) deleteExact(ctx context.Context, obj client.Object, owner metav1.OwnerReference) error {
 	uid, rv := obj.GetUID(), obj.GetResourceVersion()
-	err := r.Delete(ctx, obj, client.Preconditions{UID: &uid, ResourceVersion: &rv})
-	return client.IgnoreNotFound(err)
+	if err := r.Delete(ctx, obj, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if len(obj.GetFinalizers()) == 0 {
+		return nil
+	}
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	name := obj.GetLabels()[switchAccessLabelSwitch]
+	switch {
+	case obj.GetUID() != uid, len(obj.GetFinalizers()) == 0:
+		return nil
+	case !ownedBy(obj, name, ""):
+		return fmt.Errorf("finalizers %v keep it after its deletion, and its per-switch labels were removed", obj.GetFinalizers())
+	}
+	neutralise(obj, name)
+	conform(obj, metav1.ObjectMeta{Labels: switchAccessLabels(name), OwnerReferences: []metav1.OwnerReference{owner}})
+	if err := r.Update(ctx, obj); err != nil {
+		// NotFound can also name the Role a binding refers to (RBAC checks
+		// it on every write of the binding); only the object being gone
+		// counts as success.
+		if apierrors.IsNotFound(err) && apierrors.IsNotFound(r.reader().Get(ctx, client.ObjectKeyFromObject(obj), obj.DeepCopyObject().(client.Object))) {
+			return nil
+		}
+		return fmt.Errorf("deleted, but removing the finalizers that keep it failed: %w", err)
+	}
+	return nil
 }
 
 // SetupWithManager sets up the controller with the Manager.

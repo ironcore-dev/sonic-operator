@@ -19,12 +19,14 @@ import (
 	. "github.com/onsi/gomega"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	certificatesv1 "k8s.io/api/certificates/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	flowcontrolv1 "k8s.io/api/flowcontrol/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -216,7 +218,7 @@ var _ = Describe("Switch API access", Ordered, func() {
 		}})
 		server.Register(mux)
 		handler = mux
-		access = &SwitchAccessReconciler{Client: approverClient, APIReader: approverClient}
+		access = &SwitchAccessReconciler{Client: approverClient, APIReader: approverClient, Recorder: recorder}
 		approver = &CSRApproverReconciler{
 			Client: approverClient, APIReader: approverClient, EnrollmentRequester: managerUser,
 			Access: access, Recorder: recorder,
@@ -1257,7 +1259,7 @@ var _ = Describe("Switch API access", Ordered, func() {
 		Expect(sc.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: name}, lease)).To(Succeed())
 		lease.Finalizers = []string{"example.com/hold"}
 		lease.Labels["example.com/extra"] = "x"
-		lease.Annotations = map[string]string{"example.com/note": "x"}
+		lease.Annotations = map[string]string{"example.com/note": "x", api.LeaseAnnotationClientCertificateNotAfter: "2027-01-01T00:00:00Z"}
 		Expect(sc.Update(ctx, lease)).To(Succeed())
 
 		// The Switch is deleted. envtest runs no garbage collector; the test
@@ -1352,6 +1354,315 @@ var _ = Describe("Switch API access", Ordered, func() {
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj)).To(Satisfy(apierrors.IsNotFound), "%T", obj)
 		}
 		lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}}
+		Expect(k8sClient.Delete(ctx, lease)).To(Succeed())
+	})
+
+	// grantedTo lists, by SubjectAccessReview, which of a switch's own
+	// objects user may read or write: kube-apiserver's own authorization
+	// decision, whatever RBAC objects are left.
+	grantedTo := func(user, name string) []string {
+		GinkgoHelper()
+		var out []string
+		for _, a := range []authorizationv1.ResourceAttributes{
+			{Namespace: api.SwitchConfigNamespace, Verb: "get", Group: api.GroupVersion.Group, Resource: "switchconfigs", Name: name},
+			{Namespace: api.SwitchConfigNamespace, Verb: "get", Resource: "secrets", Name: name},
+			{Namespace: api.SwitchConfigNamespace, Verb: "update", Group: coordinationv1.GroupName, Resource: "leases", Name: name},
+			{Verb: "get", Group: certificatesv1.GroupName, Resource: "certificatesigningrequests", Name: enrollment.RenewalCSRName(name)},
+		} {
+			sar := &authorizationv1.SubjectAccessReview{Spec: authorizationv1.SubjectAccessReviewSpec{
+				User: user, Groups: []string{api.SwitchIdentityGroup}, ResourceAttributes: &a,
+			}}
+			Expect(k8sClient.Create(ctx, sar)).To(Succeed())
+			if sar.Status.Allowed {
+				out = append(out, a.Verb+" "+a.Resource)
+			}
+		}
+		return out
+	}
+	// perSwitchObjects are the keys of a switch's Role, RoleBinding,
+	// ClusterRole and ClusterRoleBinding.
+	perSwitchObjects := func(name string) []client.Object {
+		ns, renewal := api.SwitchConfigNamespace, switchRenewalRBACName(name)
+		return []client.Object{
+			&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}},
+			&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: renewal}},
+			&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}},
+			&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: renewal}},
+		}
+	}
+	// release removes, as an administrator, the finalizers a test put on an
+	// object, so that it does not outlive the test.
+	release := func(obj client.Object) {
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj); err == nil && len(obj.GetFinalizers()) > 0 {
+			obj.SetFinalizers(nil)
+			_ = k8sClient.Update(ctx, obj)
+		}
+	}
+	const auditFinalizer = "example.com/audit"
+	alice := rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "alice"}
+	// hold changes a per-switch object as an administrator (or a GitOps or
+	// audit tool) would: it adds a finalizer, and whatever change does.
+	hold := func(change func(client.Object)) func(client.Object) {
+		return func(obj client.Object) {
+			GinkgoHelper()
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj)).To(Succeed())
+			obj.SetFinalizers(append(obj.GetFinalizers(), auditFinalizer))
+			if change != nil {
+				change(obj)
+			}
+			Expect(k8sClient.Update(ctx, obj)).To(Succeed())
+		}
+	}
+	extraSubject := func(obj client.Object) {
+		switch o := obj.(type) {
+		case *rbacv1.RoleBinding:
+			o.Subjects = append(o.Subjects, alice)
+		case *rbacv1.ClusterRoleBinding:
+			o.Subjects = append(o.Subjects, alice)
+		}
+	}
+	noOwner := func(obj client.Object) { obj.SetOwnerReferences(nil) }
+	foreignOwner := func(obj client.Object) {
+		obj.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "audit",
+			UID: types.UID("00000000-0000-0000-0000-0000000000cc"), Controller: ptr.To(true)}})
+	}
+	changedRules := func(obj client.Object) {
+		wide := rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get"}}
+		switch o := obj.(type) {
+		case *rbacv1.Role:
+			o.Rules = append(o.Rules[:5], wide)
+		case *rbacv1.ClusterRole:
+			o.Rules = append(o.Rules, rbacv1.PolicyRule{APIGroups: []string{certificatesv1.GroupName}, Resources: []string{"certificatesigningrequests"}, Verbs: []string{"get"}})
+		}
+	}
+	everything := func(obj client.Object) {
+		obj.SetAnnotations(map[string]string{"kubectl.kubernetes.io/last-applied-configuration": "{}"})
+		labels := obj.GetLabels()
+		labels["example.com/team"] = "net"
+		obj.SetLabels(labels)
+		extraSubject(obj)
+		changedRules(obj)
+		noOwner(obj)
+	}
+	type tampering map[int]func(client.Object) // by index in perSwitchObjects
+
+	DescribeTable("revokes, and leaves no identity any access, when someone else's finalizer holds a per-switch object that also drifted",
+		func(name, mac string, deleteSwitch bool, tamper tampering) {
+			sw := enrolledSwitch(name, mac)
+			Expect(access.Grant(ctx, sw)).To(Succeed())
+			old := api.SwitchIdentityUsername(name, sw.UID, 1)
+			Expect(grantedTo(old, name)).To(HaveLen(4), "the enrolled identity before revocation")
+			objs := perSwitchObjects(name)
+			for _, o := range objs {
+				DeferCleanup(release, o)
+			}
+			DeferCleanup(func() {
+				_ = k8sClient.Delete(ctx, &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: name}})
+			})
+			for i, change := range tamper {
+				change(objs[i])
+			}
+
+			var err error
+			if deleteSwitch {
+				// kubectl delete switch --cascade=orphan, or the controller
+				// reconciling before garbage collection.
+				Expect(k8sClient.Delete(ctx, sw)).To(Succeed())
+				err = access.Revoke(ctx, name, "")
+			} else {
+				sw = getSwitch(name)
+				sw.Spec.ProvisioningGeneration = 2
+				Expect(k8sClient.Update(ctx, sw)).To(Succeed())
+				err = access.Revoke(ctx, name, string(sw.UID))
+			}
+			// Checked before the error: the access is gone whatever Revoke
+			// returned.
+			Expect(grantedTo(old, name)).To(BeEmpty(), "the old identity after revocation (Revoke: %v)", err)
+			Expect(grantedTo(alice.Name, name)).To(BeEmpty(), "a subject someone added")
+			Expect(err).NotTo(HaveOccurred())
+			for _, o := range objs {
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(o), o)).To(Satisfy(apierrors.IsNotFound), "%T", o)
+			}
+		},
+		Entry("a second subject on the RoleBinding", "access-hold-rb-subject", "AA:BB:CC:00:0A:01", false,
+			tampering{0: hold(extraSubject)}),
+		Entry("a second subject on the ClusterRoleBinding", "access-hold-crb-subject", "AA:BB:CC:00:0A:02", false,
+			tampering{1: hold(extraSubject)}),
+		Entry("no owner reference on the ClusterRoleBinding after the Switch was deleted", "access-hold-crb-orphan", "AA:BB:CC:00:0A:03", true,
+			tampering{1: hold(noOwner)}),
+		Entry("no owner reference on any object after the Switch was deleted", "access-hold-orphan", "AA:BB:CC:00:0A:04", true,
+			tampering{0: hold(noOwner), 1: hold(noOwner), 2: hold(noOwner), 3: hold(noOwner)}),
+		Entry("changed rules on the Role and the ClusterRole", "access-hold-rules", "AA:BB:CC:00:0A:05", false,
+			tampering{2: hold(changedRules), 3: hold(changedRules)}),
+		Entry("a foreign owner on every object", "access-hold-foreign", "AA:BB:CC:00:0A:06", false,
+			tampering{0: hold(foreignOwner), 1: hold(foreignOwner), 2: hold(foreignOwner), 3: hold(foreignOwner)}),
+		Entry("all of it at once, after a generation bump", "access-hold-all-bump", "AA:BB:CC:00:0A:07", false,
+			tampering{0: hold(everything), 1: hold(everything), 2: hold(everything), 3: hold(everything)}),
+		Entry("all of it at once, after the Switch was deleted", "access-hold-all-gone", "AA:BB:CC:00:0A:08", true,
+			tampering{0: hold(everything), 1: hold(everything), 2: hold(everything), 3: hold(everything)}),
+	)
+
+	It("still cuts the old identity off, and reports the object, when a binding it may not rewrite is held", func() {
+		const name = "access-hold-stuck"
+		sw := enrolledSwitch(name, "AA:BB:CC:00:0A:09")
+		Expect(access.Grant(ctx, sw)).To(Succeed())
+		old := api.SwitchIdentityUsername(name, sw.UID, 1)
+		// An administrator replaces the RoleBinding with one that binds
+		// another Role (roleRef is immutable) and holds it with a finalizer.
+		// No update the approver's policy admits can remove that finalizer.
+		rb, err := binding(name)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Delete(ctx, rb)).To(Succeed())
+		stuck := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: name, Labels: switchAccessLabels(name),
+				OwnerReferences: rb.OwnerReferences, Finalizers: []string{auditFinalizer}},
+			RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name + "-audit"},
+			Subjects: rb.Subjects,
+		}
+		Expect(k8sClient.Create(ctx, stuck)).To(Succeed())
+		DeferCleanup(release, stuck)
+		// The renewal grant is still in place.
+		Expect(grantedTo(old, name)).To(ConsistOf("get certificatesigningrequests"))
+
+		sw = getSwitch(name)
+		sw.Spec.ProvisioningGeneration = 2
+		Expect(k8sClient.Update(ctx, sw)).To(Succeed())
+		_, err = access.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
+		Expect(err).To(MatchError(ContainSubstring("RoleBinding")))
+		// Every other step ran: the Role and the renewal grant are gone, so
+		// the binding that is left grants the old identity nothing.
+		Expect(grantedTo(old, name)).To(BeEmpty())
+		objs := perSwitchObjects(name)
+		for _, o := range objs[1:] {
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(o), o)).To(Satisfy(apierrors.IsNotFound), "%T", o)
+		}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(stuck), stuck)).To(Succeed())
+		Expect(stuck.DeletionTimestamp).NotTo(BeNil())
+		cond := meta.FindStatusCondition(getSwitch(name).Status.Conditions, api.SwitchConditionAccessRevocationIncomplete)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+		Expect(cond.Message).To(ContainSubstring("RoleBinding"))
+		Expect(recorder.has(name, ReasonAccessRevocationIncomplete)).To(BeTrue())
+		// RBAC reports the missing Role as NotFound; with the Role there,
+		// the approver's policy refuses the update. Either way it is stuck.
+		audit := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: name + "-audit"}}
+		Expect(k8sClient.Create(ctx, audit)).To(Succeed())
+		_, err = access.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
+		Expect(err).To(MatchError(ContainSubstring("sonic-operator-csr-approver-rbac")))
+		Expect(grantedTo(old, name)).To(BeEmpty())
+		Expect(k8sClient.Delete(ctx, audit)).To(Succeed())
+
+		// Once the administrator releases it, revocation completes and the
+		// condition goes.
+		release(stuck)
+		reconcileAccess(name)
+		Expect(meta.FindStatusCondition(getSwitch(name).Status.Conditions, api.SwitchConditionAccessRevocationIncomplete)).To(BeNil())
+		Expect(k8sClient.Delete(ctx, &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: name}})).To(Succeed())
+	})
+
+	It("grants over objects of an earlier Switch of the same name that a finalizer holds and that grant something else", func() {
+		const name = "access-hold-leftover"
+		earlier := metav1.OwnerReference{APIVersion: api.GroupVersion.String(), Kind: "Switch", Name: name,
+			UID: types.UID("00000000-0000-0000-0000-0000000000ee"), Controller: ptr.To(true)}
+		earlierUser := api.SwitchIdentityUsername(name, earlier.UID, 1)
+		leftoverMeta := func(objName, ns string) metav1.ObjectMeta {
+			return metav1.ObjectMeta{Name: objName, Namespace: ns, Labels: switchAccessLabels(name),
+				OwnerReferences: []metav1.OwnerReference{earlier}, Finalizers: []string{auditFinalizer}}
+		}
+		renewal := switchRenewalRBACName(name)
+		subjects := []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: earlierUser}, alice}
+		leftovers := []client.Object{
+			&rbacv1.RoleBinding{ObjectMeta: leftoverMeta(name, api.SwitchConfigNamespace),
+				RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name}, Subjects: subjects},
+			&rbacv1.ClusterRoleBinding{ObjectMeta: leftoverMeta(renewal, ""),
+				RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: renewal}, Subjects: subjects},
+			&rbacv1.Role{ObjectMeta: leftoverMeta(name, api.SwitchConfigNamespace), Rules: switchRules(name)},
+			&rbacv1.ClusterRole{ObjectMeta: leftoverMeta(renewal, ""), Rules: renewalRules(name)},
+		}
+		changedRules(leftovers[2])
+		changedRules(leftovers[3])
+		for _, o := range leftovers {
+			Expect(k8sClient.Create(ctx, o)).To(Succeed(), "%T", o)
+			DeferCleanup(release, o)
+		}
+		Expect(grantedTo(earlierUser, name)).To(ContainElements("get switchconfigs", "get secrets"))
+
+		sw := enrolledSwitch(name, "AA:BB:CC:00:0A:0A")
+		Expect(access.Grant(ctx, sw)).To(Succeed())
+		for _, o := range perSwitchObjects(name) {
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(o), o)).To(Succeed(), "%T", o)
+			Expect(o.GetDeletionTimestamp()).To(BeNil(), "%T", o)
+			Expect(o.GetFinalizers()).To(BeEmpty(), "%T", o)
+			Expect(metav1.GetControllerOf(o)).To(HaveField("UID", sw.UID), "%T", o)
+		}
+		Expect(grantedTo(api.SwitchIdentityUsername(name, sw.UID, 1), name)).To(HaveLen(4))
+		Expect(grantedTo(earlierUser, name)).To(BeEmpty())
+		Expect(grantedTo(alice.Name, name)).To(BeEmpty())
+
+		Expect(k8sClient.Delete(ctx, sw)).To(Succeed())
+		Expect(access.Revoke(ctx, name, "")).To(Succeed())
+		Expect(k8sClient.Delete(ctx, &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: name}})).To(Succeed())
+	})
+
+	It("resets annotations someone added to the Lease of the current Switch and keeps the switchlet's", func() {
+		const name = "access-lease-annotated"
+		sw := enrolledSwitch(name, "AA:BB:CC:00:0A:0B")
+		Expect(access.Grant(ctx, sw)).To(Succeed())
+		key := client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: name}
+		lease := &coordinationv1.Lease{}
+		const notAfter = "2027-01-01T00:00:00Z"
+		Expect(k8sClient.Get(ctx, key, lease)).To(Succeed())
+		lease.Annotations = map[string]string{api.LeaseAnnotationClientCertificateNotAfter: notAfter}
+		Expect(k8sClient.Update(ctx, lease)).To(Succeed())
+		// The switchlet's annotation alone is no drift: nothing is written.
+		rv := lease.ResourceVersion
+		Expect(access.Grant(ctx, sw)).To(Succeed())
+		Expect(k8sClient.Get(ctx, key, lease)).To(Succeed())
+		Expect(lease.ResourceVersion).To(Equal(rv))
+
+		lease.Annotations["example.com/note"] = "x"
+		Expect(k8sClient.Update(ctx, lease)).To(Succeed())
+		Expect(access.Grant(ctx, sw)).To(Succeed())
+		Expect(k8sClient.Get(ctx, key, lease)).To(Succeed())
+		Expect(lease.Annotations).To(Equal(map[string]string{api.LeaseAnnotationClientCertificateNotAfter: notAfter}))
+
+		// What the policy admits of the approver here confers nothing: it
+		// can keep the annotation as it is or remove it, never add it or
+		// change it, and on no other object.
+		refusedByPolicy := func(err error) bool {
+			return err != nil && strings.Contains(err.Error(), "sonic-operator-csr-approver-rbac")
+		}
+		write := func(mutate func(*coordinationv1.Lease)) error {
+			l := &coordinationv1.Lease{}
+			Expect(approverClient.Get(ctx, key, l)).To(Succeed())
+			mutate(l)
+			return approverClient.Update(ctx, l)
+		}
+		Expect(write(func(l *coordinationv1.Lease) {
+			l.Annotations[api.LeaseAnnotationClientCertificateNotAfter] = "2099-01-01T00:00:00Z"
+		})).To(Satisfy(refusedByPolicy), "changing it")
+		Expect(write(func(l *coordinationv1.Lease) { l.Annotations["example.com/note"] = "x" })).To(Satisfy(refusedByPolicy), "adding another")
+		Expect(write(func(l *coordinationv1.Lease) { l.Spec.LeaseDurationSeconds = ptr.To(int32(40)) })).To(Succeed(), "keeping it")
+		Expect(write(func(l *coordinationv1.Lease) { l.Annotations = nil })).To(Succeed(), "removing it")
+		Expect(write(func(l *coordinationv1.Lease) {
+			l.Annotations = map[string]string{api.LeaseAnnotationClientCertificateNotAfter: notAfter}
+		})).To(Satisfy(refusedByPolicy), "adding it")
+		Expect(approverClient.Create(ctx, &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{
+			Namespace: api.SwitchConfigNamespace, Name: "access-lease-created", Labels: switchAccessLabels("access-lease-created"),
+			Annotations: map[string]string{api.LeaseAnnotationClientCertificateNotAfter: notAfter},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Switch", Name: "access-lease-created",
+				UID: types.UID("00000000-0000-0000-0000-0000000000dd"), Controller: ptr.To(true)}},
+		}})).To(Satisfy(refusedByPolicy), "creating a Lease with it")
+		role := &rbacv1.Role{}
+		Expect(k8sClient.Get(ctx, key, role)).To(Succeed())
+		role.Annotations = map[string]string{api.LeaseAnnotationClientCertificateNotAfter: notAfter}
+		Expect(k8sClient.Update(ctx, role)).To(Succeed())
+		Expect(approverClient.Get(ctx, key, role)).To(Succeed())
+		role.Labels = switchAccessLabels(name)
+		Expect(approverClient.Update(ctx, role)).To(Satisfy(refusedByPolicy), "keeping it on a Role")
+
+		Expect(k8sClient.Delete(ctx, sw)).To(Succeed())
+		Expect(access.Revoke(ctx, name, "")).To(Succeed())
 		Expect(k8sClient.Delete(ctx, lease)).To(Succeed())
 	})
 

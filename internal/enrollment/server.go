@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -648,15 +649,10 @@ func (s *Server) Redeem(ctx context.Context, req *EnrollRequest) (*EnrollRespons
 	now := s.now()
 	hash := csrHash(der)
 	name := csrName(sw.Name, sw.Spec.ProvisioningGeneration, window, hash)
-	record.RedeemedAt, record.CSRHash, record.CSRName = now, hash, name
-	encodeTokenSecret(secret, record)
-	if err := s.secrets.Update(ctx, secret); err != nil {
-		if apierrors.IsConflict(err) {
-			// Someone else redeemed or reissued the token in between.
-			s.reportConflict(ctx, sw, window, conflictRedeemedTwice)
-			return nil, 0, refuse(http.StatusConflict, ReasonConflict, "the join token of switch %q was redeemed concurrently", sw.Name)
-		}
-		return nil, 0, fmt.Errorf("consuming join token of switch %q: %w", sw.Name, err)
+	if err := s.consumeToken(ctx, sw, secret, record, func(r *tokenRecord) {
+		r.RedeemedAt, r.CSRHash, r.CSRName = now, hash, name
+	}); err != nil {
+		return nil, 0, err
 	}
 	s.updateStatus(ctx, sw.Name, window, func(st *api.SwitchStatus) {
 		st.Enrollment.RedeemedAt = &metav1.Time{Time: now}
@@ -764,6 +760,72 @@ func (s *Server) markSupersededPresented(ctx context.Context, sw *api.Switch, wi
 		return fmt.Errorf("recording a superseded join token of switch %q: %w", sw.Name, err)
 	}
 	return nil
+}
+
+// consumeToken writes the redemption (redeem) into the join token Secret
+// read for the request. The write carries the resourceVersion of that read,
+// so of two concurrent redemptions exactly one succeeds.
+func (s *Server) consumeToken(ctx context.Context, sw *api.Switch, secret *corev1.Secret, record *tokenRecord, redeem func(*tokenRecord)) error {
+	window := WindowKey(sw)
+	for attempt := 1; ; attempt++ {
+		read := *record
+		redeem(record)
+		encodeTokenSecret(secret, record)
+		err := s.secrets.Update(ctx, secret)
+		if err == nil {
+			return nil
+		}
+		if !apierrors.IsConflict(err) {
+			return fmt.Errorf("consuming join token of switch %q: %w", sw.Name, err)
+		}
+		// A presentation with a wrong binding counts in the same Secret
+		// (countBindingMismatch). If that is all that changed, this request
+		// is still the first correct one and is checked again; anything else
+		// means someone else redeemed or reissued the token in between.
+		fresh, freshRecord, onlyCounted, err := s.onlyMismatchCounted(ctx, sw, &read)
+		if err != nil {
+			return err
+		}
+		if !onlyCounted || attempt >= maxRedeemAttempts {
+			s.reportConflict(ctx, sw, window, conflictRedeemedTwice)
+			return refuse(http.StatusConflict, ReasonConflict, "the join token of switch %q was redeemed concurrently", sw.Name)
+		}
+		if freshRecord.BindingMismatches >= maxBindingMismatches {
+			s.reportConflict(ctx, sw, window, conflictBindingMismatch)
+			return refuse(http.StatusConflict, ReasonConflict,
+				"the join token of switch %q was presented with a serial number or MAC address that does not match too often; open a new window", sw.Name)
+		}
+		secret, record = fresh, freshRecord
+	}
+}
+
+// maxRedeemAttempts bounds how often a redemption is tried again after its
+// write of the token Secret lost only to the binding mismatch counter.
+const maxRedeemAttempts = maxBindingMismatches + 1
+
+// onlyMismatchCounted re-reads the join token Secret after a redemption's
+// write of it conflicted, and reports whether the record differs from read,
+// the record that redemption checked, in nothing but a higher binding
+// mismatch count.
+func (s *Server) onlyMismatchCounted(ctx context.Context, sw *api.Switch, read *tokenRecord) (*corev1.Secret, *tokenRecord, bool, error) {
+	secret, err := s.getTokenSecret(ctx, sw)
+	var refusal *Error
+	if apierrors.IsNotFound(err) || errors.Is(err, errEarlierSwitchToken) || errors.As(err, &refusal) {
+		return nil, nil, false, nil
+	}
+	if err != nil {
+		return nil, nil, false, err
+	}
+	record, err := decodeTokenSecret(secret)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if record.BindingMismatches <= read.BindingMismatches {
+		return nil, nil, false, nil
+	}
+	counted := *record
+	counted.BindingMismatches = read.BindingMismatches
+	return secret, record, reflect.DeepEqual(&counted, read), nil
 }
 
 // countBindingMismatch records in the token Secret that the window's token

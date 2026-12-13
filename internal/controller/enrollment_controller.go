@@ -254,9 +254,12 @@ func (r *EnrollmentReconciler) boundedWindow(ctx context.Context, sw *api.Switch
 		logf.FromContext(ctx).Info("Refusing a provisioning window that opens in the future; recording it as closed",
 			"source", source, "openedAt", rec.OpenedAt, "expiresAt", rec.ExpiresAt)
 		if r.Recorder != nil {
+			// The skew is in the event: a window another replica opened a
+			// moment ago is refused like this if this replica's clock is
+			// behind by more than windowClockSkew (no NTP).
 			r.Recorder.Eventf(sw, nil, corev1.EventTypeWarning, "ProvisioningWindowRefused", "RecordProvisioningWindow",
-				"Refused the provisioning window that %s reports opened at %s, in the future; it is recorded as closed. Set spec.enrollment.reopenWindow to a new value to open a window",
-				source, rec.OpenedAt.Format(time.RFC3339))
+				"Refused the provisioning window that %s reports opened at %s, %s ahead of this manager's clock (%s), more than the tolerated clock skew of %s; it is recorded as closed. If the window was opened just now, the manager replicas' clocks disagree: synchronise them (NTP). Set spec.enrollment.reopenWindow to a new value to open a window",
+				source, rec.OpenedAt.Format(time.RFC3339), rec.OpenedAt.Sub(now).Round(time.Second), now.UTC().Format(time.RFC3339), windowClockSkew)
 		}
 		return enrollment.NewWindowRecord(sw, now, 0), true
 	}
