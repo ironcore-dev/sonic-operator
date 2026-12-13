@@ -543,3 +543,97 @@ func TestSwitchletExplainsAHeldStart(t *testing.T) {
 		t.Fatalf("a successful enrollment: %v, %d explanations", err, len(logs))
 	}
 }
+
+// writeHeldBootstrap writes a bootstrap for username to path, as a ZTP run
+// does, and returns it.
+func writeHeldBootstrap(t *testing.T, path, username string) *enrollment.Bootstrap {
+	t.Helper()
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "ca"}, IsCA: true, BasicConstraintsValid: true,
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageCertSign}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &enrollment.Bootstrap{Switch: "leaf-1", Username: username, JoinToken: "token", EnrollURL: "https://provisioning.example/enroll",
+		CertificateURL: "https://provisioning.example/certificates", APIServer: "https://api.fabric.example:6443",
+		APIServerCABundle: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))}
+	data, _ := json.Marshal(b)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// The explanation of a held start names the identity the switchlet enrolls
+// as now. Every enrollment attempt reads the bootstrap again; after ZTP
+// rewrote it for a newer generation, the explanation must not keep telling
+// the operator to open a window for the identity it no longer enrolls as.
+func TestSwitchletHeldStartExplainsTheBootstrapItEnrollsWith(t *testing.T) {
+	const current, gen2, gen3 = "switch:leaf-1:0123456789ab:1", "switch:leaf-1:0123456789ab:2", "switch:leaf-1:0123456789ab:3"
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	var logs []string
+	o := switchletOptions{BootstrapFile: filepath.Join(t.TempDir(), "bootstrap.json"), Renewal: true, Now: func() time.Time { return now },
+		Logf: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }}
+	b := writeHeldBootstrap(t, o.BootstrapFile, gen2)
+	// enrollSwitch reads the bootstrap on every attempt.
+	enroll := func(context.Context) error {
+		onDisk, err := switchlet.LoadBootstrap(o.BootstrapFile)
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: provisioning server answered 403: join token for %s refused", switchlet.ErrEnrollmentRefused, onDisk.Username)
+	}
+	attempt := explainHeldStart(enroll, current, now.Add(time.Hour), b, o, 5*time.Minute)
+	_ = attempt(t.Context())
+	// The operator bumped the generation again and ran ZTP: the file now
+	// names generation 3, and enrollment tries generation 3.
+	writeHeldBootstrap(t, o.BootstrapFile, gen3)
+	now = now.Add(6 * time.Minute)
+	_ = attempt(t.Context())
+	if len(logs) != 2 {
+		t.Fatalf("%d explanations: %q", len(logs), logs)
+	}
+	if !strings.Contains(logs[0], "window for "+gen2) {
+		t.Fatalf("the first explanation does not name the bootstrap's identity %s:\n%s", gen2, logs[0])
+	}
+	if !strings.Contains(logs[1], "enrolled as "+gen3) || !strings.Contains(logs[1], "window for "+gen3) || strings.Contains(logs[1], gen2) {
+		t.Fatalf("the explanation names the stale bootstrap identity %s while the switchlet enrolls as %s:\n%s", gen2, gen3, logs[1])
+	}
+}
+
+// Only a refused join token needs a new provisioning window. A rate limit
+// or an unreachable provisioning server is explained as what it is.
+func TestSwitchletHeldStartAdviceByError(t *testing.T) {
+	const current, newer = "switch:leaf-1:0123456789ab:1", "switch:leaf-1:0123456789ab:2"
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name      string
+		err       error
+		want      []string
+		blameless bool
+	}{
+		{"refused token", fmt.Errorf("%w: join token spent", switchlet.ErrEnrollmentRefused), []string{"open a provisioning window for " + newer, "run ZTP"}, false},
+		{"rate limited", &switchlet.RateLimitedError{RetryAfter: time.Minute}, []string{"rate-limits", "--enrollment-rate-per-source"}, true},
+		{"unreachable", fmt.Errorf("Post \"https://provisioning.example/enroll\": dial tcp 192.0.2.1:443: connect: connection refused"), []string{"could not be reached", "https://provisioning.example/enroll"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs []string
+			o := switchletOptions{BootstrapFile: filepath.Join(t.TempDir(), "bootstrap.json"), Renewal: true, Now: func() time.Time { return now },
+				Logf: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }}
+			b := writeHeldBootstrap(t, o.BootstrapFile, newer)
+			_ = explainHeldStart(func(context.Context) error { return tc.err }, current, now.Add(time.Hour), b, o, 5*time.Minute)(t.Context())
+			if len(logs) != 1 {
+				t.Fatalf("%d explanations", len(logs))
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(logs[0], w) {
+					t.Fatalf("explanation lacks %q: %s", w, logs[0])
+				}
+			}
+			if tc.blameless && (strings.Contains(logs[0], "make the join token") || strings.Contains(logs[0], "open a provisioning window")) {
+				t.Fatalf("the explanation blames the join token: %s", logs[0])
+			}
+		})
+	}
+}
