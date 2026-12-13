@@ -598,25 +598,55 @@ annotation the switchlet writes, `sonic.k8c.io/client-certificate-not-after`,
 is kept as it is; every other annotation is drift.
 
 Revocation (a bump of `spec.provisioningGeneration`, or the Switch deleted)
-removes the RoleBinding, the ClusterRoleBinding, the Role and the
-ClusterRole, in that order, and tries every step whatever happened in the
-others: the access ends as soon as either half of a grant is gone. Each
-object is deleted first, which needs only its per-switch labels. If someone
-else's finalizer holds it (an audit or GitOps tool, for example), the
-approver then rewrites it into the one shape its admission policy admits,
-which also removes the finalizer and with it the object: the per-switch
-labels and owner, no annotations, the per-switch rules for a Role or
-ClusterRole, and for a binding the single subject `switch:<name>:revoked`,
-a user name no switch certificate carries. Whatever else was added (a
-second subject, other rules, a foreign or no owner reference after
-`kubectl delete switch --cascade=orphan`) does not stop it. A binding whose
-`roleRef` someone changed cannot be rewritten (`roleRef` is immutable and
-the policy admits only the per-switch one); if a finalizer holds it, it
-stays, the approver retries, and the Switch shows the condition
-`AccessRevocationIncomplete` with an event of the same reason on the Switch
-and on the object. Its Role is deleted all the same, so it grants the old
-identity nothing of the switch's own objects. Remove the finalizer to let
-it go; the condition is removed with the next reconcile.
+removes the RoleBinding and the ClusterRoleBinding, then the Role and the
+ClusterRole, and tries every step whatever happened in the others: the
+access ends as soon as either half of a grant is gone. Each object is
+deleted first, which needs only its per-switch labels. If someone else's
+finalizer holds it (an audit or GitOps tool, for example), the approver
+then rewrites it into the one shape its admission policy admits, which also
+removes the finalizer and with it the object: the per-switch labels and
+owner, no annotations, the per-switch rules for a Role or ClusterRole, and
+for a binding the single subject `switch:<name>:revoked`, a user name no
+switch certificate carries. Whatever else was added (a second subject,
+other rules, a foreign or no owner reference after
+`kubectl delete switch --cascade=orphan`) does not stop it, with these
+limits:
+
+- RBAC checks every write of a binding against the role it refers to: the
+  approver may write it only if it holds every permission of that role
+  itself, and only while that role exists. A write that changes nothing but
+  finalizers and owner references is not checked, so a held binding whose
+  only subject is still one identity of the switch is always removed. For a
+  held binding with other changes (a second subject, an annotation, a
+  label), the role is first reduced to exactly the per-switch rules if it
+  has all of them and more (an administrator added, say, `configmaps get`,
+  which the approver does not hold): that only takes permissions away. If
+  the role lacks one of the per-switch rules as well, or is already gone,
+  the binding cannot be rewritten, and writing the role anew would give its
+  subjects access again, so it is not written; the binding stays, and grants
+  nothing once its role is deleted.
+- A binding whose `roleRef` someone changed cannot be rewritten at all
+  (`roleRef` is immutable and the policy admits only the per-switch one).
+- An object whose per-switch labels someone removed (a GitOps tool that
+  re-labels what it adopts) is deleted if it is still the switch's: owned
+  by the Switch, or a binding whose every subject is a user
+  `switch:<name>:...`. The policy admits that delete and no update, so if a
+  finalizer holds it, it stays.
+
+Whatever is left that binds an identity of the switch, or that such a
+binding refers to, is reported: the Switch shows the condition
+`AccessRevocationIncomplete`, naming the objects, with an event of the same
+reason on the Switch and on each object when it is first found in that
+state (not again on every retry), and the approver retries. A temporary
+error (a conflict, a timeout) is retried without a condition or event.
+Remove the finalizer, or the object, to let it go; the condition is removed
+with the next reconcile. While a binding of the switch's name is left that
+is not exactly the switch's own, the next enrollment of the switch (a new
+generation, or a new Switch of the same name) does not write the Role or
+ClusterRole it refers to, nor anything else of the switch's access: writing
+the role would give that binding's subjects access again. The enrollment
+request is not approved, the condition names the binding, and the grant
+goes ahead once it is gone.
 
 The switch's own writes are confined by two more ValidatingAdmissionPolicies
 in `config/switch-access/switch_policy.yaml`, for the group
@@ -674,7 +704,14 @@ in exactly the shape the controller writes:
 - a binding binds the role of its own name to exactly one subject, the user
   `switch:<name>:...`;
 - an update or a delete is admitted only for an object that already
-  carries the per-switch labels of its name.
+  carries the per-switch labels of its name. The one exception is a delete,
+  without the labels, of a ClusterRole, ClusterRoleBinding, Role or
+  RoleBinding named after a switch that has an owner reference to the
+  Switch of that name or is a binding whose every subject is a user
+  `switch:<name>:...`: a delete confers nothing, and this admits deleting
+  only what the Switch owns or what grants that switch's identities, not
+  the approver's own grants, other objects in `sonic-switches` or any
+  cluster-wide object outside the `sonic-switch-renewal-<name>` names.
 
 It fails closed. What it does not enforce: the approver can delete the
 per-switch objects of every switch, which is its job (revoking a switch's
