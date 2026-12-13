@@ -194,9 +194,6 @@ type SwitchConfigDelivery struct {
 	// agent applied a delivery without its transaction engine although
 	// Network.RecoveryOnSwitch required it.
 	notTransactional map[string]types.UID
-	// switchletRefused holds the switches whose agent refused the last
-	// delivery because it runs as switchlet.
-	switchletRefused map[string]bool
 }
 
 // ownershipSent is the generation and confirmation an agent accepted.
@@ -362,9 +359,13 @@ type unappliedRounds struct {
 }
 
 // retryAfter returns when to run the next round for a switch: zero once the
-// generation is applied, otherwise a backoff that starts at
-// switchConfigDeliveryRetry for each new generation.
-func (d *SwitchConfigDelivery) retryAfter(switchName string, generation int64, applied bool) time.Duration {
+// generation is applied, switchletRefusalRetry when the switch's agent
+// refused this round because it runs as switchlet, otherwise a backoff that
+// starts at switchConfigDeliveryRetry for each new generation. The refusal
+// is a property of the round (deliveryReport.switchletRefused), not state
+// kept across rounds: a later round that the agent accepts, or that fails
+// otherwise, retries with the ordinary backoff.
+func (d *SwitchConfigDelivery) retryAfter(switchName string, generation int64, applied, switchletRefused bool) time.Duration {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if applied {
@@ -380,10 +381,9 @@ func (d *SwitchConfigDelivery) retryAfter(switchName string, generation int64, a
 	}
 	u.rounds++
 	d.unapplied[switchName] = u
-	if d.switchletRefused[switchName] {
+	if switchletRefused {
 		// The switch's agent runs as switchlet and refuses every delivery
 		// until it or the Switch is reconfigured.
-		delete(d.switchletRefused, switchName)
 		return switchletRefusalRetry
 	}
 	delay := switchConfigDeliveryRetry
@@ -393,17 +393,6 @@ func (d *SwitchConfigDelivery) retryAfter(switchName string, generation int64, a
 	return min(delay, switchConfigDeliveryMaxRetry)
 }
 
-// markSwitchletRefused records that the switch's agent refused the last
-// delivery as switchlet, so that the next round waits switchletRefusalRetry.
-func (d *SwitchConfigDelivery) markSwitchletRefused(switchName string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.switchletRefused == nil {
-		d.switchletRefused = map[string]bool{}
-	}
-	d.switchletRefused[switchName] = true
-}
-
 // forget drops the backoff state of a deleted switch.
 func (d *SwitchConfigDelivery) forget(switchName string) {
 	d.mu.Lock()
@@ -411,7 +400,6 @@ func (d *SwitchConfigDelivery) forget(switchName string) {
 	delete(d.unapplied, switchName)
 	delete(d.ownershipSent, switchName)
 	delete(d.switchReports, switchName)
-	delete(d.switchletRefused, switchName)
 }
 
 // sourceApply is the delivery state of one compiled source object.
@@ -455,6 +443,9 @@ type deliveryReport struct {
 	rolledBack bool
 	// switchReport is the agent's ownership report of the last send.
 	switchReport *agent.SwitchConfigReport
+	// switchletRefused: the switch's agent runs as switchlet and refused
+	// this round's send before any handler ran; nothing was written.
+	switchletRefused bool
 }
 
 // stagedEntry is one checked request waiting to be sent.
@@ -517,6 +508,7 @@ func (d *SwitchConfigDelivery) deliver(ctx context.Context, sc *api.SwitchConfig
 	if d.Ownership && (len(staged) > 0 || (!report.pending() && d.sendOwnershipOnly(sc))) {
 		ownership = d.ownership(ctx, sc, sources)
 	}
+	attempted := sc.Status.AttemptedGeneration
 	if len(staged) > 0 || ownership != nil {
 		if err := d.writeStatus(ctx, sc, func(st *api.SwitchConfigStatus) { st.AttemptedGeneration = sc.Generation }); err != nil {
 			return nil, err
@@ -529,7 +521,18 @@ func (d *SwitchConfigDelivery) deliver(ctx context.Context, sc *api.SwitchConfig
 	if report.switchReport == nil && d.Ownership {
 		report.switchReport = d.lastReport(sc.Name, sc.Generation)
 	}
-	return report, d.writeStatus(ctx, sc, func(st *api.SwitchConfigStatus) { report.summarize(sc.Generation, st) })
+	return report, d.writeStatus(ctx, sc, func(st *api.SwitchConfigStatus) {
+		if report.switchletRefused && st.AttemptedGeneration == sc.Generation && attempted < sc.Generation {
+			// attemptedGeneration was written before the send, in case
+			// the outcome is lost. A switchlet refused the send before
+			// any handler ran: the switch is not applying this
+			// generation and never tried to. The status patch carries the
+			// resourceVersion of the write before the send, so it does
+			// not undo a write of the switch itself in between.
+			st.AttemptedGeneration = attempted
+		}
+		report.summarize(sc.Generation, st)
+	})
 }
 
 // stage runs the full per-kind check sequence for one object. If every check
@@ -671,7 +674,7 @@ func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, s
 	if refused, ok := switchletRefused(sw.Name, err); ok {
 		// Refused before any handler ran: the outcome is known, nothing
 		// was written. Retried slowly (retryAfter).
-		d.markSwitchletRefused(sw.Name)
+		report.switchletRefused = true
 		fail(networkReasonSwitchletRefusesPush, refused)
 		return
 	}
