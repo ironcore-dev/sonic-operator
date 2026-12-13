@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -114,6 +116,12 @@ func (r *SwitchReconciler) reconcile(ctx context.Context, log logr.Logger, s *ne
 		if retErr != nil {
 			s.Status.State = networkingv1alpha1.SwitchStateFailed
 			s.Status.Ports = original.Status.Ports
+		}
+		if equality.Semantic.DeepEqual(original.Status, s.Status) {
+			// Nothing changed: no write. A switchlet whose Lease reads keep
+			// failing is re-read with backoff; its unchanged condition
+			// must not cost a status write on every pass.
+			return
 		}
 		if err := r.Status().Patch(ctx, s, client.MergeFrom(original)); err != nil {
 			retErr = errors.Join(retErr, fmt.Errorf("update Switch status: %w", err))
@@ -324,6 +332,11 @@ const (
 	switchletReasonUnreadable         = "LeaseUnreadable"
 	switchletReasonNeverRenewed       = "LeaseNeverRenewed"
 	switchletReasonLeaseExpired       = "LeaseExpired"
+	// switchletReasonLeaseReadFailed: the manager's own reads of the Lease
+	// failed for longer than a lease duration after the last renewal it
+	// saw, so it can neither confirm the switchlet connected nor tell that
+	// it stopped renewing.
+	switchletReasonLeaseReadFailed = "LeaseReadFailed"
 	switchletReasonCertificateExpired = "CertificateExpired"
 	switchletReasonDeliveryDisabled   = "SwitchletDeliveryDisabled"
 )
@@ -393,14 +406,38 @@ func (r *SwitchReconciler) switchNamespace() string {
 // exist drops the record; any other read error keeps it, and the condition
 // is judged from what the manager saw before, on its own clock: a switch
 // that renewed stays connected until a whole lease duration passed since the
-// last renewal the manager saw, and a dead one still lapses then, however
-// often reads fail in between. The failed read is retried with backoff.
+// last renewal the manager saw. After that it is no longer reported
+// connected, but with reason LeaseReadFailed, which names the manager's
+// failing reads, not the switch, as the cause. The failed read is retried
+// with a jittered backoff, and never earlier than kube-apiserver asked
+// (Retry-After of a throttled read).
 type switchletLeases struct {
 	mu   sync.Mutex
 	seen map[string]switchletLeaseRecord
-	// failures counts consecutive failed reads per Lease, for the backoff.
-	failures map[string]int
+	// failures counts consecutive failed reads per Lease, for the backoff,
+	// and when, by the manager's clock, the first of them failed.
+	failures map[string]leaseReadFailures
+	// jitter returns a factor in [0, 1) that spreads the retries of failed
+	// reads; nil uses math/rand.
+	jitter func() float64
 }
+
+// leaseReadFailures are the consecutive failed reads of one Lease.
+type leaseReadFailures struct {
+	count int
+	since time.Time
+}
+
+// Backoff of failed Lease reads: switchletReadRetry for the first retry,
+// doubling per consecutive failure up to switchletHeartbeatCheck, each
+// shortened by up to a quarter at random so that the reads of many switches
+// that failed together do not stay in step. A read that kube-apiserver
+// throttled is retried no earlier than its Retry-After, at most
+// switchletReadRetryAfterCap.
+const (
+	switchletReadRetry         = 2 * time.Second
+	switchletReadRetryAfterCap = 5 * time.Minute
+)
 
 // switchletLeaseRecord is what the manager saw of one Lease.
 type switchletLeaseRecord struct {
@@ -437,6 +474,13 @@ func (l *switchletLeases) forget(namespace, name string) {
 	delete(l.failures, leaseKey(namespace, name))
 }
 
+func (l *switchletLeases) jitterFactor() float64 {
+	if l.jitter != nil {
+		return l.jitter()
+	}
+	return rand.Float64() //nolint:gosec // retry jitter, not security relevant
+}
+
 // observe records the Lease as read at now and returns the record.
 func (l *switchletLeases) observe(lease *coordinationv1.Lease, now time.Time) switchletLeaseRecord {
 	l.mu.Lock()
@@ -471,23 +515,51 @@ func (l *switchletLeases) observe(lease *coordinationv1.Lease, now time.Time) sw
 	return rec
 }
 
-// readFailed counts a failed read of a Lease and returns the record seen
-// before, if any, and the wait until the next read: 1 second, doubling per
-// consecutive failure, at most switchletHeartbeatCheck.
-func (l *switchletLeases) readFailed(namespace, name string) (switchletLeaseRecord, bool, time.Duration) {
+// leaseReadFailure is what readFailed returns about a failed read.
+type leaseReadFailure struct {
+	// rec is the record seen before, valid if seen.
+	rec  switchletLeaseRecord
+	seen bool
+	// since is when, by the manager's clock, the consecutive failed reads
+	// began.
+	since time.Time
+	// backoff is the jittered wait until the next read.
+	backoff time.Duration
+	// notBefore is how long kube-apiserver asked the manager to wait
+	// (Retry-After), or 0. No read is sent earlier.
+	notBefore time.Duration
+}
+
+// readFailed counts a failed read of a Lease at now and returns the record
+// seen before, if any, and when to read again: switchletReadRetry, doubling
+// per consecutive failure up to switchletHeartbeatCheck, jittered, and no
+// earlier than a Retry-After that kube-apiserver sent with err.
+func (l *switchletLeases) readFailed(namespace, name string, now time.Time, err error) leaseReadFailure {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.failures == nil {
-		l.failures = map[string]int{}
+		l.failures = map[string]leaseReadFailures{}
 	}
 	key := leaseKey(namespace, name)
-	l.failures[key]++
-	backoff := time.Second
-	for i := 1; i < l.failures[key] && backoff < switchletHeartbeatCheck; i++ {
+	f := l.failures[key]
+	if f.count == 0 {
+		f.since = now
+	}
+	f.count++
+	l.failures[key] = f
+	backoff := switchletReadRetry
+	for i := 1; i < f.count && backoff < switchletHeartbeatCheck; i++ {
 		backoff *= 2
 	}
-	rec, ok := l.seen[key]
-	return rec, ok, min(backoff, switchletHeartbeatCheck)
+	backoff = min(backoff, switchletHeartbeatCheck)
+	backoff -= time.Duration(float64(backoff) / 4 * l.jitterFactor())
+	out := leaseReadFailure{since: f.since, backoff: backoff}
+	if seconds, ok := apierrors.SuggestsClientDelay(err); ok && seconds > 0 {
+		out.notBefore = min(time.Duration(seconds)*time.Second, switchletReadRetryAfterCap)
+		out.backoff = max(out.backoff, out.notBefore)
+	}
+	out.rec, out.seen = l.seen[key]
+	return out
 }
 
 // condition returns the SwitchletConnected condition from the switch's Lease
@@ -504,16 +576,31 @@ func (l *switchletLeases) condition(ctx context.Context, reader client.Reader, n
 			c.Message = fmt.Sprintf("Lease %s/%s does not exist; the switch is not enrolled yet", namespace, name)
 			return c, switchletHeartbeatCheck
 		}
-		// Not evidence either way: keep what was seen of the Lease.
-		rec, ok, backoff := l.readFailed(namespace, name)
-		if !ok {
+		// Not evidence either way: keep what was seen of the Lease. The
+		// messages carry when the failed reads began, not the time of this
+		// read, so that a failing read changes the Switch status only when
+		// something else changed.
+		f := l.readFailed(namespace, name, now, err)
+		since := f.since.UTC().Format(time.RFC3339)
+		if !f.seen {
 			c.Status, c.Reason = metav1.ConditionUnknown, switchletReasonUnreadable
-			c.Message = truncateMessage(fmt.Sprintf("Lease %s/%s cannot be read at %s by the manager's clock: %v; the manager has not seen this Lease before and retries the read", namespace, name, now.UTC().Format(time.RFC3339), err))
-			return c, backoff
+			c.Message = truncateMessage(fmt.Sprintf("The manager cannot read Lease %s/%s: every read since %s by its own clock failed (%v). It has not read this Lease before, so it cannot tell whether the switchlet renews it; it retries the read", namespace, name, since, err))
+			return c, f.backoff
 		}
-		c, requeue := judgeSwitchletLease(namespace, name, rec, now)
-		c.Message = truncateMessage(fmt.Sprintf("%s. The last read of the Lease, at %s by the manager's clock, failed: %v; the manager judges the Lease by its last successful read and retries", c.Message, now.UTC().Format(time.RFC3339), err))
-		return c, min(requeue, backoff)
+		c, requeue := judgeSwitchletLease(namespace, name, f.rec, now)
+		if c.Reason == switchletReasonLeaseExpired && f.since.Before(f.rec.changed.Add(f.rec.duration)) {
+			// The reads failed before the lease duration passed: the
+			// manager did not see the Lease stop changing, it could not
+			// look. Still not reported connected, but not blamed on the
+			// switch either.
+			c.Reason = switchletReasonLeaseReadFailed
+			c.Message = fmt.Sprintf("The manager could not read Lease %s/%s since %s by its own clock (%v). The last renewal it saw was at %s by its own clock, longer ago than the lease duration %s, so it cannot confirm that the switchlet is connected. This is a failure of the manager's reads, not evidence that the switch is down; the switch keeps its last applied configuration. The manager retries the read",
+				namespace, name, since, err, f.rec.changed.UTC().Format(time.RFC3339), f.rec.duration)
+		} else {
+			c.Message = fmt.Sprintf("%s. Reads of the Lease by the manager have failed since %s by its own clock (%v); the manager judges the Lease by its last successful read and retries", c.Message, since, err)
+		}
+		c.Message = truncateMessage(c.Message)
+		return c, max(min(requeue, f.backoff), f.notBefore)
 	}
 	if lease.Spec.RenewTime == nil || lease.Spec.LeaseDurationSeconds == nil || *lease.Spec.LeaseDurationSeconds <= 0 {
 		l.forget(namespace, name)
