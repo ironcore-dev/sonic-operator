@@ -210,14 +210,27 @@ and tries again every five minutes instead of with error backoff:
 - the per-kind network objects (`SwitchVRF` and so on), on `Ready` and the
   other conditions, also for a refused recovery;
 - SwitchConfig delivery: `Applied` on every object of the refused
-  generation, and the SwitchConfig's `Configured` condition names them; the
-  generation is not reported as an unknown or pending outcome, and
-  `status.attemptedGeneration` is left where it was before the refused
-  send: the switch never tried to apply it. The slow retry applies to the
-  refused round only; the next round that is not refused retries with the
-  ordinary backoff;
+  generation, and the SwitchConfig's `Configured`, `Running` and
+  `Persisted` conditions are `False` with reason `SwitchletRefusesPush`.
+  The refusal fails the round as a whole, also a delivery that carries
+  only the generation's ownership claims (for the deletes of objects the
+  generation dropped): the generation is not reported applied, no
+  `appliedGeneration` is recorded, the switch's acceptance of the ownership
+  is not recorded, and the generation is not reported as an unknown or
+  pending outcome. `status.attemptedGeneration` goes back to where it was
+  before the refused send: the switch never tried to apply it. The manager
+  records it before every send (so that a send whose outcome is lost still
+  counts as attempted) and keeps the value it replaced in
+  `status.attemptedGenerationBeforeSend` until a send's outcome is
+  recorded, so the next refused round restores it also after a failed
+  status write or a manager restart between the two writes. A send that a
+  push agent answered, and an `attemptedGeneration` the switchlet wrote
+  itself, are not taken back by a later refusal. The slow retry applies to
+  the refused round only; the next round that is not refused retries with
+  the ordinary backoff;
 - `SwitchInterface` (`AdminPersistenceReady`), `SwitchVLAN` (additive and
-  authoritative, `Ready` and `Synced`), `SwitchPortBreakout` (which is not
+  authoritative, `Ready` and `Synced`, also for the delete and the release
+  of an authoritative VLAN, whose finalizer stays), `SwitchPortBreakout` (which is not
   left `Pending`), the host kinds (`SwitchManagement` and `SwitchSystem`)
   and `SwitchArtifact`, on `Ready` and their other conditions. What they
   read from the switch before the refused write stays in their status.

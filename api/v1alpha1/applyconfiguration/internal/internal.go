@@ -2024,6 +2024,9 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: attemptedGeneration
       type:
         scalar: numeric
+    - name: attemptedGenerationBeforeSend
+      type:
+        scalar: numeric
     - name: conditions
       type:
         list:

@@ -926,6 +926,18 @@ type SwitchConfigStatus struct {
 	// tried to apply. Writing it over a fresh connection confirms the apply.
 	// +optional
 	AttemptedGeneration int64 `json:"attemptedGeneration,omitempty"`
+	// AttemptedGenerationBeforeSend is written only by the manager's push
+	// delivery (--deliver-switchconfig). Before it sends a generation it
+	// records attemptedGeneration as that generation, so that a send whose
+	// outcome is lost (the manager stops mid-send) still counts as
+	// attempted; the value it replaced is kept here until a send's outcome
+	// is recorded. A send that the switch's agent refuses because it runs as
+	// switchlet attempted nothing: attemptedGeneration is then set back to
+	// the largest of this value, appliedGeneration and failedGeneration, in
+	// every refused round until that status write succeeds. Unset while no
+	// send's outcome is outstanding.
+	// +optional
+	AttemptedGenerationBeforeSend *int64 `json:"attemptedGenerationBeforeSend,omitempty"`
 	// FailedGeneration is the last generation that was rolled back or crashed
 	// the switch twice. It is not retried until the generation changes.
 	// +optional
