@@ -4,14 +4,22 @@ package controller
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apivalidation "k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/yaml"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 )
@@ -116,8 +124,54 @@ func (f *stepFixture) mlag(a, b string) {
 }
 
 func (f *stepFixture) step(prev *api.FabricRolloutStatus) *api.FabricRolloutStatus {
+	f.t.Helper()
 	st, _ := stepRollout(f.in, prev)
+	if err := validateRolloutStatus(f.in.spec, st); err != nil {
+		f.t.Fatalf("the step produced a status the Fabric CRD rejects, so the status write would fail on every attempt: %v", err)
+	}
 	return st
+}
+
+var (
+	fabricSchemaOnce      sync.Once
+	fabricSchemaValidator apivalidation.SchemaCreateValidator
+	errFabricSchema       error
+)
+
+// validateRolloutStatus validates a Fabric carrying the rollout spec and
+// status against the schema of the generated Fabric CRD, as kube-apiserver
+// does on a status write: every maxItems, maxLength, minimum, maximum and
+// enum of status.rollout (CEL rules are not evaluated).
+func validateRolloutStatus(spec *api.FabricRollout, st *api.FabricRolloutStatus) error {
+	fabricSchemaOnce.Do(func() {
+		data, err := os.ReadFile(filepath.Join("..", "..", "config", "crd", "bases", "sonic.k8c.io_fabrics.yaml"))
+		if err != nil {
+			errFabricSchema = err
+			return
+		}
+		crd := &apiextensionsv1.CustomResourceDefinition{}
+		if errFabricSchema = yaml.Unmarshal(data, crd); errFabricSchema != nil {
+			return
+		}
+		internal := &apiextensions.JSONSchemaProps{}
+		if errFabricSchema = apiextensionsv1.Convert_v1_JSONSchemaProps_To_apiextensions_JSONSchemaProps(crd.Spec.Versions[0].Schema.OpenAPIV3Schema, internal, nil); errFabricSchema != nil {
+			return
+		}
+		fabricSchemaValidator, _, errFabricSchema = apivalidation.NewSchemaValidator(internal)
+	})
+	if errFabricSchema != nil {
+		return fmt.Errorf("load the Fabric CRD schema: %w", errFabricSchema)
+	}
+	fabric := &api.Fabric{TypeMeta: metav1.TypeMeta{APIVersion: api.GroupVersion.String(), Kind: "Fabric"}, ObjectMeta: metav1.ObjectMeta{Name: stepFabric},
+		Spec: api.FabricSpec{Rollout: spec}, Status: api.FabricStatus{Rollout: st}}
+	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(fabric)
+	if err != nil {
+		return err
+	}
+	if errs := apivalidation.ValidateCustomResource(nil, obj, fabricSchemaValidator); len(errs) > 0 {
+		return errs.ToAggregate()
+	}
+	return nil
 }
 
 func TestRolloutWaitsForEarlierStagesToBeCompiled(t *testing.T) {
@@ -178,6 +232,9 @@ func TestRolloutSettlesBeforeReleasing(t *testing.T) {
 	f.pending("a", "New")
 	f.in.members["a"].Status.PendingSwitchConfig.Since = metav1.Time{Time: f.in.now.Add(-3 * time.Second)}
 	st, requeue := stepRollout(f.in, &api.FabricRolloutStatus{})
+	if err := validateRolloutStatus(f.in.spec, st); err != nil {
+		t.Fatal(err)
+	}
 	if len(st.Batch) != 0 || st.Reason != api.FabricRolloutReasonSettling {
 		t.Fatalf("want no batch with reason %s, got %v %s: %s", api.FabricRolloutReasonSettling, releaseNames(st.Batch), st.Reason, st.Message)
 	}
@@ -185,12 +242,12 @@ func TestRolloutSettlesBeforeReleasing(t *testing.T) {
 		t.Fatalf("want a requeue when the settle period ends, got %s", requeue)
 	}
 	f.in.now = f.in.now.Add(7 * time.Second)
-	if st, _ = stepRollout(f.in, st); !slices.Equal(releaseNames(st.Batch), []string{"a"}) {
+	if st = f.step(st); !slices.Equal(releaseNames(st.Batch), []string{"a"}) {
 		t.Fatalf("want batch [a] after the settle period, got %v (%s)", releaseNames(st.Batch), st.Message)
 	}
 	f.in.spec.SettleSeconds = ptrTo(int32(0))
 	f.in.now = f.in.now.Add(-7 * time.Second)
-	if st, _ = stepRollout(f.in, &api.FabricRolloutStatus{}); len(st.Batch) != 1 {
+	if st = f.step(&api.FabricRolloutStatus{}); len(st.Batch) != 1 {
 		t.Fatalf("settleSeconds 0 releases at once, got %v", releaseNames(st.Batch))
 	}
 }

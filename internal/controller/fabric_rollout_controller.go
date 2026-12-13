@@ -126,6 +126,12 @@ func releaseState(sw *api.Switch, sc *api.SwitchConfig, revision, fabric string)
 // MaxItems), so that the status write never fails on a large fabric.
 const maxStalledListed = 500
 
+// maxBatchListed is the most releases status.rollout.batch lists (its
+// MaxItems). A release never picks more than batchSize, which is at most
+// this; only switches that join the batch (see joinDeliveryChanges) could
+// take it further, and those that do not fit are listed as stalled instead.
+const maxBatchListed = 500
+
 // maxFailedListed is the most failures status.rollout.failed lists (its
 // MaxItems). The failures that do not fit are counted in failedNotListed,
 // and failedNotListedDigest identifies them (see recordFailures).
@@ -611,7 +617,9 @@ func (in *rolloutInput) countFailures(st *api.FabricRolloutStatus, names []strin
 // never sent (it left its batch as superseded). In the batch it counts
 // toward batchSize, holds back its MLAG peer and the other spines, and
 // passes the progress deadline like any release. While the rollout is
-// aborted it is listed as stalled instead (see trackUnconverged). When
+// aborted, or when the batch already lists maxBatchListed switches, it is
+// listed as stalled instead (see trackUnconverged), which holds back its
+// MLAG peer and the other spines as well. When
 // another member of its MLAG pair or of the spines has not converged, both
 // may now change at the same time: the rollout pauses with reason
 // DeliveryChanged and names them. It returns the switches added.
@@ -624,6 +632,12 @@ func (in *rolloutInput) joinDeliveryChanges(st *api.FabricRolloutStatus, names [
 		sw, sc := in.members[name], in.configs[name]
 		if sc == nil || sc.Generation <= 1 || !switchutil.DeliveredBySwitchlet(sw) || inBatch(st, name) || slices.Contains(st.Stalled, name) ||
 			pendingRevision(sw, in.fabric) == "" || !in.unconverged(name) {
+			continue
+		}
+		if len(st.Batch) >= maxBatchListed {
+			// The status must stay valid against the CRD: a status write
+			// it rejects would fail on every step. trackUnconverged lists
+			// the switch as stalled, or counts it.
 			continue
 		}
 		st.Batch = append(st.Batch, api.FabricRolloutRelease{Switch: name, Revision: sw.Status.SwitchConfigRevision, SwitchGeneration: sw.Generation, Switchlet: true})

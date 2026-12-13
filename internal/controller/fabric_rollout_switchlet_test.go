@@ -4,6 +4,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -287,5 +288,35 @@ func TestRolloutWaitsForASwitchWhoseDeliveryChangesToPush(t *testing.T) {
 				t.Fatalf("released t while s may still apply R1 (batchSize 1): %v", releaseNames(st.Batch))
 			}
 		})
+	}
+}
+
+// A switch that joins the batch (its switchlet applies a generation outside
+// the rollout's order) never takes status.rollout.batch past its MaxItems
+// of 500: the API server would reject the status write on every attempt,
+// and the rollout status would never change again. A switch that does not
+// fit is listed as stalled instead.
+func TestRolloutListsAJoinThatDoesNotFitTheBatchAsStalled(t *testing.T) {
+	enableSwitchletDelivery(t, true)
+	f := newStepFixture(t, api.FabricRollout{BatchSize: 500})
+	prev := &api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing, BatchNumber: 1, BatchStartedAt: &metav1.Time{Time: f.in.now}}
+	for i := range 500 {
+		n := fmt.Sprintf("in-%03d", i)
+		f.converged(n, nil)
+		f.pending(n, "R1")
+		prev.Batch = append(prev.Batch, api.FabricRolloutRelease{Switch: n, Revision: unitRevision("R1"), SwitchGeneration: 1})
+	}
+	// One switch whose push-written R1 was never sent and was superseded,
+	// and whose delivery now changes to Switchlet.
+	f.converged("x", nil)
+	f.written("x", "R1", false)
+	f.pending("x", "R2")
+	f.flipDelivery("x", api.ConfigDeliverySwitchlet)
+	st := f.step(prev)
+	if len(st.Batch) > 500 {
+		t.Fatalf("status.rollout.batch has %d entries, above its MaxItems of 500: the status write is rejected", len(st.Batch))
+	}
+	if !slices.Contains(st.Stalled, "x") || inBatch(st, "x") {
+		t.Fatalf("want x listed as stalled, got stalled %v (%s/%s: %s)", st.Stalled, st.Phase, st.Reason, st.Message)
 	}
 }
