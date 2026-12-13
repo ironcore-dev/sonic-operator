@@ -438,6 +438,21 @@ the switchlet renews its Lease and requests renewals as the new identity.
 This needs `--switchlet-renew-certificate` (default `true`), like
 re-enrollment after expiry.
 
+At agent start the switchlet enrolls before it starts when the bootstrap
+names a newer provisioning generation than its certificate (or another
+Switch object, with `--switchlet-renew-certificate=false`), although the
+certificate is still valid: the newer generation revoked it. It does not
+start until that enrollment succeeds: it applies no configuration and
+does not renew its Lease, and the switch keeps its last applied
+configuration. Every failed attempt is logged with its error, and at the
+first failure and then every 5 minutes the agent logs
+`switchlet: not starting: ...` with both identities and what to do. If the
+join token in the bootstrap is spent or its window closed, open a new
+window for the new identity (`spec.enrollment.reopenWindow`, or
+`spec.provisioningGeneration`) and run ZTP on the switch again; the
+switchlet reads the rewritten bootstrap on its next attempt (every minute
+once the token was refused).
+
 ## Known gaps
 
 - **Re-enrollment needs a ZTP run.** After expiry the switchlet uses the

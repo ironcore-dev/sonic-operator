@@ -505,3 +505,41 @@ func describeLeaf(leaf *x509.Certificate) string {
 	}
 	return fmt.Sprintf("%s, serial %s, valid until %s", leaf.Subject.CommonName, leaf.SerialNumber, leaf.NotAfter.UTC().Format(time.RFC3339))
 }
+
+// A switchlet that holds a valid certificate but must first enroll as a
+// newer identity does not start while the new join token is refused. It
+// says why and what the operator can do, at the first failed attempt and
+// then at a bounded rate, not on every attempt.
+func TestSwitchletExplainsAHeldStart(t *testing.T) {
+	const current, newer = "switch:leaf-1:0123456789ab:1", "switch:leaf-1:0123456789ab:2"
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	var logs []string
+	o := switchletOptions{BootstrapFile: "/etc/sonic-operator/enrollment/bootstrap.json", Renewal: true, Now: func() time.Time { return now },
+		Logf: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }}
+	refused := fmt.Errorf("%w: join token spent", switchlet.ErrEnrollmentRefused)
+	result := refused
+	attempts := 0
+	enroll := func(context.Context) error { attempts++; return result }
+	b := &enrollment.Bootstrap{Switch: "leaf-1", Username: newer}
+	attempt := explainHeldStart(enroll, current, now.Add(time.Hour), b, o, 5*time.Minute)
+
+	for i := range 6 {
+		if err := attempt(t.Context()); !errors.Is(err, switchlet.ErrEnrollmentRefused) {
+			t.Fatalf("attempt %d: %v", i, err)
+		}
+		now = now.Add(time.Minute)
+	}
+	// Attempts at 0..5 minutes: explained at 0 and at 5 minutes.
+	if attempts != 6 || len(logs) != 2 {
+		t.Fatalf("%d attempts, %d explanations, want 6 and 2: %q", attempts, len(logs), logs)
+	}
+	for _, want := range []string{"not starting", newer, current, "spec.provisioningGeneration", "spec.enrollment.reopenWindow", "run ZTP", "join token spent", o.BootstrapFile} {
+		if !strings.Contains(logs[0], want) {
+			t.Fatalf("explanation lacks %q: %s", want, logs[0])
+		}
+	}
+	result = nil
+	if err := attempt(t.Context()); err != nil || len(logs) != 2 {
+		t.Fatalf("a successful enrollment: %v, %d explanations", err, len(logs))
+	}
+}

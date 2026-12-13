@@ -243,7 +243,13 @@ func startSwitchlet(ctx context.Context, server *proxyServer, writes ceiling.Cei
 	}
 	enroll := func(ctx context.Context) error { return enrollSwitch(ctx, creds, o) }
 	if _, leaf := creds.Current(); switchlet.Expired(leaf, o.now()) || enrollAtStart(leaf.Subject.CommonName, b, o) {
-		if err := retryUntil(ctx, enroll, o.Logf); err != nil {
+		attempt := enroll
+		if !switchlet.Expired(leaf, o.now()) {
+			// A valid certificate is not used: the bootstrap's identity
+			// replaces it. Say why the switchlet does not start.
+			attempt = explainHeldStart(enroll, leaf.Subject.CommonName, leaf.NotAfter, b, o, heldStartLogInterval)
+		}
+		if err := retryUntil(ctx, attempt, o.Logf); err != nil {
 			return err
 		}
 	}
@@ -306,6 +312,42 @@ func enrollAtStart(current string, b *enrollment.Bootstrap, o switchletOptions) 
 	default:
 		o.Logf("switchlet: the bootstrap names %s, which is not newer than the client certificate's %s; starting with the certificate. Run ZTP again to write the current bootstrap", b.Username, current)
 		return false
+	}
+}
+
+// heldStartLogInterval bounds how often explainHeldStart explains why the
+// switchlet does not start.
+const heldStartLogInterval = 5 * time.Minute
+
+// explainHeldStart wraps the enrollment at start of a switchlet that holds a
+// still valid certificate for current but must enroll as the bootstrap's
+// identity first (enrollAtStart). A newer provisioning generation revokes
+// current, so the switchlet does not start with it; it starts once it
+// enrolled. While enrollment fails, the returned function logs why the
+// switchlet is not starting and what the operator can do: at the first
+// failure and then at most once per interval (retryUntil logs every
+// attempt's error).
+func explainHeldStart(enroll func(context.Context) error, current string, notAfter time.Time, b *enrollment.Bootstrap, o switchletOptions, interval time.Duration) func(context.Context) error {
+	var logged time.Time
+	return func(ctx context.Context) error {
+		err := enroll(ctx)
+		if err == nil || ctx.Err() != nil {
+			return err
+		}
+		now := o.now()
+		if !logged.IsZero() && now.Sub(logged) < interval {
+			return err
+		}
+		logged = now
+		why := fmt.Sprintf("the enrollment bootstrap %s names %s, a newer provisioning generation than the client certificate's %s (valid until %s): bumping spec.provisioningGeneration revoked %s, so the switchlet does not start with it",
+			o.BootstrapFile, b.Username, current, notAfter.UTC().Format(time.RFC3339), current)
+		if switchlet.CompareIdentity(b.Username, current, b.Switch) == switchlet.IdentityOtherObject {
+			why = fmt.Sprintf("the enrollment bootstrap %s names %s of another Switch object than the client certificate's %s (valid until %s), and certificate rotation is off (--switchlet-renew-certificate=false), so the switchlet does not start with the certificate",
+				o.BootstrapFile, b.Username, current, notAfter.UTC().Format(time.RFC3339))
+		}
+		o.Logf("switchlet: not starting: %s. It starts once it enrolled as %s; until then it does not apply configuration or renew its Lease, and the switch keeps its last applied configuration. Enrollment fails: %v. To let it start, make the join token in the bootstrap redeemable: open a provisioning window for %s (spec.enrollment.reopenWindow, or spec.provisioningGeneration) and run ZTP on the switch again, which rewrites the bootstrap; the switchlet picks it up on its next attempt",
+			why, b.Username, err, b.Username)
+		return err
 	}
 }
 
