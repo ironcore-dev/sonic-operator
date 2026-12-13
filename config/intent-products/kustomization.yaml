@@ -1,0 +1,10 @@
+# The admission policy that reserves the intent layer's device objects
+# (SwitchVRF, SwitchVLAN, SwitchVLANVNI, SwitchL3Interface, SwitchBGP and
+# SwitchBGPPeer that the intent compiler produces, and the status of the
+# intent kinds) for the manager's ServiceAccount. config/default includes it
+# with the intent CRDs; see policy.yaml for what it refuses and why, and
+# docs/usage/intent.md. Needs Kubernetes 1.30 or later.
+resources:
+- policy.yaml
+configurations:
+- kustomizeconfig.yaml

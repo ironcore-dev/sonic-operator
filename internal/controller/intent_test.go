@@ -516,7 +516,6 @@ var _ = Describe("Intent compiler", func() {
 			&api.SwitchBGP{ObjectMeta: metav1.ObjectMeta{Name: sw + "-bgp"}, Spec: api.SwitchBGPSpec{NetworkResourceSpec: manage(sw), LocalASN: 65180, RouterID: "10.255.8.1"}},
 			&api.VPC{ObjectMeta: metav1.ObjectMeta{Name: "race-a"}, Spec: api.VPCSpec{SwitchSelector: metav1.LabelSelector{MatchLabels: labels}}},
 			&api.VPC{ObjectMeta: metav1.ObjectMeta{Name: "race-b"}, Spec: api.VPCSpec{SwitchSelector: metav1.LabelSelector{MatchLabels: labels}}},
-			&api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "race-b1"}, Spec: api.SubnetSpec{VPC: "race-b", Prefix: "10.50.1.0/24"}},
 		} {
 			Expect(k8sClient.Create(ctx, obj)).To(Succeed())
 		}
@@ -526,9 +525,13 @@ var _ = Describe("Intent compiler", func() {
 		By("attaching Ethernet8 to tenant B's Subnet while tenant A's External claims it")
 		Expect(k8sClient.Create(ctx, &api.External{ObjectMeta: metav1.ObjectMeta{Name: "race-a-ext"}, Spec: api.ExternalSpec{VPC: "race-a", Switch: sw, InterfaceName: "Ethernet8",
 			Address: "192.0.2.21/31", Peer: api.ExternalPeer{Address: "192.0.2.20", ASN: 64999}}})).To(Succeed())
-		b1 := get(&api.Subnet{}, "race-b1").(*api.Subnet)
-		b1.Spec.Attachments = []api.SubnetAttachment{{Switch: sw, InterfaceName: "Ethernet8"}}
-		Expect(k8sClient.Update(ctx, b1)).To(Succeed())
+		// The Subnet is newer than the External, so that it does not precede
+		// it (an attachment of a Subnet that precedes refuses the port to the
+		// External before it reads anything else; see portUse.conflict), and
+		// only the lock decides. Creation times have one-second resolution.
+		time.Sleep(1100 * time.Millisecond)
+		Expect(k8sClient.Create(ctx, &api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "race-b1"}, Spec: api.SubnetSpec{VPC: "race-b", Prefix: "10.50.1.0/24",
+			Attachments: []api.SubnetAttachment{{Switch: sw, InterfaceName: "Ethernet8"}}}})).To(Succeed())
 
 		// The Subnet is reconciled by its own worker after the External has
 		// read which ports are in use, and before it writes its products.

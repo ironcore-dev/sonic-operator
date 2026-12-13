@@ -1,0 +1,9 @@
+# The binding names its policy: keep the name in step when a namePrefix
+# (config/default: sonic-operator-) renames the policy.
+nameReference:
+- kind: ValidatingAdmissionPolicy
+  group: admissionregistration.k8s.io
+  fieldSpecs:
+  - kind: ValidatingAdmissionPolicyBinding
+    group: admissionregistration.k8s.io
+    path: spec/policyName

@@ -43,6 +43,13 @@ type SubnetStatusApplyConfiguration struct {
 	// recorded port is held by the Subnet even while its SwitchVLAN does not
 	// exist.
 	VLANMembers []SubnetVLANMembersApplyConfiguration `json:"vlanMembers,omitempty"`
+	// VLANMembersRecorded is set by an intent compiler that records members
+	// in VLANMembers, at its first write of the Subnet's status. A status
+	// that lists device objects but does not have it was written by a
+	// version without member records: only then are the members of the
+	// Subnet's SwitchVLANs that an attachment asks for recorded from the
+	// SwitchVLANs. A new Subnet never adopts a member from a SwitchVLAN.
+	VLANMembersRecorded *bool `json:"vlanMembersRecorded,omitempty"`
 }
 
 // SubnetStatusApplyConfiguration constructs a declarative configuration of the SubnetStatus type for use with
@@ -142,5 +149,13 @@ func (b *SubnetStatusApplyConfiguration) WithVLANMembers(values ...*SubnetVLANMe
 		}
 		b.VLANMembers = append(b.VLANMembers, *values[i])
 	}
+	return b
+}
+
+// WithVLANMembersRecorded sets the VLANMembersRecorded field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the VLANMembersRecorded field is set to the value of the last call.
+func (b *SubnetStatusApplyConfiguration) WithVLANMembersRecorded(value bool) *SubnetStatusApplyConfiguration {
+	b.VLANMembersRecorded = &value
 	return b
 }

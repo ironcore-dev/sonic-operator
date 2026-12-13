@@ -1,0 +1,188 @@
+# Reserves the intent layer's device objects for the intent compiler.
+#
+# The intent compiler (--enable-intent-compiler) turns VPCs, Subnets,
+# VPCPeerings and Externals into SwitchVRFs, SwitchVLANs, SwitchVLANVNIs,
+# SwitchL3Interfaces, SwitchBGPs and SwitchBGPPeers. Which ports are in a
+# tenant's Subnet is decided from these objects and from the Subnet's status.
+# RBAC cannot tell a produced object from any other object of its kind, so
+# without this policy whoever may write device objects may also forge a
+# Subnet's products (an owner reference names a UID, which anybody can read)
+# and so change which ports are in a tenant's VLAN and VNI. The compiler
+# checks forged products as far as it can (docs/usage/intent.md), but this
+# policy is what keeps them from existing.
+#
+# Everybody except the manager's ServiceAccount and the garbage collector
+# is refused:
+#   - creating, updating or deleting a device object of the six kinds above
+#     that has, or would get, any of the intent layer's marks:
+#       * an owner reference to a VPC, Subnet, VPCPeering or External
+#         (sonic.k8c.io);
+#       * the label sonic.k8c.io/intent or sonic.k8c.io/intent-name;
+#       * the finalizer sonic.k8c.io/intent-vlan;
+#       * the annotation sonic.k8c.io/intent-released or
+#         sonic.k8c.io/intent-released-by (a released SwitchVLAN);
+#       * a name (or generateName) that starts with one of the reserved
+#         prefixes vpc-, subnet- or external-, which every name the compiler
+#         generates starts with (products vpc-/subnet-/external-<name>-...,
+#         placeholders subnet-held-<subnet>-<uid>-<switch>-...; the prefixes
+#         are intentProductNamePrefixes in
+#         internal/controller/intent_controller.go, and
+#         TestIntentProductNamesAreReserved keeps both in step).
+#     An update is refused when the object has a mark before or after it, so
+#     nobody can add a mark (forge a product), remove one (take a product, or
+#     a released SwitchVLAN, out of the intent layer's sight) or change a
+#     product's spec;
+#   - with one exception: deleting an object that has no owner reference to
+#     an intent object, no intent label and not the finalizer
+#     sonic.k8c.io/intent-vlan is allowed, whatever its name and
+#     annotations. That is a released SwitchVLAN or a placeholder, and
+#     deleting one is the administrator's statement that the VLAN and its
+#     ports are removed from the switch: its VLAN ID and ports can then be
+#     given to another Subnet. Grant delete on switchvlans only to those who
+#     may make that statement;
+#   - writing the status of a VPC, Subnet, VPCPeering or External. The
+#     status records which ports and values the intent compiler gave a
+#     tenant; it is the compiler's evidence and nobody else's to write.
+#
+# The garbage collector (system:serviceaccount:kube-system:
+# generic-garbage-collector) deletes the products of a deleted intent object
+# and removes owner references when an intent object is deleted with
+# propagationPolicy Orphan; whoever may delete intent objects may already
+# remove a tenant.
+#
+# The manager is matched by its exact user name,
+# system:serviceaccount:sonic-operator-system:sonic-operator-controller-manager,
+# the ServiceAccount config/default creates. If the manager runs under
+# another namespace or name, change the user name in the match condition
+# not-the-intent-manager below (kustomize does not rewrite it); the manager
+# checks at startup that the policy names its own user name, and every
+# intent object reports ProductPolicy=False otherwise. Being exact, it cannot
+# be met by a ServiceAccount of the same name in another namespace.
+#
+# Break glass: an administrator who must change a product by hand deletes
+# the binding first and recreates it afterwards; while it is gone, the
+# compiler's own checks are all that protects tenant isolation.
+#
+# It needs ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1,
+# Kubernetes 1.30 or later). failurePolicy Fail: if the policy cannot be
+# evaluated, a write it matches is refused.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  labels:
+    app.kubernetes.io/name: sonic-operator
+    app.kubernetes.io/managed-by: kustomize
+    sonic.k8c.io/policy: intent-products
+  name: intent-products
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - sonic.k8c.io
+      apiVersions:
+      - '*'
+      operations:
+      - CREATE
+      - UPDATE
+      - DELETE
+      resources:
+      - switchvrfs
+      - switchvlans
+      - switchvlanvnis
+      - switchl3interfaces
+      - switchbgps
+      - switchbgppeers
+    - apiGroups:
+      - sonic.k8c.io
+      apiVersions:
+      - '*'
+      operations:
+      - UPDATE
+      resources:
+      - vpcs/status
+      - subnets/status
+      - vpcpeerings/status
+      - externals/status
+  matchConditions:
+  - name: not-the-intent-manager
+    expression: "request.userInfo.username != 'system:serviceaccount:sonic-operator-system:sonic-operator-controller-manager'"
+  - name: not-the-garbage-collector
+    expression: "request.userInfo.username != 'system:serviceaccount:kube-system:generic-garbage-collector'"
+  variables:
+  - name: status
+    expression: "has(request.subResource) && request.subResource == 'status'"
+  - name: reservedPrefixes
+    expression: "['vpc-', 'subnet-', 'external-']"
+  - name: intentKinds
+    expression: "['VPC', 'Subnet', 'VPCPeering', 'External']"
+  - name: intentLabels
+    expression: "['sonic.k8c.io/intent', 'sonic.k8c.io/intent-name']"
+  - name: releaseAnnotations
+    expression: "['sonic.k8c.io/intent-released', 'sonic.k8c.io/intent-released-by']"
+  - name: finalizer
+    expression: "'sonic.k8c.io/intent-vlan'"
+  # live: an owner reference to an intent object, an intent label or the
+  # finalizer: the object is a product (or claims to be one).
+  - name: newLive
+    expression: >-
+      object != null && (
+        (has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(r,
+          r.apiVersion.startsWith('sonic.k8c.io/') && r.kind in variables.intentKinds)) ||
+        (has(object.metadata.labels) && variables.intentLabels.exists(l, l in object.metadata.labels)) ||
+        (has(object.metadata.finalizers) && variables.finalizer in object.metadata.finalizers))
+  - name: oldLive
+    expression: >-
+      oldObject != null && (
+        (has(oldObject.metadata.ownerReferences) && oldObject.metadata.ownerReferences.exists(r,
+          r.apiVersion.startsWith('sonic.k8c.io/') && r.kind in variables.intentKinds)) ||
+        (has(oldObject.metadata.labels) && variables.intentLabels.exists(l, l in oldObject.metadata.labels)) ||
+        (has(oldObject.metadata.finalizers) && variables.finalizer in oldObject.metadata.finalizers))
+  # marked: live, released, or in the reserved name space.
+  - name: newMarked
+    expression: >-
+      object != null && (variables.newLive ||
+        (has(object.metadata.annotations) && variables.releaseAnnotations.exists(a, a in object.metadata.annotations)) ||
+        variables.reservedPrefixes.exists(p,
+          (has(object.metadata.name) && object.metadata.name.startsWith(p)) ||
+          (has(object.metadata.generateName) && object.metadata.generateName.startsWith(p))))
+  - name: oldMarked
+    expression: >-
+      oldObject != null && (variables.oldLive ||
+        (has(oldObject.metadata.annotations) && variables.releaseAnnotations.exists(a, a in oldObject.metadata.annotations)) ||
+        variables.reservedPrefixes.exists(p, has(oldObject.metadata.name) && oldObject.metadata.name.startsWith(p)))
+  validations:
+  - expression: "!variables.status"
+    message: only the intent compiler (the manager's ServiceAccount) writes the status of VPCs, Subnets, VPCPeerings and Externals (config/intent-products)
+    reason: Forbidden
+  - expression: "variables.status || request.operation != 'CREATE' || !variables.newMarked"
+    message: >-
+      only the intent compiler creates device objects with an owner reference to an intent object, an intent label
+      (sonic.k8c.io/intent, sonic.k8c.io/intent-name), the finalizer sonic.k8c.io/intent-vlan, an intent release annotation,
+      or a name starting with vpc-, subnet- or external- (config/intent-products)
+    reason: Forbidden
+  - expression: "variables.status || request.operation != 'UPDATE' || (!variables.oldMarked && !variables.newMarked)"
+    message: >-
+      only the intent compiler changes the intent layer's device objects (an owner reference to an intent object, an intent
+      label, the finalizer sonic.k8c.io/intent-vlan, an intent release annotation, or a name starting with vpc-, subnet- or
+      external-), or adds or removes these marks (config/intent-products)
+    reason: Forbidden
+  - expression: "request.operation != 'DELETE' || !variables.oldLive"
+    message: >-
+      only the intent compiler and the garbage collector delete a product of an intent object (an owner reference to an intent
+      object, an intent label or the finalizer sonic.k8c.io/intent-vlan); delete the intent object instead. A released
+      SwitchVLAN or placeholder may be deleted once its VLAN is removed from the switch (config/intent-products)
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  labels:
+    app.kubernetes.io/name: sonic-operator
+    app.kubernetes.io/managed-by: kustomize
+    sonic.k8c.io/policy: intent-products
+  name: intent-products
+spec:
+  policyName: intent-products
+  validationActions:
+  - Deny

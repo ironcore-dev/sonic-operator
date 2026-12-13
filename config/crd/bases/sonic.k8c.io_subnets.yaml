@@ -373,6 +373,15 @@ spec:
                 x-kubernetes-list-map-keys:
                 - switch
                 x-kubernetes-list-type: map
+              vlanMembersRecorded:
+                description: |-
+                  VLANMembersRecorded is set by an intent compiler that records members
+                  in VLANMembers, at its first write of the Subnet's status. A status
+                  that lists device objects but does not have it was written by a
+                  version without member records: only then are the members of the
+                  Subnet's SwitchVLANs that an attachment asks for recorded from the
+                  SwitchVLANs. A new Subnet never adopts a member from a SwitchVLAN.
+                type: boolean
               vni:
                 description: VNI is the L2VNI allocated to the Subnet. Allocated like
                   VLANID.

@@ -8,12 +8,25 @@ import (
 )
 
 func TestCheckIntentCRDs(t *testing.T) {
-	if err := checkIntentCRDs(true, false); err == nil || !strings.Contains(err.Error(), "Subnet") {
-		t.Fatalf("the intent compiler without the Subnet CRD: err = %v, want a refusal that names the Subnet kind", err)
+	// Each of the four intent kinds is watched by the intent compiler: a
+	// missing one refuses the start and is named.
+	for _, missing := range [][]string{{"Subnet"}, {"VPC"}, {"VPCPeering"}, {"External"}, {"VPC", "External"}} {
+		err := checkIntentCRDs(true, missing)
+		if err == nil {
+			t.Fatalf("the intent compiler without %v: no error", missing)
+		}
+		for _, kind := range missing {
+			if !strings.Contains(err.Error(), kind) {
+				t.Fatalf("the intent compiler without %v: err = %v, want a refusal that names %s", missing, err, kind)
+			}
+		}
 	}
-	for _, tc := range []struct{ enabled, installed bool }{{true, true}, {false, false}, {false, true}} {
-		if err := checkIntentCRDs(tc.enabled, tc.installed); err != nil {
-			t.Fatalf("enabled=%v installed=%v: unexpected error %v", tc.enabled, tc.installed, err)
+	for _, tc := range []struct {
+		enabled bool
+		missing []string
+	}{{true, nil}, {false, []string{"Subnet"}}, {false, nil}} {
+		if err := checkIntentCRDs(tc.enabled, tc.missing); err != nil {
+			t.Fatalf("enabled=%v missing=%v: unexpected error %v", tc.enabled, tc.missing, err)
 		}
 	}
 }
