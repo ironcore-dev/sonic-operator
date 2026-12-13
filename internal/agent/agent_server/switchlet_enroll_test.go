@@ -521,7 +521,7 @@ func TestSwitchletExplainsAHeldStart(t *testing.T) {
 	attempts := 0
 	enroll := func(context.Context) error { attempts++; return result }
 	b := &enrollment.Bootstrap{Switch: "leaf-1", Username: newer}
-	attempt := explainHeldStart(enroll, current, now.Add(time.Hour), b, o, 5*time.Minute)
+	attempt := explainHeldStart(enroll, current, now.Add(time.Hour), b, o)
 
 	for i := range 6 {
 		if err := attempt(t.Context()); !errors.Is(err, switchlet.ErrEnrollmentRefused) {
@@ -584,7 +584,7 @@ func TestSwitchletHeldStartExplainsTheBootstrapItEnrollsWith(t *testing.T) {
 		}
 		return fmt.Errorf("%w: provisioning server answered 403: join token for %s refused", switchlet.ErrEnrollmentRefused, onDisk.Username)
 	}
-	attempt := explainHeldStart(enroll, current, now.Add(time.Hour), b, o, 5*time.Minute)
+	attempt := explainHeldStart(enroll, current, now.Add(time.Hour), b, o)
 	_ = attempt(t.Context())
 	// The operator bumped the generation again and ran ZTP: the file now
 	// names generation 3, and enrollment tries generation 3.
@@ -622,7 +622,7 @@ func TestSwitchletHeldStartAdviceByError(t *testing.T) {
 			o := switchletOptions{BootstrapFile: filepath.Join(t.TempDir(), "bootstrap.json"), Renewal: true, Now: func() time.Time { return now },
 				Logf: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }}
 			b := writeHeldBootstrap(t, o.BootstrapFile, newer)
-			_ = explainHeldStart(func(context.Context) error { return tc.err }, current, now.Add(time.Hour), b, o, 5*time.Minute)(t.Context())
+			_ = explainHeldStart(func(context.Context) error { return tc.err }, current, now.Add(time.Hour), b, o)(t.Context())
 			if len(logs) != 1 {
 				t.Fatalf("%d explanations", len(logs))
 			}

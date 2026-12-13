@@ -247,7 +247,7 @@ func startSwitchlet(ctx context.Context, server *proxyServer, writes ceiling.Cei
 		if !switchlet.Expired(leaf, o.now()) {
 			// A valid certificate is not used: the bootstrap's identity
 			// replaces it. Say why the switchlet does not start.
-			attempt = explainHeldStart(enroll, leaf.Subject.CommonName, leaf.NotAfter, b, o, heldStartLogInterval)
+			attempt = explainHeldStart(enroll, leaf.Subject.CommonName, leaf.NotAfter, b, o)
 		}
 		if err := retryUntil(ctx, attempt, o.Logf); err != nil {
 			return err
@@ -325,7 +325,7 @@ const heldStartLogInterval = 5 * time.Minute
 // current, so the switchlet does not start with it; it starts once it
 // enrolled. While enrollment fails, the returned function logs why the
 // switchlet is not starting and what the operator can do: at the first
-// failure and then at most once per interval (retryUntil logs every
+// failure and then at most once per heldStartLogInterval (retryUntil logs every
 // attempt's error).
 //
 // Every enrollment attempt (enrollSwitch) reads the bootstrap file again, so
@@ -333,7 +333,7 @@ const heldStartLogInterval = 5 * time.Minute
 // generation, it names the identity the switchlet now enrolls as. b is used
 // only while the file cannot be read. The advice depends on why enrollment
 // failed: only a refused join token needs a new provisioning window.
-func explainHeldStart(enroll func(context.Context) error, current string, notAfter time.Time, b *enrollment.Bootstrap, o switchletOptions, interval time.Duration) func(context.Context) error {
+func explainHeldStart(enroll func(context.Context) error, current string, notAfter time.Time, b *enrollment.Bootstrap, o switchletOptions) func(context.Context) error {
 	var logged time.Time
 	return func(ctx context.Context) error {
 		err := enroll(ctx)
@@ -341,7 +341,7 @@ func explainHeldStart(enroll func(context.Context) error, current string, notAft
 			return err
 		}
 		now := o.now()
-		if !logged.IsZero() && now.Sub(logged) < interval {
+		if !logged.IsZero() && now.Sub(logged) < heldStartLogInterval {
 			return err
 		}
 		logged = now
@@ -356,14 +356,14 @@ func explainHeldStart(enroll func(context.Context) error, current string, notAft
 				o.BootstrapFile, cur.Username, current, notAfter.UTC().Format(time.RFC3339))
 		}
 		o.Logf("switchlet: not starting: %s. It starts once it enrolled as %s; until then it does not apply configuration or renew its Lease, and the switch keeps its last applied configuration. Enrollment fails: %v. %s",
-			why, cur.Username, err, heldStartAdvice(err, cur, o))
+			why, cur.Username, err, heldStartAdvice(err, cur))
 		return err
 	}
 }
 
 // heldStartAdvice tells the operator what lets a held switchlet start, by
 // why its enrollment failed.
-func heldStartAdvice(err error, b *enrollment.Bootstrap, o switchletOptions) string {
+func heldStartAdvice(err error, b *enrollment.Bootstrap) string {
 	var limited *switchlet.RateLimitedError
 	switch {
 	case errors.Is(err, switchlet.ErrEnrollmentRefused):
