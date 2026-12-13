@@ -23,7 +23,11 @@
 #     app.kubernetes.io/component=switch-access and
 #     app.kubernetes.io/managed-by=sonic-operator, no annotations, no
 #     finalizers, and one owner reference: the controlling Switch <switch>
-#     (sonic.k8c.io/v1alpha1), without blockOwnerDeletion;
+#     (sonic.k8c.io/v1alpha1), without blockOwnerDeletion. The one
+#     exception: an update of a Lease may keep the annotation
+#     sonic.k8c.io/client-certificate-not-after that the switchlet wrote,
+#     with exactly the value it has; the approver can neither add nor change
+#     it, only keep or remove it;
 #   - ClusterRoles and ClusterRoleBindings are named
 #     sonic-switch-renewal-<switch>; Roles, RoleBindings and Leases <switch>;
 #   - a ClusterRole has no aggregation rule and one rule: get, list, watch
@@ -125,9 +129,13 @@ spec:
     message: the CSR approver may set exactly the per-switch labels sonic.k8c.io/switch=<switch>, app.kubernetes.io/component=switch-access and app.kubernetes.io/managed-by=sonic-operator
   - expression: >-
       !variables.write ||
-      ((!has(object.metadata.annotations) || size(object.metadata.annotations) == 0) &&
+      ((!has(object.metadata.annotations) || size(object.metadata.annotations) == 0 ||
+        (variables.kind == 'Lease' && request.operation == 'UPDATE' &&
+         has(oldObject.metadata.annotations) &&
+         object.metadata.annotations.all(k, k == 'sonic.k8c.io/client-certificate-not-after' &&
+           k in oldObject.metadata.annotations && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
        (!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0))
-    message: the CSR approver may set no annotations and no finalizers
+    message: the CSR approver may set no annotations and no finalizers; it may only keep, unchanged, the switchlet's annotation sonic.k8c.io/client-certificate-not-after on a Lease
   - expression: >-
       !variables.write || (
         has(object.metadata.ownerReferences) && size(object.metadata.ownerReferences) == 1 &&

@@ -180,6 +180,13 @@ const (
 	// Either the switch retried or lost its key, or someone else tried to
 	// enroll in its place. It is cleared when a new window opens.
 	SwitchConditionEnrollmentConflict = "EnrollmentConflict"
+	// SwitchConditionAccessRevocationIncomplete is True while revoking the
+	// access of an earlier identity of the switch (after a bump of
+	// spec.provisioningGeneration) left a per-switch RBAC object behind,
+	// typically one that someone else's finalizer keeps and that the CSR
+	// approver may not rewrite. The message names the objects. It is
+	// removed once they are gone.
+	SwitchConditionAccessRevocationIncomplete = "AccessRevocationIncomplete"
 
 	// SwitchIdentityGroup is the group of every switch client certificate.
 	SwitchIdentityGroup = "sonic-operator:switches"
