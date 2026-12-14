@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -103,8 +104,17 @@ func (r *IntentOrphanReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// API server: a live product is left to its intent object (see
 	// leftToOwner). The deletion of the intent object, or the garbage
 	// collector's change of the object, brings it back here.
-	if cached, _ := compileObjects(r.Kind); r.Get(ctx, req.NamespacedName, cached) == nil && r.leftToOwner(ctx, cached) {
-		return ctrl.Result{}, nil
+	if cached, _ := compileObjects(r.Kind); r.Get(ctx, req.NamespacedName, cached) == nil {
+		switch r.leftToOwner(ctx, cached) {
+		case ownerLive:
+			return ctrl.Result{}, nil
+		case ownerDeleting:
+			// The owner is going; no event of the object may come when it
+			// is gone (an orphaning deletion strips the owner references
+			// while the owner still exists), and the cache may show it for
+			// a while after. Looked at again shortly.
+			return ctrl.Result{RequeueAfter: intentOrphanRecheck}, nil
+		}
 	}
 	if r.Lock != nil {
 		r.Lock.Lock()
@@ -122,14 +132,14 @@ func (r *IntentOrphanReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if _, ok := index.owner(obj); ok {
-		return ctrl.Result{}, nil
+	if o, ok := index.owner(obj); ok {
+		return recheckIf(o.deleting), nil
 	}
 	kind, name, uid := claimedOwner(obj)
 	if uid != "" {
-		live, err := liveOwner(ctx, r.reader(), kind, name, uid)
+		live, deleting, err := liveOwner(ctx, r.reader(), kind, name, uid)
 		if err != nil || live {
-			return ctrl.Result{}, err
+			return recheckIf(deleting), err
 		}
 	}
 	inForce := r.Policy.InForce()
@@ -159,7 +169,7 @@ func (r *IntentOrphanReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			if err := r.reader().List(ctx, vlans); err != nil {
 				return ctrl.Result{}, err
 			}
-			if _, err := subnets.holdVLAN(ctx, owner, v.Spec.SwitchRef.Name, v.Spec.VLANID, v.Spec.Members, vlans.Items); err != nil {
+			if _, err := subnets.holdVLAN(ctx, owner, v.Spec.SwitchRef.Name, v.Spec.VLANID, v.Spec.Members, &vlans.Items); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
@@ -180,24 +190,55 @@ func (r *IntentOrphanReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 }
 
+// intentOrphanRecheck is how long the sweeper waits before it looks again at
+// an object whose intent object is being deleted.
+const intentOrphanRecheck = 15 * time.Second
+
+// recheckIf requeues the object after intentOrphanRecheck when its intent
+// object is being deleted.
+func recheckIf(deleting bool) ctrl.Result {
+	if deleting {
+		return ctrl.Result{RequeueAfter: intentOrphanRecheck}
+	}
+	return ctrl.Result{}
+}
+
+// ownerState is what the cache says about the intent object that obj's marks
+// name.
+type ownerState int
+
+const (
+	// ownerUnknown: no such intent object in the cache, or it does not
+	// claim obj; the sweeper reads the API server.
+	ownerUnknown ownerState = iota
+	// ownerLive: obj is left to its intent object.
+	ownerLive
+	// ownerDeleting: as ownerLive, but the intent object is being deleted.
+	ownerDeleting
+)
+
 // leftToOwner reports, from the cache, whether obj is left to an intent
 // object as in Reconcile: its controller reference names an intent object
 // that exists, or, without one, the intent object its labels name exists and
 // its status records obj. It only ever makes the sweeper leave an object
-// alone, which is what it would do for a live product anyway; a cache that
-// lags behind a deletion of the intent object delays the sweep until the
-// next event of the object (the garbage collector's change, or the periodic
-// resync).
-func (r *IntentOrphanReconciler) leftToOwner(ctx context.Context, obj client.Object) bool {
+// alone, which is what it would do for a live product anyway. When the
+// intent object is being deleted, the sweeper looks again after
+// intentOrphanRecheck rather than waiting for an event of the object that may
+// not come (ownerDeleting), so that a cache that lags behind the deletion of
+// the intent object delays the sweep only briefly.
+func (r *IntentOrphanReconciler) leftToOwner(ctx context.Context, obj client.Object) ownerState {
 	kind, name, uid := claimedOwner(obj)
 	owner := newIntentObject(kind)
 	if owner == nil || name == "" || r.Get(ctx, client.ObjectKey{Name: name}, owner) != nil {
-		return false
+		return ownerUnknown
 	}
-	if uid != "" {
-		return owner.GetUID() == uid
+	if (uid != "" && owner.GetUID() != uid) || (uid == "" && !provenBy(intentStatusOf(owner), obj)) {
+		return ownerUnknown
 	}
-	return provenBy(intentStatusOf(owner), obj)
+	if !owner.GetDeletionTimestamp().IsZero() {
+		return ownerDeleting
+	}
+	return ownerLive
 }
 
 // newIntentObject returns an empty intent object of the kind, or nil.
@@ -226,19 +267,21 @@ func intentStatusOf(obj client.Object) *api.IntentStatus {
 	return nil
 }
 
-// liveOwner reports whether the intent object kind/name exists with the UID.
-func liveOwner(ctx context.Context, reader client.Reader, kind, name string, uid types.UID) (bool, error) {
+// liveOwner reports whether the intent object kind/name exists with the UID,
+// and whether it is being deleted.
+func liveOwner(ctx context.Context, reader client.Reader, kind, name string, uid types.UID) (live, deleting bool, err error) {
 	obj := newIntentObject(kind)
 	if obj == nil {
-		return false, nil
+		return false, false, nil
 	}
 	if err := reader.Get(ctx, client.ObjectKey{Name: name}, obj); err != nil {
 		if apierrors.IsNotFound(err) {
-			return false, nil
+			return false, false, nil
 		}
-		return false, err
+		return false, false, err
 	}
-	return obj.GetUID() == uid, nil
+	live = obj.GetUID() == uid
+	return live, live && !obj.GetDeletionTimestamp().IsZero(), nil
 }
 
 // orphanCandidate passes the events of objects with the intent layer's marks

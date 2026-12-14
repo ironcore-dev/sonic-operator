@@ -43,6 +43,12 @@ const (
 	// may also change which ports are in a tenant's Subnet. It is absent
 	// while the policy is in place.
 	IntentConditionProductPolicy = "ProductPolicy"
+	// SubnetConditionFinalized is True on a deleted Subnet once the manager
+	// has released or held its SwitchVLANs and deleted its other device
+	// objects. From then on nothing more is done for the Subnet while
+	// another finalizer keeps it: the release group may delete the released
+	// SwitchVLANs and placeholders, and they are never held again.
+	SubnetConditionFinalized = "Finalized"
 )
 
 // IntentDeviceObject names one device object an intent object produced.
