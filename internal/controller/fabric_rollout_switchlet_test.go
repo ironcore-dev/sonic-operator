@@ -484,7 +484,7 @@ func TestRolloutOutOfOrderApplyDoesNotClaimADeliveryChange(t *testing.T) {
 	if st.Reason == api.FabricRolloutReasonOutOfOrderApply && strings.Contains(st.Message, "configDelivery of s changed") {
 		t.Fatalf("s never changed its delivery, but the message says it did: %s", st.Message)
 	}
-	if st.Reason != api.FabricRolloutReasonOutOfOrderApply || !strings.Contains(st.Message, "the switchlet of s applies a written generation the rollout did not release") ||
+	if st.Reason != api.FabricRolloutReasonOutOfOrderApply || !strings.Contains(st.Message, "s may be applying a written generation the rollout did not release") ||
 		!strings.Contains(st.Message, "MLAG peer p of s is stalled") {
 		t.Fatalf("want a pause that says what the rollout sees, got %s/%s: %s", st.Phase, st.Reason, st.Message)
 	}
