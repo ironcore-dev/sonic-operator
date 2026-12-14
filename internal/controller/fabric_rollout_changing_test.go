@@ -295,3 +295,23 @@ func TestRolloutNamesAJoinThatFitsNeitherList(t *testing.T) {
 		prev = st
 	}
 }
+
+// While the rollout is aborted, a switch that rejoins with a generation the
+// manager may have sent, next to a changing MLAG peer, is listed and
+// reported all the same; the resume ends the pause and the abort.
+func TestRolloutReportsASentRejoinWhileAborted(t *testing.T) {
+	f := newStepFixture(t, api.FabricRollout{})
+	f.converged("p", nil)
+	f.converged("s", nil)
+	f.mlag("p", "s")
+	f.written("s", "R1", true)
+	f.written("p", "R1", true)
+	st := f.step(&api.FabricRolloutStatus{Phase: api.FabricRolloutAborted, Reason: api.FabricRolloutReasonAborted, Aborted: true, BatchNumber: 2, Stalled: []string{"p"}})
+	if st.Reason != api.FabricRolloutReasonOutOfOrderApply || !strings.Contains(st.Message, "MLAG peer p of s") || !slices.Contains(st.Stalled, "s") {
+		t.Fatalf("want s listed and reported while aborted: stalled %v %s/%s: %s", st.Stalled, st.Phase, st.Reason, st.Message)
+	}
+	f.in.spec.Resume = "r1"
+	if st = f.step(st); st.Phase == api.FabricRolloutPaused || st.Aborted {
+		t.Fatalf("the resume ends the pause and the abort: aborted %t %s/%s: %s", st.Aborted, st.Phase, st.Reason, st.Message)
+	}
+}

@@ -61,9 +61,14 @@ func switchConfigFailed(sc *api.SwitchConfig) bool {
 	return sc.Generation > 0 && sc.Status.FailedGeneration == sc.Generation
 }
 
-// switchConfigSent reports whether the manager sent the SwitchConfig's
-// current generation to the switch (the delivery records attemptedGeneration
-// before it sends), or the switch applied it.
+// switchConfigSent reports whether the manager may have sent the
+// SwitchConfig's current generation to the switch, or the switch applied it.
+// The push delivery raises attemptedGeneration to a generation only once the
+// agent answered a read-only probe, and persists it before the call that may
+// change the switch; it never lowers it. A refusal by a switchlet, an agent
+// without the SwitchConfig service and a lost response count as sent; no
+// connection, no probe answer, an unreadable Switch or a not-transactional
+// block do not.
 func switchConfigSent(sc *api.SwitchConfig) bool {
 	return sc.Generation > 0 && (sc.Status.AttemptedGeneration >= sc.Generation || sc.Status.AppliedGeneration >= sc.Generation)
 }
@@ -843,19 +848,20 @@ func (in *rolloutInput) groupConflicts(st *api.FabricRolloutStatus, names, list 
 // well, the switch is counted by trackUnconverged; the rollout cannot record
 // that it reported it, so it does not pause for it, but every step's message
 // names it (the second return value) until it converged or the lists have
-// room. While the rollout is aborted it is listed as stalled by
-// trackUnconverged. It returns the switches added to the batch.
+// room. While the rollout is aborted no switch joins the batch: each is
+// treated like the second kind, listed as stalled and reported when another
+// member of its group is unsettled (the pause, reason OutOfOrderApply, then
+// replaces the phase Aborted; the resume ends both), and otherwise listed
+// as stalled by trackUnconverged. It returns the switches added to the
+// batch.
 func (in *rolloutInput) joinOutOfOrderApplies(st *api.FabricRolloutStatus, names []string) ([]string, string) {
-	if st.Aborted {
-		return nil, ""
-	}
 	var joined, overflow, listed, unlisted []string
 	for _, name := range names {
 		sw, sc := in.members[name], in.configs[name]
 		if sc == nil || sc.Generation <= 1 || inBatch(st, name) || slices.Contains(st.Stalled, name) || !in.unconverged(name) {
 			continue
 		}
-		if !in.switchletApplies(sw, sc) || pendingRevision(sw, in.fabric) == "" {
+		if st.Aborted || !in.switchletApplies(sw, sc) || pendingRevision(sw, in.fabric) == "" {
 			if !in.mayBeApplying(name) || len(in.groupConflicts(st, names, []string{name})) == 0 {
 				continue
 			}
@@ -924,8 +930,12 @@ func (in *rolloutInput) joinOutOfOrderApplies(st *api.FabricRolloutStatus, names
 		noteWhilePaused(st, "While paused, "+report+"; the resume acknowledges this as well")
 		return joined, note
 	}
+	resume := "then resume the rollout to continue"
+	if st.Aborted {
+		resume = "then resume the rollout, which also ends the abort, to continue"
+	}
 	st.Phase, st.Reason = api.FabricRolloutPaused, api.FabricRolloutReasonOutOfOrderApply
-	st.Message = fmt.Sprintf("Batch %d: %s, then resume the rollout to continue", st.BatchNumber, report)
+	st.Message = fmt.Sprintf("Batch %d: %s, %s", st.BatchNumber, report, resume)
 	return joined, note
 }
 

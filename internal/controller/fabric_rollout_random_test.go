@@ -24,8 +24,11 @@ import (
 // revision while the batch lists it, the manager's push delivery sends a
 // written generation (sometimes later, so that a newer revision can
 // supersede it unsent), and a switchlet applies whatever its SwitchConfig
-// carries. A send is not atomic: the delivery records attemptedGeneration
-// before it sends, and the send reaches the agent, or is lost, later. The
+// carries. A send is not atomic: once the agent answered its probe, the
+// delivery records attemptedGeneration before the call that changes the
+// switch, and that call reaches the agent, or its response is lost, later.
+// A delivery that cannot reach the agent records nothing, which the model
+// plays as no delivery at all. The
 // agent of a switch may run as switchlet while spec.configDelivery says
 // Push: it refuses every push (SwitchletRefusesPush) and applies whatever
 // its SwitchConfig carries all the same.
@@ -72,7 +75,8 @@ func (r *randomRollout) fail(format string, args ...any) {
 	r.t.Helper()
 	tail := r.trace
 	if len(tail) > 40 {
-		tail = tail[len(tail)-40:]
+		// The first entry names the seed and the fabric.
+		tail = append([]string{tail[0], "..."}, tail[len(tail)-40:]...)
 	}
 	var switches []string
 	for _, n := range r.names {
