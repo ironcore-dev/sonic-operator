@@ -50,6 +50,19 @@ type networkTestAgent struct {
 	recoverErr        error
 	onRecover         func()
 	nilRecovery       bool
+	// deviceErr is returned by GetDeviceInfo, the read-only call with which
+	// SwitchConfig delivery proves the agent reachable before a send.
+	deviceErr error
+	// deviceInfoCalls counts GetDeviceInfo calls.
+	deviceInfoCalls int
+}
+
+func (a *networkTestAgent) GetDeviceInfo(context.Context) (*agent.SwitchDevice, error) {
+	a.deviceInfoCalls++
+	if a.deviceErr != nil {
+		return nil, a.deviceErr
+	}
+	return &agent.SwitchDevice{LocalMacAddress: "aa:bb:cc:dd:ee:ff"}, nil
 }
 
 type networkUnsupportedAgent struct{ agentclient.SwitchAgentClient }

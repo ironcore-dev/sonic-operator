@@ -22,12 +22,26 @@ type SwitchConfigStatusApplyConfiguration struct {
 	AppliedGeneration *int64 `json:"appliedGeneration,omitempty"`
 	// AttemptedGeneration is the generation the switch is applying or last
 	// tried to apply. Writing it over a fresh connection confirms the apply.
-	// The manager's push delivery (--deliver-switchconfig) records it before
-	// every send, so that a send whose outcome is lost still counts as
-	// attempted, and never lowers it: a send that did not reach the switch
-	// (no connection, or refused by an agent that runs as switchlet) also
-	// counts as attempted, and the conditions say why nothing was applied.
+	// The manager's push delivery (--deliver-switchconfig) raises it to N
+	// only immediately before its first call for N that can change the
+	// switch (ApplySwitchConfig), after the agent answered a read-only call
+	// on the same connection, and persists it before that call goes out; it
+	// also raises it when it finds N applied without a send. It never lowers
+	// it. So attemptedGeneration >= N if and only if such a call for N may
+	// have been issued (or N is applied): a round that provably sent nothing
+	// (no connection, the agent did not answer the read-only call, the Switch
+	// could not be read, the switch is blocked as not transactional) leaves
+	// it unchanged, while a call the agent refused (it runs as switchlet, or
+	// does not serve ApplySwitchConfig) or whose outcome is unknown counts.
 	AttemptedGeneration *int64 `json:"attemptedGeneration,omitempty"`
+	// OwnershipAcceptedGeneration is the last generation whose ownership
+	// claims the switch's agent accepted in a push delivery with
+	// --switchconfig-ownership: it answered the delivery without a
+	// generation error and did not report its ownership record lost. Only a
+	// resend of the claims of a generation recorded here, after a manager
+	// restart, may fail without an answer and leave the generation reported
+	// applied.
+	OwnershipAcceptedGeneration *int64 `json:"ownershipAcceptedGeneration,omitempty"`
 	// FailedGeneration is the last generation that was rolled back or crashed
 	// the switch twice. It is not retried until the generation changes.
 	FailedGeneration *int64 `json:"failedGeneration,omitempty"`
@@ -60,6 +74,14 @@ func (b *SwitchConfigStatusApplyConfiguration) WithAppliedGeneration(value int64
 // If called multiple times, the AttemptedGeneration field is set to the value of the last call.
 func (b *SwitchConfigStatusApplyConfiguration) WithAttemptedGeneration(value int64) *SwitchConfigStatusApplyConfiguration {
 	b.AttemptedGeneration = &value
+	return b
+}
+
+// WithOwnershipAcceptedGeneration sets the OwnershipAcceptedGeneration field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the OwnershipAcceptedGeneration field is set to the value of the last call.
+func (b *SwitchConfigStatusApplyConfiguration) WithOwnershipAcceptedGeneration(value int64) *SwitchConfigStatusApplyConfiguration {
+	b.OwnershipAcceptedGeneration = &value
 	return b
 }
 

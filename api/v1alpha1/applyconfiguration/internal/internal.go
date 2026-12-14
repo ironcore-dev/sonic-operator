@@ -2068,6 +2068,9 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: failedGeneration
       type:
         scalar: numeric
+    - name: ownershipAcceptedGeneration
+      type:
+        scalar: numeric
     - name: supportedSchemaVersions
       type:
         list:
