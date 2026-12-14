@@ -347,6 +347,21 @@ func (r *CSRApproverReconciler) grant(ctx context.Context, sw *api.Switch) error
 	}
 	granted := sw
 	if err := r.Access.Grant(ctx, granted); err != nil {
+		// Objects that need an operator are reported on the Switch here, not
+		// only by the switch access controller: after ungrant below that one
+		// sees a switch that is not enrolled, and keeps the condition only
+		// while an object blocks the current identity's grant
+		// (revokeSwitch).
+		var incomplete *RevocationIncompleteError
+		if errors.As(err, &incomplete) {
+			if reportErr := r.Access.reportRevocation(ctx, granted, err); reportErr != nil {
+				logf.FromContext(ctx).Error(reportErr, "reporting the objects that hold up the access of a switch", "switch", granted.Name)
+			}
+			if incomplete.Granted {
+				// The access is written; what is left cannot reach it.
+				return r.confirmGrant(ctx, granted)
+			}
+		}
 		if grantFailureEvents.allow(string(granted.UID), time.Now()) {
 			r.event(granted, corev1.EventTypeWarning, "EnrollmentAccessFailed",
 				"Could not write the API access (Lease, Role, RoleBinding) of %s, so its enrollment request is not approved yet and is retried: %v",

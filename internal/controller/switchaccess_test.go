@@ -1243,17 +1243,24 @@ var _ = Describe("Switch API access", Ordered, func() {
 		Expect(cond.Reason).To(Equal(ReasonAccessGrantBlocked))
 		Expect(recorder.has(sw.Name, ReasonAccessGrantBlocked)).To(BeTrue())
 
-		// Revocation leaves a foreign binding alone: it binds none of the
-		// switch's identities, and the switch's Role it refers to is deleted,
-		// and never written again under that name.
+		// Revocation cannot delete a foreign binding (the approver may not),
+		// and reports it: it refers to a role of the switch. That Role is
+		// deleted and never written again under that name, so the binding
+		// grants nothing and does not block the next identity's grant.
 		sw = getSwitch(sw.Name)
 		sw.Spec.ProvisioningGeneration = 2
 		Expect(k8sClient.Update(ctx, sw)).To(Succeed())
-		reconcileAccess(sw.Name)
+		_, err = access.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: sw.Name}})
+		Expect(errors.As(err, &incomplete)).To(BeTrue(), "%v", err)
+		Expect(incomplete.blocksGrant()).To(BeFalse(), "%v", err)
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(foreign), &rbacv1.RoleBinding{})).To(Succeed())
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(role), role)).To(Satisfy(apierrors.IsNotFound))
-		Expect(meta.FindStatusCondition(getSwitch(sw.Name).Status.Conditions, api.SwitchConditionAccessRevocationIncomplete)).To(BeNil())
+		cond = meta.FindStatusCondition(getSwitch(sw.Name).Status.Conditions, api.SwitchConditionAccessRevocationIncomplete)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Reason).To(Equal(ReasonAccessRevocationIncomplete))
 		Expect(k8sClient.Delete(ctx, foreign)).To(Succeed())
+		reconcileAccess(sw.Name)
+		Expect(meta.FindStatusCondition(getSwitch(sw.Name).Status.Conditions, api.SwitchConditionAccessRevocationIncomplete)).To(BeNil())
 	})
 
 	It("does not approve, and leaves no access, when the generation is bumped while the approver grants", func() {
@@ -2068,7 +2075,7 @@ var _ = Describe("Switch API access", Ordered, func() {
 		}
 		cond := meta.FindStatusCondition(getSwitch(name).Status.Conditions, api.SwitchConditionAccessRevocationIncomplete)
 		Expect(cond).NotTo(BeNil())
-		Expect(cond.Reason).To(Equal(ReasonAccessRevocationIncomplete))
+		Expect(cond.Reason).To(Equal(ReasonAccessGrantBlocked), "an earlier identity's object left holds up the grant")
 		Expect(cond.Message).To(ContainSubstring("RoleBinding"))
 		for _, u := range []string{old, alice.Name, current} {
 			Expect(accessOf(u, name)).To(BeEmpty(), u)

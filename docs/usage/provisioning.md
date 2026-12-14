@@ -574,9 +574,9 @@ RoleBinding in `sonic-switches`, both named
 `sonic-switch:<name>:<tag>:<provisioningGeneration>`, and its own
 ClusterRole and ClusterRoleBinding for its renewal request (below). The
 names change with the identity: a role, once its identity is revoked, is
-never written again, so a binding of whatever name someone made to it
-(`kubectl create rolebinding debug --role=sonic-switch:...`) grants nothing
-from then on. Every rule is restricted by `resourceNames` to the switch's
+never written again under another generation, so a binding of whatever name
+someone made to it (`kubectl create rolebinding debug --role=sonic-switch:...`)
+grants nothing from then on; such a binding is reported (below). Every rule is restricted by `resourceNames` to the switch's
 name:
 
 | Resource | Verbs |
@@ -609,9 +609,16 @@ Revocation (a bump of `spec.provisioningGeneration`, or the Switch deleted)
 removes the RoleBindings and ClusterRoleBindings of every identity of the
 switch, then their Roles and ClusterRoles, and tries every step whatever
 happened in the others: the access ends as soon as either half of a grant
-is gone. It finds them by the label `sonic.k8c.io/switch=<name>` (any
-identity, any generation, any earlier Switch of the same name), and those
-an earlier release wrote by their fixed names (below). Each object is
+is gone. It finds them by name, whatever their labels: it lists the Roles
+and RoleBindings in `sonic-switches` and the ClusterRoles and
+ClusterRoleBindings of the cluster (roles as metadata only, read from
+kube-apiserver, not from a cache) and takes every one whose name starts
+with `sonic-switch:<name>:` or `sonic-switch-renewal:<name>:` (any identity,
+any generation, any earlier Switch of the same name, also a name whose
+generation or tag does not parse), and those an earlier release wrote
+under the fixed names `<name>` and `sonic-switch-renewal-<name>` (below).
+It also takes every binding, of any name, whose `roleRef` names one of
+these roles or that binds a user `switch:<name>:...`. Each object is
 deleted first, which needs only its per-switch labels. If someone else's
 finalizer holds it (an audit or GitOps tool, for example), the approver then
 releases it: an update that removes the finalizers and changes nothing
@@ -629,27 +636,37 @@ hold. The limits:
   by the Switch, or a binding whose every subject is a user
   `switch:<name>:...`. The policy admits that delete and no update, so if a
   finalizer holds it, it stays.
-- An object found neither way (it lost the label `sonic.k8c.io/switch` and
-  has a per-identity name) is not seen; the role of that identity is still
-  deleted if it kept its label, and either half alone grants nothing.
+- A binding under another name (`kubectl create rolebinding debug
+  --role=sonic-switch:...`, or one that binds a switch identity to some
+  other role) is not the approver's to delete: its policy admits deletes
+  only under the switch's names. It is reported until an administrator
+  removes it. Bound to a role of a revoked identity it grants nothing once
+  that role is deleted; bound to another role it keeps whatever that role
+  grants, which only an administrator can take away.
 
 Whatever is left among these objects that binds an identity of the switch,
-or that such a binding refers to, is reported: the Switch shows the
+or that such a binding refers to, and every binding of another name that
+refers to a role of the switch, is reported: the Switch shows the
 condition `AccessRevocationIncomplete` with the reason
 `AccessRevocationIncomplete`, naming the objects, with an event of the same
 reason on the Switch and on each object when it is first found in that
 state (not again on every retry), and the approver retries. A temporary
 error (a conflict, a timeout) is retried without a condition or event.
 Remove the finalizer, or the object, to let it go; the condition is removed
-with the next reconcile. A binding someone made under another name, to a
-role of the switch, is not looked for and not reported: its role is deleted
-with the revocation and never written again, so it grants nothing.
+with the next reconcile.
 
-While such an object of an earlier identity is left, the next enrollment of
-the switch (a new generation, or a new Switch of the same name) does not
-write the new identity's access either: the enrollment request is not
-approved, the condition names the object, and the grant goes ahead once it
-is gone. The grant also refuses to take over an object that is not the
+While such an object of an earlier identity is left under one of the
+switch's names, the next enrollment of the switch (a new generation, or a
+new Switch of the same name) does not write the new identity's access
+either: the enrollment request is not approved, the condition (reason
+`AccessGrantBlocked`) names the object, and the grant goes ahead once it is
+gone. A binding under another name that refers to a role of an earlier
+identity does not hold the grant up: the access is written and the
+condition (reason `AccessRevocationIncomplete`) stays until the binding is
+removed. One that refers to a role of the identity being granted does:
+writing that role would give the binding's subjects its permissions, for
+example after the switch's enrollment was taken back and it enrolls again
+at the same generation. The grant also refuses to take over an object that is not the
 switch's at one of the new identity's own names, a Role or binding someone
 created there without the per-switch labels and owner: it writes nothing
 while it is there, and the condition (reason `AccessGrantBlocked`) and an
@@ -659,9 +676,20 @@ the binding is checked again right before that write); if the Role needs
 no change, the binding is repaired in place instead, its subjects reset to
 the current identity, which only takes access away.
 
+A grant the CSR approver attempts for an enrollment request and that such
+an object refuses is reported on the Switch by the approver at once (the
+condition with reason `AccessGrantBlocked`), and it takes the recorded
+generation back. The switch access controller then sees a switch that is
+not enrolled; while it revokes, it also looks at the names of the switch's
+current identity and keeps the condition while an object there, or a
+binding that refers to a role there, is not the switch's. It removes the
+condition once that object is gone, and the enrollment request is approved
+on its next check.
+
 The switch access controller and the CSR approver run in the same process
-and write a switch's access one at a time; a grant reads the Switch again
-first and is refused if its identity was revoked in the meantime.
+and write a switch's access one at a time, each grant or revocation within
+two minutes; a grant reads the Switch again first and is refused if its
+identity was revoked in the meantime.
 
 **Upgrading from a release that named the per-switch objects after the
 switch.** Earlier releases wrote the Role and RoleBinding `<name>` and the
@@ -706,7 +734,8 @@ ClusterRole and ClusterRoleBinding per switch identity, both named
 approver writes and revokes them together with the Role and RoleBinding;
 for that it holds `get, list, create, update, delete` on ClusterRoles and
 ClusterRoleBindings, and on Roles and RoleBindings in `sonic-switches`
-(`list` finds the objects of every identity of a switch by its label), and
+(`list` finds the objects of every identity of a switch by name, and the
+bindings that refer to them), and
 no `bind` or
 `escalate`, so it can grant only what it holds itself. RBAC cannot restrict
 `create` by name, so on its own this would let a compromised approver bind
@@ -733,8 +762,12 @@ in exactly the shape the controller writes:
 - Roles and RoleBindings are named `sonic-switch:<name>:<tag>:<generation>`,
   ClusterRoles and ClusterRoleBindings
   `sonic-switch-renewal:<name>:<tag>:<generation>` (`<tag>` twelve hex
-  digits, `<generation>` a positive number), Leases `<name>`. A switch name
-  has no colon, so a name stands for exactly one switch and one identity;
+  digits, `<generation>` a positive number no larger than the largest
+  int64, 9223372036854775807), Leases `<name>`. A switch name has no
+  colon, so a name stands for exactly one switch and one identity. A delete
+  or release of an object that carries the per-switch labels needs only the
+  prefix `sonic-switch:<name>:` (`sonic-switch-renewal:<name>:`), so that an
+  object of the switch under a name that does not parse is revoked with it;
 - a ClusterRole has exactly the renewal rule above, a Role exactly the six
   rules in the table, each restricted to the switch's own objects;
 - a binding binds the role of its own name to exactly one subject, the user
@@ -747,7 +780,8 @@ in exactly the shape the controller writes:
   without the labels, of a ClusterRole, ClusterRoleBinding, Role or
   RoleBinding named after a switch that has an owner reference to the
   Switch of that name or is a binding whose every subject is a user
-  `switch:<name>:...`: a delete confers nothing, and this admits deleting
+  `switch:<name>:...`, under a valid per-identity or legacy name: a delete
+  confers nothing, and this admits deleting
   only what the Switch owns or what grants that switch's identities, not
   the approver's own grants, other objects in `sonic-switches` or any
   cluster-wide object outside the per-switch names;

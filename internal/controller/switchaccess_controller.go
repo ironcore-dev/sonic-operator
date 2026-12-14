@@ -52,6 +52,11 @@ const (
 	// are not enrolled any Role or RoleBinding a writer racing with
 	// revocation left behind.
 	switchAccessResync = 10 * time.Minute
+
+	// switchAccessTimeout bounds a Grant or Revoke, which hold the switch's
+	// lock across their API calls: a hanging call must not keep the other
+	// controller from the switch for good.
+	switchAccessTimeout = 2 * time.Minute
 )
 
 // SwitchAccessReconciler writes the per-switch RBAC: in sonic-switches a
@@ -178,7 +183,7 @@ func (r *SwitchAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if switchEnrolled(sw) {
 		accessErr = r.Grant(ctx, sw)
 	} else {
-		accessErr = r.Revoke(ctx, sw.Name, string(sw.UID))
+		accessErr = r.revokeSwitch(ctx, sw)
 	}
 	if err := r.reportRevocation(ctx, sw, accessErr); err != nil {
 		return ctrl.Result{}, errors.Join(accessErr, err)
@@ -372,6 +377,38 @@ func parseAccessName(objName string, namespaced bool) string {
 		return rest
 	}
 	return ""
+}
+
+// accessNameOf reports whether objName is a name of switch name's access:
+// one that starts with the per-identity prefix of the switch, whatever
+// follows it, or the legacy name. Revocation finds objects by this, not by
+// parseAccessName, so that a name the strict parse rejects (a generation
+// beyond int64, a malformed tag) is still revoked with the switch: a switch
+// name has no colon, so the prefix belongs to this switch alone.
+func accessNameOf(objName string, namespaced bool, name string) bool {
+	if name == "" {
+		return false
+	}
+	prefix := switchRenewalRolePrefix
+	if namespaced {
+		prefix = switchRolePrefix
+	}
+	return strings.HasPrefix(objName, prefix+name+":") || objName == legacyAccessName(name, namespaced)
+}
+
+// refersToSwitch reports whether a binding's roleRef names a role of switch
+// name's access, of any identity or the legacy name.
+func refersToSwitch(ref rbacv1.RoleRef, name string) bool {
+	if ref.APIGroup != rbacv1.GroupName {
+		return false
+	}
+	switch ref.Kind {
+	case "Role":
+		return accessNameOf(ref.Name, true, name)
+	case "ClusterRole":
+		return accessNameOf(ref.Name, false, name)
+	}
+	return false
 }
 
 // renewalRules let a switch read back and delete its own renewal request,
@@ -802,6 +839,11 @@ func blocking(err error) error {
 type RevocationIncompleteError struct {
 	Switch  string
 	Objects []*leftObject
+	// Granted is set by Grant when it wrote the current identity's access
+	// all the same: every object left is a binding under a name that is not
+	// one of the switch's and that refers to none of the current identity's
+	// roles, so writing them adds nothing to what that binding grants.
+	Granted bool
 }
 
 func (e *RevocationIncompleteError) Error() string {
@@ -873,17 +915,27 @@ func writeFailed(kind string, obj client.Object, what string, err error) error {
 // write after a Revoke of that identity finished. Then it revokes every other
 // identity of the switch, as Revoke does, and the objects of earlier
 // releases (legacy names); if one of them is left and needs an operator,
-// Grant writes nothing and returns a RevocationIncompleteError that names
-// it. A role is created or changed only while the binding of its name is
-// absent or binds it to the switch's current identity alone; an object that
-// is not the switch's at one of the current identity's names is not taken
-// over, and is returned the same way. The switch's other objects
-// (SwitchConfig, Secret) are written by the compiler; a RoleBinding that
-// names objects that do not exist yet grants nothing until they do.
+// Grant writes nothing and returns a RevocationIncompleteError that names it
+// as blocking the grant. The one exception is a binding under a name that is
+// not one of the switch's (found by its roleRef or subject) that the
+// approver may not delete and that refers to none of the current identity's
+// roles: writing the access adds nothing to what it grants, so Grant writes
+// the access and returns the error with Granted set, which reports it. A
+// binding of any name that refers to a role of the current identity, and
+// that is not the switch's own, blocks the grant: writing that role would
+// give it the role's permissions. A role is created or changed only while
+// the binding of its name is absent or binds it to the switch's current
+// identity alone; an object that is not the switch's at one of the current
+// identity's names is not taken over, and is returned the same way. The
+// switch's other objects (SwitchConfig, Secret) are written by the compiler;
+// a RoleBinding that names objects that do not exist yet grants nothing
+// until they do.
 func (r *SwitchAccessReconciler) Grant(ctx context.Context, sw *api.Switch) error {
 	if !switchEnrolled(sw) {
 		return fmt.Errorf("switch %q is not enrolled at provisioning generation %d", sw.Name, sw.Spec.ProvisioningGeneration)
 	}
+	ctx, cancel := context.WithTimeout(ctx, switchAccessTimeout)
+	defer cancel()
 	unlock := r.lock(sw.Name)
 	defer unlock()
 	identity := api.SwitchIdentityUsername(sw.Name, sw.UID, sw.Spec.ProvisioningGeneration)
@@ -896,20 +948,19 @@ func (r *SwitchAccessReconciler) Grant(ctx context.Context, sw *api.Switch) erro
 	}
 
 	pairs := r.accessPairs(sw)
-	keep := map[string]bool{}
-	for _, p := range pairs {
-		keep[p.bindingKind+"/"+p.key.Name] = true
-		keep[p.roleKind+"/"+p.key.Name] = true
+	errs := r.revoke(ctx, sw.Name, currentNames(pairs), true)
+	if len(errs.other) > 0 || slices.ContainsFunc(errs.left, func(o *leftObject) bool { return o.BlocksGrant }) {
+		return errs.err()
 	}
-	if err := r.revoke(ctx, sw.Name, keep); err != nil {
-		return err
-	}
-	errs := &accessErrors{name: sw.Name}
+	// Only bindings that cannot reach the current identity's roles are left
+	// (errs.left); they are reported when the access is written.
+	unreachable := errs.left
+	errs = &accessErrors{name: sw.Name, left: slices.Clone(unreachable)}
 	for _, p := range pairs {
 		errs.add(r.secureBinding(ctx, sw, p))
 	}
-	if err := errs.err(); err != nil {
-		return err
+	if len(errs.left) > len(unreachable) || len(errs.other) > 0 {
+		return errs.err()
 	}
 	if err := r.ensureLease(ctx, sw); err != nil {
 		return err
@@ -924,7 +975,21 @@ func (r *SwitchAccessReconciler) Grant(ctx context.Context, sw *api.Switch) erro
 			return errs.err()
 		}
 	}
+	if len(unreachable) > 0 {
+		return &RevocationIncompleteError{Switch: sw.Name, Objects: unreachable, Granted: true}
+	}
 	return nil
+}
+
+// currentNames are the kind/name keys of the roles and bindings of the
+// access pairs of the current identity.
+func currentNames(pairs []accessPair) map[string]bool {
+	out := map[string]bool{}
+	for _, p := range pairs {
+		out[p.bindingKind+"/"+p.key.Name] = true
+		out[p.roleKind+"/"+p.key.Name] = true
+	}
+	return out
 }
 
 // secureBinding brings the binding of p into a state in which writing the
@@ -1048,33 +1113,59 @@ func (r *SwitchAccessReconciler) ensureBinding(ctx context.Context, sw *api.Swit
 }
 
 // Revoke takes the access of every identity of the switch away. It finds
-// the switch's bindings and roles of every identity by the label
-// sonic.k8c.io/switch, and those of earlier releases by their fixed names,
-// removes the RoleBindings and ClusterRoleBindings, then the Roles and
-// ClusterRoles. Each step is tried whatever happened in the others, so that
-// the access is ineffective as soon as either half of a grant is gone: a
-// binding that cannot be removed grants nothing once its role is, and a
-// role, once removed, is never written again under that identity's name.
-// The second argument, the UID of the current Switch (empty when it is
-// gone), is not needed: the objects of every Switch of that name are
-// removed. The Lease stays; the next enrolled identity of the same switch
-// uses it.
+// the switch's bindings and roles of every identity by their names, whatever
+// their labels (accessObjects), removes the RoleBindings and
+// ClusterRoleBindings, then the Roles and ClusterRoles. Each step is tried
+// whatever happened in the others, so that the access is ineffective as soon
+// as either half of a grant is gone: a binding that cannot be removed grants
+// nothing once its role is, and a role, once removed, is never written again
+// under that identity's name. The second argument, the UID of the current
+// Switch (empty when it is gone), is not needed: the objects of every Switch
+// of that name are removed. The Lease stays; the next enrolled identity of
+// the same switch uses it.
 //
 // An object that is left and needs an operator is returned in a
 // RevocationIncompleteError: a per-switch object that someone else's
-// finalizer keeps and whose per-switch labels were removed, and an object
+// finalizer keeps and whose per-switch labels were removed; an object
 // without the per-switch labels that binds an identity of the switch, or
 // that such a binding left behind refers to, and that the approver may not
-// delete. Other errors are transient.
+// delete; and a binding of any name that refers to a role of the switch and
+// that the approver may not delete. Other errors are transient.
 func (r *SwitchAccessReconciler) Revoke(ctx context.Context, name string, _ string) error {
+	ctx, cancel := context.WithTimeout(ctx, switchAccessTimeout)
+	defer cancel()
 	unlock := r.lock(name)
 	defer unlock()
-	return r.revoke(ctx, name, nil)
+	return r.revoke(ctx, name, nil, false).err()
 }
 
-// revoke is Revoke without the lock, sparing the objects keep names (by
-// kind/name): the current identity's, when Grant calls it.
-func (r *SwitchAccessReconciler) revoke(ctx context.Context, name string, keep map[string]bool) error {
+// revokeSwitch is Revoke for a Switch that exists and is not enrolled. It
+// also reports, as blocking the grant, what is left at the names of the
+// switch's current identity, or refers to its roles, that is not the
+// switch's: the next enrollment would be refused for it
+// (api.SwitchConditionAccessRevocationIncomplete with ReasonAccessGrantBlocked),
+// so that the condition the CSR approver set on a refused grant stays while
+// its cause does and goes with it.
+func (r *SwitchAccessReconciler) revokeSwitch(ctx context.Context, sw *api.Switch) error {
+	ctx, cancel := context.WithTimeout(ctx, switchAccessTimeout)
+	defer cancel()
+	unlock := r.lock(sw.Name)
+	defer unlock()
+	var cur map[string]bool
+	if sw.DeletionTimestamp.IsZero() && sw.Spec.ProvisioningGeneration > 0 {
+		cur = currentNames(r.accessPairs(sw))
+	}
+	return r.revoke(ctx, sw.Name, cur, false).err()
+}
+
+// revoke is Revoke without the lock. cur names (by kind/name) the roles and
+// bindings of the switch's current identity, if any. Grant (granting) spares
+// them, and every object left blocks its grant except a binding under a name
+// that is not the switch's that refers to none of them. Otherwise they are
+// revoked like the others, and what is left at them, or of another kind
+// refers to them, and is not the switch's is reported as blocking the next
+// grant.
+func (r *SwitchAccessReconciler) revoke(ctx context.Context, name string, cur map[string]bool, granting bool) *accessErrors {
 	errs := &accessErrors{name: name}
 	for _, k := range []accessKind{kindRoleBinding, kindClusterRoleBinding, kindRole, kindClusterRole} {
 		objs, err := r.accessObjects(ctx, name, k)
@@ -1083,48 +1174,78 @@ func (r *SwitchAccessReconciler) revoke(ctx context.Context, name string, keep m
 			continue
 		}
 		for _, o := range objs {
-			if keep[k.kind+"/"+o.GetName()] {
+			key := k.kind + "/" + o.GetName()
+			if granting && cur[key] {
 				continue
 			}
+			ref, _ := bindingOf(o)
+			refersToCurrent := k.binding && cur[ref.Kind+"/"+ref.Name]
+			var err error
 			if k.binding {
-				errs.add(r.revokeBinding(ctx, name, k, o))
+				err = r.revokeBinding(ctx, name, k, o, cur[key] || refersToCurrent)
 			} else {
-				errs.add(r.revokeRole(ctx, name, k, o))
+				err = r.revokeRole(ctx, name, k, o, cur[key])
 			}
+			var l *leftObject
+			if errors.As(err, &l) && (cur[key] || refersToCurrent || (granting && accessNameOf(o.GetName(), k.namespaced, name))) {
+				l.BlocksGrant = true
+			}
+			errs.add(err)
 		}
 	}
-	return errs.err()
+	return errs
 }
 
 // accessObjects returns the objects of kind k that belong to switch name's
-// access: those labelled sonic.k8c.io/switch=<name> with a per-switch name
-// of that switch, and the one at the legacy name, whatever its labels.
+// access, whatever their labels:
+//   - every role and binding at a name of the switch (accessNameOf): the
+//     names of every identity, any generation, any earlier Switch of the
+//     same name, and the legacy name;
+//   - every binding, of any name, whose roleRef names such a role or that
+//     binds a user switch:<name>:... (bindsSwitch).
+//
+// Roles and RoleBindings are listed in the switch namespace, ClusterRoles and
+// ClusterRoleBindings cluster-wide, without a label selector: an object
+// whose labels someone removed is found all the same. The lists are read
+// from kube-apiserver, not from a cache: the approver holds no watch on RBAC
+// objects, and revocation must not miss an object written just before it.
+// Roles are listed as metadata only, their names are all that is needed,
+// and only those of the switch are read in full.
 func (r *SwitchAccessReconciler) accessObjects(ctx context.Context, name string, k accessKind) ([]client.Object, error) {
-	opts := []client.ListOption{client.MatchingLabels{switchAccessLabelSwitch: name}}
-	legacy := client.ObjectKey{Name: legacyAccessName(name, k.namespaced)}
+	var opts []client.ListOption
 	if k.namespaced {
 		opts = append(opts, client.InNamespace(r.namespace()))
-		legacy.Namespace = r.namespace()
-	}
-	listed, err := k.list(ctx, r.reader(), opts...)
-	if err != nil {
-		return nil, transient(err, "listing the %ss of switch %q", k.kind, name)
 	}
 	var out []client.Object
-	seen := map[string]bool{}
-	for _, o := range listed {
-		if parseAccessName(o.GetName(), k.namespaced) == name && !seen[o.GetName()] {
-			seen[o.GetName()] = true
-			out = append(out, o)
+	if k.binding {
+		listed, err := k.list(ctx, r.reader(), opts...)
+		if err != nil {
+			return nil, transient(err, "listing the %ss of switch %q", k.kind, name)
 		}
-	}
-	if !seen[legacy.Name] {
-		o := k.newObject()
-		switch err := r.reader().Get(ctx, legacy, o); {
-		case err == nil:
+		for _, o := range listed {
+			ref, subjects := bindingOf(o)
+			if accessNameOf(o.GetName(), k.namespaced, name) || refersToSwitch(ref, name) || bindsSwitch(subjects, name) {
+				out = append(out, o)
+			}
+		}
+	} else {
+		listed := &metav1.PartialObjectMetadataList{}
+		listed.SetGroupVersionKind(rbacv1.SchemeGroupVersion.WithKind(k.kind + "List"))
+		if err := r.reader().List(ctx, listed, opts...); err != nil {
+			return nil, transient(err, "listing the %ss of switch %q", k.kind, name)
+		}
+		for _, m := range listed.Items {
+			if !accessNameOf(m.Name, k.namespaced, name) {
+				continue
+			}
+			o := k.newObject()
+			if err := r.reader().Get(ctx, client.ObjectKey{Namespace: m.Namespace, Name: m.Name}, o); err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				return nil, transient(err, "reading %s %s of switch %q", k.kind, m.Name, name)
+			}
 			out = append(out, o)
-		case !apierrors.IsNotFound(err):
-			return nil, transient(err, "reading %s %s of switch %q", k.kind, legacy.Name, name)
 		}
 	}
 	slices.SortFunc(out, func(a, b client.Object) int { return strings.Compare(a.GetName(), b.GetName()) })
@@ -1132,9 +1253,12 @@ func (r *SwitchAccessReconciler) accessObjects(ctx context.Context, name string,
 }
 
 // revokeBinding removes a binding of switch name's access (removeBinding).
-func (r *SwitchAccessReconciler) revokeBinding(ctx context.Context, name string, k accessKind, b client.Object) error {
+// current marks one at a name of the switch's current identity, or that
+// refers to one of its roles: if it is not the switch's, it is reported as
+// blocking the next grant.
+func (r *SwitchAccessReconciler) revokeBinding(ctx context.Context, name string, k accessKind, b client.Object, current bool) error {
 	_, subjects := bindingOf(b)
-	if err := r.removeBinding(ctx, k.kind, b, name, false); err != nil {
+	if err := r.removeBinding(ctx, k.kind, b, name, current); err != nil {
 		return err
 	}
 	if bindsSwitch(subjects, name) {
@@ -1146,14 +1270,19 @@ func (r *SwitchAccessReconciler) revokeBinding(ctx context.Context, name string,
 // revokeRole removes a role of switch name's access. One that is not the
 // switch's (neither labels nor an owner reference) is left alone unless the
 // binding of its name binds it to an identity of the switch: the approver
-// may not delete it, and it is reported.
-func (r *SwitchAccessReconciler) revokeRole(ctx context.Context, name string, k accessKind, role client.Object) error {
+// may not delete it, and it is reported. One at a name of the switch's
+// current identity (current) is reported as blocking the next grant.
+func (r *SwitchAccessReconciler) revokeRole(ctx context.Context, name string, k accessKind, role client.Object, current bool) error {
 	switch {
 	case ownedBy(role, name, ""):
 		return r.removeObject(ctx, k.kind, role, name)
 	case hasSwitchOwner(role, name):
 		// The switch's, but someone removed its labels.
 		return r.deleteUnlabelled(ctx, k.kind, role)
+	case current:
+		return blocking(leftBehind(k.kind, role,
+			"it is not the switch's (it has neither the per-switch labels nor an owner reference to Switch %s); the approver does not take it over, and the switch's access is not written while it exists",
+			name))
 	}
 	bk := k.counterpart()
 	b := bk.newObject()
@@ -1180,9 +1309,11 @@ func (r *SwitchAccessReconciler) revokeRole(ctx context.Context, name string, k 
 //   - a binding without the per-switch labels that binds an identity of the
 //     switch or is owned by the Switch is deleted; the approver's admission
 //     policy admits that delete and no other write of it;
-//   - any other binding is not the switch's. Revoke leaves it alone; Grant
-//     refuses to write the switch's access while it occupies one of its
-//     names (granting).
+//   - any other binding is not the switch's. Grant refuses to write the
+//     switch's access while it occupies one of its names or refers to one
+//     of its roles (granting); Revoke reports one that refers to a role of
+//     the switch, which the approver may not delete, and leaves any other
+//     alone.
 func (r *SwitchAccessReconciler) removeBinding(ctx context.Context, kind string, b client.Object, name string, granting bool) error {
 	ref, subjects := bindingOf(b)
 	var err error
@@ -1194,6 +1325,9 @@ func (r *SwitchAccessReconciler) removeBinding(ctx context.Context, kind string,
 	case granting:
 		return blocking(leftBehind(kind, b, "it is not the switch's (it lacks the per-switch labels) and binds %s %s to %v; the switch's access is not written while it exists",
 			ref.Kind, ref.Name, subjectNames(subjects)))
+	case refersToSwitch(ref, name):
+		return leftBehind(kind, b, "it is not the switch's (it lacks the per-switch labels) and binds %s %s, a role of the switch's access, to %v; the approver may not delete it",
+			ref.Kind, ref.Name, subjectNames(subjects))
 	default:
 		logf.FromContext(ctx).Info(kind+" at a name of the switch's access is not the switch's and binds none of its identities; leaving it alone",
 			"switch", name, "object", objectRef(b))

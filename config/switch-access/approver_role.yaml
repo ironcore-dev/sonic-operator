@@ -12,7 +12,8 @@
 # run the per-switch RBAC controller. The ClusterRole and ClusterRoleBinding
 # rules write, per switch identity, the grant to read and delete its own
 # renewal request (resourceNames: [sonic-switch-renewal-<name>]), and list
-# them to find those of every identity of a switch by label; RBAC lets the
+# them to find those of every identity of a switch by name, and the
+# bindings that refer to them; RBAC lets the
 # approver grant only what it holds, which is the CSR rule above. create
 # cannot be restricted by name; the approver holds no bind or escalate, so
 # it can bind only roles whose permissions it holds itself. That would still
