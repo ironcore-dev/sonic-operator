@@ -362,6 +362,12 @@ A resend that carries an operator's confirmation of this generation
 (`sonic.k8c.io/confirm-ownership`) is never treated as a harmless resend:
 the switch may not have seen the confirmation.
 
+Upgrading: a `SwitchConfig` written by the previous release has no
+`ownershipAcceptedGeneration`. Until the switch answers one ownership
+delivery after the upgrade, a resend that gets no answer reports the
+generation's conditions `False` (reason `Failed`) instead of keeping them
+`True`.
+
 ### What it does
 
 1. **Enrollment.** If the credential directory holds no valid certificate
