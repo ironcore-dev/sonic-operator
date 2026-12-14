@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -174,9 +175,14 @@ func TestDiffRawExitCodeAndJSON(t *testing.T) {
 // field a switch writes in the status of Switch, SwitchConfig and
 // SwitchCommand. Only a command's output to something other than a
 // terminal is passed on as it is, and it is benign here.
+//
+// Every value is escaped exactly once, at every print site: a backslash in
+// it prints as \\ (EscapeLine), or as itself in a command's output and in
+// JSON's own escape, never as \\\\.
 func TestHostileClusterStringsAreEscapedEverywhere(t *testing.T) {
-	// Every value but the output also tries to forge a line.
-	const hostile = hostile + forge
+	// Every value but the output also tries to forge a line, and carries a
+	// backslash.
+	const hostile = hostile + forge + backslashed
 	cond := []metav1.Condition{{Type: "Ready" + hostile, Status: metav1.ConditionStatus("True" + hostile), Reason: "R" + hostile, Message: "m" + hostile}}
 	objects := func(output string) []client.Object {
 		sw := leaf()
@@ -218,6 +224,8 @@ func TestHostileClusterStringsAreEscapedEverywhere(t *testing.T) {
 			args  []string
 			reply func(string) api.SwitchCommandStatus
 			fresh bool
+			// noValue: it prints nothing read from the cluster.
+			noValue bool
 		}{
 			{args: []string{"status"}},
 			{args: []string{"status", "leaf"}},
@@ -228,8 +236,8 @@ func TestHostileClusterStringsAreEscapedEverywhere(t *testing.T) {
 			{args: []string{"reboot", "leaf", "--yes"}, reply: reply(output), fresh: true},
 			{args: []string{"diff", "leaf"}, reply: diffReply, fresh: true},
 			{args: []string{"diff", "leaf", "--raw"}, reply: diffReply, fresh: true},
-			{args: []string{"show", "leaf", "version", "--wait", "50ms"}, fresh: true},
-			{args: []string{"show", "leaf", "version", "--no-wait"}, fresh: true},
+			{args: []string{"show", "leaf", "version", "--wait", "50ms"}, fresh: true, noValue: true},
+			{args: []string{"show", "leaf", "version", "--no-wait"}, fresh: true, noValue: true},
 			{args: []string{"status", "spine" + hostile}},
 		} {
 			objs := objects(output)
@@ -246,6 +254,16 @@ func TestHostileClusterStringsAreEscapedEverywhere(t *testing.T) {
 			if hasCtl(out) {
 				t.Errorf("terminal=%v %v printed control characters: %q", terminal, tc.args, out)
 			}
+			printed := out
+			if err != nil {
+				printed += "\n" + ErrorLine(err)
+			}
+			if strings.Contains(printed, EscapeLine(EscapeLine(backslashed))) {
+				t.Errorf("terminal=%v %v printed a value escaped twice: %q", terminal, tc.args, printed)
+			}
+			if !strings.Contains(printed, EscapeLine(backslashed)) && !tc.noValue && !slices.Contains(tc.args, "--raw") {
+				t.Errorf("terminal=%v %v printed no value escaped: %q", terminal, tc.args, printed)
+			}
 			if err != nil && hasCtl(err.Error()) {
 				t.Errorf("terminal=%v %v returned control characters: %q", terminal, tc.args, err.Error())
 			}
@@ -261,9 +279,14 @@ func TestHostileClusterStringsAreEscapedEverywhere(t *testing.T) {
 	}
 }
 
-// hostileJSON is hostile, with forge, as the inside of a JSON string.
+// backslashed is a value with a backslash: EscapeLine prints it as q\\z,
+// and twice escaped as q\\\\z.
+const backslashed = `q\z`
+
+// hostileJSON is hostile, with forge and backslashed, as the inside of a
+// JSON string.
 var hostileJSON = func() string {
-	b, _ := json.Marshal(hostile + forge)
+	b, _ := json.Marshal(hostile + forge + backslashed)
 	return string(b[1 : len(b)-1])
 }()
 
@@ -400,7 +423,7 @@ func TestInvisibleFormatCharactersAreEscaped(t *testing.T) {
 // Before, it cut at a byte offset after escaping, splitting a multi-byte
 // rune (printed as \xNN garbage) or an escape.
 func TestConditionMessageCutKeepsRunes(t *testing.T) {
-	s := oneLine(strings.Repeat("é", 100), 120)
+	s := string(oneLine(strings.Repeat("é", 100), 120))
 	if !strings.HasSuffix(s, "...") || !utf8.ValidString(s) || len(s) > 120 {
 		t.Fatalf("oneLine split a rune: %q", s)
 	}
@@ -408,7 +431,7 @@ func TestConditionMessageCutKeepsRunes(t *testing.T) {
 	// of 5, or one more.
 	full := EscapeLine(strings.Repeat("a\x1b", 20))
 	for n := 10; n < 40; n++ {
-		s := oneLine(strings.Repeat("a\x1b", 20), n)
+		s := string(oneLine(strings.Repeat("a\x1b", 20), n))
 		body := strings.TrimSuffix(s, "...")
 		if len(s) > n || !strings.HasPrefix(full, body) || len(body)%5 > 1 {
 			t.Fatalf("n=%d: oneLine split an escape: %q", n, s)

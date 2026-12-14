@@ -5,6 +5,7 @@ package kubectlsonic
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -148,14 +149,20 @@ func (e *escapingWriter) Write(p []byte) (int, error) {
 
 // escapedError is an error whose text is escaped to one line (see
 // EscapeLine); errors.Is and errors.As still see the error it wraps.
-type escapedError struct{ err error }
+type escapedError struct {
+	err  error
+	text string
+}
 
-func (e escapedError) Error() string { return EscapeLine(e.err.Error()) }
+func (e escapedError) Error() string { return e.text }
 func (e escapedError) Unwrap() error { return e.err }
 
-// escapeError returns err escaped to one line. An error that is escaped
-// already is returned as it is: EscapeLine escapes the backslashes of its
-// own escapes again, so it is applied once.
+// escapeError returns err escaped to one line, every part of its text
+// escaped exactly once: EscapeLine escapes the backslashes of its own
+// escapes again, so it must not be applied to escaped text. An error that
+// is escaped already is returned as it is. An error that wraps an escaped
+// one (fmt.Errorf("...: %w", escaped)) carries the escaped text in its
+// own: only the text around it is escaped.
 func escapeError(err error) error {
 	if err == nil {
 		return nil
@@ -163,7 +170,14 @@ func escapeError(err error) error {
 	if _, done := err.(escapedError); done {
 		return err
 	}
-	return escapedError{err}
+	text := err.Error()
+	var inner escapedError
+	if errors.As(err, &inner) {
+		if i := strings.LastIndex(text, inner.text); i >= 0 {
+			return escapedError{err: err, text: EscapeLine(text[:i]) + inner.text + EscapeLine(text[i+len(inner.text):])}
+		}
+	}
+	return escapedError{err: err, text: EscapeLine(text)}
 }
 
 // ErrorLine returns the text of err escaped to one line (see EscapeLine),
@@ -185,8 +199,15 @@ func escapeJSON(raw []byte) ([]byte, error) {
 	if err := json.Indent(&indented, compact.Bytes(), "", "  "); err != nil {
 		return nil, err
 	}
-	var b bytes.Buffer
-	for _, r := range indented.String() {
+	return []byte(escapeJSONControls(indented.String()) + "\n"), nil
+}
+
+// escapeJSONControls returns s, JSON text, with every control character
+// in its strings (see isControl) escaped as \uXXXX. Outside strings JSON
+// has only ASCII structure and white space, which is kept.
+func escapeJSONControls(s string) string {
+	var b strings.Builder
+	for _, r := range s {
 		if r != '\n' && r != ' ' && isControl(r) {
 			// JSON escapes a character beyond U+FFFF as its UTF-16
 			// surrogate pair.
@@ -199,8 +220,7 @@ func escapeJSON(raw []byte) ([]byte, error) {
 		}
 		b.WriteRune(r)
 	}
-	b.WriteByte('\n')
-	return b.Bytes(), nil
+	return b.String()
 }
 
 // escaping returns w as an escapingWriter, for the exported printers that

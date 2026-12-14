@@ -10,6 +10,8 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -145,9 +147,40 @@ func (s *Switchlet) logCommandRecord() {
 	switch _, err := s.commands.record.Lookup(""); {
 	case errors.Is(err, errRecordMissing):
 		s.cfg.Logf("SwitchCommand: the record of executed requests %s does not exist; it is created once kube-apiserver's clock can be read", s.commands.record.path())
+		if w := recordLocationWarning(s.commands.record.dir, legacyCommandRecordDir); w != "" {
+			s.cfg.Logf("SwitchCommand: WARNING: %s", w)
+		}
 	case err != nil:
 		s.cfg.Logf("SwitchCommand: %v; every Reboot request is refused until it is usable", err)
 	}
+}
+
+// legacyCommandRecordDir is the default record directory of earlier
+// releases, in the overlay of one SONiC image.
+const legacyCommandRecordDir = "/var/lib/sonic-operator/switchlet-commands"
+
+// recordLocationWarning says, for a record that does not exist in dir,
+// what suggests that dir is not where the record was kept, or not on
+// storage that outlives the agent's container: legacy (the default of
+// earlier releases) holds a record, which is not migrated; or dir itself
+// does not exist, so it is created now, which is what happens in a
+// container without the host directory mounted, every time the container
+// is replaced. Whether a directory is on such storage cannot be told for
+// sure; "" when nothing suggests otherwise.
+func recordLocationWarning(dir, legacy string) string {
+	var why []string
+	if legacy != "" && filepath.Clean(legacy) != filepath.Clean(dir) {
+		if _, err := os.Lstat(filepath.Join(legacy, executedRecordFile)); err == nil {
+			why = append(why, fmt.Sprintf("a record exists at %s, the default of earlier releases; it is not migrated (to keep using it, set --switchlet-command-record-dir=%s)", legacy, legacy))
+		}
+	}
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		why = append(why, fmt.Sprintf("the directory %s does not exist and is created with the record; if the agent runs in a container, mount it from the host at the same path, or every new container starts with an empty record and refuses every Reboot for about an hour", dir))
+	}
+	if len(why) == 0 {
+		return ""
+	}
+	return "no record of executed requests in " + dir + ": " + strings.Join(why, "; ")
 }
 
 // ensureCommandRecord creates the record of executed requests if it does
@@ -220,15 +253,23 @@ const recordClockReadings = 3
 // checked against the switch's clock (see checkServerClock), and returns
 // the latest reading.
 func (s *Switchlet) recordClock(ctx context.Context) (time.Time, error) {
+	return latestReading(recordClockReadings, func() (time.Time, error) {
+		return s.checkServerClock(ctx, &api.SwitchCommandRequest{})
+	}, s.commands.record.Observe)
+}
+
+// latestReading takes n readings with read, passes each to observe, and
+// returns the latest; the first error ends it.
+func latestReading(n int, read func() (time.Time, error), observe func(time.Time)) (time.Time, error) {
 	var latest time.Time
-	for range recordClockReadings {
-		server, err := s.checkServerClock(ctx, &api.SwitchCommandRequest{})
+	for range n {
+		t, err := read()
 		if err != nil {
 			return time.Time{}, err
 		}
-		s.commands.record.Observe(server)
-		if server.After(latest) {
-			latest = server
+		observe(t)
+		if t.After(latest) {
+			latest = t
 		}
 	}
 	return latest, nil
@@ -442,8 +483,10 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 // reboot, so a record without an entry for the id proves that this switch
 // never started it (the switchlet stopped between the Running write and the
 // record, or status was written by someone else) when the record vouches
-// for the request (see executedRecord.vouches): otherwise an earlier copy
-// that held it may be gone, and no claim is made. Only the boot ID in the
+// for the request (see executedRecord.vouches), judged at a reading of
+// kube-apiserver's clock checked against the switch's (see
+// checkServerClock): otherwise an earlier copy that held it may be gone, or
+// the clocks do not let the switch tell, and no claim is made. Only the boot ID in the
 // record tells whether the switch booted since the reboot started.
 func (s *Switchlet) reportFoundRunning(ctx context.Context, cmd *api.SwitchCommand, now metav1.Time) time.Duration {
 	req := cmd.Spec.Request
@@ -477,10 +520,19 @@ func (s *Switchlet) reportFoundRunning(ctx context.Context, cmd *api.SwitchComma
 		default:
 			// No entry. That proves the switch never started it only if
 			// the record would hold it: kube-apiserver's clock is read to
-			// check that (see executedRecord.vouches).
-			server, _, err := s.serverClock(ctx)
+			// check that (see executedRecord.vouches), and checked against
+			// the switch's clock like for admission, so that one Date far
+			// off neither moves the estimated start of this process nor
+			// passes for the time a record entry is verified at.
+			server, err := s.checkServerClock(ctx, &api.SwitchCommandRequest{})
+			if errors.Is(err, errServerTimeUnavailable) {
+				return s.reportPending(ctx, cmd, truncate(fmt.Sprintf("status shows the reboot request running, and the switch's record of executed requests holds no entry for it; the switch could not read kube-apiserver's clock yet to check whether the record would hold it (%v), so it cannot tell yet whether it started the reboot, and tries again. It does not run the reboot while status shows it Running",
+					err), commandMessageLimit))
+			}
 			if err != nil {
-				return s.reportRecordPending(ctx, cmd, fmt.Errorf("the switch could not read kube-apiserver's clock to check that its record would hold the request: %w", err))
+				msg = fmt.Sprintf("the switchlet restarted while the reboot request was marked running, and the switch's record of executed requests holds no entry for it, but kube-apiserver's clock could not be checked against the switch's (%v), so the switch cannot tell whether its record would hold the request, nor whether it started the reboot. It is not reported as completed, and the switch does not run it",
+					err)
+				break
 			}
 			if err := rec.vouches(req, server); err != nil {
 				// An entry would be missing from a record that was lost,
@@ -523,9 +575,14 @@ func (s *Switchlet) recordNeverStarted(cmd *api.SwitchCommand, verified time.Tim
 // hold. The message is written only when it changes, so that the write does
 // not wake the switchlet again at once.
 func (s *Switchlet) reportRecordPending(ctx context.Context, cmd *api.SwitchCommand, cause error) time.Duration {
+	return s.reportPending(ctx, cmd, truncate(fmt.Sprintf("status showed the reboot request running, but the switch's record of executed requests holds no entry for it, so this switch never started it; the switch could not record its id yet (%v) and tries again. It does not run the reboot while status shows it Running",
+		cause), commandMessageLimit))
+}
+
+// reportPending keeps the Reboot of cmd Running with msg in status.message
+// (see reportRecordPending).
+func (s *Switchlet) reportPending(ctx context.Context, cmd *api.SwitchCommand, msg string) time.Duration {
 	req := cmd.Spec.Request
-	msg := truncate(fmt.Sprintf("status showed the reboot request running, but the switch's record of executed requests holds no entry for it, so this switch never started it; the switch could not record its id yet (%v) and tries again. It does not run the reboot while status shows it Running",
-		cause), commandMessageLimit)
 	s.cfg.Logf("SwitchCommand %s: %s", req.ID, msg)
 	if cmd.Status.Message == msg {
 		return retryBackoff
@@ -634,6 +691,19 @@ func (s *Switchlet) admitCommand(ctx context.Context, cmd *api.SwitchCommand, no
 	if err != nil {
 		return def, time.Time{}, refusalReason(err), err
 	}
+	if since, serr := rec.Since(); rebuild || (serr == nil && since.IsZero()) {
+		// The record is created or rebased below: its since is the latest
+		// of recordClockReadings more readings, as at startup (see
+		// ensureCommandRecord), so that one replica whose clock lags does
+		// not set it early.
+		latest, err := s.recordClock(ctx)
+		if err != nil {
+			return def, time.Time{}, refusalReason(err), err
+		}
+		if latest.After(server) {
+			server = latest
+		}
+	}
 	changed, err := rec.admits(req, server)
 	if changed != "" {
 		s.cfg.Logf("SwitchCommand: WARNING: record of executed requests %s: %s (%s, kube-apiserver's clock), while a %s was pending; every Reboot issued before %s is refused",
@@ -666,9 +736,12 @@ func (s *Switchlet) checkServerClock(ctx context.Context, req *api.SwitchCommand
 }
 
 // serverClock reads kube-apiserver's clock from the Date header of a read of
-// the switch's SwitchCommand, over the switchlet's own connection (the
-// switch's client certificate, kube-apiserver's pinned CA). Nobody who may
-// only write the SwitchCommand can set that header. rtt is the round trip
+// the switch's SwitchCommand. Only checkServerClock calls it: a reading
+// that is not checked against the switch's clock must not reach the record
+// (its since, the estimated start of this process, eviction) nor a claim in
+// status. It reads over the switchlet's own connection (the switch's client
+// certificate, kube-apiserver's pinned CA). Nobody who may only write the
+// SwitchCommand can set that header. rtt is the round trip
 // on the switch's clock. A response without a usable Date header is
 // switchcommand.ErrClockMismatch; a failed read is errServerTimeUnavailable.
 func (s *Switchlet) serverClock(ctx context.Context) (server time.Time, rtt time.Duration, err error) {
