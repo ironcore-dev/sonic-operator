@@ -316,11 +316,12 @@ func TestSwitchConfigDeliveryRoundShapes(t *testing.T) {
 }
 
 // A generation applied and its ownership accepted in an earlier manager
-// process. After a manager restart (no memory of the accepted ownership) the
-// delivery sends the ownership again; that resend fails for a transient
-// reason. The generation stays applied and healthy, the failure is named in
-// the conditions' message, and the resend is retried until the switch
-// answers.
+// process (recorded in status.ownershipAcceptedGeneration). After a manager
+// restart (no memory of the accepted ownership) the delivery sends the
+// ownership again; that resend gets no answer (no connection, or no response
+// at the transport level). The generation stays applied and healthy, the
+// failure is named in the conditions' message, and the resend is retried
+// until the switch answers.
 func TestSwitchConfigDeliveryRestartResendFailureKeepsAnAppliedGeneration(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
