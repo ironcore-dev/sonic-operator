@@ -24,8 +24,11 @@ import (
 // revision while the batch lists it, the manager's push delivery sends a
 // written generation (sometimes later, so that a newer revision can
 // supersede it unsent), and a switchlet applies whatever its SwitchConfig
-// carries. A send is not atomic: the delivery records attemptedGeneration
-// before it sends, and the send reaches the agent, or is lost, later. The
+// carries. A send is not atomic: once the agent answered its probe, the
+// delivery records attemptedGeneration before the call that changes the
+// switch, and that call reaches the agent, or its response is lost, later.
+// A delivery that cannot reach the agent records nothing, which the model
+// plays as no delivery at all. The
 // agent of a switch may run as switchlet while spec.configDelivery says
 // Push: it refuses every push (SwitchletRefusesPush) and applies whatever
 // its SwitchConfig carries all the same.
@@ -40,8 +43,8 @@ type randomRollout struct {
 	// groups are the MLAG pairs and the spines, by their members.
 	groups [][]string
 	// reported records the pairs of group members that a message named
-	// together, and unchecked the pairs whose member left the fabric while
-	// the other changed (peers outside the fabric are not checked).
+	// together, and unchecked the pairs of a switch changing unseen (see
+	// excuse).
 	reported, unchecked map[[2]string]bool
 	// failedAt and named track the failures and whether a message named
 	// them after they happened.
@@ -72,7 +75,8 @@ func (r *randomRollout) fail(format string, args ...any) {
 	r.t.Helper()
 	tail := r.trace
 	if len(tail) > 40 {
-		tail = tail[len(tail)-40:]
+		// The first entry names the seed and the fabric.
+		tail = append([]string{tail[0], "..."}, tail[len(tail)-40:]...)
 	}
 	var switches []string
 	for _, n := range r.names {
@@ -352,17 +356,11 @@ func (r *randomRollout) resumeNow() string {
 	return "resume"
 }
 
+// leave takes the switch out of the fabric. Its pairs are not checked while
+// it is gone (it is no member), and are checked again from the step it
+// rejoins: a rejoining switch that changes next to a changing group member
+// must be reported then.
 func (r *randomRollout) leave(n string) {
-	for _, g := range r.groups {
-		if !slices.Contains(g, n) {
-			continue
-		}
-		for _, m := range g {
-			if m != n {
-				r.unchecked[pairKey(n, m)] = true
-			}
-		}
-	}
 	r.gone[n] = [2]any{r.in.members[n], r.in.configs[n]}
 	delete(r.in.members, n)
 	delete(r.in.configs, n)

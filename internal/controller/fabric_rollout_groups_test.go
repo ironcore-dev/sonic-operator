@@ -132,10 +132,12 @@ func TestRolloutKeepsASpineWhileAnotherSpineIsUnsettledWithoutAFix(t *testing.T)
 	}
 
 	// A fix compiled for spine-2 as well: both are unsettled and both have
-	// a fix pending, so they are repaired one at a time, in name order.
+	// a fix pending, so they are repaired one at a time. spine-2 was sent R1
+	// and may still be applying it, so it goes first: releasing its fix
+	// changes nothing else, while spine-1 would change next to it.
 	f.pending("spine-2", "Fix")
-	if st = f.step(st); !slices.Equal(releaseNames(st.Batch), []string{"spine-1"}) {
-		t.Fatalf("want batch [spine-1], got %v (%s/%s: %s)", releaseNames(st.Batch), st.Phase, st.Reason, st.Message)
+	if st = f.step(st); !slices.Equal(releaseNames(st.Batch), []string{"spine-2"}) {
+		t.Fatalf("want batch [spine-2], got %v (%s/%s: %s)", releaseNames(st.Batch), st.Phase, st.Reason, st.Message)
 	}
 }
 
