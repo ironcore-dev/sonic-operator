@@ -33,8 +33,14 @@
 #     sonic-switch:<switch>:<tag>:<generation>, ClusterRoles and
 #     ClusterRoleBindings sonic-switch-renewal:<switch>:<tag>:<generation>
 #     (<tag> twelve lowercase hex digits, <generation> a positive decimal
-#     number). A switch name has no colon, so the name parses back to one
-#     switch and one identity. Leases are named <switch>;
+#     number of at most 9223372036854775807, the largest int64, so that the
+#     controller parses back every name the approver can write). A switch
+#     name has no colon, so the name parses back to one switch and one
+#     identity. Leases are named <switch>. A delete or release of an object
+#     that carries the per-switch labels needs only the prefix
+#     sonic-switch:<switch>: (sonic-switch-renewal:<switch>:), so that the
+#     switch's objects under a name that is not a valid per-identity name
+#     are revoked with it;
 #   - a ClusterRole has no aggregation rule and one rule: get, list, watch
 #     or delete on certificatesigningrequests with resourceNames exactly
 #     [sonic-switch-renewal-<switch>], the switch's renewal request;
@@ -139,22 +145,46 @@ spec:
     expression: "variables.kind in ['Role', 'RoleBinding']"
   - name: prefix
     expression: "variables.namespaced ? 'sonic-switch:' : 'sonic-switch-renewal:'"
-  # A name of the current scheme: <prefix><switch>:<tag>:<generation>.
-  - name: perIdentity
+  # A name that starts with the per-switch prefix of a switch,
+  # <prefix><switch>:, whatever follows.
+  - name: prefixed
     expression: >-
       variables.kind != 'Lease' && (variables.namespaced ?
+        variables.name.matches('^sonic-switch:[a-z0-9]([-a-z0-9.]*[a-z0-9])?:') :
+        variables.name.matches('^sonic-switch-renewal:[a-z0-9]([-a-z0-9.]*[a-z0-9])?:'))
+  # A name of the current scheme: <prefix><switch>:<tag>:<generation>, the
+  # generation a positive int64 (at most 9223372036854775807; nineteen
+  # digits compare as strings like numbers).
+  - name: perIdentity
+    expression: >-
+      variables.prefixed && (variables.namespaced ?
         variables.name.matches('^sonic-switch:[a-z0-9]([-a-z0-9.]*[a-z0-9])?:[0-9a-f]{12}:[1-9][0-9]{0,18}$') :
-        variables.name.matches('^sonic-switch-renewal:[a-z0-9]([-a-z0-9.]*[a-z0-9])?:[0-9a-f]{12}:[1-9][0-9]{0,18}$'))
+        variables.name.matches('^sonic-switch-renewal:[a-z0-9]([-a-z0-9.]*[a-z0-9])?:[0-9a-f]{12}:[1-9][0-9]{0,18}$')) &&
+      (size(variables.name.split(':')[3]) < 19 || variables.name.split(':')[3] <= '9223372036854775807')
   # A name of an earlier release: <switch>, or sonic-switch-renewal-<switch>.
   - name: legacy
     expression: >-
       variables.kind != 'Lease' && !variables.name.contains(':') &&
       (variables.namespaced || (variables.name.startsWith('sonic-switch-renewal-') && size(variables.name) > size('sonic-switch-renewal-')))
+  # An update that releases an object being deleted: it leaves no
+  # finalizers, so kube-apiserver deletes the object with it.
+  - name: release
+    expression: >-
+      request.operation == 'UPDATE' && has(oldObject.metadata.deletionTimestamp) &&
+      (!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0)
+  # A delete or a release names its switch by the prefix alone, so that an
+  # object of a switch under a name that is not a valid per-identity name
+  # (written before the generation was bounded, or by someone else) can be
+  # revoked with the switch. Under such a name it has to carry the switch's
+  # labels: the delete without them (unlabelledDelete) is admitted only under
+  # a valid per-identity or legacy name. Creates and other updates need a
+  # valid per-identity name.
   - name: switchName
     expression: >-
       variables.kind == 'Lease' ? (variables.name.contains(':') ? '' : variables.name) :
       variables.perIdentity ? variables.name.split(':')[1] :
       variables.legacy ? (variables.namespaced ? variables.name : variables.name.substring(size('sonic-switch-renewal-'))) :
+      variables.prefixed && (request.operation == 'DELETE' || variables.release) ? variables.name.split(':')[1] :
       ''
   # The switch identity a per-identity name stands for.
   - name: identity
@@ -165,12 +195,6 @@ spec:
       {'sonic.k8c.io/switch': string(variables.switchName),
        'app.kubernetes.io/component': 'switch-access',
        'app.kubernetes.io/managed-by': 'sonic-operator'}
-  # An update that releases an object being deleted: it leaves no
-  # finalizers, so kube-apiserver deletes the object with it.
-  - name: release
-    expression: >-
-      request.operation == 'UPDATE' && has(oldObject.metadata.deletionTimestamp) &&
-      (!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0)
   - name: unlabelledDelete
     # A delete of an RBAC object named after a switch that lost the
     # per-switch labels, and that is still the switch's: owned by the Switch
@@ -197,7 +221,7 @@ spec:
        variables.labels.all(k, k in variables.obj.metadata.labels && variables.obj.metadata.labels[k] == variables.labels[k]) &&
        (request.operation != 'UPDATE' || (has(oldObject.metadata.labels) &&
          variables.labels.all(k, k in oldObject.metadata.labels && oldObject.metadata.labels[k] == variables.labels[k])))) ||
-      (request.operation == 'DELETE' && variables.kind != 'Lease' && variables.unlabelledDelete)
+      (request.operation == 'DELETE' && (variables.perIdentity || variables.legacy) && variables.unlabelledDelete)
     message: >-
       the CSR approver may update and delete only objects that carry the per-switch labels of their name, and delete,
       without them, only an RBAC object owned by the Switch of its name or a binding of only that switch's identities

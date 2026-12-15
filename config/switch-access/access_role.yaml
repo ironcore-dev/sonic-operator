@@ -5,7 +5,7 @@
 # holds every verb the per-switch Role grants (without resourceNames), plus
 # the writes of the per-switch Roles, RoleBindings and Lease, and list on
 # Roles and RoleBindings to find those of every identity of a switch by
-# their label. The switch can
+# their name, and the bindings that refer to them. The switch can
 # never create its Lease, because create cannot be restricted by
 # resourceNames; the approver creates it before the RoleBinding. RBAC alone
 # would let the approver bind this Role, which reads every Secret here, to

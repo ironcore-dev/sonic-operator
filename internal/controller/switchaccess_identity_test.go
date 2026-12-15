@@ -205,8 +205,12 @@ var _ = Describe("Switch access of revoked identities and objects of others", Or
 			&api.Switch{ObjectMeta: metav1.ObjectMeta{Name: name}},
 		}
 		for _, k := range []accessKind{kindRoleBinding, kindClusterRoleBinding, kindRole, kindClusterRole} {
-			listed, _ := k.list(ctx, k8sClient, client.MatchingLabels{switchAccessLabelSwitch: name})
-			objs = append(objs, listed...)
+			listed, _ := k.list(ctx, k8sClient)
+			for _, o := range listed {
+				if accessNameOf(o.GetName(), k.namespaced, name) {
+					objs = append(objs, o)
+				}
+			}
 		}
 		for _, o := range append(objs, extra...) {
 			release(o)
@@ -222,10 +226,36 @@ var _ = Describe("Switch access of revoked identities and objects of others", Or
 		}
 		return false, false
 	}
+	// grantedLeaving reports whether Grant wrote the access and reported
+	// objects left that cannot reach it.
+	grantedLeaving := func(err error) bool {
+		var e *RevocationIncompleteError
+		return errors.As(err, &e) && e.Granted && !e.blocksGrant()
+	}
+	reconcile := func(name string) error {
+		_, err := access.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
+		return err
+	}
+	condition := func(name string) *metav1.Condition {
+		return meta.FindStatusCondition(getSwitch(name).Status.Conditions, api.SwitchConditionAccessRevocationIncomplete)
+	}
+	// unlabel removes the per-switch labels from an object, as a GitOps tool
+	// that re-labels what it adopts would; the owner reference stays.
+	unlabel := func(o client.Object) {
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(o), o)).To(Succeed())
+		o.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "gitops"})
+		Expect(k8sClient.Update(ctx, o)).To(Succeed())
+	}
+	gone := func(o client.Object) {
+		ExpectWithOffset(1, k8sClient.Get(ctx, client.ObjectKeyFromObject(o), o)).To(Satisfy(apierrors.IsNotFound), "%T %s", o, o.GetName())
+	}
 
 	// A binding someone made, of another name than the switch's, to the
 	// role of an identity that is revoked later: the role is never written
-	// again under that name, so the binding grants nothing for good.
+	// again under that name, so the binding grants nothing for good. The
+	// approver may not delete it (the policy admits deletes only under the
+	// switch's names), so it is reported; it does not hold up the grant of
+	// the next identity, whose roles it does not refer to.
 	It("never gives the old identity access back through a RoleBinding of another name to its Role", func() {
 		const name = "zzr-sidebind"
 		sw := enrolledSwitch(name, "AA:BB:CC:00:7A:01")
@@ -239,14 +269,17 @@ var _ = Describe("Switch access of revoked identities and objects of others", Or
 
 		bumpSwitch(name)
 		revokeErr := access.Revoke(ctx, name, string(sw.UID))
-		Expect(revokeErr).NotTo(HaveOccurred())
+		stuck, blocks := incomplete(revokeErr)
+		Expect(stuck).To(BeTrue(), "the side binding is reported: %v", revokeErr)
+		Expect(blocks).To(BeFalse(), "%v", revokeErr)
+		Expect(revokeErr).To(MatchError(ContainSubstring("RoleBinding " + api.SwitchConfigNamespace + "/" + side.Name)))
 		Expect(accessOf(old, name)).To(BeEmpty(), "right after revocation")
 
 		sw = enrollAt(name)
-		Expect(access.Grant(ctx, sw)).To(Succeed())
+		Expect(access.Grant(ctx, sw)).To(Satisfy(grantedLeaving))
 		Expect(accessOf(identity(sw), name)).To(HaveLen(5), "the new generation is granted")
 		Expect(accessOf(old, name)).To(BeEmpty(), "the revoked generation-1 identity must not regain access after the next grant")
-		Expect(access.Grant(ctx, sw)).To(Succeed())
+		Expect(access.Grant(ctx, sw)).To(Satisfy(grantedLeaving))
 		Expect(accessOf(old, name)).To(BeEmpty(), "nor after drift repair")
 	})
 
@@ -262,12 +295,205 @@ var _ = Describe("Switch access of revoked identities and objects of others", Or
 		Expect(k8sClient.Create(ctx, side)).To(Succeed())
 
 		bumpSwitch(name)
-		Expect(access.Revoke(ctx, name, string(sw.UID))).To(Succeed())
+		revokeErr := access.Revoke(ctx, name, string(sw.UID))
+		Expect(revokeErr).To(MatchError(ContainSubstring("ClusterRoleBinding " + side.Name)))
 		Expect(accessOf(old, name)).To(BeEmpty(), "right after revocation")
 		sw = enrollAt(name)
-		Expect(access.Grant(ctx, sw)).To(Succeed())
+		Expect(access.Grant(ctx, sw)).To(Satisfy(grantedLeaving))
 		Expect(accessOf(identity(sw), name)).To(HaveLen(5))
 		Expect(accessOf(old, name)).To(BeEmpty(), "the revoked identity must not regain get/delete on the renewal request")
+	})
+
+	// Per-identity objects that lost their labels (a GitOps tool re-labels
+	// what it adopts; the owner reference stays) are found by their names
+	// and deleted, under the policy's unlabelled-delete rule.
+	It("revokes an identity whose per-identity objects lost their labels", func() {
+		const name = "zzr-unlabelled"
+		sw := enrolledSwitch(name, "AA:BB:CC:00:7A:11")
+		old := identity(sw)
+		DeferCleanup(cleanup, name)
+		Expect(reconcile(name)).To(Succeed())
+		Expect(accessOf(old, name)).To(HaveLen(5))
+		objs := []client.Object{
+			&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: SwitchRoleName(old)}},
+			&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: SwitchRoleName(old)}},
+			&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: SwitchRenewalRoleName(old)}},
+			&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: SwitchRenewalRoleName(old)}},
+		}
+		for _, o := range objs {
+			unlabel(o)
+		}
+		bumpSwitch(name)
+		Expect(reconcile(name)).To(Succeed())
+		for _, o := range objs {
+			gone(o)
+		}
+		Expect(accessOf(old, name)).To(BeEmpty())
+		enrollAt(name)
+		Expect(reconcile(name)).To(Succeed())
+		Expect(accessOf(identity(getSwitch(name)), name)).To(HaveLen(5), "gen 2 granted")
+		Expect(accessOf(old, name)).To(BeEmpty())
+		Expect(condition(name)).To(BeNil())
+	})
+
+	// A side binding to a Role that lost its labels: the Role is found by
+	// its name and deleted; the binding, which the approver may not delete,
+	// is reported until it is gone, and grants nothing.
+	It("revokes a Role that lost its labels under a side binding, and reports the binding until it is gone", func() {
+		const name = "zzr-sidebind2"
+		sw := enrolledSwitch(name, "AA:BB:CC:00:7A:12")
+		old := identity(sw)
+		side := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: name + "-debug"},
+			RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: SwitchRoleName(old)},
+			Subjects: []rbacv1.Subject{user(old)}}
+		DeferCleanup(cleanup, name, side)
+		Expect(reconcile(name)).To(Succeed())
+		Expect(k8sClient.Create(ctx, side)).To(Succeed())
+		role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: SwitchRoleName(old)}}
+		unlabel(role)
+		bumpSwitch(name)
+		Expect(reconcile(name)).To(MatchError(ContainSubstring(side.Name)))
+		gone(role)
+		Expect(accessOf(old, name)).To(BeEmpty())
+		cond := condition(name)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Reason).To(Equal(ReasonAccessRevocationIncomplete))
+		Expect(cond.Message).To(ContainSubstring(side.Name))
+
+		enrollAt(name)
+		Expect(reconcile(name)).To(Satisfy(grantedLeaving), "the side binding refers to no role of gen 2")
+		Expect(accessOf(identity(getSwitch(name)), name)).To(HaveLen(5), "gen 2 granted")
+		Expect(accessOf(old, name)).To(BeEmpty())
+		Expect(condition(name)).NotTo(BeNil(), "still reported while the side binding exists")
+
+		Expect(k8sClient.Delete(ctx, side)).To(Succeed())
+		Expect(reconcile(name)).To(Succeed())
+		Expect(condition(name)).To(BeNil(), "gone with its cause")
+	})
+
+	// A binding of any name to a role of the current identity, made by
+	// someone else, blocks writing that role: after a revocation without a
+	// generation bump, re-enrolling would otherwise give the binding's
+	// subject the role again. Subjects of another switch included.
+	It("does not re-create a revoked role of the same identity while a binding of another name refers to it", func() {
+		const name = "zzr-regrant"
+		sw := enrolledSwitch(name, "AA:BB:CC:00:7A:13")
+		id := identity(sw)
+		other := "switch:zzr-other-switch:000000000000:1"
+		side := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: "zzr-debug-regrant"},
+			RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: SwitchRoleName(id)},
+			Subjects: []rbacv1.Subject{user(other)}}
+		DeferCleanup(cleanup, name, side)
+		Expect(reconcile(name)).To(Succeed())
+		Expect(k8sClient.Create(ctx, side)).To(Succeed())
+
+		// Revoked without a bump: the enrollment is taken back.
+		sw = getSwitch(name)
+		sw.Status.EnrolledProvisioningGeneration = 0
+		Expect(k8sClient.Status().Update(ctx, sw)).To(Succeed())
+		err := reconcile(name)
+		_, blocks := incomplete(err)
+		Expect(blocks).To(BeTrue(), "%v", err)
+		Expect(accessOf(other, name)).To(BeEmpty())
+		Expect(condition(name).Reason).To(Equal(ReasonAccessGrantBlocked))
+
+		// Re-enrolled at the same generation.
+		enrollAt(name)
+		err = reconcile(name)
+		_, blocks = incomplete(err)
+		Expect(blocks).To(BeTrue(), "%v", err)
+		Expect(err).To(MatchError(ContainSubstring(side.Name)))
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: SwitchRoleName(id)}, &rbacv1.Role{})).To(Satisfy(apierrors.IsNotFound))
+		Expect(accessOf(other, name)).To(BeEmpty(), "another switch's identity must not reach this switch's objects")
+		Expect(accessOf(id, name)).To(BeEmpty())
+		Expect(condition(name).Reason).To(Equal(ReasonAccessGrantBlocked))
+
+		Expect(k8sClient.Delete(ctx, side)).To(Succeed())
+		Expect(reconcile(name)).To(Succeed())
+		Expect(accessOf(id, name)).To(HaveLen(5))
+		Expect(condition(name)).To(BeNil())
+	})
+
+	// The legacy names are found by name too, whatever their labels: an
+	// unlabelled legacy Role and RoleBinding the Switch owns are deleted.
+	It("revokes unlabelled objects under the legacy names", func() {
+		const name = "zzr-legacy-unlabelled"
+		sw := enrolledSwitch(name, "AA:BB:CC:00:7A:14")
+		id := identity(sw)
+		ns := api.SwitchConfigNamespace
+		owner := []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Switch", Name: name, UID: sw.UID, Controller: ptrTo(true)}}
+		legacyRenewal := legacyAccessName(name, false)
+		legacy := []client.Object{
+			&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, OwnerReferences: owner},
+				RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name}, Subjects: []rbacv1.Subject{user(id)}},
+			&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, OwnerReferences: owner}, Rules: switchRules(name)},
+			&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: legacyRenewal, OwnerReferences: owner}, Rules: renewalRules(name)},
+		}
+		DeferCleanup(cleanup, name)
+		for _, o := range legacy {
+			Expect(k8sClient.Create(ctx, o)).To(Succeed())
+		}
+		bumpSwitch(name)
+		Expect(access.Revoke(ctx, name, string(sw.UID))).To(Succeed())
+		for _, o := range legacy {
+			gone(o)
+		}
+	})
+
+	// The fallback to the legacy RoleBinding in a renewal checks its owner's
+	// UID: one of an earlier Switch of the same name does not approve.
+	It("does not approve a renewal on a legacy RoleBinding of another Switch object", func() {
+		const name = "zzr-legacy-uid"
+		sw := enrolledSwitch(name, "AA:BB:CC:00:7A:15")
+		id := identity(sw)
+		rb := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: name, Labels: switchAccessLabels(name),
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Switch", Name: name,
+				UID: types.UID("00000000-0000-0000-0000-0000000000aa"), Controller: ptrTo(true)}}},
+			RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name}, Subjects: []rbacv1.Subject{user(id)}}
+		DeferCleanup(cleanup, name, rb)
+		Expect(k8sClient.Create(ctx, rb)).To(Succeed())
+		approver := &CSRApproverReconciler{Client: approverClient, APIReader: approverClient, Access: access}
+		parsed, ok := enrollment.ParseSwitchUsername(id)
+		Expect(ok).To(BeTrue())
+		reason, err := approver.checkRenewalAccess(ctx, getSwitch(name), parsed)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(reason).To(ContainSubstring("revoked"))
+	})
+
+	// The policy bounds the generation in a name to int64, so the approver
+	// cannot write a name the controller cannot parse; a labelled object of
+	// the switch under such a name, written by someone else, is revoked by
+	// its prefix.
+	It("bounds the generation the approver may write, and revokes a labelled object under an out-of-range generation", func() {
+		const name = "zzr-biggen"
+		sw := enrolledSwitch(name, "AA:BB:CC:00:7A:16")
+		tag := api.SwitchIdentityTag(sw.UID)
+		om := func(objName string) metav1.ObjectMeta {
+			return metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: objName, Labels: switchAccessLabels(name),
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Switch", Name: name, UID: sw.UID, Controller: ptrTo(true)}}}
+		}
+		pair := func(id string) (*rbacv1.Role, *rbacv1.RoleBinding) {
+			n := SwitchRoleName(id)
+			return &rbacv1.Role{ObjectMeta: om(n), Rules: switchRules(name)},
+				&rbacv1.RoleBinding{ObjectMeta: om(n), RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: n}, Subjects: []rbacv1.Subject{user(id)}}
+		}
+		maxRole, maxRB := pair("switch:" + name + ":" + tag + ":9223372036854775807")
+		bigRole, bigRB := pair("switch:" + name + ":" + tag + ":9999999999999999999")
+		overRole, _ := pair("switch:" + name + ":" + tag + ":9223372036854775808")
+		DeferCleanup(cleanup, name, maxRole, maxRB, bigRole, bigRB)
+		Expect(approverClient.Create(ctx, bigRole.DeepCopy())).To(MatchError(ContainSubstring("sonic-operator-csr-approver-rbac")))
+		Expect(approverClient.Create(ctx, overRole.DeepCopy())).To(MatchError(ContainSubstring("sonic-operator-csr-approver-rbac")))
+		Expect(approverClient.Create(ctx, maxRole)).To(Succeed(), "the largest int64 is admitted")
+		Expect(approverClient.Create(ctx, maxRB)).To(Succeed())
+		Expect(k8sClient.Create(ctx, bigRole)).To(Succeed())
+		Expect(k8sClient.Create(ctx, bigRB)).To(Succeed())
+		Expect(accessOf("switch:"+name+":"+tag+":9999999999999999999", name)).NotTo(BeEmpty())
+
+		bumpSwitch(name)
+		Expect(reconcile(name)).To(Succeed())
+		for _, o := range []client.Object{maxRole, maxRB, bigRole, bigRB} {
+			gone(o)
+		}
 	})
 
 	// One transient conflict on the release of a held binding with a second
@@ -314,33 +540,50 @@ var _ = Describe("Switch access of revoked identities and objects of others", Or
 	// blocks the grant; that is reported on the Switch, not retried
 	// silently. One at the switch's name of an earlier release grants
 	// nothing and blocks nothing.
+	// On the real path: the CSR approver records the generation, the grant
+	// fails, the approver takes the generation back, and the switch access
+	// controller then sees a switch that is not enrolled.
 	It("reports on the Switch an operator-made Role that blocks the grant", func() {
 		const name = "zzr-foreign-role"
-		sw := enrolledSwitch(name, "AA:BB:CC:00:7A:04")
+		sw := &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: api.SwitchSpec{
+			MacAddress: "AA:BB:CC:00:7A:04", SerialNumber: "SN-" + name, ProvisioningGeneration: 1}}
+		Expect(k8sClient.Create(ctx, sw)).To(Succeed())
 		role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: SwitchRoleName(identity(sw))},
 			Rules: []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"secrets"}, ResourceNames: []string{name}, Verbs: []string{"get"}}}}
 		legacyRole := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: name},
 			Rules: []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"configmaps"}, ResourceNames: []string{name}, Verbs: []string{"get"}}}}
 		DeferCleanup(cleanup, name, role, legacyRole)
 		Expect(k8sClient.Create(ctx, role)).To(Succeed())
-		_, err := access.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
+		approver := &CSRApproverReconciler{Client: approverClient, APIReader: approverClient, Access: access, Recorder: recorder}
+
+		err := approver.grant(ctx, getSwitch(name))
 		stuck, blocks := incomplete(err)
 		Expect(stuck).To(BeTrue(), "%v", err)
 		Expect(blocks).To(BeTrue(), "%v", err)
 		Expect(err).To(MatchError(ContainSubstring("Role " + api.SwitchConfigNamespace + "/" + role.Name)))
-		cond := meta.FindStatusCondition(getSwitch(name).Status.Conditions, api.SwitchConditionAccessRevocationIncomplete)
-		Expect(cond).NotTo(BeNil(), "a Role that blocks enrollment until an operator removes it must be reported on the Switch (err: %v)", err)
+		Expect(getSwitch(name).Status.EnrolledProvisioningGeneration).To(BeZero(), "ungrant took the generation back")
+		cond := condition(name)
+		Expect(cond).NotTo(BeNil(), "the approver's refused grant is reported on the Switch")
 		Expect(cond.Reason).To(Equal(ReasonAccessGrantBlocked))
 		Expect(recorder.has(name, ReasonAccessGrantBlocked)).To(BeTrue())
 		Expect(recorder.has(role.Name, ReasonAccessGrantBlocked)).To(BeTrue())
+
+		err = reconcile(name)
+		_, blocks = incomplete(err)
+		Expect(blocks).To(BeTrue(), "%v", err)
+		cond = condition(name)
+		Expect(cond).NotTo(BeNil(), "the switch access controller keeps it while the Role exists (err: %v)", err)
+		Expect(cond.Reason).To(Equal(ReasonAccessGrantBlocked))
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(role), role)).To(Succeed())
 		Expect(role.Labels).To(BeEmpty(), "the approver does not take it over")
 
 		Expect(k8sClient.Delete(ctx, role)).To(Succeed())
 		Expect(k8sClient.Create(ctx, legacyRole)).To(Succeed())
-		_, err = access.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
-		Expect(err).NotTo(HaveOccurred())
-		Expect(meta.FindStatusCondition(getSwitch(name).Status.Conditions, api.SwitchConditionAccessRevocationIncomplete)).To(BeNil())
+		Expect(reconcile(name)).To(Succeed())
+		Expect(condition(name)).To(BeNil(), "gone with its cause")
+		Expect(approver.grant(ctx, getSwitch(name))).To(Succeed())
+		Expect(reconcile(name)).To(Succeed())
+		Expect(condition(name)).To(BeNil())
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(legacyRole), legacyRole)).To(Succeed(), "left alone")
 		Expect(accessOf(identity(sw), name)).To(HaveLen(5))
 	})
@@ -474,7 +717,9 @@ var _ = Describe("Switch access of revoked identities and objects of others", Or
 		Expect(err).NotTo(HaveOccurred())
 		Expect(reason).To(BeEmpty())
 
-		Expect(access.Grant(ctx, sw)).To(Succeed())
+		// The side binding is reported (the approver may not delete it); it
+		// refers to no role of the current identity, so the access is written.
+		Expect(access.Grant(ctx, sw)).To(Satisfy(grantedLeaving))
 		for _, o := range legacy {
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(o), o)).To(Satisfy(apierrors.IsNotFound), "%T %s", o, o.GetName())
 		}
@@ -486,9 +731,11 @@ var _ = Describe("Switch access of revoked identities and objects of others", Or
 
 		// The old names are never written again, whatever binds them.
 		bumpSwitch(name)
-		Expect(access.Revoke(ctx, name, string(sw.UID))).To(Succeed())
+		stuck, blocks := incomplete(access.Revoke(ctx, name, string(sw.UID)))
+		Expect(stuck).To(BeTrue())
+		Expect(blocks).To(BeFalse())
 		sw = enrollAt(name)
-		Expect(access.Grant(ctx, sw)).To(Succeed())
+		Expect(access.Grant(ctx, sw)).To(Satisfy(grantedLeaving))
 		Expect(accessOf(id, name)).To(BeEmpty())
 		Expect(accessOf(alice.Name, name)).To(BeEmpty())
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, &rbacv1.Role{})).To(Satisfy(apierrors.IsNotFound))
@@ -540,6 +787,17 @@ var _ = Describe("Switch access of revoked identities and objects of others", Or
 			// a namespaced name in the cluster-wide scheme and the reverse
 			&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "sonic-switch-renewal:zzr-p6:" + tag + ":1", OwnerReferences: owner(api.GroupVersion.String(), "zzr-p6")}},
 			&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "sonic-switch:zzr-p6:" + tag + ":1", OwnerReferences: owner(api.GroupVersion.String(), "zzr-p6")}},
+			// a generation beyond int64: the unlabelled delete needs a valid
+			// per-identity name, the prefix alone admits only labelled deletes
+			&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "sonic-switch:zzr-p8:" + tag + ":9223372036854775808", OwnerReferences: owner(api.GroupVersion.String(), "zzr-p8")}},
+			&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "sonic-switch:zzr-p8:" + tag + ":99999999999999999999"}, RoleRef: ref("Role", "x"),
+				Subjects: []rbacv1.Subject{user("switch:zzr-p8:" + tag + ":1")}},
+			// a binding of another name, of only the switch's identities, to
+			// a role of the switch: reported, never deleted
+			&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "zzr-p9-debug"}, RoleRef: ref("Role", "sonic-switch:zzr-p9:"+tag+":1"),
+				Subjects: []rbacv1.Subject{user("switch:zzr-p9:" + tag + ":1")}},
+			&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "zzr-p9-debug"}, RoleRef: ref("ClusterRole", "sonic-switch-renewal:zzr-p9:"+tag+":1"),
+				Subjects: []rbacv1.Subject{user("switch:zzr-p9:" + tag + ":1")}},
 		}
 		for _, o := range objs {
 			Expect(k8sClient.Create(ctx, o)).To(Succeed(), "%T %s", o, o.GetName())
