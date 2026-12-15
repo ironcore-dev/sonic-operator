@@ -64,3 +64,35 @@ func TestIntentProductChanged(t *testing.T) {
 		t.Errorf("creation and deletion must pass")
 	}
 }
+
+// TestFinalizing: a deleted Subnet is finalized while it carries the intent
+// finalizer, or records device objects and has not been finalized.
+func TestFinalizing(t *testing.T) {
+	now := metav1.Now()
+	deleted := func(finalizers []string, devices bool, finalized bool) *api.Subnet {
+		s := &api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "s", DeletionTimestamp: &now, Finalizers: finalizers}}
+		if devices {
+			s.Status.DeviceObjects = []api.IntentDeviceObject{{Kind: "SwitchVLAN", Name: "v", UID: "u"}}
+		}
+		if finalized {
+			s.Status.Conditions = []metav1.Condition{{Type: api.SubnetConditionFinalized, Status: metav1.ConditionTrue, Reason: api.SubnetConditionFinalized}}
+		}
+		return s
+	}
+	cases := []struct {
+		name string
+		s    *api.Subnet
+		want bool
+	}{
+		{"live", &api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "s", Finalizers: []string{intentSubnetFinalizer}}}, false},
+		{"intent finalizer", deleted([]string{intentSubnetFinalizer}, true, true), true},
+		{"device objects", deleted([]string{"tenant.example.com/keep"}, true, false), true},
+		{"finalized", deleted([]string{"tenant.example.com/keep"}, true, true), false},
+		{"nothing", deleted([]string{"tenant.example.com/keep"}, false, false), false},
+	}
+	for _, c := range cases {
+		if got := finalizing(c.s); got != c.want {
+			t.Errorf("%s: got %t, want %t", c.name, got, c.want)
+		}
+	}
+}

@@ -37,8 +37,9 @@ const intentReasonCompilerDisabled = "IntentCompilerDisabled"
 // once the VLANs are removed from the switches. When a step fails, it keeps
 // the finalizer and reports why in the Subnet's Compiled condition (reason
 // IntentCompilerDisabled), and tries again every minute. A deleted Subnet
-// whose tenant removed the finalizer but whose status records device objects
-// (a foreground deletion waits for them) is finalized the same way.
+// whose tenant removed the finalizer but that still has a product that is
+// not released (a foreground deletion waits for them) is finalized the same
+// way, once: afterwards its status records the condition Finalized.
 //
 // It looks only at Subnets that are being deleted and carry the finalizer,
 // which only the intent compiler adds, so it writes nothing in a cluster that
@@ -104,11 +105,14 @@ func (r *IntentDisabledSubnetReconciler) SetupWithManager(mgr ctrl.Manager) erro
 		Complete(r)
 }
 
-// finalizing reports whether a Subnet is being deleted and has something to
-// finalize: the intent finalizer, or recorded device objects.
+// finalizing reports whether a Subnet is being deleted and may have something
+// to finalize: the intent finalizer, or recorded device objects while its
+// status does not record that it was finalized (the condition Finalized; see
+// finalizeSubnet, which checks the device objects themselves).
 func finalizing(o client.Object) bool {
 	s, ok := o.(*api.Subnet)
-	return ok && !s.DeletionTimestamp.IsZero() && (controllerutil.ContainsFinalizer(s, intentSubnetFinalizer) || len(s.Status.DeviceObjects) > 0)
+	return ok && !s.DeletionTimestamp.IsZero() &&
+		(controllerutil.ContainsFinalizer(s, intentSubnetFinalizer) || (len(s.Status.DeviceObjects) > 0 && !subnetFinalized(s)))
 }
 
 // SubnetCRDInstalled reports whether the API server serves the Subnet kind,

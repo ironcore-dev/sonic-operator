@@ -16,6 +16,8 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
@@ -41,6 +43,22 @@ func (h *listHookReader) List(ctx context.Context, list client.ObjectList, opts 
 var _ = Describe("Intent compiler", func() {
 	BeforeEach(ensureSwitchConfigNamespace)
 
+	// earlier are the intent objects that other specs left in the cluster.
+	// reconcileAll leaves them alone: they are on other switches, their own
+	// specs reconciled them, and reconciling every one of them on every
+	// pass made these specs slower with every spec added to the suite.
+	var earlier map[types.UID]bool
+	BeforeEach(func() {
+		earlier = map[types.UID]bool{}
+		for _, list := range []client.ObjectList{&api.VPCList{}, &api.SubnetList{}, &api.ExternalList{}, &api.VPCPeeringList{}} {
+			Expect(k8sClient.List(ctx, list)).To(Succeed())
+			Expect(meta.EachListItem(list, func(o runtime.Object) error {
+				earlier[o.(client.Object).GetUID()] = true
+				return nil
+			})).To(Succeed())
+		}
+	})
+
 	const (
 		leaf1 = "intent-leaf1"
 		leaf2 = "intent-leaf2"
@@ -61,24 +79,36 @@ var _ = Describe("Intent compiler", func() {
 			vpcs := &api.VPCList{}
 			Expect(k8sClient.List(ctx, vpcs)).To(Succeed())
 			for _, v := range vpcs.Items {
+				if earlier[v.UID] {
+					continue
+				}
 				_, err := (&VPCReconciler{c}).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: v.Name}})
 				Expect(err).NotTo(HaveOccurred())
 			}
 			subnets := &api.SubnetList{}
 			Expect(k8sClient.List(ctx, subnets)).To(Succeed())
 			for _, s := range subnets.Items {
+				if earlier[s.UID] {
+					continue
+				}
 				_, err := (&SubnetReconciler{c}).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: s.Name}})
 				Expect(err).NotTo(HaveOccurred())
 			}
 			externals := &api.ExternalList{}
 			Expect(k8sClient.List(ctx, externals)).To(Succeed())
 			for _, e := range externals.Items {
+				if earlier[e.UID] {
+					continue
+				}
 				_, err := (&ExternalReconciler{c}).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: e.Name}})
 				Expect(err).NotTo(HaveOccurred())
 			}
 			peerings := &api.VPCPeeringList{}
 			Expect(k8sClient.List(ctx, peerings)).To(Succeed())
 			for _, p := range peerings.Items {
+				if earlier[p.UID] {
+					continue
+				}
 				_, err := (&VPCPeeringReconciler{c}).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: p.Name}})
 				Expect(err).NotTo(HaveOccurred())
 			}

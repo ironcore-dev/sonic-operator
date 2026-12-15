@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"slices"
 	"strings"
 
@@ -58,21 +59,33 @@ import (
 // asks untagged, a routed interface, a released VLAN, or the attachment of a
 // Subnet that precedes and can get the port).
 //
-// Seeded and bounded: a failure prints the seed and the steps.
+// Seeded and bounded: a failure prints the seed and the steps. By default
+// three seeds run (two without the policy, one with it), which keeps the
+// package's test time down; INTENT_PROPERTY=full runs all six, for example
+// before a change of the intent compiler is merged:
+//
+//	INTENT_PROPERTY=full go test ./internal/controller/ -run TestControllers -ginkgo.focus 'random interleavings'
 var _ = Describe("Intent trust rule under random interleavings", func() {
 	BeforeEach(ensureSwitchConfigNamespace)
 
-	for _, seed := range []uint64{1, 2, 3, 4} {
+	without, with := []uint64{1, 2}, []uint64{5}
+	if os.Getenv("INTENT_PROPERTY") == "full" {
+		without, with = []uint64{1, 2, 3, 4}, []uint64{5, 6}
+	}
+	for _, seed := range without {
 		It(fmt.Sprintf("keeps tenants apart and converges (seed %d)", seed), func() {
 			runIntentProperty(seed, 40, false)
 		})
 	}
-	for _, seed := range []uint64{5, 6} {
+	for _, seed := range with {
 		It(fmt.Sprintf("keeps tenants apart and converges with the policy in force (seed %d)", seed), func() {
 			runIntentProperty(seed, 40, true)
 		})
 	}
 })
+
+// tenantFinalizer is a finalizer of the tenant's own.
+const tenantFinalizer = "tenant.example.com/keep"
 
 //nolint:gocyclo // One case per actor and action, and the checks.
 func runIntentProperty(seed uint64, steps int, policy bool) {
@@ -133,8 +146,10 @@ func runIntentProperty(seed uint64, steps int, policy bool) {
 	var log []string
 	step := func(format string, args ...any) { log = append(log, fmt.Sprintf(format, args...)) }
 	defer func() {
-		if CurrentSpecReport().Failed() {
+		// A failure panics out of the spec before the report says so.
+		if r := recover(); r != nil {
 			GinkgoWriter.Printf("seed %d (policy %v) steps:\n  %s\n", seed, policy, strings.Join(log, "\n  "))
+			panic(r)
 		}
 	}()
 	asked := map[types.UID]map[string]bool{} // Subnet UID -> switch/port ever asked for
@@ -419,7 +434,16 @@ func runIntentProperty(seed uint64, steps int, policy bool) {
 			vpc, what := "", ""
 			if by := v.Annotations[IntentReleasedByAnnotation]; by != "" {
 				parts := strings.Split(by, "/")
-				vpc, what = vpcOf[types.UID(parts[len(parts)-1])], "released "+v.Name
+				uid := types.UID(parts[len(parts)-1])
+				if slices.ContainsFunc(v.Spec.Members, func(m api.SwitchVLANMember) bool { return !asked[uid][v.Spec.SwitchRef.Name+"/"+m.InterfaceName] }) {
+					// A hold of a forged SwitchVLAN that named the Subnet as
+					// its controller (its members are none the Subnet ever
+					// asked for: a released product carries only asked ones,
+					// see above). It keeps the VLAN and ports from everybody
+					// and belongs to no VPC.
+					continue
+				}
+				vpc, what = vpcOf[uid], "released "+v.Name
 			} else if _, uid := intentControllerOf(v); uid != "" && !forgedUIDs[v.UID] {
 				// The compiler created it for the Subnet (a status lost since,
 				// or a record not written yet): its ports may be on the switch.
@@ -515,6 +539,125 @@ func runIntentProperty(seed uint64, steps int, policy bool) {
 			}
 		}
 	}
+	// externalLiveness checks that every live External records every object
+	// that names it as its controller (no External is forged against or loses
+	// its status here), that it announces nothing any more, and that it
+	// routes its port unless something real refuses it: another routed
+	// interface on the port, a VLAN that carries it, a Subnet's record of it,
+	// the attachment of a Subnet that precedes, or another External on the
+	// same switch that precedes.
+	externalLiveness := func() {
+		GinkgoHelper()
+		externals := listExternals()
+		subnets := listSubnets()
+		vlans := &api.SwitchVLANList{}
+		Expect(k8sClient.List(ctx, vlans)).To(Succeed())
+		l3s := &api.SwitchL3InterfaceList{}
+		Expect(k8sClient.List(ctx, l3s)).To(Succeed())
+		sel := selects()
+		for _, e := range externals {
+			if !e.DeletionTimestamp.IsZero() {
+				continue
+			}
+			compiled := meta.FindStatusCondition(e.Status.Conditions, api.IntentConditionCompiled)
+			for _, obj := range deviceObjects("L3Interface", "BGP", "BGPPeer") {
+				if claimsOwner(obj, &e) && !provenBy(&e.Status, obj) {
+					Fail(fmt.Sprintf("seed %d: %T %s, which the compiler created for External %s, is not recorded after the manager ran (Compiled: %v)", seed, obj, obj.GetName(), e.Name, compiled))
+				}
+			}
+			Expect(e.Status.Creating).To(BeEmpty(), "seed %d: External %s still announces %v after the manager ran", seed, e.Name, e.Status.Creating)
+			sw, port := e.Spec.Switch, e.Spec.InterfaceName
+			if slices.ContainsFunc(l3s.Items, func(l3 api.SwitchL3Interface) bool {
+				return provenBy(&e.Status, &l3) && l3.Spec.SwitchRef.Name == sw && l3.Spec.Name == port
+			}) {
+				continue
+			}
+			var blockers []string
+			for i := range l3s.Items {
+				if l3 := &l3s.Items[i]; l3.Spec.SwitchRef.Name == sw && l3.Spec.Name == port && !provenBy(&e.Status, l3) {
+					blockers = append(blockers, "SwitchL3Interface "+l3.Name)
+				}
+			}
+			for i := range vlans.Items {
+				if v := &vlans.Items[i]; v.Spec.SwitchRef.Name == sw && slices.ContainsFunc(v.Spec.Members, func(m api.SwitchVLANMember) bool { return m.InterfaceName == port }) {
+					blockers = append(blockers, "SwitchVLAN "+v.Name)
+				}
+			}
+			for _, t := range subnets {
+				if slices.ContainsFunc(recordedVLANMembers(&t)[sw], func(m api.SwitchVLANMember) bool { return m.InterfaceName == port }) {
+					blockers = append(blockers, "the record of Subnet "+t.Name)
+				}
+				if t.DeletionTimestamp.IsZero() && precedes(&t, &e, runs(&t.Status.IntentStatus), runs(&e.Status)) && sel[t.Spec.VPC][sw] &&
+					slices.ContainsFunc(t.Spec.Attachments, func(a api.SubnetAttachment) bool { return a.Switch == sw && a.InterfaceName == port }) {
+					blockers = append(blockers, "the attachment of Subnet "+t.Name)
+				}
+			}
+			for _, o := range externals {
+				if o.UID != e.UID && o.Spec.Switch == sw && (o.Spec.VPC == e.Spec.VPC || o.Spec.InterfaceName == port) && precedes(&o, &e, runs(&o.Status), runs(&e.Status)) {
+					blockers = append(blockers, "External "+o.Name)
+				}
+			}
+			if len(blockers) == 0 {
+				Fail(fmt.Sprintf("seed %d: External %s does not route %s/%s after the manager ran, and nothing uses the port (Compiled: %v)", seed, e.Name, sw, port, compiled))
+			}
+		}
+		for _, s := range subnets {
+			if s.DeletionTimestamp.IsZero() && !subnetRefused(subnets, &s) {
+				for _, rec := range s.Status.Creating {
+					// A record stays only while its object exists, names the
+					// Subnet as its controller and is not recorded yet (a switch
+					// whose products are kept unchanged).
+					if !slices.ContainsFunc(deviceObjects(compileKindVLAN, "VLANVNI"), func(o client.Object) bool { return creationMatches(rec, o) && claimsOwner(o, &s) }) {
+						Fail(fmt.Sprintf("seed %d: Subnet %s still announces %v, which matches none of its objects", seed, s.Name, rec))
+					}
+				}
+			}
+		}
+	}
+	// terminatingLiveness checks that every deleted Subnet that is still
+	// there (its tenant's finalizer, or a foreground deletion, which nothing
+	// completes here) was finalized once, and that after the release group
+	// deleted what holds its VLANs and ports, nothing holds them again.
+	terminatingLiveness := func() {
+		GinkgoHelper()
+		var terminating []api.Subnet
+		for _, s := range listSubnets() {
+			if !s.DeletionTimestamp.IsZero() {
+				terminating = append(terminating, s)
+			}
+		}
+		if len(terminating) == 0 {
+			return
+		}
+		for _, s := range terminating {
+			Expect(meta.IsStatusConditionTrue(s.Status.Conditions, api.SubnetConditionFinalized)).To(BeTrue(),
+				"seed %d: deleted Subnet %s (finalizers %v) is not finalized after the manager ran (Compiled: %v)", seed, s.Name, s.Finalizers, meta.FindStatusCondition(s.Status.Conditions, api.IntentConditionCompiled))
+		}
+		heldFor := func() []string {
+			var out []string
+			for _, o := range deviceObjects(compileKindVLAN) {
+				for _, s := range terminating {
+					if o.GetAnnotations()[IntentReleasedByAnnotation] == releasedBy(intentKindSubnet, &s) {
+						out = append(out, o.GetName())
+					}
+				}
+			}
+			return out
+		}
+		for _, name := range heldFor() {
+			step("the release group deletes %s", name)
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: name}}))).To(Succeed())
+		}
+		for _, s := range terminating {
+			// An event of the Subnet.
+			s.Annotations = map[string]string{"tenant.example.com/touched": "y"}
+			Expect(client.IgnoreNotFound(k8sClient.Update(ctx, &s))).To(Succeed())
+		}
+		for range 2 {
+			manager(true)
+		}
+		Expect(heldFor()).To(BeEmpty(), "seed %d: a finalized Subnet holds its VLAN and ports again after the release group freed them", seed)
+	}
 	markKnown := func() {
 		for _, o := range deviceObjects(allKinds...) {
 			known[o.GetUID()] = true
@@ -609,7 +752,7 @@ func runIntentProperty(seed uint64, steps int, policy bool) {
 				continue
 			}
 			s := subnets[rng.IntN(len(subnets))]
-			switch rng.IntN(3) {
+			switch rng.IntN(4) {
 			case 0:
 				s.Spec.Attachments = append(s.Spec.Attachments, randomAttachments()...)
 				slices.SortFunc(s.Spec.Attachments, func(a, b api.SubnetAttachment) int {
@@ -629,6 +772,11 @@ func runIntentProperty(seed uint64, steps int, policy bool) {
 			case 2:
 				s.Labels = map[string]string{api.IntentKindLabel: intentKindSubnet, api.IntentNameLabel: s.Name}
 				step("%d tenant labels %s", i, s.Name)
+			case 3:
+				// The tenant's own finalizer keeps the Subnet Terminating
+				// after its deletion, as long as the tenant likes.
+				controllerutil.AddFinalizer(&s, tenantFinalizer)
+				step("%d tenant adds its own finalizer to %s", i, s.Name)
 			}
 			if err := k8sClient.Update(ctx, &s); err != nil {
 				step("  update: %v", err)
@@ -796,6 +944,8 @@ func runIntentProperty(seed uint64, steps int, policy bool) {
 		check()
 	}
 	liveness()
+	externalLiveness()
+	terminatingLiveness()
 
 	// Leave nothing behind for other specs: every reconcile lists all
 	// intent and device objects of the cluster.
@@ -803,7 +953,7 @@ func runIntentProperty(seed uint64, steps int, policy bool) {
 		_ = client.IgnoreNotFound(k8sClient.Delete(ctx, &e))
 	}
 	for _, s := range listSubnets() {
-		controllerutil.RemoveFinalizer(&s, intentSubnetFinalizer)
+		s.Finalizers = nil
 		_ = k8sClient.Update(ctx, &s)
 		_ = client.IgnoreNotFound(k8sClient.Delete(ctx, &s))
 	}

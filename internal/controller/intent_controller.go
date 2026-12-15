@@ -365,6 +365,8 @@ type productOwner struct {
 	name string
 	// vpc is the VPC of a Subnet or External, or the VPC itself.
 	vpc string
+	// deleting is whether the intent object is being deleted.
+	deleting bool
 }
 
 // intentIndex maps device objects to the intent objects whose statuses
@@ -530,7 +532,7 @@ func (c *IntentCompiler) buildIntentIndex(ctx context.Context) (*intentIndex, er
 	}
 	for i := range vpcs.Items {
 		v := &vpcs.Items[i]
-		add(productOwner{kind: intentKindVPC, uid: v.UID, name: v.Name, vpc: v.Name}, &v.Status.IntentStatus)
+		add(productOwner{kind: intentKindVPC, uid: v.UID, name: v.Name, vpc: v.Name, deleting: !v.DeletionTimestamp.IsZero()}, &v.Status.IntentStatus)
 	}
 	subnets, err := c.allSubnets(ctx)
 	if err != nil {
@@ -538,7 +540,7 @@ func (c *IntentCompiler) buildIntentIndex(ctx context.Context) (*intentIndex, er
 	}
 	for i := range subnets {
 		s := &subnets[i]
-		add(productOwner{kind: intentKindSubnet, uid: s.UID, name: s.Name, vpc: s.Spec.VPC}, &s.Status.IntentStatus)
+		add(productOwner{kind: intentKindSubnet, uid: s.UID, name: s.Name, vpc: s.Spec.VPC, deleting: !s.DeletionTimestamp.IsZero()}, &s.Status.IntentStatus)
 	}
 	externals := &api.ExternalList{}
 	if err := c.reader().List(ctx, externals); err != nil {
@@ -546,7 +548,7 @@ func (c *IntentCompiler) buildIntentIndex(ctx context.Context) (*intentIndex, er
 	}
 	for i := range externals.Items {
 		e := &externals.Items[i]
-		add(productOwner{kind: intentKindExternal, uid: e.UID, name: e.Name, vpc: e.Spec.VPC}, &e.Status)
+		add(productOwner{kind: intentKindExternal, uid: e.UID, name: e.Name, vpc: e.Spec.VPC, deleting: !e.DeletionTimestamp.IsZero()}, &e.Status)
 	}
 	return x, nil
 }
@@ -899,6 +901,56 @@ func ownCreation(owner intentOwner, obj client.Object, want client.Object) bool 
 	return containsMembers(allowed, v.Spec.Members)
 }
 
+// policyCreated reports whether obj, which no status records and no
+// write-ahead record announces, is nevertheless the product p that the
+// compiler created for the owner, on the evidence of the admission policy
+// alone: the policy is in force (config/intent-products, as the manager last
+// checked it), under which only the manager can create or change an object
+// that names an intent object in an owner reference or whose name is in the
+// reserved name space; obj names the owner (by UID, which is never reused) as
+// its only owner and controller, under p's deterministic name or its
+// generated form (productGenerateName); it is on p's switch, not being
+// deleted, carries no finalizer but the manager's own and no release
+// annotation, and claims the same target on the switch as p (so taking it
+// moves nothing on the switch); a SwitchVLAN in addition has p's spec apart
+// from its members, which are all ones the owner records or asks for (as in
+// ownCreation).
+//
+// It recovers an owner whose status dropped the record of its own products
+// (an earlier version rebuilt the status of an owner kept Pending from a
+// lagging cache, see currentProducts); such products would otherwise freeze
+// their switch, or refuse an External its own port, for good, and with the
+// policy in force nobody but the manager may delete them. Without the policy
+// nothing is taken on this evidence: anybody who may write device objects can
+// write such an object, and anybody who may delete device objects can delete
+// it, which is the way out documented in docs/usage/intent.md.
+func (c *IntentCompiler) policyCreated(owner intentOwner, obj client.Object, p intentProduct) bool {
+	if !c.ProductPolicy.InForce() || !claimsOwner(obj, owner.obj) || !onlyOwnedBy(owner, obj) || !obj.GetDeletionTimestamp().IsZero() ||
+		!ownFinalizersOnly(obj) || releaseMarked(obj) || compileSourceSwitch(obj) != p.sw || deviceKindOf(obj) != deviceKindOf(p.object) {
+		return false
+	}
+	name := p.object.GetName()
+	if name == "" {
+		return false
+	}
+	generated := productGenerateName(name)
+	if obj.GetName() != name && (!strings.HasPrefix(obj.GetName(), generated) || len(obj.GetName()) != len(generated)+5) {
+		return false
+	}
+	have, ok := productTarget(p.kind, obj)
+	want, wantOK := productTarget(p.kind, p.object)
+	if !ok || !wantOK || have != want {
+		return false
+	}
+	if v, ok := obj.(*api.SwitchVLAN); ok {
+		w := p.object.(*api.SwitchVLAN)
+		haveSpec, wantSpec := v.Spec.DeepCopy(), w.Spec.DeepCopy()
+		haveSpec.Members, wantSpec.Members = nil, nil
+		return equality.Semantic.DeepEqual(haveSpec, wantSpec) && containsMembers(unionMembers(w.Spec.Members, owner.recorded[p.sw]), v.Spec.Members)
+	}
+	return true
+}
+
 // productLister is the reader writeProducts and frozenSwitches list device
 // objects with: the cache, unless the owner's status has write-ahead records.
 // Then an object the compiler created in an earlier reconcile may not be in
@@ -1017,7 +1069,7 @@ func (c *IntentCompiler) frozenSwitches(ctx context.Context, owner intentOwner, 
 			if ownCreation(owner, obj, want) {
 				continue
 			}
-			if wanted && takeable(owner, p, obj) && !slices.ContainsFunc(objs, func(o client.Object) bool {
+			if wanted && (takeable(owner, p, obj) || c.policyCreated(owner, obj, p)) && !slices.ContainsFunc(objs, func(o client.Object) bool {
 				return o.GetUID() != obj.GetUID() && compileSourceSwitch(o) == sw && provenBy(owner.status, o)
 			}) {
 				continue
@@ -1107,6 +1159,15 @@ func (c *IntentCompiler) writeProducts(ctx context.Context, owner intentOwner, k
 			for _, obj := range existing[p.kind] {
 				if _, other := index.owner(obj); mine == nil && !other && !used[obj.GetUID()] &&
 					(claimsOwner(obj, owner.obj) || obj.GetName() == p.object.GetName()) && takeable(owner, p, obj) {
+					mine, taken = obj, true
+				}
+			}
+		}
+		if mine == nil {
+			// The owner's own product whose record was dropped, by the
+			// admission policy's evidence (policyCreated).
+			for _, obj := range existing[p.kind] {
+				if _, other := index.owner(obj); mine == nil && !other && !used[obj.GetUID()] && c.policyCreated(owner, obj, p) {
 					mine, taken = obj, true
 				}
 			}
@@ -1216,6 +1277,24 @@ func (c *IntentCompiler) writeProducts(ctx context.Context, owner intentOwner, k
 			results = append(results, writeResult{product: p, held: mine})
 			continue
 		}
+		if have, ok := productTarget(p.kind, mine); p.kind != compileKindVLAN && ok && have != target {
+			// The product moves to another target on the switch (an
+			// External's interface, the VRF of a VPC it moved to). The
+			// per-kind binding refuses to rewrite an object's target in
+			// place, so the old target would stay configured on the switch
+			// while the object claimed the new one, and nothing would count
+			// the old one (a routed port would look free to another VPC's
+			// Subnet). The old object is deleted instead and stays recorded,
+			// claiming its target, until it is gone; the new one is created
+			// then.
+			if err := client.IgnoreNotFound(c.Delete(ctx, mine, client.Preconditions{UID: ptrTo(mine.GetUID())})); err != nil {
+				return nil, nil, nil, fmt.Errorf("delete %s %s to replace it: %w", productDeviceKind(p.kind), mine.GetName(), err)
+			}
+			problems = append(problems, intentProblem{intentReasonPending, fmt.Sprintf("%s %s is being replaced: its target on switch %s changes from %s to %s; the new one is created once the old one is gone",
+				productDeviceKind(p.kind), mine.GetName(), p.sw, have, target)})
+			results = append(results, writeResult{product: p, held: mine})
+			continue
+		}
 		updated := mine.DeepCopyObject().(client.Object)
 		// Only the spec, our labels and our controller reference are ours.
 		// Finalizers, annotations and status that the per-kind reconcilers
@@ -1283,7 +1362,65 @@ func (c *IntentCompiler) writeProducts(ctx context.Context, owner intentOwner, k
 			removed[obj.GetUID()] = true
 		}
 	}
-	return results, pendingCreations(creating, existing, results, removed, fresh), problems, nil
+	carried, err := c.unlistedRecords(ctx, owner, kinds, existing, results, removed)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	results = append(results, carried...)
+	return results, pendingCreations(owner, creating, existing, results, removed, fresh), problems, nil
+}
+
+// unlistedRecords returns the owner's recorded products (by its status) of
+// the kinds that the listing did not show and that no result or removal
+// covers, when the API server still has them: a cache that has not delivered
+// their create events yet never drops a record (see currentProducts). They
+// are carried over unchanged; the next reconcile, on a cache that shows them,
+// writes or removes them.
+func (c *IntentCompiler) unlistedRecords(ctx context.Context, owner intentOwner, kinds []string, existing map[string][]client.Object, results []writeResult, removed map[types.UID]bool) ([]writeResult, error) {
+	if owner.status == nil {
+		return nil, nil
+	}
+	covered := map[types.UID]bool{}
+	for uid := range removed {
+		covered[uid] = true
+	}
+	for _, r := range results {
+		for _, obj := range []client.Object{r.current, r.held} {
+			if obj != nil {
+				covered[obj.GetUID()] = true
+			}
+		}
+	}
+	var out []writeResult
+	for _, kind := range kinds {
+		listed := map[string]bool{}
+		for _, obj := range existing[kind] {
+			if provenBy(owner.status, obj) {
+				listed[obj.GetName()] = true
+			}
+		}
+		for _, d := range owner.status.DeviceObjects {
+			if d.Kind != productDeviceKind(kind) || listed[d.Name] || (d.UID != "" && covered[d.UID]) {
+				continue
+			}
+			obj, _ := compileObjects(kind)
+			err := c.reader().Get(ctx, client.ObjectKey{Name: d.Name}, obj)
+			switch {
+			case apierrors.IsNotFound(err):
+				continue
+			case err != nil:
+				return nil, err
+			case !provenBy(owner.status, obj) || covered[obj.GetUID()]:
+				continue
+			}
+			res := writeResult{product: intentProduct{kind: kind, sw: compileSourceSwitch(obj), object: obj}, current: obj}
+			if !obj.GetDeletionTimestamp().IsZero() {
+				res.current, res.held = nil, obj
+			}
+			out = append(out, res)
+		}
+	}
+	return out, nil
 }
 
 // deleteExtra deletes a second object the compiler created for a product
@@ -1303,8 +1440,13 @@ func (c *IntentCompiler) deleteExtra(ctx context.Context, obj client.Object) err
 // those whose object exists, is not recorded by the results and was not
 // deleted. A record whose object was recorded or removed is dropped; so is
 // one that matches no object, when the objects were listed from the API
-// server (fresh), because then its create failed.
-func pendingCreations(creating []api.IntentCreation, existing map[string][]client.Object, results []writeResult, removed map[types.UID]bool, fresh bool) []api.IntentCreation {
+// server (fresh), because then its create failed. So is one, when fresh, whose
+// every match does not name the owner as its controller: an object the
+// compiler creates names the owner from the start, so the create failed (an
+// object that is not the owner's had the name, for example a predecessor's
+// released SwitchVLAN that a lagging cache did not show) and the match is
+// somebody else's object, which a record must never announce.
+func pendingCreations(owner intentOwner, creating []api.IntentCreation, existing map[string][]client.Object, results []writeResult, removed map[types.UID]bool, fresh bool) []api.IntentCreation {
 	recorded := map[types.UID]bool{}
 	var objs []client.Object
 	for _, r := range results {
@@ -1322,7 +1464,7 @@ func pendingCreations(creating []api.IntentCreation, existing map[string][]clien
 	for _, rec := range creating {
 		matched, done := false, false
 		for _, obj := range objs {
-			if !creationMatches(rec, obj) {
+			if !creationMatches(rec, obj) || (fresh && !claimsOwner(obj, owner.obj)) {
 				continue
 			}
 			matched = true
@@ -2146,23 +2288,65 @@ func subnetGatewayCondition(generation int64, gateway string) metav1.Condition {
 	}
 }
 
-// currentProducts returns the owner's existing device objects (by its
-// status) unchanged.
+// currentProducts returns the owner's recorded device objects (by its status)
+// unchanged, for a reconcile that keeps them as they are. A record is carried
+// over unless the API server shows that its object is gone (not found, or the
+// name now has another UID): an object the cache does not show yet (its
+// create event has not arrived) stays recorded. A record dropped because a
+// cache lagged would leave the object unrecorded and unannounced
+// (status.creating was cleared when it was recorded); it would then freeze
+// its switch for the owner, or, for an External's routed interface, refuse
+// the owner its own port.
 func (c *IntentCompiler) currentProducts(ctx context.Context, owner intentOwner, kinds []string) ([]writeResult, error) {
 	var results []writeResult
+	if owner.status == nil {
+		return nil, nil
+	}
 	for _, kind := range kinds {
+		deviceKind := productDeviceKind(kind)
+		var records []api.IntentDeviceObject
+		for _, d := range owner.status.DeviceObjects {
+			if d.Kind == deviceKind {
+				records = append(records, d)
+			}
+		}
+		if len(records) == 0 {
+			continue
+		}
 		_, list := compileObjects(kind)
 		if err := c.List(ctx, list); err != nil {
 			return nil, err
 		}
+		byName := map[string]client.Object{}
 		if err := meta.EachListItem(list, func(item runtime.Object) error {
 			obj := item.(client.Object)
-			if provenBy(owner.status, obj) {
-				results = append(results, writeResult{product: intentProduct{kind: kind, sw: compileSourceSwitch(obj), object: obj}, current: obj})
-			}
+			byName[obj.GetName()] = obj
 			return nil
 		}); err != nil {
 			return nil, err
+		}
+		for _, d := range records {
+			obj := byName[d.Name]
+			if obj == nil || (d.UID != "" && obj.GetUID() != d.UID) {
+				// The cache does not show it: only the API server tells
+				// whether it is gone.
+				fresh, _ := compileObjects(kind)
+				err := c.reader().Get(ctx, client.ObjectKey{Name: d.Name}, fresh)
+				switch {
+				case apierrors.IsNotFound(err):
+					continue
+				case err != nil:
+					return nil, err
+				case d.UID != "" && fresh.GetUID() != d.UID:
+					continue
+				}
+				obj = fresh
+			}
+			sw := compileSourceSwitch(obj)
+			if d.Switch != "" {
+				sw = d.Switch
+			}
+			results = append(results, writeResult{product: intentProduct{kind: kind, sw: sw, object: obj}, current: obj})
 		}
 	}
 	return results, nil
@@ -2238,19 +2422,26 @@ func subnetMembers(subnet *api.Subnet, switches []string) (map[string][]api.Swit
 //     switch, a released placeholder SwitchVLAN in Observe policy is created
 //     (holdVLAN) that holds the Subnet's VLAN ID and the recorded ports.
 //  4. A SwitchVLAN that carries intentVLANFinalizer and names the Subnet as
-//     its controller, but that the Subnet's status does not record (a forged
-//     product, or one of a status that was lost), is not the Subnet's: its
-//     members are never recorded. But its VLAN may be on the switch with its
-//     members, so they are held as well (a placeholder with its VLAN ID and
-//     members) before its finalizer is removed: holding a port only keeps it
-//     from other tenants, it never puts it anywhere.
+//     its controller, but that the Subnet's status does not record, is not
+//     recorded as the Subnet's: its members never enter the record. Its VLAN
+//     may be on the switch with its members, so they are held as well before
+//     its finalizer is removed: holding a port only keeps it from other
+//     tenants, it never puts it anywhere. One that a write-ahead record of
+//     the status announces (ownCreation's identity rules: the Subnet is its
+//     only owner, and it has the Subnet's VLAN ID) is the compiler's own
+//     creation whose record failed: its members are held with the Subnet's
+//     own, in one placeholder. Any other (a forged product, or one of a
+//     status that was lost) is reported and held with its own VLAN ID.
 //  5. Only then the finalizer intentVLANFinalizer of its SwitchVLANs that are
-//     being deleted, and last the Subnet's own finalizer, are removed.
+//     being deleted, and last the Subnet's own finalizer, are removed, after
+//     the condition Finalized is recorded in its status.
 //
 // What is held for the Subnet comes only from its status: its VLAN ID
 // (status.vlanID) and the recorded members, and for a legacy status
 // (legacyRecord) the members of the SwitchVLANs it lists, because that
-// version did not record them.
+// version did not record them. One hold is made per switch and VLAN ID, from
+// a listing made after the releases, and a placeholder created here counts
+// for the next.
 //
 // Each step is repeated from the start after a failure or crash at any point
 // and finds the previous steps' work done: a released SwitchVLAN or a
@@ -2260,22 +2451,39 @@ func subnetMembers(subnet *api.Subnet, switches []string) (map[string][]api.Swit
 // It is also run while the intent compiler is disabled
 // (IntentDisabledSubnetReconciler).
 //
-// The steps run also when the Subnet no longer carries its finalizer, which
-// its tenant may remove: in a foreground deletion the Subnet stays until the
-// garbage collector has deleted its products, and a SwitchVLAN among them
-// stays Terminating on its intentVLANFinalizer until step 5. Nothing here
-// depends on the finalizer; only the Subnet's status says what is held.
+// The steps run while the Subnet carries its finalizer, and also without it
+// (its tenant may remove it) as long as the Subnet has a product that is not
+// released yet (unreleasedProducts): in a foreground deletion the Subnet
+// stays until the garbage collector has deleted its products, and a
+// SwitchVLAN among them stays Terminating on its intentVLANFinalizer until
+// step 5. Once they have run, the Subnet's status records the condition
+// Finalized, and they never run again for it: a Subnet that another
+// finalizer keeps would otherwise hold its VLAN and ports again on every
+// event, after the release group has cleaned the switch and deleted the
+// released SwitchVLANs.
 //
 //nolint:gocyclo // One pass over the Subnet's SwitchVLANs, then the holds.
 func (r *SubnetReconciler) finalizeSubnet(ctx context.Context, owner intentOwner, subnet *api.Subnet) error {
+	ownFinalizer := controllerutil.ContainsFinalizer(subnet, intentSubnetFinalizer)
+	if !ownFinalizer && subnetFinalized(subnet) {
+		return nil
+	}
 	vlans := &api.SwitchVLANList{}
 	if err := r.reader().List(ctx, vlans); err != nil {
 		return err
 	}
-	type holdRequest struct {
-		sw      string
-		vlan    uint32
-		members []api.SwitchVLANMember
+	if !ownFinalizer {
+		unreleased, err := r.unreleasedProducts(ctx, owner, vlans.Items)
+		if err != nil {
+			return err
+		}
+		if !unreleased {
+			return r.markFinalized(ctx, subnet)
+		}
+	}
+	type holdKey struct {
+		sw   string
+		vlan uint32
 	}
 	hold := map[string][]api.SwitchVLANMember{}
 	for sw, members := range owner.recorded {
@@ -2286,7 +2494,7 @@ func (r *SubnetReconciler) finalizeSubnet(ctx context.Context, owner intentOwner
 	legacy, listed := legacyRecord(subnet), listedVLANs(subnet)
 	var problems []string
 	var deleting []*api.SwitchVLAN
-	var foreign []holdRequest
+	extra := map[holdKey][]api.SwitchVLANMember{}
 	var unproven []*api.SwitchVLAN
 	for i := range vlans.Items {
 		v := &vlans.Items[i]
@@ -2294,9 +2502,13 @@ func (r *SubnetReconciler) finalizeSubnet(ctx context.Context, owner intentOwner
 		if !provenBy(owner.status, v) {
 			if claimsOwner(v, subnet) && controllerutil.ContainsFinalizer(v, intentVLANFinalizer) {
 				if len(v.Spec.Members) > 0 {
-					problems = append(problems, fmt.Sprintf("SwitchVLAN %s (VLAN %d on switch %s) names the Subnet as its controller, but its status does not record it; its VLAN and members %s are held, never recorded",
-						v.Name, v.Spec.VLANID, sw, memberNames(v.Spec.Members)))
-					foreign = append(foreign, holdRequest{sw, v.Spec.VLANID, slices.Clone(v.Spec.Members)})
+					own := announced(owner.status, v) && onlyOwnedBy(owner, v) && subnet.Status.VLANID != 0 && v.Spec.VLANID == subnet.Status.VLANID
+					if !own {
+						problems = append(problems, fmt.Sprintf("SwitchVLAN %s (VLAN %d on switch %s) names the Subnet as its controller, but its status does not record it; its VLAN and members %s are held, never recorded",
+							v.Name, v.Spec.VLANID, sw, memberNames(v.Spec.Members)))
+					}
+					k := holdKey{sw, v.Spec.VLANID}
+					extra[k] = unionMembers(extra[k], v.Spec.Members)
 				}
 				unproven = append(unproven, v)
 			}
@@ -2331,24 +2543,43 @@ func (r *SubnetReconciler) finalizeSubnet(ctx context.Context, owner intentOwner
 	if err := r.deleteRecordedProducts(ctx, owner, []string{"VLANVNI", "L3Interface"}); err != nil {
 		return err
 	}
-	var holds []holdRequest
-	for _, sw := range sortedStrings(slices.Collect(maps.Keys(hold))) {
-		holds = append(holds, holdRequest{sw, subnet.Status.VLANID, hold[sw]})
+	holds := map[holdKey][]api.SwitchVLANMember{}
+	for sw, members := range hold {
+		k := holdKey{sw, subnet.Status.VLANID}
+		holds[k] = unionMembers(holds[k], members)
 	}
-	holds = append(holds, foreign...)
-	for _, h := range holds {
-		problem, err := r.holdVLAN(ctx, owner, h.sw, h.vlan, h.members, vlans.Items)
-		if problem != "" {
-			problems = append(problems, problem)
-		}
-		if err != nil {
-			// The Subnet keeps its finalizer: nothing may be handed out
-			// before a hold exists. Say why.
-			problems = append(problems, err.Error())
-			if reportErr := r.reportFinalizeProblems(ctx, subnet, problems); reportErr != nil {
-				return errors.Join(err, reportErr)
-			}
+	for k, members := range extra {
+		holds[k] = unionMembers(holds[k], members)
+	}
+	if len(holds) > 0 {
+		// The holds are checked against the SwitchVLANs as they are now,
+		// after the releases above, and against each other.
+		current := &api.SwitchVLANList{}
+		if err := r.reader().List(ctx, current); err != nil {
 			return err
+		}
+		existing := current.Items
+		keys := slices.Collect(maps.Keys(holds))
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i].sw != keys[j].sw {
+				return keys[i].sw < keys[j].sw
+			}
+			return keys[i].vlan < keys[j].vlan
+		})
+		for _, k := range keys {
+			problem, err := r.holdVLAN(ctx, owner, k.sw, k.vlan, holds[k], &existing)
+			if problem != "" {
+				problems = append(problems, problem)
+			}
+			if err != nil {
+				// The Subnet keeps its finalizer: nothing may be handed out
+				// before a hold exists. Say why.
+				problems = append(problems, err.Error())
+				if reportErr := r.reportFinalizeProblems(ctx, subnet, problems); reportErr != nil {
+					return errors.Join(err, reportErr)
+				}
+				return err
+			}
 		}
 	}
 	if err := r.reportFinalizeProblems(ctx, subnet, problems); err != nil {
@@ -2359,7 +2590,10 @@ func (r *SubnetReconciler) finalizeSubnet(ctx context.Context, owner intentOwner
 			return fmt.Errorf("remove the finalizer of SwitchVLAN %s: %w", v.Name, err)
 		}
 	}
-	if !controllerutil.ContainsFinalizer(subnet, intentSubnetFinalizer) {
+	if err := r.markFinalized(ctx, subnet); err != nil {
+		return err
+	}
+	if !ownFinalizer {
 		return nil
 	}
 	controllerutil.RemoveFinalizer(subnet, intentSubnetFinalizer)
@@ -2367,6 +2601,66 @@ func (r *SubnetReconciler) finalizeSubnet(ctx context.Context, owner intentOwner
 		return client.IgnoreNotFound(err)
 	}
 	return nil
+}
+
+// subnetFinalized reports whether the Subnet's status records that
+// finalizeSubnet has run to its end (the condition Finalized).
+func subnetFinalized(subnet *api.Subnet) bool {
+	return meta.IsStatusConditionTrue(subnet.Status.Conditions, api.SubnetConditionFinalized)
+}
+
+// markFinalized records the condition Finalized in the Subnet's status.
+func (r *SubnetReconciler) markFinalized(ctx context.Context, subnet *api.Subnet) error {
+	status := subnet.Status.DeepCopy()
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type: api.SubnetConditionFinalized, Status: metav1.ConditionTrue, ObservedGeneration: subnet.Generation, Reason: api.SubnetConditionFinalized,
+		Message: "The Subnet's SwitchVLANs are released or held and its other device objects are deleted; nothing more is done for it. " +
+			"Released SwitchVLANs and placeholders are deleted by the release group once the VLAN is removed from the switch",
+	})
+	if equality.Semantic.DeepEqual(status, &subnet.Status) {
+		return nil
+	}
+	subnet.Status = *status
+	if err := r.Status().Update(ctx, subnet); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	return nil
+}
+
+// unreleasedProducts reports whether a deleted Subnet without its finalizer
+// still has a product that finalizeSubnet has to release, hold or delete: a
+// SwitchVLAN its status records that still names it as its controller, a
+// SwitchVLAN that names it as its controller and carries intentVLANFinalizer,
+// or another product its status records that is not being deleted. vlans is
+// a listing from the API server.
+func (r *SubnetReconciler) unreleasedProducts(ctx context.Context, owner intentOwner, vlans []api.SwitchVLAN) (bool, error) {
+	for i := range vlans {
+		v := &vlans[i]
+		if claimsOwner(v, owner.obj) && (provenBy(owner.status, v) || controllerutil.ContainsFinalizer(v, intentVLANFinalizer)) {
+			return true, nil
+		}
+	}
+	for _, kind := range []string{"VLANVNI", "L3Interface"} {
+		if !slices.ContainsFunc(owner.status.DeviceObjects, func(d api.IntentDeviceObject) bool { return d.Kind == productDeviceKind(kind) }) {
+			continue
+		}
+		_, list := compileObjects(kind)
+		if err := r.reader().List(ctx, list); err != nil {
+			return false, fmt.Errorf("list %s: %w", kind, err)
+		}
+		found := false
+		if err := meta.EachListItem(list, func(item runtime.Object) error {
+			obj := item.(client.Object)
+			found = found || (provenBy(owner.status, obj) && obj.GetDeletionTimestamp().IsZero())
+			return nil
+		}); err != nil {
+			return false, err
+		}
+		if found {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // memberNames lists the ports of members.
@@ -2467,11 +2761,15 @@ func holdsVLAN(subnet *api.Subnet, sw string, vlan uint32, members []api.SwitchV
 // it is left as it is, problem names it, and the placeholder is created under
 // a generated name instead (heldVLANGenerateName), so that no object anybody
 // creates can keep a Subnet from being deleted, and its VLAN ID and ports are
-// held all the same. err is set when no hold could be made.
-func (r *SubnetReconciler) holdVLAN(ctx context.Context, owner intentOwner, sw string, vlan uint32, members []api.SwitchVLANMember, existing []api.SwitchVLAN) (problem string, err error) {
+// held all the same. err is set when no hold could be made. A placeholder it
+// creates is added to existing, so that the next hold sees it.
+func (r *SubnetReconciler) holdVLAN(ctx context.Context, owner intentOwner, sw string, vlan uint32, members []api.SwitchVLANMember, existing *[]api.SwitchVLAN) (problem string, err error) {
 	subnet := owner.obj.(*api.Subnet)
-	for i := range existing {
-		if holdsVLAN(subnet, sw, vlan, members, &existing[i]) {
+	if existing == nil {
+		existing = &[]api.SwitchVLAN{}
+	}
+	for i := range *existing {
+		if holdsVLAN(subnet, sw, vlan, members, &(*existing)[i]) {
 			return "", nil
 		}
 	}
@@ -2491,6 +2789,7 @@ func (r *SubnetReconciler) holdVLAN(ctx context.Context, owner intentOwner, sw s
 		if err != nil {
 			return "", fmt.Errorf("create SwitchVLAN %s to hold VLAN %d with members %v on switch %s: %w", placeholder.Name, vlan, members, sw, err)
 		}
+		*existing = append(*existing, *placeholder)
 		return "", nil
 	}
 	// Someone else's object has the name. It is reported, never taken over.
@@ -2500,6 +2799,7 @@ func (r *SubnetReconciler) holdVLAN(ctx context.Context, owner intentOwner, sw s
 	if err := r.Create(ctx, placeholder); err != nil {
 		return problem, fmt.Errorf("create a SwitchVLAN named %s<random> to hold VLAN %d with members %v on switch %s: %w", placeholder.GenerateName, vlan, members, sw, err)
 	}
+	*existing = append(*existing, *placeholder)
 	return problem, nil
 }
 
@@ -3130,6 +3430,18 @@ func (u *portUse) without(name string) *portUse {
 	return &out
 }
 
+// withoutL3 returns the port use without the SwitchL3Interface with the UID.
+func (u *portUse) withoutL3(uid types.UID) *portUse {
+	out := *u
+	out.l3s = nil
+	for i := range u.l3s {
+		if u.l3s[i].UID != uid {
+			out.l3s = append(out.l3s, u.l3s[i])
+		}
+	}
+	return &out
+}
+
 // reclaimCandidates returns, by switch, the released SwitchVLANs that the
 // Subnet's status records as released (status.releasedVLANs, by name and UID)
 // on the given switches and that reclaimRefusal accepts. A recorded one that
@@ -3427,7 +3739,14 @@ func (r *ExternalReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		// interface that merely names the External as its controller is no
 		// such evidence.
 		if !use.routes(ext, sw, ext.Spec.InterfaceName) {
-			if reason := use.conflict(portClaim{owner: ext, runs: runs(&ext.Status), vpc: vpc.Name, routed: true}, sw, ext.Spec.InterfaceName); reason != "" {
+			claimUse := use
+			if l3 := r.unrecordedRoute(owner, use, sw, ext.Spec.InterfaceName); l3 != nil {
+				// The External's own routed interface on the port, which its
+				// status does not record: it is taken below and does not
+				// refuse the port; everything else still does.
+				claimUse = use.withoutL3(l3.UID)
+			}
+			if reason := claimUse.conflict(portClaim{owner: ext, runs: runs(&ext.Status), vpc: vpc.Name, routed: true}, sw, ext.Spec.InterfaceName); reason != "" {
 				problems = append(problems, intentProblem{intentReasonConflict, reason})
 				break
 			}
@@ -3515,6 +3834,32 @@ func (r *ExternalReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}
 	return retryAfter(problems), nil
+}
+
+// unrecordedRoute returns the External's own SwitchL3Interface on the port
+// that its status does not record, or nil: one its write-ahead record
+// announces (ownCreation: the status write after its create failed), or,
+// with the policy in force, one policyCreated accepts (its record was
+// dropped). It is taken by writeProducts and must not refuse the External its
+// own port.
+func (r *ExternalReconciler) unrecordedRoute(owner intentOwner, use *portUse, sw, port string) *api.SwitchL3Interface {
+	for i := range use.l3s {
+		l3 := &use.l3s[i]
+		if _, other := use.index.owner(l3); other || l3.Spec.SwitchRef.Name != sw || l3.Spec.Name != port {
+			continue
+		}
+		if ownCreation(owner, l3, nil) {
+			return l3
+		}
+		// Its own spec, under the product name: policyCreated checks the
+		// identity, and the target is the port.
+		p := r.newProduct(owner, "L3Interface", sw, externalProductName(owner.obj.GetName()))
+		p.object.(*api.SwitchL3Interface).Spec = *l3.Spec.DeepCopy()
+		if r.policyCreated(owner, l3, p) {
+			return l3
+		}
+	}
+	return nil
 }
 
 // vpcRecordsVRF reports whether the VPC's status records a SwitchVRF on the
