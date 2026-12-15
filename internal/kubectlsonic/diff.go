@@ -8,6 +8,8 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/switchcommand"
 )
@@ -57,12 +59,12 @@ func PrintDiff(w io.Writer, rep *switchcommand.DiffReport) {
 			case inD && inO && d == o:
 				continue
 			case inO:
-				p("    - %s: %s\n", shown, EscapeLine(o))
+				p("    - %s: %s\n", shown, diffValue(o))
 				if inD {
-					p("    + %s: %s\n", shown, EscapeLine(d))
+					p("    + %s: %s\n", shown, diffValue(d))
 				}
 			default:
-				p("    + %s: %s\n", shown, EscapeLine(d))
+				p("    + %s: %s\n", shown, diffValue(d))
 			}
 		}
 	}
@@ -79,6 +81,18 @@ func PrintDiff(w io.Writer, rep *switchcommand.DiffReport) {
 		p(", %d differing not shown", rep.OmittedEntries)
 	}
 	p("\n")
+}
+
+// diffValue returns a value of switchcommand.Flatten, a JSON literal, for
+// one line: JSON escapes newline, tab, backslash and the C0 controls, and
+// the other characters EscapeLine escapes are escaped as JSON escapes too
+// (see escapeJSONControls), so that the literal is escaped once and stays
+// valid JSON. A value that is not JSON is escaped with EscapeLine.
+func diffValue(s string) string {
+	if !utf8.ValidString(s) || !json.Valid([]byte(s)) || strings.ContainsAny(s, "\n\t") {
+		return EscapeLine(s)
+	}
+	return escapeJSONControls(s)
 }
 
 func union(a, b map[string]string) map[string]string {

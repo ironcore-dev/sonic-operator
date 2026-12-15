@@ -118,9 +118,13 @@ host paths and mount paths must be absolute.
 An agent in switchlet mode keeps state that must survive a reboot and a
 replacement of its container: its credentials and the record of the
 `Reboot` requests it started (see [Switchlet mode](switchlet.md)). Mount
-`/var/lib/sonic-operator` from the host for it, as a `hostPath` volume at
-the same path; without it a new container loses the record, and a `Reboot`
-id could run again within its validity.
+both directories from the host, each as a `hostPath` volume at the same
+path: `/var/lib/sonic-operator` for the credentials, and
+`/host/sonic-operator-switchlet-commands` (the default of
+`--switchlet-command-record-dir`) for the record. Without the record's
+mount the record lives in the container: every new container starts with
+an empty one and refuses every `Reboot` for about an hour (see
+[the switch's record of executed Reboots](switchcommand.md#the-switchs-record-of-executed-reboots)).
 
 ### ONIE boot discovery
 

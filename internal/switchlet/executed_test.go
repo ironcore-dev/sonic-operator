@@ -616,9 +616,11 @@ func TestRebootIssuedBeforeTheSwitchletStartedIsRefused(t *testing.T) {
 	if _, err := rec.admits(ran, S); !errors.Is(err, ErrRecordUnavailable) || !strings.Contains(err.Error(), "switchlet started") {
 		t.Fatalf("a Reboot issued before the switchlet started was admitted: %v", err)
 	}
-	// A lagging reading later does not lower the estimate.
+	// A lagging reading later does not lower the estimate (a reading the
+	// switch checked lags by at most about ClockSkew; one that lags by more
+	// than the process's uptime bounds it, see TestStartEstimateIsBounded).
 	trueNow = S.Add(time.Minute)
-	if _, err := rec.admits(ran, S.Add(-20*time.Minute)); !errors.Is(err, ErrRecordUnavailable) {
+	if _, err := rec.admits(ran, S.Add(-2*time.Minute)); !errors.Is(err, ErrRecordUnavailable) {
 		t.Fatalf("a lagging reading lowered the switchlet's start: %v", err)
 	}
 	// Issued after the start plus startMargin: it runs.

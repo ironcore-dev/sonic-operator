@@ -36,9 +36,10 @@ import (
 //   - Reading the record (Lookup, Since, Usable) never changes it. No entry
 //     expires.
 //   - The record holds at most maxExecutedRecords entries. An entry is
-//     dropped only to make room for a new one, oldest first, and only when
-//     dropping it cannot let a request run twice (see droppable): the entry
-//     of a request the switch never started; one that kube-apiserver's
+//     dropped only to make room for a new one, and only when dropping it
+//     cannot let a request run twice (see droppable and evictable): the
+//     oldest entry of a request the switch never started, and if there is
+//     none, the oldest of these: one that kube-apiserver's
 //     clock, read by this process just before (see
 //     Switchlet.checkServerClock), is more than executedRecordMargin past
 //     the entry's notAfter, while the switch admits a destructive request
@@ -58,7 +59,11 @@ import (
 //   - A destructive request issued before this switchlet process started
 //     (on kube-apiserver's clock, estimated from its Date and a monotonic
 //     clock; see observe) plus startMargin is refused as well. Within the
-//     process, the record cannot go back unnoticed (seen). Across processes
+//     process, the record cannot go back unnoticed (seen), also not when a
+//     second process writes it: every read-modify-write holds an flock on
+//     the directory (see lock), and a write over this process's write by
+//     one that did not read it is told apart by its name (Write).
+//     Across processes
 //     it can: SONiC boots another image, whose overlay holds another
 //     /var/lib; a disk or VM snapshot is restored; an older copy is put
 //     back while the agent is stopped. Every request that ran in an earlier
@@ -93,7 +98,8 @@ const (
 	// shorter than freshRecordMargin, so that a switch can be rebooted
 	// again soon after it is back; the start is estimated from the latest
 	// of all readings in this process (see observe), so one lagging
-	// replica does not lower it.
+	// replica does not lower it, and only readings checked against the
+	// switch's clock count.
 	startMargin = switchcommand.ClockSkew + 5*time.Minute
 	// impossibleIssueMargin is how far an entry's issuedAt may lie after
 	// kube-apiserver's clock for a request the switch admitted: issuedAt
@@ -154,8 +160,12 @@ type executedFile struct {
 	// Epoch names this record: a new one is chosen when it is created or
 	// rebased. Seq counts its writes. Both only detect a record that goes
 	// back while this process runs (see executedRecord.seen).
-	Epoch   string          `json:"epoch,omitempty"`
-	Seq     uint64          `json:"seq,omitempty"`
+	Epoch string `json:"epoch,omitempty"`
+	Seq   uint64 `json:"seq,omitempty"`
+	// Write names this write: a random value chosen by every write. Another
+	// writer that wrote the same seq over this process's write (it read
+	// the record before that write) is told apart by it.
+	Write   string          `json:"write,omitempty"`
 	Entries []executedEntry `json:"entries"`
 }
 
@@ -170,12 +180,13 @@ type executedRecord struct {
 	// writeFault, when set (by tests), is called before every write; an
 	// error fails the write.
 	writeFault func() error
-	// seen is the epoch and seq of the record as this process last read
-	// or wrote it. A record read with another epoch or a lower seq went
-	// back (errRecordBehind).
+	// seen is the epoch, seq and write of the record as this process last
+	// read or wrote it. A record read with another epoch, a lower seq, or
+	// the same seq written by another write went back (errRecordBehind).
 	seen struct {
 		epoch string
 		seq   uint64
+		write string
 		ok    bool
 	}
 	// elapsed returns the time since this process started, on a monotonic
@@ -185,6 +196,8 @@ type executedRecord struct {
 	// started is the latest estimate of when this process started, on
 	// kube-apiserver's clock (see observe).
 	started time.Time
+	// lockWait, when set (by tests), replaces recordLockWait.
+	lockWait time.Duration
 }
 
 func newExecutedRecord(dir string) *executedRecord {
@@ -345,16 +358,16 @@ func (r *executedRecord) loadIn(d *os.File) (executedFile, error) {
 	if err != nil {
 		return executedFile{}, err
 	}
-	if r.seen.ok && (f.Epoch != r.seen.epoch || f.Seq < r.seen.seq) {
-		return executedFile{}, fmt.Errorf("%w (%s: epoch %q seq %d, this process last saw epoch %q seq %d)",
-			errRecordBehind, r.path(), f.Epoch, f.Seq, r.seen.epoch, r.seen.seq)
+	if r.seen.ok && (f.Epoch != r.seen.epoch || f.Seq < r.seen.seq || f.Seq == r.seen.seq && f.Write != r.seen.write) {
+		return executedFile{}, fmt.Errorf("%w (%s: epoch %q seq %d write %q, this process last saw epoch %q seq %d write %q)",
+			errRecordBehind, r.path(), f.Epoch, f.Seq, f.Write, r.seen.epoch, r.seen.seq, r.seen.write)
 	}
 	r.saw(f)
 	return f, nil
 }
 
 func (r *executedRecord) saw(f executedFile) {
-	r.seen.epoch, r.seen.seq, r.seen.ok = f.Epoch, f.Seq, true
+	r.seen.epoch, r.seen.seq, r.seen.write, r.seen.ok = f.Epoch, f.Seq, f.Write, true
 }
 
 // readIn reads and parses the record file in d.
@@ -423,6 +436,9 @@ func (r *executedRecord) Create(since time.Time) (created bool, err error) {
 		return false, err
 	}
 	defer func() { _ = d.Close() }()
+	if err := r.lock(d); err != nil {
+		return false, err
+	}
 	_, err = r.loadIn(d)
 	if !errors.Is(err, errRecordMissing) {
 		return false, err
@@ -450,6 +466,9 @@ func (r *executedRecord) rebase(since time.Time) error {
 		return err
 	}
 	defer func() { _ = d.Close() }()
+	if err := r.lock(d); err != nil {
+		return err
+	}
 	f, err := r.readIn(d)
 	if err != nil {
 		return err
@@ -460,6 +479,42 @@ func (r *executedRecord) rebase(since time.Time) error {
 	}
 	f.Epoch = newEpoch()
 	return r.store(d, f)
+}
+
+// recordLockWait bounds the wait for the record's lock (see lock).
+const recordLockWait = 2 * time.Second
+
+// errRecordLocked marks a record whose lock another process holds.
+var errRecordLocked = fmt.Errorf("%w: another process holds its lock (a second switchlet for this switch sharing the record directory?)", ErrRecordUnavailable)
+
+// lock takes an exclusive flock on the record directory d, for a
+// read-modify-write of the record: a second switchlet process that shares
+// the directory cannot write over an entry this one recorded between its
+// read and its write. The lock belongs to d's open file description and is
+// released when d is closed, or by the kernel when the process ends, so a
+// process that died leaves no lock behind. It waits at most recordLockWait
+// and then fails closed: the destructive request is refused, not run and
+// not blocked for good.
+func (r *executedRecord) lock(d *os.File) error {
+	wait := recordLockWait
+	if r.lockWait > 0 {
+		wait = r.lockWait
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		err := unix.Flock(int(d.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		switch {
+		case err == nil:
+			return nil
+		case errors.Is(err, unix.EINTR):
+			continue
+		case !errors.Is(err, unix.EWOULDBLOCK):
+			return fmt.Errorf("%w: locking %s: %v", ErrRecordUnavailable, r.dir, err)
+		case time.Now().After(deadline):
+			return fmt.Errorf("%w (%s, waited %s)", errRecordLocked, r.dir, wait)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // newEpoch returns a random name for a record.
@@ -494,9 +549,14 @@ func droppable(e executedEntry, verified time.Time) bool {
 		!e.IssuedAt.After(verified) && !e.StartedAt.After(verified)
 }
 
-// evictable returns the index of the oldest entry that may be dropped at
-// verified (see droppable), or -1.
+// evictable returns the index of the entry to drop at verified, or -1: the
+// oldest entry of a request the switch never started, whose issuedAt and
+// notAfter are only what status showed, and else the oldest entry that may
+// be dropped at verified (see droppable).
 func evictable(entries []executedEntry, verified time.Time) int {
+	if i := slices.IndexFunc(entries, func(e executedEntry) bool { return e.NeverStarted }); i >= 0 {
+		return i
+	}
 	return slices.IndexFunc(entries, func(e executedEntry) bool { return droppable(e, verified) })
 }
 
@@ -517,6 +577,9 @@ func (r *executedRecord) Usable(verified time.Time) error {
 		return err
 	}
 	defer func() { _ = d.Close() }()
+	if err := r.lock(d); err != nil {
+		return err
+	}
 	f, err := r.loadIn(d)
 	if err != nil {
 		return err
@@ -567,6 +630,7 @@ func (r *executedRecord) store(d *os.File, f executedFile) error {
 		f.Epoch = newEpoch()
 	}
 	f.Seq = max(f.Seq, r.seen.seq) + 1
+	f.Write = newEpoch()
 	data, err := json.Marshal(f)
 	if err != nil {
 		return err
@@ -636,6 +700,9 @@ func (r *executedRecord) Add(e executedEntry, verified time.Time) error {
 		return err
 	}
 	defer func() { _ = d.Close() }()
+	if err := r.lock(d); err != nil {
+		return err
+	}
 	f, err := r.loadIn(d)
 	if err != nil {
 		return err
@@ -735,13 +802,24 @@ func (r *executedRecord) vouches(req *api.SwitchCommandRequest, verified time.Ti
 // all estimates. Reading the elapsed time after kube-apiserver's clock
 // keeps each estimate no later than the start as long as that reading was
 // not ahead; a reading that lags lowers no estimate, because the latest
-// one counts. With r.mu held.
+// one counts. Every caller passes a reading checked against the switch's
+// clock (see Switchlet.checkServerClock).
+//
+// No estimate lies after a reading: the process started before any time
+// read in it. An estimate that a later reading shows to lie in its future
+// (it came from a reading that was ahead, or kube-apiserver's clock stepped
+// back since) is lowered to that reading, so that a reading that was ahead
+// refuses Reboots for at most startMargin after the clock is right again,
+// not for as long as it was ahead. With r.mu held.
 func (r *executedRecord) observe(verified time.Time) time.Time {
 	if r.elapsed == nil || verified.IsZero() {
 		return r.started
 	}
 	if b := verified.Add(-r.elapsed()); b.After(r.started) {
 		r.started = b
+	}
+	if r.started.After(verified) {
+		r.started = verified
 	}
 	return r.started
 }
