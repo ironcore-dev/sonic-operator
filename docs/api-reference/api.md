@@ -527,6 +527,7 @@ _Appears in:_
 | `switch` _string_ | Switch is the name of the Switch. |  | MaxLength: 253 <br /> |
 | `revision` _string_ | Revision is the SwitchConfig revision (see Switch<br />status.switchConfigRevision). |  | MaxLength: 64 <br /> |
 | `switchlet` _boolean_ | Switchlet is set, in the batch, when the Switch's spec.configDelivery<br />was Switchlet when the revision was released, or at any rollout step<br />since. A switchlet applies whatever its SwitchConfig carries, so the<br />manager can tell that a revision was never applied only for a switch<br />whose spec.configDelivery was Push throughout. |  |  |
+| `joined` _boolean_ | Joined is set when the rollout did not release the revision but<br />tracks the switch in the batch because it may be applying its written<br />generation on its own, outside the order of the rollout (a switchlet,<br />or an agent that refused a push as switchlet). The compiler does not<br />take such an entry as a release: it neither writes nor sends anything<br />for it. |  |  |
 | `switchGeneration` _integer_ | SwitchGeneration is the Switch's metadata.generation at the release,<br />as an earlier build recorded it in the batch. It is kept in the schema<br />only so that the first rollout step of this build can read it (the<br />API server drops fields its schema does not know, also on read): a<br />release whose Switch changed since is converted to switchlet, as the<br />earlier build kept such a release in its batch, and the field is<br />cleared. This build never sets it. |  |  |
 
 

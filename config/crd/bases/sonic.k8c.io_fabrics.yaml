@@ -290,6 +290,15 @@ spec:
                       description: FabricRolloutRelease names one switch and one revision
                         of its SwitchConfig.
                       properties:
+                        joined:
+                          description: |-
+                            Joined is set when the rollout did not release the revision but
+                            tracks the switch in the batch because it may be applying its written
+                            generation on its own, outside the order of the rollout (a switchlet,
+                            or an agent that refused a push as switchlet). The compiler does not
+                            take such an entry as a release: it neither writes nor sends anything
+                            for it.
+                          type: boolean
                         revision:
                           description: |-
                             Revision is the SwitchConfig revision (see Switch
@@ -347,6 +356,15 @@ spec:
                       description: FabricRolloutRelease names one switch and one revision
                         of its SwitchConfig.
                       properties:
+                        joined:
+                          description: |-
+                            Joined is set when the rollout did not release the revision but
+                            tracks the switch in the batch because it may be applying its written
+                            generation on its own, outside the order of the rollout (a switchlet,
+                            or an agent that refused a push as switchlet). The compiler does not
+                            take such an entry as a release: it neither writes nor sends anything
+                            for it.
+                          type: boolean
                         revision:
                           description: |-
                             Revision is the SwitchConfig revision (see Switch

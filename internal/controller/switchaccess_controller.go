@@ -21,6 +21,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -1306,6 +1307,9 @@ func (r *SwitchAccessReconciler) revokeRole(ctx context.Context, name string, k 
 // a binding that is not exactly the switch's own, Grant do:
 //   - a per-switch binding (ownedBy) is deleted and, if a finalizer holds
 //     it, released (removeObject);
+//   - the per-switch binding of another switch (see otherSwitchOf) that
+//     someone also bound to an identity of the switch loses those subjects,
+//     and keeps the other switch's (removeSubjects);
 //   - a binding without the per-switch labels that binds an identity of the
 //     switch or is owned by the Switch is deleted; the approver's admission
 //     policy admits that delete and no other write of it;
@@ -1320,6 +1324,8 @@ func (r *SwitchAccessReconciler) removeBinding(ctx context.Context, kind string,
 	switch {
 	case ownedBy(b, name, ""):
 		err = r.removeObject(ctx, kind, b, name)
+	case bindsSwitch(subjects, name) && otherSwitchOf(kind, b, name) != "":
+		err = r.removeSubjects(ctx, kind, b, name, otherSwitchOf(kind, b, name))
 	case bindsSwitch(subjects, name) || hasSwitchOwner(b, name):
 		err = r.deleteUnlabelled(ctx, kind, b)
 	case granting:
@@ -1337,6 +1343,101 @@ func (r *SwitchAccessReconciler) removeBinding(ctx context.Context, kind string,
 		return blocking(err)
 	}
 	return err
+}
+
+// otherSwitchOf returns the switch, other than name, whose own per-switch
+// binding b is: b carries that switch's per-switch labels, is at a name of
+// its access and binds the role of its own name. It returns "" for any other
+// binding.
+func otherSwitchOf(kind string, b client.Object, name string) string {
+	other := parseAccessName(b.GetName(), kind == kindRoleBinding.kind)
+	if ref, _ := bindingOf(b); other == "" || other == name || !ownedBy(b, other, "") || ref.Name != b.GetName() {
+		return ""
+	}
+	return other
+}
+
+// identityOfAccessName returns the switch identity a per-identity name
+// stands for, or "" for any other name (a legacy one, for example).
+func identityOfAccessName(objName string, namespaced bool) string {
+	prefix := switchRenewalRolePrefix
+	if namespaced {
+		prefix = switchRolePrefix
+	}
+	if rest, ok := strings.CutPrefix(objName, prefix); ok && parseAccessName(objName, namespaced) != "" {
+		return "switch:" + rest
+	}
+	return ""
+}
+
+// removeSubjects takes the identities of switch name away from b, the
+// per-switch binding of the switch other (see otherSwitchOf) that someone
+// also bound to them. Deleting b, as a binding of name's access is deleted,
+// would take other's access away, silently, until other's next grant. The
+// approver's admission policy admits an update of b that leaves exactly one
+// subject, the identity its name stands for, so b is rewritten to that
+// subject if it binds it: other keeps its access, and anyone else someone
+// added loses it too, as other's next grant would make it. If b does not bind
+// that identity, or the update is refused (someone also changed b's
+// metadata, for example), b is deleted as other's own revocation would, and
+// other gets its access back with its next grant. Either way name's
+// identities lose the access b gave them, and the change is reported with a
+// warning event (see reportSubjectsRemoved).
+func (r *SwitchAccessReconciler) removeSubjects(ctx context.Context, kind string, b client.Object, name, other string) error {
+	_, subjects := bindingOf(b)
+	own := identityOfAccessName(b.GetName(), kind == kindRoleBinding.kind)
+	i := slices.IndexFunc(subjects, func(s rbacv1.Subject) bool { return own != "" && s.Kind == rbacv1.UserKind && s.Name == own })
+	if i >= 0 && b.GetDeletionTimestamp().IsZero() {
+		updated := b.DeepCopyObject().(client.Object)
+		setSubjects(updated, []rbacv1.Subject{subjects[i]})
+		err := r.Update(ctx, updated)
+		switch {
+		case err == nil:
+			r.reportSubjectsRemoved(ctx, kind, b, name, other, fmt.Sprintf("removed every subject but %s from it, so switch %s keeps its access", own, other))
+			return nil
+		case apierrors.IsNotFound(err):
+			return nil
+		case !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err):
+			return transient(err, "%s %s: removing the identities of switch %q from switch %q's binding", kind, objectRef(b), name, other)
+		}
+		logf.FromContext(ctx).Info("Removing the identities of a switch from another switch's binding was refused; deleting the binding",
+			"switch", name, "object", objectRef(b), "error", err.Error())
+	}
+	if err := r.removeObject(ctx, kind, b, other); err != nil {
+		return err
+	}
+	r.reportSubjectsRemoved(ctx, kind, b, name, other, fmt.Sprintf("deleted it; switch %s gets its access back with its next grant", other))
+	return nil
+}
+
+// reportSubjectsRemoved emits a warning event, reason
+// AccessRevocationIncomplete, about b, the binding of switch other that also
+// bound identities of switch name, which revoking them changed (what says
+// how). The event is on Switch name if it exists, else on Switch other, else
+// on b; b is its related object. Someone bound a switch's identity to
+// another switch's access, which an operator should look into.
+func (r *SwitchAccessReconciler) reportSubjectsRemoved(ctx context.Context, kind string, b client.Object, name, other, what string) {
+	_, subjects := bindingOf(b)
+	revoked := subjectNames(slices.DeleteFunc(slices.Clone(subjects), func(s rbacv1.Subject) bool { return !bindsSwitch([]rbacv1.Subject{s}, name) }))
+	logf.FromContext(ctx).Info("Revoked switch API access granted by another switch's binding", "switch", name, "object", objectRef(b), "user", revoked, "bindingOf", other)
+	if r.Recorder == nil {
+		return
+	}
+	regarding := b
+	for _, n := range []string{name, other} {
+		sw := &api.Switch{}
+		if err := r.reader().Get(ctx, client.ObjectKey{Name: n}, sw); err == nil {
+			regarding = sw
+			break
+		}
+	}
+	related := runtime.Object(b)
+	if regarding == b {
+		related = nil
+	}
+	r.Recorder.Eventf(regarding, related, corev1.EventTypeWarning, ReasonAccessRevocationIncomplete, "SwitchAccess",
+		"%s %s of switch %s also bound %v, identities of switch %s, whose access is revoked; the approver %s. Check who bound them",
+		kind, objectRef(b), other, revoked, name, what)
 }
 
 // removeObject deletes exactly the per-switch object that was read
