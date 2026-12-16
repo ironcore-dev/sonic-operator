@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -1038,5 +1039,49 @@ func TestFailedSnapshotUnfreezesAndDoesNotLatch(t *testing.T) {
 	f.group.snapshotHook = nil
 	if r, err := f.e.Apply(t.Context(), f.plan(1, "a"), "c1"); err != nil || r.Outcome != OutcomeAwaitingConfirmation {
 		t.Fatalf("%+v %v", r, err)
+	}
+}
+
+// A journal write can report an error although the entry is in the journal.
+// Its snapshots must stay until the entry is gone, or no rollback could ever
+// finish and the engine would be blocked for good.
+func TestJournalWriteErrorAfterRenameDoesNotBlock(t *testing.T) {
+	for _, failures := range []int{1, 2, 3} {
+		t.Run(fmt.Sprintf("%d failed syncs", failures), func(t *testing.T) {
+			f := newFixture(t)
+			syncs := 0
+			f.e.store.syncDir = func(d *os.File) error {
+				// The first sync is the snapshot's, the second the entry's.
+				if syncs++; syncs > 1 && syncs <= 1+failures {
+					return errors.New("sync failed")
+				}
+				return d.Sync()
+			}
+			if r, err := f.e.Apply(t.Context(), f.plan(1, "a"), "c1"); err == nil || r.Outcome != "" {
+				t.Fatalf("%+v %v", r, err)
+			}
+			if st, err := f.e.store.load(); err != nil {
+				t.Fatal(err)
+			} else if st.Entry != nil {
+				if err := f.e.Guard(t.Context()); !errors.Is(err, ErrPending) {
+					t.Fatalf("writers are not frozen beside a journaled entry: %v", err)
+				}
+			}
+			// Run repeats a failed rollback.
+			for range failures {
+				if _, err := f.e.Expire(t.Context()); err == nil {
+					break
+				}
+			}
+			if err := f.e.Guard(t.Context()); err != nil {
+				t.Fatalf("writers still frozen: %v", err)
+			}
+			if r, err := f.e.Apply(t.Context(), f.plan(1, "a"), "c1"); err != nil || r.Outcome != OutcomeAwaitingConfirmation {
+				t.Fatalf("the generation is not applied again: %+v %v", r, err)
+			}
+			if r, err := f.e.Apply(t.Context(), f.plan(1, "a"), "c2"); err != nil || r.Outcome != OutcomeApplied {
+				t.Fatalf("%+v %v", r, err)
+			}
+		})
 	}
 }

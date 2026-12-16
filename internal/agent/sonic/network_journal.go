@@ -263,6 +263,12 @@ func storeNetworkJournal(j *vlanAuthorityJournal, state *networkJournalState) er
 			}
 		}
 	}
+	return writeNetworkJournal(j, state)
+}
+
+// writeNetworkJournal replaces the journal without the admission checks of
+// storeNetworkJournal.
+func writeNetworkJournal(j *vlanAuthorityJournal, state *networkJournalState) error {
 	copy := *state
 	copy.Checksum = ""
 	data, err := json.Marshal(copy)

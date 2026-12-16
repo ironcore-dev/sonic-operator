@@ -42,6 +42,9 @@ func (g memoryGroup) Snapshot(context.Context) ([]byte, error) {
 	return json.Marshal(memorySnapshot{g.m.running, g.m.saved})
 }
 func (g memoryGroup) Persist(context.Context) error {
+	if err := g.m.op(); err != nil {
+		return err
+	}
 	g.m.saved = maps.Clone(g.m.running)
 	return nil
 }

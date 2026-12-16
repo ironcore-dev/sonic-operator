@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
@@ -309,9 +310,16 @@ func (s networkFieldSet) restrict(db vlanChangeDB) vlanChangeDB {
 	return out
 }
 
-// touchedNetworkFields returns the fields of every journal record that differs
-// between the snapshot and now: the fields the transaction wrote or claimed.
-func touchedNetworkFields(before, after *networkJournalState) networkFieldSet {
+// touchedNetworkFields returns the fields the transaction wrote or claimed:
+// those of every journal record that differs between the snapshot and now.
+//
+// A record that differs only in its fingerprint needs a closer look. Every
+// write refreshes the fingerprint of all other records, so it may not have
+// been written at all; but writing a drifted field again changes nothing
+// else either. Such a field counts only if the snapshot did not hold the
+// recorded value and CONFIG_DB does now. Any other difference was made
+// outside the transaction and is kept.
+func touchedNetworkFields(before, after *networkJournalState, snapshot, now vlanChangeDB) networkFieldSet {
 	set := networkFieldSet{}
 	identities := map[string]bool{}
 	for id := range before.Records {
@@ -325,10 +333,38 @@ func touchedNetworkFields(before, after *networkJournalState) networkFieldSet {
 		if reflect.DeepEqual(b, a) {
 			continue
 		}
+		if b != nil && a != nil {
+			same := *b
+			same.Fingerprint = a.Fingerprint
+			if reflect.DeepEqual(&same, a) {
+				set.add(repairedFields(a.Fields, snapshot, now))
+				continue
+			}
+		}
 		set.addRecord(b)
 		set.addRecord(a)
 	}
 	return set
+}
+
+// repairedFields returns the recorded fields whose value is in now but was
+// not in the snapshot.
+func repairedFields(recorded, snapshot, now vlanChangeDB) vlanChangeDB {
+	out := vlanChangeDB{}
+	for key, fields := range recorded {
+		for field, value := range fields {
+			old, had := snapshot[key][field]
+			current, has := now[key][field]
+			if (had && old == value) || !has || current != value {
+				continue
+			}
+			if out[key] == nil {
+				out[key] = map[string]string{}
+			}
+			out[key][field] = value
+		}
+	}
+	return out
 }
 
 // Restore puts back the CONFIG_DB fields that the transaction's network
@@ -362,11 +398,11 @@ func (g *networkGroup) Restore(ctx context.Context, data []byte) error {
 	if err != nil {
 		return err
 	}
-	touched := touchedNetworkFields(snap.Journal, current)
 	db, raw, err := m.vlanChangeSnapshot(ctx)
 	if err != nil {
 		return err
 	}
+	touched := touchedNetworkFields(snap.Journal, current, snap.DB, db)
 	from, to := touched.restrict(db), touched.restrict(snap.DB)
 	if !reflect.DeepEqual(from, to) {
 		m.configDirty = true
@@ -381,7 +417,12 @@ func (g *networkGroup) Restore(ctx context.Context, data []byte) error {
 	restored := *snap.Journal
 	restored.Records = maps.Clone(snap.Journal.Records)
 	if !reflect.DeepEqual(current.Records, restored.Records) {
-		if err := storeNetworkJournal(locks.network, &restored); err != nil {
+		// Not storeNetworkJournal: an artifact reservation made meanwhile
+		// refuses new work, but a rollback must finish.
+		if err := artifactstate.CheckRecovery(m.artifactStateDir); err != nil {
+			return fmt.Errorf("network journal restore: %w", err)
+		}
+		if err := writeNetworkJournal(locks.network, &restored); err != nil {
 			return fmt.Errorf("network journal restore: %w", err)
 		}
 	}

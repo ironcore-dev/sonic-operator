@@ -609,9 +609,20 @@ func (e *Engine) Apply(ctx context.Context, plan Plan, conn string) (Report, err
 	ent := &Entry{ID: id, Generation: plan.Generation, Groups: slices.Clone(plan.Groups), Snapshots: refs, Phase: PhaseApplying, Connection: conn, Created: time.Now().UTC(), BootID: now.ID, DeadlineUptime: now.Seconds + deadline.Seconds()}
 	st.Entry = ent
 	if err := e.save(st); err != nil {
-		st.Entry = nil
-		abandon()
-		return Report{}, fmt.Errorf("journal transaction: %w", err)
+		err = fmt.Errorf("journal transaction: %w", err)
+		if cur, lerr := e.store.load(); lerr == nil && (cur.Entry == nil || cur.Entry.ID != id) {
+			abandon()
+			return Report{}, err
+		}
+		// The entry may be in the journal although its write reported an
+		// error, for example from the directory sync. Its snapshots are
+		// needed until it is removed. Nothing was applied, so the rollback
+		// only removes it; if that fails, Run repeats it.
+		if rerr := e.rollback(inner, st, "transaction could not be journaled", false); rerr != nil {
+			e.setCurrent(ent)
+			return Report{}, errors.Join(err, rerr)
+		}
+		return Report{}, err
 	}
 	// 3. Arm.
 	if e.opts.Watchdog != nil {
