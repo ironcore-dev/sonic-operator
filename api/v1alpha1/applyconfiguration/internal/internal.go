@@ -321,6 +321,9 @@ var schemaYAML = typed.YAMLObject(`types:
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.FabricRolloutRelease
   map:
     fields:
+    - name: joined
+      type:
+        scalar: boolean
     - name: revision
       type:
         scalar: string

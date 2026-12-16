@@ -647,6 +647,19 @@ hold. The limits:
   removes it. Bound to a role of a revoked identity it grants nothing once
   that role is deleted; bound to another role it keeps whatever that role
   grants, which only an administrator can take away.
+- Another switch's own binding (with that switch's per-switch labels, at a
+  name of its access) to which someone added an identity of this switch is
+  not deleted: that would take the other switch's access away until its
+  next reconcile. The approver rewrites it to bind only the identity its
+  name stands for, which its policy admits, so the other switch keeps its
+  access and the added identities lose theirs. If the binding does not bind
+  that identity, or the policy refuses the update (someone also changed its
+  labels, annotations, finalizers or owner), the binding is deleted instead,
+  and the other switch's next reconcile writes it again. Either way a
+  warning event with reason `AccessRevocationIncomplete` on the revoked
+  Switch (or, if it is gone, on the other Switch) names the binding and
+  what was done: someone bound a switch identity to another switch's
+  access.
 
 Whatever is left among these objects that binds an identity of the switch,
 or that such a binding refers to, and every binding of another name that

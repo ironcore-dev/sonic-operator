@@ -485,6 +485,14 @@ func stepRollout(in rolloutInput, prev *api.FabricRolloutStatus) (*api.FabricRol
 	in.pauseForFailures(st, failedNow, unlisted, unknown)
 	joined, untracked := in.joinOutOfOrderApplies(st, names)
 	waiting = append(waiting, joined...)
+	if withdrawn := in.withdrawUnsent(st, names); len(withdrawn) > 0 {
+		waiting = slices.DeleteFunc(waiting, func(n string) bool { return slices.Contains(withdrawn, n) })
+		note := fmt.Sprintf("the release of %s is withdrawn before the manager sent it, as another member of its MLAG pair or of the spines may be changing; it is released again after that member", summarizeIDs(withdrawn))
+		if untracked != "" {
+			note = untracked + "; " + note
+		}
+		untracked = note
+	}
 	if len(blocked) > 0 && !stickyPause(st) {
 		// Waiting for the deadline would not help: nothing sends the
 		// released revision again.
@@ -883,7 +891,11 @@ func (in *rolloutInput) joinOutOfOrderApplies(st *api.FabricRolloutStatus, names
 			}
 			continue
 		}
-		st.Batch = append(st.Batch, api.FabricRolloutRelease{Switch: name, Revision: sw.Status.SwitchConfigRevision, Switchlet: true})
+		// Joined: the compiler does not take it as a release. For a
+		// generation the manager never sent, the compiler holds the written
+		// revision itself, and would send it while the batch listed it,
+		// next to the group members this join is reported for.
+		st.Batch = append(st.Batch, api.FabricRolloutRelease{Switch: name, Revision: sw.Status.SwitchConfigRevision, Switchlet: true, Joined: true})
 		joined = append(joined, name)
 	}
 	note := ""
@@ -939,6 +951,86 @@ func (in *rolloutInput) joinOutOfOrderApplies(st *api.FabricRolloutStatus, names
 	return joined, note
 }
 
+// withdrawUnsent takes out of the batch every release the manager has not
+// sent yet (the compiler has not written it, or wrote it and the push
+// delivery never sent it) while another member of the switch's MLAG pair or
+// of the spines is more likely to be changing than the switch itself (see
+// changeRank), and returns them. gate never releases a switch next to such a
+// member, but one can appear after the release: a switch that rejoins the
+// fabric while it applies a generation (peers outside the fabric are not
+// checked), or a switchlet that applies a generation on its own, which
+// joinOutOfOrderApplies reports. Sending the release would make the manager
+// change a second member of the group, so the compiler holds it again (a
+// written generation like a change, see rolloutDecision), and gate releases
+// it after that member. A switch that may be changing whatever the manager
+// sends (rank 0) is never withdrawn. A compile that read the batch before
+// this step may still send it once, as after an abort.
+func (in *rolloutInput) withdrawUnsent(st *api.FabricRolloutStatus, names []string) []string {
+	var withdrawn []string
+	st.Batch = slices.DeleteFunc(st.Batch, func(r api.FabricRolloutRelease) bool {
+		sw, sc := in.members[r.Switch], in.configs[r.Switch]
+		rank := in.changeRank(r.Switch)
+		if r.Joined || sw == nil || rank == 0 {
+			return false
+		}
+		writtenUnsent := in.pushes(sw) && sw.Status.SwitchConfigRevision == r.Revision && sc != nil &&
+			switchConfigRevision(&sc.Spec) == r.Revision && !switchConfigSent(sc)
+		if pendingRevision(sw, in.fabric) != r.Revision && !writtenUnsent {
+			return false
+		}
+		if !in.groupMemberRankedBelow(r.Switch, rank, names) {
+			return false
+		}
+		withdrawn = append(withdrawn, r.Switch)
+		return true
+	})
+	if len(withdrawn) > 0 && len(st.Batch) == 0 {
+		st.BatchStartedAt = nil
+	}
+	return withdrawn
+}
+
+// changeRank says how likely a member is to be changing without the manager
+// sending it anything: 0 when it may be changing whatever the manager sends
+// (see mayBeApplying: a switchlet applies its generation, or the manager may
+// have sent it), 1 when only a refusal as switchlet recorded for an earlier
+// round says it may be (see refusesPush and idleUnsent: if its agent runs as
+// push agent again, nothing applies the generation until the manager sends
+// it), and 2 when it is not changing. gate releases the members of a group
+// by it (lowest first, then by name), the same in every group.
+func (in *rolloutInput) changeRank(name string) int {
+	switch {
+	case !in.mayBeApplying(name):
+		return 2
+	case in.idleUnsent(name):
+		return 1
+	}
+	return 0
+}
+
+// groupMemberRankedBelow reports whether another member of one of the
+// switch's MLAG pairs or of the spines has a change rank below rank (see
+// changeRank).
+func (in *rolloutInput) groupMemberRankedBelow(name string, rank int, names []string) bool {
+	_, spines, err := rolloutSelectors(in.spec)
+	if err != nil {
+		spines = labels.Nothing()
+	}
+	isSpine := func(n string) bool { return spines.Matches(labels.Set(in.members[n].Labels)) }
+	var spineNames []string
+	for _, n := range names {
+		if in.members[n] != nil && isSpine(n) {
+			spineNames = append(spineNames, n)
+		}
+	}
+	for _, g := range in.groupsOf(name, spineNames, isSpine) {
+		if slices.ContainsFunc(g.members, func(m string) bool { return m != name && in.changeRank(m) < rank }) {
+			return true
+		}
+	}
+	return false
+}
+
 // trackUnconverged lists as stalled every member outside the batch whose
 // written revision (other than its first SwitchConfig) has not converged
 // and that waits for no newer revision, was sent (it may be applying, and
@@ -955,10 +1047,10 @@ func (in *rolloutInput) joinOutOfOrderApplies(st *api.FabricRolloutStatus, names
 // revision is held for it. So a push switch whose generation nothing sent
 // (see idleUnsent) and that waits for no newer revision is not listed, and
 // is taken off the list, while another member of its MLAG pair or of the
-// spines is unsettled: they would change at the same time. This holds
-// whatever the SwitchConfig says about a switchlet (a refusal recorded for
-// an earlier round, see refusesPush): the compiler would send it all the
-// same. A switchlet that applies it anyway is reported by
+// spines is unsettled: they would change at the same time. A switch whose
+// SwitchConfig records a refusal as switchlet (see refusesPush) may stay
+// listed: the compiler does not send a stalled switch's generation for it
+// (see rolloutReleases). A switchlet that applies it anyway is reported by
 // joinOutOfOrderApplies once the compiler holds it. The compiler then holds
 // that generation like a change, and the rollout releases it in a batch,
 // after the other member, by the rule of MLAG pairs and spines (gate).
@@ -1199,14 +1291,17 @@ func (in *rolloutInput) groupsOf(name string, spines []string, isSpine func(stri
 //     newer revision compiled for it, or it leaving the fabric clears this;
 //   - when every unsettled member has a newer revision pending, only one of
 //     them goes: the repair comes first and one at a time. That is the first
-//     in name order of those that may be changing (see mayBeApplying: a
-//     switchlet applies their generation whatever is held, or the manager
-//     may have sent it), or, when none may be, the first in name order.
-//     Releasing the newer revision of a member that is changing anyway
-//     changes nothing else; releasing any other member would let two
-//     members change at the same time. The order (changing first, then by
-//     name) is the same in every group, so the members that must go first
-//     never wait for each other.
+//     in name order of those that may be changing whatever the manager
+//     sends (see mayBeApplying: a switchlet applies their generation
+//     whatever is held, or the manager may have sent it), else of those
+//     whose agent refused a push as switchlet in an earlier round and whose
+//     generation the manager never sent (it may be applying it, or nothing
+//     does until the manager sends it), else the first in name order (see
+//     changeRank). Releasing the newer revision of a member that is
+//     changing anyway changes nothing else; releasing any other member
+//     would let two members change at the same time. The order (by rank,
+//     then by name) is the same in every group, so the members that must go
+//     first never wait for each other.
 //
 // It returns whether c may go; if not, the unsettled member that must be
 // released before c, if any, and why c waits ("" when c merely waits for
@@ -1231,8 +1326,10 @@ func (in *rolloutInput) gate(st *api.FabricRolloutStatus, c string, groups []rel
 			continue
 		}
 		first := unsettled[0]
-		if i := slices.IndexFunc(unsettled, in.mayBeApplying); i >= 0 {
-			first = unsettled[i]
+		for _, u := range unsettled[1:] {
+			if in.changeRank(u) < in.changeRank(first) {
+				first = u
+			}
 		}
 		if first != c {
 			why := ""

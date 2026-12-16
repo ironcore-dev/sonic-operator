@@ -124,7 +124,8 @@ func listCompileSources(ctx context.Context, c, verify client.Reader, keep func(
 // revision to keep, so only changes are staged. With Delivery, a written
 // generation that was never sent is staged like a change: it reaches the
 // switch only while it is released, or while the rollout lists the switch
-// as stalled and is not aborted. While the rollout is aborted every change
+// as stalled, is not aborted and no agent of the switch refused a push as
+// switchlet (see rolloutReleases). While the rollout is aborted every change
 // and every unsent generation is held. Whether a revision is released, and the
 // current SwitchConfig it replaces, are read without the cache.
 func (r *SwitchConfigReconciler) rolloutDecision(ctx context.Context, sw *api.Switch, current *api.SwitchConfig, exists bool, desired *api.SwitchConfig) (string, string, error) {
@@ -171,12 +172,30 @@ func (r *SwitchConfigReconciler) rolloutDecision(ctx context.Context, sw *api.Sw
 	}
 	// Unchanged, desired is the current spec.
 	revision := switchConfigRevision(&desired.Spec)
-	if st := fabric.Status.Rollout; st != nil && !st.Aborted {
-		if containsRelease(st.Batch, sw.Name, revision) || (!changed && slices.Contains(st.Stalled, sw.Name)) {
-			return name, "", nil
-		}
+	if rolloutReleases(fabric.Status.Rollout, sw.Name, revision, changed, current) {
+		return name, "", nil
 	}
 	return name, revision, nil
+}
+
+// rolloutReleases reports whether the rollout status st lets the compiler
+// write revision for the switch name, or, unless changed, send its written
+// generation sc that was never sent (see rolloutDecision). A switch that
+// joined the batch (see joinOutOfOrderApplies) was not released: the batch
+// tracks it because it may be applying its generation on its own, maybe next
+// to a changing member of its MLAG pair or of the spines. A stalled switch
+// whose agent refused a push as switchlet (see refusesPush) is not sent its
+// generation either: whether that agent still runs as switchlet is unknown,
+// and a push agent would apply it next to whatever else of its groups is
+// changing; the rollout releases it in a batch instead, after them (gate).
+func rolloutReleases(st *api.FabricRolloutStatus, name, revision string, changed bool, sc *api.SwitchConfig) bool {
+	if st == nil || st.Aborted {
+		return false
+	}
+	released := slices.ContainsFunc(st.Batch, func(r api.FabricRolloutRelease) bool {
+		return r.Switch == name && r.Revision == revision && !r.Joined
+	})
+	return released || (!changed && slices.Contains(st.Stalled, name) && !refusesPush(sc))
 }
 
 // unsentGeneration reports whether the delivery never sent a changed

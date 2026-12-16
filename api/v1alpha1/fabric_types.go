@@ -220,6 +220,14 @@ type FabricRolloutRelease struct {
 	// whose spec.configDelivery was Push throughout.
 	// +optional
 	Switchlet bool `json:"switchlet,omitempty"`
+	// Joined is set when the rollout did not release the revision but
+	// tracks the switch in the batch because it may be applying its written
+	// generation on its own, outside the order of the rollout (a switchlet,
+	// or an agent that refused a push as switchlet). The compiler does not
+	// take such an entry as a release: it neither writes nor sends anything
+	// for it.
+	// +optional
+	Joined bool `json:"joined,omitempty"`
 	// SwitchGeneration is the Switch's metadata.generation at the release,
 	// as an earlier build recorded it in the batch. It is kept in the schema
 	// only so that the first rollout step of this build can read it (the

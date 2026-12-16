@@ -284,6 +284,9 @@ func TestRolloutNamesAJoinThatFitsNeitherList(t *testing.T) {
 	}
 	f.converged("x", nil)
 	f.mlag("x", "in-000")
+	// in-000 was sent its release already: a release not sent yet would be
+	// withdrawn next to x (see withdrawUnsent), making room in the batch.
+	f.written("in-000", "R1", true)
 	f.in.members["x"].Spec.ConfigDelivery = api.ConfigDeliverySwitchlet
 	f.written("x", "R1", false)
 	f.pending("x", "R2")

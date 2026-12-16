@@ -136,10 +136,12 @@ func (r *randomRollout) compile(name string) {
 func (r *randomRollout) compilerActs(delay bool) {
 	for _, rel := range r.st.Batch {
 		sw := r.in.members[rel.Switch]
-		if sw == nil || pendingRevision(sw, stepFabric) != rel.Revision {
+		if sw == nil || pendingRevision(sw, stepFabric) != rel.Revision ||
+			!rolloutReleases(r.st, rel.Switch, rel.Revision, switchConfigRevision(&r.in.configs[rel.Switch].Spec) != rel.Revision, r.in.configs[rel.Switch]) {
 			continue
 		}
 		vrf := r.vrfOf(rel.Revision)
+		changing := r.changing(rel.Switch)
 		send := !sw.UsesSwitchlet() && !(delay && r.rnd.IntN(3) == 0)
 		if switchConfigRevision(&r.in.configs[rel.Switch].Spec) == rel.Revision {
 			// A held generation that was written and never sent: the
@@ -150,18 +152,36 @@ func (r *randomRollout) compilerActs(delay bool) {
 			r.written(rel.Switch, vrf, false)
 		}
 		if send {
-			r.send(rel.Switch, !(delay && r.rnd.IntN(2) == 0))
+			r.send(rel.Switch, !(delay && r.rnd.IntN(2) == 0), changing)
 		}
 		r.trace = append(r.trace, fmt.Sprintf("compiler writes %s %s (sent %t)", rel.Switch, vrf, send))
 	}
 	// A written generation the push delivery never sent is staged like a
 	// change (see rolloutDecision): unless the batch lists it, or the
 	// rollout lists the switch as stalled and is not aborted, the compiler
-	// holds it.
+	// holds it. A held one the rollout now lets go is no longer held, and
+	// the delivery sends it (sometimes later).
+	for _, n := range r.names {
+		sw, sc := r.in.members[n], r.in.configs[n]
+		if sw == nil || sw.UsesSwitchlet() || sc.Generation <= 1 || !r.in.unconverged(n) || switchConfigSent(sc) {
+			continue
+		}
+		written := sw.Status.SwitchConfigRevision
+		if pendingRevision(sw, stepFabric) != written || !rolloutReleases(r.st, n, written, false, sc) {
+			continue
+		}
+		changing := r.changing(n)
+		sw.Status.PendingSwitchConfig = nil
+		send := !(delay && r.rnd.IntN(3) == 0)
+		if send {
+			r.send(n, !(delay && r.rnd.IntN(2) == 0), changing)
+		}
+		r.trace = append(r.trace, fmt.Sprintf("compiler lets go of the unsent generation of %s (sent %t)", n, send))
+	}
 	for _, n := range r.names {
 		sw, sc := r.in.members[n], r.in.configs[n]
 		if sw == nil || sw.UsesSwitchlet() || sc.Generation <= 1 || pendingRevision(sw, stepFabric) != "" || !r.in.unconverged(n) ||
-			switchConfigSent(sc) || containsRelease(r.st.Batch, n, sw.Status.SwitchConfigRevision) || (!r.st.Aborted && slices.Contains(r.st.Stalled, n)) {
+			switchConfigSent(sc) || rolloutReleases(r.st, n, sw.Status.SwitchConfigRevision, false, sc) {
 			continue
 		}
 		sw.Status.PendingSwitchConfig = &api.PendingSwitchConfig{Revision: sw.Status.SwitchConfigRevision, Fabric: stepFabric, Since: metav1.Time{Time: r.in.now}}
@@ -172,18 +192,48 @@ func (r *randomRollout) compilerActs(delay bool) {
 // send plays the push delivery of the switch's written generation: it
 // records attemptedGeneration, then sends. An agent running as switchlet
 // refuses at once. Otherwise the send reaches the agent now if done is set,
-// or stays outstanding until outcome.
-func (r *randomRollout) send(name string, done bool) {
+// or stays outstanding until outcome. changing says whether the switch was
+// changing before the compiler wrote what is sent (see checkSend).
+func (r *randomRollout) send(name string, done, changing bool) {
 	sc := r.in.configs[name]
 	delete(r.lost, name)
 	if r.agentSwitchlet[name] {
 		r.refused(name)
 		return
 	}
+	if !changing && sc.Status.AttemptedGeneration < sc.Generation {
+		r.checkSend(name)
+	}
 	sc.Status.AttemptedGeneration = max(sc.Status.AttemptedGeneration, sc.Generation)
 	r.sending[name] = sc.Generation
 	if done {
 		r.outcome(name, true)
+	}
+}
+
+// checkSend fails when the manager's push delivery is about to make a push
+// agent apply the switch's generation while another member of one of its
+// groups (MLAG pair, spines) is changing. Unlike a switchlet applying on its
+// own, which the rollout can only report, the manager's own send is always
+// its decision: a report does not excuse it. Only a member changing unseen
+// (see unseen and excuse), which the rollout cannot know about, does. A
+// switch that was changing already before the send is not checked: gate
+// releases the newer revision of such a member first, as the send changes
+// nothing that was not changing before. Nor is a send of a generation the
+// delivery attempted already (a retry of a send that was lost): the manager
+// decided that send earlier.
+func (r *randomRollout) checkSend(name string) {
+	r.t.Helper()
+	for _, g := range r.groups {
+		if !slices.Contains(g, name) {
+			continue
+		}
+		for _, m := range g {
+			if m == name || !r.member(m) || !r.changing(m) || r.unseen(m) || r.unchecked[pairKey(name, m)] {
+				continue
+			}
+			r.fail("the manager pushes %s's generation %d while %s, a member of its group, is changing", name, r.in.configs[name].Generation, m)
+		}
 	}
 }
 
@@ -219,13 +269,13 @@ func (r *randomRollout) canDeliver(name string) bool {
 	if sc.Status.AttemptedGeneration >= sc.Generation && r.lost[name] != sc.Generation {
 		return false
 	}
-	return containsRelease(r.st.Batch, name, sw.Status.SwitchConfigRevision) || (!r.st.Aborted && slices.Contains(r.st.Stalled, name))
+	return rolloutReleases(r.st, name, sw.Status.SwitchConfigRevision, false, sc)
 }
 
 // deliver sends the switch's written generation if canDeliver allows it.
 func (r *randomRollout) deliver(name string, done bool) {
 	if r.canDeliver(name) {
-		r.send(name, done)
+		r.send(name, done, r.changing(name))
 	}
 }
 
@@ -478,6 +528,9 @@ func (r *randomRollout) drain() {
 			r.outcome(n, true)
 		}
 	}
+	// The rollout sees the rejoined switches before the compiler acts on its
+	// status again.
+	r.step()
 	limit := 8*len(r.names) + 40
 	for i := 0; i < limit; i++ {
 		for _, n := range r.names {
@@ -566,8 +619,10 @@ func newRandomRollout(t *testing.T, seed uint64) *randomRollout {
 // the status is valid against the Fabric CRD (see stepFixture.step), no
 // more than batchSize switches are in flight (changing and not listed as
 // stalled) unless a message said so, no two members of an MLAG pair nor two
-// spines change at once unless a message named them, and every failure a
-// resume acknowledges was named in a message. Finally the rollout must
+// spines change at once unless a message named them, the manager itself
+// never pushes a switch while another member of its MLAG pair or another
+// spine is changing (see checkSend; no message excuses that), and every
+// failure a resume acknowledges was named in a message. Finally the rollout must
 // complete once the events stop.
 func TestRolloutRandomSteps(t *testing.T) {
 	enableSwitchletDelivery(t, true)
