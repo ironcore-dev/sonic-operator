@@ -777,7 +777,7 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	}
 	if !reapply && record != nil && (!bufferProofKind(r.Kind, p.Desired) || record.BufferProof != nil) && reflect.DeepEqual(record.Fields, p.Desired) && networkSubset(db, p.Desired) && record.Fingerprint == vlanAuthorityHash(db) {
 		if p.Persisted == nil {
-			return m.observeNetwork(ctx, db, p, record)
+			return m.observeNetwork(written(ctx), db, p, record)
 		}
 		verified, err := p.Persisted(ctx, m)
 		if err != nil {
@@ -793,7 +793,7 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 				}
 			}
 			if runtimeReady {
-				return m.observeNetwork(ctx, db, p, record)
+				return m.observeNetwork(written(ctx), db, p, record)
 			}
 		}
 	}
@@ -873,6 +873,19 @@ func (m *SonicAgent) networkRecordSaved(ctx context.Context, db vlanChangeDB, p 
 	return r != nil && r.Pending == nil && reflect.DeepEqual(r.Fields, p.Desired) && r.Fingerprint == vlanAuthorityHash(db) && !m.transactionUnsaved(ctx)
 }
 
+type runtimeDeferredKey struct{}
+
+// written marks the observation right after a write. Inside a transaction a
+// runtime probe that fails then must not fail the write: the consumers may
+// not have seen it yet, and the transaction verifies the runtime afterwards,
+// with time to converge.
+func written(ctx context.Context) context.Context {
+	if !txn.IsWithin(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, runtimeDeferredKey{}, true)
+}
+
 func (m *SonicAgent) observeNetwork(ctx context.Context, db vlanChangeDB, p *networkPlan, r *networkRecord) (*agent.NetworkResult, *agent.Status) {
 	out := &agent.NetworkResult{ConfigurationVerified: networkSubset(db, p.Desired)}
 	for key := range p.Desired {
@@ -891,7 +904,7 @@ func (m *SonicAgent) observeNetwork(ctx context.Context, db vlanChangeDB, p *net
 	}
 	if p.Runtime != nil {
 		verified, observed, err := p.Runtime(ctx, m)
-		if err != nil {
+		if deferred, _ := ctx.Value(runtimeDeferredKey{}).(bool); err != nil && !deferred {
 			probeError = err
 		}
 		out.RuntimeVerified = verified && err == nil
@@ -1109,5 +1122,5 @@ func (m *SonicAgent) finishNetwork(ctx context.Context, j *vlanAuthorityJournal,
 		return fail("network save acknowledged but completion durability uncertain; retry")
 	}
 	m.configDirty = false
-	return m.observeNetwork(ctx, db, plan, r)
+	return m.observeNetwork(written(ctx), db, plan, r)
 }

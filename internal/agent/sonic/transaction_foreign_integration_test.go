@@ -181,3 +181,41 @@ func TestRollbackFinishesDuringArtifactReservation(t *testing.T) {
 		t.Fatal("a new write was admitted during the reservation")
 	}
 }
+
+// A runtime probe can fail right after a write, before the consumers have
+// seen it. Inside a transaction that does not fail the write, because the
+// transaction verifies the runtime afterwards. A read still reports it.
+func TestRuntimeProbeErrorDoesNotFailWriteInTransaction(t *testing.T) {
+	s := newMTUSwitch(t)
+	plan := s.m.planNetwork
+	s.m.planNetwork = func(db vlanChangeDB, r *agent.NetworkRequest) (*networkPlan, error) {
+		p, err := plan(db, r)
+		if err == nil {
+			p.Runtime = func(context.Context, *SonicAgent) (bool, json.RawMessage, error) {
+				return false, nil, errors.New("consumer not ready")
+			}
+		}
+		return p, err
+	}
+	var read error
+	r, err := s.engine.Apply(t.Context(), s.plan(func(ctx context.Context) error {
+		if err := s.ensure(ctx, "PortChannel1"); err != nil {
+			return err
+		}
+		_, st := s.m.GetNetworkResource(ctx, &agent.NetworkRequest{Kind: "PortChannel", OwnerID: "uid-PortChannel1", Spec: json.RawMessage(`{"name":"PortChannel1"}`)})
+		if st != nil {
+			read = errors.New(st.Message)
+		}
+		return nil
+	}), "a")
+	if err != nil || r.Outcome != txn.OutcomeAwaitingConfirmation {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if read == nil || !strings.Contains(read.Error(), "consumer not ready") {
+		t.Fatalf("the read hides the failed probe: %v", read)
+	}
+	s.rollBack()
+	if err := s.ensure(t.Context(), "PortChannel2"); err == nil {
+		t.Fatal("outside a transaction the write must report the failed probe")
+	}
+}

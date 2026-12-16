@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"strconv"
+	"time"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/ceiling"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/transport"
@@ -115,6 +116,10 @@ type proxyServer struct {
 	writes ceiling.Ceiling
 	// inflight is the request of the transaction awaiting confirmation.
 	inflight inflightSwitchConfig
+	// baselines is the runtime state before that transaction.
+	baselines runtimeBaselines
+	// verifyWait bounds how long a generation may take to converge.
+	verifyWait time.Duration
 	// switchlet: generations come from kube-apiserver through the
 	// switchlet; the gRPC ApplySwitchConfig is refused (--switchlet).
 	switchlet bool
