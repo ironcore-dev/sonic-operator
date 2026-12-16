@@ -73,6 +73,14 @@ check-gen: generate manifests docs fmt ## Run code generation, manifests generat
 test-only: setup-envtest ## Run tests without generating manifests or code.
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test -timeout 30m $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
+# The integration-tagged tests run against a real Redis and, for the CRD schema
+# tests, envtest. SONIC_TEST_REDIS_SERVER is the absolute path of a redis-server;
+# without it every test starts a Redis container with Docker.
+.PHONY: test-integration
+test-integration: setup-envtest controller-gen ## Run the integration-tagged tests.
+	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test -tags integration -timeout 30m ./internal/agent/...
+	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test -tags integration -timeout 30m -run '(Schema|APIRoundTrip)$$' ./internal/controller
+
 .PHONY: test
 test: manifests generate fmt vet setup-envtest test-only ## Run tests.
 
