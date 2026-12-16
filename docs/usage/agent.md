@@ -169,9 +169,15 @@ Apply and verify must finish within the deadline minus the confirm window
   generation reached persist and then failed, or something else saved) is
   the restored running configuration saved, because the agent cannot write
   `config_db.json` directly.
-- **Writes are frozen** while a generation is in flight: network, VLAN and
-  breakout writes outside it are refused until it is confirmed or rolled
-  back.
+- **Writes are frozen** while a generation is in flight, from before its
+  snapshot is taken: network, VLAN, breakout, interface, management and
+  system (NTP, SNMP) writes outside it are refused until it is confirmed or
+  rolled back. Management and system settings that are already in place are
+  still read back and reported.
+- **A generation waits for unfinished operations.** While a management
+  change awaits its confirmation, or a network, VLAN, breakout or artifact
+  operation is pending, a generation is not attempted. It is not latched as
+  failed; the controller sends it again.
 - **Crash recovery.** On start, a journal entry that never reached persist
   is rolled back and counted as an attempt. Writes are refused until this
   recovery has completed. A delivery request that ends while its generation

@@ -60,12 +60,12 @@ func NetworkDeleteRank(kind string) int {
 // NetworkClaims returns the claims ("<kind>/<owner>") of every record in the
 // network journal.
 func (m *SonicAgent) NetworkClaims(ctx context.Context) (map[string]bool, error) {
-	j, unlock, err := (&networkGroup{m: m}).lock(ctx)
+	locks, unlock, err := (&networkGroup{m: m}).lock(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
-	state, err := loadNetworkJournal(j)
+	state, err := loadNetworkJournal(locks.network)
 	if err != nil {
 		return nil, err
 	}
@@ -86,12 +86,12 @@ func (m *SonicAgent) NetworkPlannedKeys(ctx context.Context, r *agent.NetworkReq
 	if err != nil {
 		return nil, err
 	}
-	j, unlock, err := (&networkGroup{m: m}).lock(ctx)
+	locks, unlock, err := (&networkGroup{m: m}).lock(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
-	state, err := loadNetworkJournal(j)
+	state, err := loadNetworkJournal(locks.network)
 	if err != nil {
 		return nil, err
 	}

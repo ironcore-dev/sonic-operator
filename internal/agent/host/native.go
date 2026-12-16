@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -50,16 +51,19 @@ type Native struct {
 	WithMutation      func(context.Context, func() error) error
 	WithRecovery      func(context.Context, func(context.Context) error) error
 	BeforePublication func(context.Context) error
-	Run               func(context.Context, []string, []byte) ([]byte, error)
-	ReadFile          func(string) ([]byte, error)
-	ReadUnitFile      func(string) ([]byte, os.FileInfo, error)
-	WriteFile         func(string, []byte, os.FileMode) error
-	RemoveFile        func(string) error
-	SNMPExchange      func(context.Context, []byte) ([]byte, error)
-	BeforeRecovery    func(context.Context) error
-	stateDir          string
-	journalDir        string
-	bootNow           func() (bootClock, error)
+	// BeforeChange, if set, can refuse a host change; Validate calls it
+	// under the writer locks, before anything is recorded or changed.
+	BeforeChange   func(context.Context) error
+	Run            func(context.Context, []string, []byte) ([]byte, error)
+	ReadFile       func(string) ([]byte, error)
+	ReadUnitFile   func(string) ([]byte, os.FileInfo, error)
+	WriteFile      func(string, []byte, os.FileMode) error
+	RemoveFile     func(string) error
+	SNMPExchange   func(context.Context, []byte) ([]byte, error)
+	BeforeRecovery func(context.Context) error
+	stateDir       string
+	journalDir     string
+	bootNow        func() (bootClock, error)
 }
 
 type nativeExclusiveKey struct{}
@@ -428,6 +432,11 @@ func (n *Native) managementRoutes(ctx context.Context) ([]byte, error) {
 func (n *Native) Validate(ctx context.Context, q Request) error {
 	if ValidateRequest(q) != nil {
 		return ErrInvalid
+	}
+	if n.BeforeChange != nil {
+		if err := n.BeforeChange(ctx); err != nil {
+			return fmt.Errorf("%w: %w", ErrFrozen, err)
+		}
 	}
 	p, e := n.profile(ctx, q.Kind)
 	if e != nil {

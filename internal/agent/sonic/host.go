@@ -130,7 +130,10 @@ func (m *SonicAgent) NewHostNative() *host.Native {
 		WithMutation:      m.withHostMutation,
 		WithRecovery:      m.withHostRecordedRecovery,
 		BeforePublication: func(context.Context) error { return artifactstate.CheckPending(m.artifactStateDir) },
-		BeforeRecovery:    m.recoverHostDependencies,
+		// Host writes save the whole CONFIG_DB, which would persist an
+		// unconfirmed transaction.
+		BeforeChange:   m.checkTransactionGuard,
+		BeforeRecovery: m.recoverHostDependencies,
 	}
 }
 func (m *SonicAgent) withHostMutation(ctx context.Context, fn func() error) error {

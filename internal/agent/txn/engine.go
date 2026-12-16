@@ -575,18 +575,26 @@ func (e *Engine) Apply(ctx context.Context, plan Plan, conn string) (Report, err
 		}
 	}
 
-	// 1. Snapshot.
+	// 1. Snapshot. Writers are frozen first: every writer checks the guard
+	// under the locks Snapshot takes, so a write either finished before the
+	// snapshot or is refused. A write between the snapshot and the journal
+	// entry would be undone by a rollback.
+	e.pending.Store(true)
+	abandon := func() {
+		_ = e.store.removeSnapshots(nil)
+		e.setCurrent(nil)
+	}
 	id := newID()
 	refs := make([]SnapshotRef, 0, len(plan.Groups))
 	for _, name := range plan.Groups {
 		data, err := e.groups[name].Snapshot(inner)
 		if err != nil {
-			_ = e.store.removeSnapshots(nil)
+			abandon()
 			return Report{}, fmt.Errorf("snapshot table group %s: %w", name, err)
 		}
 		ref, err := e.store.writeSnapshot(id, name, data)
 		if err != nil {
-			_ = e.store.removeSnapshots(nil)
+			abandon()
 			return Report{}, err
 		}
 		refs = append(refs, ref)
@@ -594,7 +602,7 @@ func (e *Engine) Apply(ctx context.Context, plan Plan, conn string) (Report, err
 	// 2. Journal.
 	now, err := e.opts.Clock.Now()
 	if err != nil {
-		_ = e.store.removeSnapshots(nil)
+		abandon()
 		return Report{}, fmt.Errorf("boot clock: %w", err)
 	}
 	deadline := e.deadline(plan.Groups)
@@ -602,8 +610,7 @@ func (e *Engine) Apply(ctx context.Context, plan Plan, conn string) (Report, err
 	st.Entry = ent
 	if err := e.save(st); err != nil {
 		st.Entry = nil
-		_ = e.store.removeSnapshots(nil)
-		e.setCurrent(nil)
+		abandon()
 		return Report{}, fmt.Errorf("journal transaction: %w", err)
 	}
 	// 3. Arm.

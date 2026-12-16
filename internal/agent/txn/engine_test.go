@@ -57,11 +57,18 @@ type memGroup struct {
 	persists   int
 	// persistHook runs before Persist, to capture a crash state.
 	persistHook func()
+	// snapshotHook runs before Snapshot and can fail it.
+	snapshotHook func() error
 }
 
 func (g *memGroup) Name() string            { return g.name }
 func (g *memGroup) Deadline() time.Duration { return g.deadline }
 func (g *memGroup) Snapshot(context.Context) ([]byte, error) {
+	if g.snapshotHook != nil {
+		if err := g.snapshotHook(); err != nil {
+			return nil, err
+		}
+	}
 	g.dev.mu.Lock()
 	defer g.dev.mu.Unlock()
 	return json.Marshal(struct{ Running, Saved map[string]string }{g.dev.running, g.dev.saved})
@@ -997,5 +1004,39 @@ func TestLatchedReportsTheGenerationNumber(t *testing.T) {
 	}
 	if l, err := f.e.Latched(t.Context(), Generation{UID: "sc-uid", Number: 2}); l != nil || err != nil {
 		t.Fatalf("other number: %+v %v", l, err)
+	}
+}
+
+// Writers are frozen before the snapshot is taken: a write that lands after
+// the snapshot but before the journal entry would be undone by a rollback.
+func TestWritesAreFrozenBeforeTheSnapshot(t *testing.T) {
+	f := newFixture(t)
+	var during error
+	f.group.snapshotHook = func() error {
+		during = f.e.Guard(t.Context())
+		return nil
+	}
+	if _, err := f.e.Apply(t.Context(), f.plan(1, "a"), "c1"); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(during, ErrPending) {
+		t.Fatalf("guard while the snapshot is taken: %v", during)
+	}
+}
+
+// A refused snapshot applies nothing, so it neither keeps writers frozen nor
+// counts against the generation.
+func TestFailedSnapshotUnfreezesAndDoesNotLatch(t *testing.T) {
+	f := newFixture(t)
+	f.group.snapshotHook = func() error { return errors.New("not now") }
+	if r, err := f.e.Apply(t.Context(), f.plan(1, "a"), "c1"); err == nil || r.Outcome != "" {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if err := f.e.Guard(t.Context()); err != nil {
+		t.Fatalf("writers still frozen: %v", err)
+	}
+	f.group.snapshotHook = nil
+	if r, err := f.e.Apply(t.Context(), f.plan(1, "a"), "c1"); err != nil || r.Outcome != OutcomeAwaitingConfirmation {
+		t.Fatalf("%+v %v", r, err)
 	}
 }
