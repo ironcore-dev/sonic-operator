@@ -142,7 +142,8 @@ Apply and verify must finish within the deadline minus the confirm window
   rolls the generation back. It checks this again at confirmation.
   - VRFs, L3 interfaces and port channels must be in effect (APPL_DB, kernel,
     teamd), unless they were configured but not in effect before the
-    generation already.
+    generation already. That exception covers only entries the generation
+    leaves as they are: changing one requires it to work as a whole.
   - The other kinds are only reported in `runtimeVerified`. Their checks also
     depend on something else, such as a reachable next hop, or on evidence
     the platform may not offer. BGP is among them, because its check also
@@ -151,7 +152,12 @@ Apply and verify must finish within the deadline minus the confirm window
   - `swss`, `syncd`, `teamd` and `bgp` must still run and must not have
     restarted, if their systemd units were active before. This needs the
     system D-Bus; without it the agent logs that daemon health is not
-    checked.
+    checked. A restart by the agent itself, to repair traditional BGP, does
+    not count. Any other restart between apply and confirm, also a manual
+    one, rolls the generation back.
+  - Checks of port channels, loopbacks, static routes and BGP run commands
+    such as `docker` and `ip`. The published agent image does not contain
+    them, so generations with these kinds fail there.
 - **Persist after confirm.** Writes inside a transaction do not save the
   configuration. It is saved once, after confirmation, so an unconfirmed
   generation does not reach `config_db.json` and does not come back after a

@@ -27,6 +27,16 @@ func TestSwitchConfigTransactionVerifiesRuntime(t *testing.T) {
 			return true, nil
 		}
 	}
+	// unknownFirst fails the read before the generation.
+	unknownFirst := func() func() (bool, *agent.Status) {
+		calls := 0
+		return func() (bool, *agent.Status) {
+			if calls++; calls == 1 {
+				return false, agenterrors.NewErrorStatus(agenterrors.SERVER_ERROR, "probe timed out")
+			}
+			return false, nil
+		}
+	}
 	daemons := func(later map[string]string, err error) func() (map[string]string, error) {
 		calls := 0
 		return func() (map[string]string, error) {
@@ -49,6 +59,8 @@ func TestSwitchConfigTransactionVerifiesRuntime(t *testing.T) {
 		{name: "in effect", kind: "VRF", want: agenterrors.CONFIRMATION_REQUIRED},
 		{name: "never in effect", kind: "VRF", runtime: never, want: agenterrors.ROLLED_BACK, message: "VRF/a: configured, but not in effect"},
 		{name: "in effect after a while", kind: "VRF", runtime: after(2, never), wait: 5 * time.Second, want: agenterrors.CONFIRMATION_REQUIRED},
+		{name: "in effect at the second look, after the wait", kind: "VRF", runtime: after(2, never), want: agenterrors.CONFIRMATION_REQUIRED},
+		{name: "unknown before the generation", kind: "VRF", runtime: unknownFirst(), before: true, want: agenterrors.ROLLED_BACK, message: "VRF/a: configured, but not in effect"},
 		{name: "a route without a next hop is only reported", kind: "StaticRoute", runtime: never, want: agenterrors.CONFIRMATION_REQUIRED},
 		{name: "broken before the generation", kind: "VRF", runtime: never, before: true, want: agenterrors.CONFIRMATION_REQUIRED},
 		{name: "daemon stopped", kind: "VRF", daemons: daemons(map[string]string{"bgp.service": "1"}, nil), want: agenterrors.ROLLED_BACK, message: "swss.service stopped running"},
@@ -73,7 +85,7 @@ func TestSwitchConfigTransactionVerifiesRuntime(t *testing.T) {
 				t.Fatal("waited for something that cannot recover")
 			}
 			if tc.want != agenterrors.CONFIRMATION_REQUIRED {
-				if b.applied[owner] {
+				if b.applied[owner] != tc.before {
 					t.Fatal("not rolled back")
 				}
 				return

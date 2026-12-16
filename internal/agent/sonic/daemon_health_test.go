@@ -46,3 +46,31 @@ func TestRunningDaemons(t *testing.T) {
 		t.Fatalf("a failed read is not reported: %v", err)
 	}
 }
+
+// A restart the agent does itself keeps the unit's ID, also when repeated. A
+// restart by anyone else changes it.
+func TestRunningDaemonsKeepsIDOverOwnRestart(t *testing.T) {
+	id := "1"
+	m := &SonicAgent{readDaemons: func(context.Context) (map[string]string, error) {
+		return map[string]string{"bgp.service": id}, nil
+	}}
+	check := func(want string) {
+		t.Helper()
+		got, err := m.RunningDaemons(t.Context())
+		if err != nil || got["bgp.service"] != want {
+			t.Fatalf("got %v %v, want %s", got, err, want)
+		}
+	}
+	for _, next := range []string{"2", "3"} {
+		if err := m.restartDaemon(t.Context(), "bgp.service", func() error { id = next; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		check("1")
+	}
+	id = "4"
+	check("4")
+	want := errors.New("restart failed")
+	if err := m.restartDaemon(t.Context(), "bgp.service", func() error { return want }); !errors.Is(err, want) {
+		t.Fatalf("restart error lost: %v", err)
+	}
+}

@@ -7,6 +7,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
+	"sync"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -17,10 +20,67 @@ import (
 // activate a relay.
 var coreDaemonUnits = []string{"swss.service", "syncd.service", "teamd.service", "bgp.service"}
 
+// daemonReadTimeout bounds one read, so that a hanging system bus does not
+// use up the time of a transaction.
+const daemonReadTimeout = 3 * time.Second
+
+// ownRestarts maps the ID of a unit the agent restarted itself to the ID it
+// had before.
+type ownRestarts struct {
+	mu  sync.Mutex
+	ids map[string]string
+}
+
 // RunningDaemons returns the core daemon units that are active, each with an
-// ID that changes when the unit is started again. Units the switch does not
-// have are left out.
+// ID that changes when anyone but the agent starts the unit again. Units the
+// switch does not have are left out.
 func (m *SonicAgent) RunningDaemons(ctx context.Context) (map[string]string, error) {
+	read := m.readDaemons
+	if read == nil {
+		read = readSystemdDaemons
+	}
+	out, err := read(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out = maps.Clone(out)
+	m.daemonRestarts.mu.Lock()
+	defer m.daemonRestarts.mu.Unlock()
+	for unit, id := range out {
+		if before, ok := m.daemonRestarts.ids[id]; ok {
+			out[unit] = before
+		}
+	}
+	return out, nil
+}
+
+// restartDaemon runs a restart of unit that the agent does on purpose and
+// keeps the ID RunningDaemons reports for it. If the unit cannot be read, the
+// restart still runs and later counts as one by someone else.
+func (m *SonicAgent) restartDaemon(ctx context.Context, unit string, restart func() error) error {
+	if m == nil {
+		return restart()
+	}
+	before, beforeErr := m.RunningDaemons(ctx)
+	if err := restart(); err != nil {
+		return err
+	}
+	after, err := m.RunningDaemons(ctx)
+	if beforeErr != nil || err != nil || before[unit] == "" || after[unit] == "" || before[unit] == after[unit] {
+		return nil
+	}
+	m.daemonRestarts.mu.Lock()
+	defer m.daemonRestarts.mu.Unlock()
+	if m.daemonRestarts.ids == nil {
+		m.daemonRestarts.ids = map[string]string{}
+	}
+	m.daemonRestarts.ids[after[unit]] = before[unit]
+	return nil
+}
+
+func readSystemdDaemons(ctx context.Context) (map[string]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, daemonReadTimeout)
+	defer cancel()
 	conn, err := dbus.ConnectSystemBus(dbus.WithContext(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("connect to the system bus: %w", err)

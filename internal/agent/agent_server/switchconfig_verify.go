@@ -83,7 +83,7 @@ func (s *proxyServer) observeBaseline(ctx context.Context, request *pb.ApplySwit
 			continue
 		}
 		response, err := s.networkResource(ctx, entry.GetNetwork(), "get")
-		if err == nil && response.GetResult().GetConfigurationVerified() && !response.GetResult().GetRuntimeVerified() {
+		if err == nil && response.GetStatus().GetCode() == 0 && response.GetResult().GetConfigurationVerified() && !response.GetResult().GetRuntimeVerified() {
 			out.broken[entry.GetSource()] = true
 		}
 	}
@@ -92,11 +92,14 @@ func (s *proxyServer) observeBaseline(ctx context.Context, request *pb.ApplySwit
 
 // verifyGeneration verifies every entry in CONFIG_DB and, for the kinds
 // where that is expected, at runtime, and that the core daemons still run.
-// It waits a bounded time for the switch to converge.
+// It waits a bounded time for the switch to converge. It always looks twice
+// if the context allows, because one look at a large generation can take
+// longer than the wait.
 func (s *proxyServer) verifyGeneration(ctx context.Context, request *pb.ApplySwitchConfigRequest, baseline runtimeBaseline) (*pb.ApplySwitchConfigResponse, error) {
 	var out *pb.ApplySwitchConfigResponse
 	var failed error
-	for start := time.Now(); ; {
+	start := time.Now()
+	for looks := 1; ; looks++ {
 		current, err := s.verifySwitchConfig(ctx, request)
 		if err == nil {
 			err = requireRuntime(request, current, baseline)
@@ -112,7 +115,7 @@ func (s *proxyServer) verifyGeneration(ctx context.Context, request *pb.ApplySwi
 		if out == nil || ctx.Err() == nil {
 			out, failed = current, err
 		}
-		if errors.Is(err, errDaemonRestarted) || ctx.Err() != nil || time.Since(start)+switchConfigVerifyRetry > s.verifyWait {
+		if errors.Is(err, errDaemonRestarted) || ctx.Err() != nil || (looks > 1 && time.Since(start)+switchConfigVerifyRetry > s.verifyWait) {
 			return out, failed
 		}
 		select {
