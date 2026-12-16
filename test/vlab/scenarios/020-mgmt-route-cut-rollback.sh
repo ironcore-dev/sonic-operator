@@ -103,12 +103,9 @@ if cut_present; then
   vlab::die "${sw}: ${cut_key} exists before the scenario"
 fi
 
-saved_config_sum() {
-  vlab::ssh "${ip}" "sha256sum /etc/sonic/config_db.json" | awk '{print $1}'
-}
 # Start from a saved configuration that matches the running one.
 vlab::sync_saved_config "${ip}"
-saved_before="$(saved_config_sum)"
+saved_before="$(vlab::keep_saved_config "${ip}")"
 [[ -n "${saved_before}" ]] || vlab::die "${sw}: cannot read the saved configuration"
 
 switchconfig_field() {
@@ -174,7 +171,7 @@ vlab::ssh "${ip}" "docker logs ${VLAB_AGENT_CONTAINER} 2>&1 | grep -q 'rolling b
 
 # The unconfirmed generation never reached the saved configuration, and the
 # rollback did not rewrite it: config_db.json is unchanged.
-[[ "$(saved_config_sum)" == "${saved_before}" ]] ||
+vlab::check_saved_config "${ip}" "${saved_before}" ||
   vlab::die "${sw}: the saved configuration changed during the unconfirmed generation or its rollback"
 if vlab::ssh "${ip}" "grep -qF '${cut_addr}' /etc/sonic/config_db.json"; then
   vlab::die "${sw}: ${cut_addr} is in the saved configuration"

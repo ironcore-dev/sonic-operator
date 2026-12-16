@@ -145,6 +145,44 @@ vlab::sync_saved_config() {
   vlab::ssh "${ip}" "sudo config save -y" >/dev/null
 }
 
+# vlab::keep_saved_config IP keeps a copy of config_db.json on the switch and
+# prints its checksum, for vlab::check_saved_config.
+vlab::keep_saved_config() {
+  vlab::ssh "$1" "sudo install -m 600 -o root /etc/sonic/config_db.json /root/vlab-saved-before.json && sudo sha256sum /root/vlab-saved-before.json" | awk '{print $1}'
+}
+
+# vlab::check_saved_config IP SUM fails if config_db.json is not the file that
+# vlab::keep_saved_config kept. It logs when the file was written and which
+# fields differ, without their values, because they can be secrets.
+vlab::check_saved_config() {
+  local ip="$1" before="$2" now
+  now="$(vlab::ssh "${ip}" "sudo sha256sum /etc/sonic/config_db.json" | awk '{print $1}')"
+  if [[ -z "${now}" ]]; then
+    vlab::log "${ip}: cannot read config_db.json"
+    return 1
+  fi
+  [[ "${now}" == "${before}" ]] && return 0
+  vlab::ssh "${ip}" "sudo python3 -" <<'EOF' || true
+import datetime, json, os
+def flat(path):
+    with open(path) as f:
+        d = json.load(f)
+    return {(t, k, n): v for t, rows in d.items() for k, r in rows.items()
+            for n, v in (list(r.items()) if isinstance(r, dict) else [("", r)]) + [("<row>", "")]}
+old, new = "/root/vlab-saved-before.json", "/etc/sonic/config_db.json"
+for p in (old, new):
+    st = os.stat(p)
+    print(p, "written", datetime.datetime.fromtimestamp(st.st_mtime), "size", st.st_size)
+print("now", datetime.datetime.now())
+a, b = flat(old), flat(new)
+diff = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+for k in diff[:40]:
+    print("added" if k not in a else "removed" if k not in b else "changed", "|".join(map(str, k)))
+print(len(diff), "fields differ" if diff else "fields differ: same content, other formatting or order")
+EOF
+  return 1
+}
+
 # vlab::agent_tls_ok IP checks that the agent at IP presents a certificate from
 # the CA in VLAB_TLS_DIR for VLAB_TLS_SERVER_NAME.
 vlab::agent_tls_ok() {

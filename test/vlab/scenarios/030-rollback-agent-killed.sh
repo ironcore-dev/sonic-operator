@@ -102,12 +102,9 @@ cut_present() {
 if cut_present; then
   vlab::die "${sw}: ${cut_key} exists before the scenario"
 fi
-saved_config_sum() {
-  vlab::ssh "${ip}" "sha256sum /etc/sonic/config_db.json" | awk '{print $1}'
-}
 # Start from a saved configuration that matches the running one.
 vlab::sync_saved_config "${ip}"
-saved_before="$(saved_config_sum)"
+saved_before="$(vlab::keep_saved_config "${ip}")"
 [[ -n "${saved_before}" ]] || vlab::die "${sw}: cannot read the saved configuration"
 watchdog_since="$(vlab::ssh "${ip}" "date '+%Y-%m-%d %H:%M:%S'" | tr -d '\r')"
 
@@ -136,6 +133,7 @@ switchconfig_field() {
   kubectl get switchconfig -n "${SC_NAMESPACE}" "${sw}" -o jsonpath="$1" 2>/dev/null || true
 }
 generation_before="$(switchconfig_field '{.metadata.generation}')"
+vlab::log "${sw}: SwitchConfig generation ${generation_before:-none}, applied $(switchconfig_field '{.status.appliedGeneration}'), attempted $(switchconfig_field '{.status.attemptedGeneration}')"
 
 kubectl apply -f - >/dev/null <<EOF
 apiVersion: sonic.k8c.io/v1alpha1
@@ -201,7 +199,7 @@ vlab::log "${sw}: rolled back with the agent killed, ${rolled_back_after}s after
 vlab::ssh "${ip}" "sudo journalctl -u sonic-operator-host-recovery.service --since '${watchdog_since}' --no-pager | grep -q 'rolling back: deadline expired before confirmation (rollback watchdog)'" ||
   vlab::die "${sw}: the watchdog did not log the rollback"
 
-[[ "$(saved_config_sum)" == "${saved_before}" ]] ||
+vlab::check_saved_config "${ip}" "${saved_before}" ||
   vlab::die "${sw}: the saved configuration changed during the unconfirmed generation or its rollback"
 if vlab::ssh "${ip}" "grep -qF '${cut_addr}' /etc/sonic/config_db.json"; then
   vlab::die "${sw}: ${cut_addr} is in the saved configuration"
