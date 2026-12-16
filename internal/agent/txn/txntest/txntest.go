@@ -201,6 +201,7 @@ func TestGroup(t *testing.T, newSwitch func(t *testing.T) *Switch) {
 		{"crash during apply", crashDuringApply},
 		{"backend failure during apply", backendFailureDuringApply},
 		{"crash during persist", crashDuringPersist},
+		{"backend failure during persist", backendFailureDuringPersist},
 		{"keeps what it does not own", keepsForeignState},
 		{"restore is repeated until it succeeds", interruptedRestore},
 	} {
@@ -348,7 +349,44 @@ func crashDuringPersist(t *testing.T, newSwitch func(t *testing.T) *Switch) {
 	}
 }
 
+func backendFailureDuringPersist(t *testing.T, newSwitch func(t *testing.T) *Switch) {
+	// A save that failed must not be reported as applied: the generation
+	// would be lost by the next reboot.
+	for n := 0; ; n++ {
+		if n == limit {
+			t.Fatalf("the confirmation still fails after %d operations", limit)
+		}
+		r := newRun(t, newSwitch)
+		e := r.agent(t)
+		before := r.state(t)
+		r.apply(t, e, 1, "a", txn.OutcomeAwaitingConfirmation)
+		stop := r.sw.FailAfter(t, n)
+		report, err := e.Apply(t.Context(), r.plan(1, nothing), "b")
+		if !stop() {
+			if err != nil || report.Outcome != txn.OutcomeApplied {
+				t.Fatalf("confirm: %+v, %v", report, err)
+			}
+			if n == 0 {
+				t.Fatal("no operation of persist was made to fail")
+			}
+			return
+		}
+		if report.Outcome == txn.OutcomeApplied {
+			t.Fatalf("operation %d of persist failed, but the generation was reported applied", n+1)
+		}
+		e = r.agent(t)
+		r.check(t, before)
+		r.applies(t, e)
+	}
+}
+
 func keepsForeignState(t *testing.T, newSwitch func(t *testing.T) *Switch) {
+	for _, persisted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("persisted=%v", persisted), func(t *testing.T) { keepsForeign(t, newSwitch, persisted) })
+	}
+}
+
+func keepsForeign(t *testing.T, newSwitch func(t *testing.T) *Switch, persisted bool) {
 	// The state another writer alone produces.
 	r := newRun(t, newSwitch)
 	r.sw.Foreign(t)
@@ -359,14 +397,25 @@ func keepsForeignState(t *testing.T, newSwitch func(t *testing.T) *Switch) {
 	saved := r.sw.Saved(t)
 	r.apply(t, e, 1, "a", txn.OutcomeAwaitingConfirmation)
 	r.sw.Foreign(t)
-	r.clock.now.Seconds += txn.DefaultDeadline.Seconds()
-	if done, err := e.Expire(t.Context()); !done || err != nil {
-		t.Fatal(done, err)
+	if persisted {
+		r.afterPersist = func() { panic(crash{}) }
+		if !crashes(func() { _, _ = e.Apply(t.Context(), r.plan(1, nothing), "b") }) {
+			t.Fatal("did not crash")
+		}
+		r.afterPersist = nil
+		r.agent(t)
+	} else {
+		r.clock.now.Seconds += txn.DefaultDeadline.Seconds()
+		if done, err := e.Expire(t.Context()); !done || err != nil {
+			t.Fatal(done, err)
+		}
 	}
 	if got := r.sw.Running(t); got != want {
 		t.Fatalf("rollback changed state of another writer:\n got %s\nwant %s", got, want)
 	}
-	if r.sw.Saved(t) != saved {
+	// Once the generation was saved, undoing that may save the running
+	// configuration with it.
+	if !persisted && r.sw.Saved(t) != saved {
 		t.Fatal("rollback saved a running change of another writer that nobody saved")
 	}
 }

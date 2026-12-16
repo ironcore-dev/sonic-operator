@@ -575,18 +575,26 @@ func (e *Engine) Apply(ctx context.Context, plan Plan, conn string) (Report, err
 		}
 	}
 
-	// 1. Snapshot.
+	// 1. Snapshot. Writers are frozen first: every writer checks the guard
+	// under the locks Snapshot takes, so a write either finished before the
+	// snapshot or is refused. A write between the snapshot and the journal
+	// entry would be undone by a rollback.
+	e.pending.Store(true)
+	abandon := func() {
+		_ = e.store.removeSnapshots(nil)
+		e.setCurrent(nil)
+	}
 	id := newID()
 	refs := make([]SnapshotRef, 0, len(plan.Groups))
 	for _, name := range plan.Groups {
 		data, err := e.groups[name].Snapshot(inner)
 		if err != nil {
-			_ = e.store.removeSnapshots(nil)
+			abandon()
 			return Report{}, fmt.Errorf("snapshot table group %s: %w", name, err)
 		}
 		ref, err := e.store.writeSnapshot(id, name, data)
 		if err != nil {
-			_ = e.store.removeSnapshots(nil)
+			abandon()
 			return Report{}, err
 		}
 		refs = append(refs, ref)
@@ -594,17 +602,27 @@ func (e *Engine) Apply(ctx context.Context, plan Plan, conn string) (Report, err
 	// 2. Journal.
 	now, err := e.opts.Clock.Now()
 	if err != nil {
-		_ = e.store.removeSnapshots(nil)
+		abandon()
 		return Report{}, fmt.Errorf("boot clock: %w", err)
 	}
 	deadline := e.deadline(plan.Groups)
 	ent := &Entry{ID: id, Generation: plan.Generation, Groups: slices.Clone(plan.Groups), Snapshots: refs, Phase: PhaseApplying, Connection: conn, Created: time.Now().UTC(), BootID: now.ID, DeadlineUptime: now.Seconds + deadline.Seconds()}
 	st.Entry = ent
 	if err := e.save(st); err != nil {
-		st.Entry = nil
-		_ = e.store.removeSnapshots(nil)
-		e.setCurrent(nil)
-		return Report{}, fmt.Errorf("journal transaction: %w", err)
+		err = fmt.Errorf("journal transaction: %w", err)
+		if cur, lerr := e.store.load(); lerr == nil && (cur.Entry == nil || cur.Entry.ID != id) {
+			abandon()
+			return Report{}, err
+		}
+		// The entry may be in the journal although its write reported an
+		// error, for example from the directory sync. Its snapshots are
+		// needed until it is removed. Nothing was applied, so the rollback
+		// only removes it; if that fails, Run repeats it.
+		if rerr := e.rollback(inner, st, "transaction could not be journaled", false); rerr != nil {
+			e.setCurrent(ent)
+			return Report{}, errors.Join(err, rerr)
+		}
+		return Report{}, err
 	}
 	// 3. Arm.
 	if e.opts.Watchdog != nil {

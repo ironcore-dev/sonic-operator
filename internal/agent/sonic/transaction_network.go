@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
@@ -137,15 +139,16 @@ func (g *networkGroup) Deadline() time.Duration { return 0 }
 
 // lock takes configMutex and the cooperating journal locks in the order every
 // writer uses, and returns the locked network journal.
-func (g *networkGroup) lock(ctx context.Context) (*vlanAuthorityJournal, func(), error) {
+func (g *networkGroup) lock(ctx context.Context) (hostWriterLocks, func(), error) {
 	m := g.m
 	for !m.configMutex.TryLock() {
 		select {
 		case <-ctx.Done():
-			return nil, nil, ctx.Err()
+			return hostWriterLocks{}, nil, ctx.Err()
 		case <-time.After(5 * time.Millisecond):
 		}
 	}
+	var locks hostWriterLocks
 	var closers []func()
 	unlock := func() {
 		for i := len(closers) - 1; i >= 0; i-- {
@@ -157,34 +160,66 @@ func (g *networkGroup) lock(ctx context.Context) (*vlanAuthorityJournal, func(),
 		j, err := m.lockVLANAuthorityJournal(ctx)
 		if err != nil {
 			unlock()
-			return nil, nil, err
+			return hostWriterLocks{}, nil, err
 		}
+		locks.vlan = j
 		closers = append(closers, j.close)
 	}
 	if m.breakoutJournalDir != "" {
 		j, err := m.lockBreakoutJournal(ctx)
 		if err != nil {
 			unlock()
-			return nil, nil, err
+			return hostWriterLocks{}, nil, err
 		}
+		locks.breakout = j
 		closers = append(closers, j.close)
 	}
 	j, err := m.lockNetworkJournal(ctx)
 	if err != nil {
 		unlock()
-		return nil, nil, err
+		return hostWriterLocks{}, nil, err
 	}
 	closers = append(closers, j.close)
-	return j, unlock, nil
+	locks.network = j
+	return locks, unlock, nil
+}
+
+// checkOtherWriters refuses a transaction while an operation outside the
+// engine is unfinished: a management change that awaits its confirmation, or
+// a pending VLAN, breakout or artifact operation. The generation's writes
+// would be refused then, and the generation latched as failed although
+// nothing is wrong with it.
+func (g *networkGroup) checkOtherWriters(ctx context.Context, locks hostWriterLocks) error {
+	if err := host.CheckPending(g.m.hostJournalDir); err != nil {
+		return fmt.Errorf("a management change is unfinished: %w", err)
+	}
+	if locks.vlan != nil {
+		if err := locks.vlan.checkPending(0); err != nil {
+			return err
+		}
+	}
+	if locks.breakout != nil {
+		r, err := loadBreakoutRecord(locks.breakout)
+		if err != nil {
+			return err
+		}
+		if r != nil && r.Pending {
+			return fmt.Errorf("breakout of %s is pending; complete it before a transaction", r.Request.Port)
+		}
+	}
+	return g.m.artifactAdmission(ctx)
 }
 
 func (g *networkGroup) Snapshot(ctx context.Context) ([]byte, error) {
-	j, unlock, err := g.lock(ctx)
+	locks, unlock, err := g.lock(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
-	state, err := loadNetworkJournal(j)
+	if err := g.checkOtherWriters(ctx, locks); err != nil {
+		return nil, err
+	}
+	state, err := loadNetworkJournal(locks.network)
 	if err != nil {
 		return nil, err
 	}
@@ -275,9 +310,16 @@ func (s networkFieldSet) restrict(db vlanChangeDB) vlanChangeDB {
 	return out
 }
 
-// touchedNetworkFields returns the fields of every journal record that differs
-// between the snapshot and now: the fields the transaction wrote or claimed.
-func touchedNetworkFields(before, after *networkJournalState) networkFieldSet {
+// touchedNetworkFields returns the fields the transaction wrote or claimed:
+// those of every journal record that differs between the snapshot and now.
+//
+// A record that differs only in its fingerprint needs a closer look. Every
+// write refreshes the fingerprint of all other records, so it may not have
+// been written at all; but writing a drifted field again changes nothing
+// else either. Such a field counts only if the snapshot did not hold the
+// recorded value and CONFIG_DB does now. Any other difference was made
+// outside the transaction and is kept.
+func touchedNetworkFields(before, after *networkJournalState, snapshot, now vlanChangeDB) networkFieldSet {
 	set := networkFieldSet{}
 	identities := map[string]bool{}
 	for id := range before.Records {
@@ -291,10 +333,38 @@ func touchedNetworkFields(before, after *networkJournalState) networkFieldSet {
 		if reflect.DeepEqual(b, a) {
 			continue
 		}
+		if b != nil && a != nil {
+			same := *b
+			same.Fingerprint = a.Fingerprint
+			if reflect.DeepEqual(&same, a) {
+				set.add(repairedFields(a.Fields, snapshot, now))
+				continue
+			}
+		}
 		set.addRecord(b)
 		set.addRecord(a)
 	}
 	return set
+}
+
+// repairedFields returns the recorded fields whose value is in now but was
+// not in the snapshot.
+func repairedFields(recorded, snapshot, now vlanChangeDB) vlanChangeDB {
+	out := vlanChangeDB{}
+	for key, fields := range recorded {
+		for field, value := range fields {
+			old, had := snapshot[key][field]
+			current, has := now[key][field]
+			if (had && old == value) || !has || current != value {
+				continue
+			}
+			if out[key] == nil {
+				out[key] = map[string]string{}
+			}
+			out[key][field] = value
+		}
+	}
+	return out
 }
 
 // Restore puts back the CONFIG_DB fields that the transaction's network
@@ -319,20 +389,20 @@ func (g *networkGroup) Restore(ctx context.Context, data []byte) error {
 	}
 	m := g.m
 	ctx = context.WithValue(ctx, artifactRecoveryKey{}, true)
-	j, unlock, err := g.lock(ctx)
+	locks, unlock, err := g.lock(ctx)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	current, err := loadNetworkJournal(j)
+	current, err := loadNetworkJournal(locks.network)
 	if err != nil {
 		return err
 	}
-	touched := touchedNetworkFields(snap.Journal, current)
 	db, raw, err := m.vlanChangeSnapshot(ctx)
 	if err != nil {
 		return err
 	}
+	touched := touchedNetworkFields(snap.Journal, current, snap.DB, db)
 	from, to := touched.restrict(db), touched.restrict(snap.DB)
 	if !reflect.DeepEqual(from, to) {
 		m.configDirty = true
@@ -347,7 +417,12 @@ func (g *networkGroup) Restore(ctx context.Context, data []byte) error {
 	restored := *snap.Journal
 	restored.Records = maps.Clone(snap.Journal.Records)
 	if !reflect.DeepEqual(current.Records, restored.Records) {
-		if err := storeNetworkJournal(j, &restored); err != nil {
+		// Not storeNetworkJournal: an artifact reservation made meanwhile
+		// refuses new work, but a rollback must finish.
+		if err := artifactstate.CheckRecovery(m.artifactStateDir); err != nil {
+			return fmt.Errorf("network journal restore: %w", err)
+		}
+		if err := writeNetworkJournal(locks.network, &restored); err != nil {
 			return fmt.Errorf("network journal restore: %w", err)
 		}
 	}
