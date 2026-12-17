@@ -2,7 +2,7 @@
 
 Device resources describe one switch at a time. The intent kinds describe a tenant network once, and the intent compiler turns them into device resources for every affected switch. The device resources then go through the `SwitchConfig` compiler and the write gates, exactly like device resources that a network engineer writes.
 
-**Not every change is staged.** The [staged rollout](/usage/staged-rollout) only holds what reaches a switch through its `SwitchConfig`. `SwitchEVPN`/`SwitchEVPNPeer` (the advertisement of the Subnets) are still written by their per-kind reconcilers, which write a change to every affected switch at once. `SwitchVLAN` (the VLAN and its member ports, so every change to a Subnet's `attachments`) is staged only with `--deliver-switchconfig`.
+**Not every change is staged.** The [staged rollout](/usage/staged-rollout) only holds what reaches a switch through its `SwitchConfig`. `SwitchEVPN`/`SwitchEVPNPeer` (the advertisement of the Subnets) and `SwitchVLAN` (the VLAN and its member ports, so every change to a Subnet's `attachments`) are staged only with `--deliver-switchconfig`. Without it their per-kind reconcilers write a change to every affected switch at once.
 
 The intent compiler is off by default. It needs the manager flags `--enable-switchconfig-compiler` and `--enable-intent-compiler`.
 
@@ -128,7 +128,7 @@ A selector that selects no compiled mapping is not an EVPN policy. A shared unde
 
 Every Subnet has its own route target and every Subnet of a VPC is placed on every switch of the VPC, so this is a hard ceiling per leaf: at most 16 route targets minus those the platform's own mappings and `importRouteTargets` use on that peer, across all VPCs of the leaf. With one platform route target that is 15 intent Subnets per leaf; the 16th Subnet on a leaf is not advertised there. An empty selector is refused, because it would select every mapping.
 
-Only the `SwitchConfig` compiler resolves `mappingSelector`. EVPN and EVPN peers are still written by their per-kind reconcilers, which refuse an object that sets it and write nothing for it (reason `DependencyNotReady`). The per-kind check that lets a shared underlay `SwitchBGPPeer` go `Up` only with an explicit EVPN policy also still counts only `mappingRefs`, so with `--deliver-switchconfig` such a neighbor is refused until its EVPN peer has explicit references. Until EVPN moves to `SwitchConfig` delivery or the switchlet, a selector therefore takes effect only on switches that apply their `SwitchConfig` themselves.
+Only the `SwitchConfig` compiler resolves `mappingSelector`. The checks before a push, with and without `--deliver-switchconfig`, do not resolve it yet: they refuse an object that sets it and write nothing for it (reason `DependencyNotReady`), so the generation does not become applied. The per-kind check that lets a shared underlay `SwitchBGPPeer` go `Up` only with an explicit EVPN policy also still counts only `mappingRefs`, so with `--deliver-switchconfig` such a neighbor is refused until its EVPN peer has explicit references. On a switch that the manager pushes to, list the mappings in `mappingRefs`.
 
 ## Ports and attachments
 

@@ -41,7 +41,7 @@ You create one `SwitchMLAG` per switch in the pair. Before a local Ensure, the c
 - both MLAG resources set to `Manage`;
 - no competing claims.
 
-Peer intent and endpoints are checked again after the agent read and immediately before Ensure. Peer Switch changes requeue affected local claims; peer MLAG changes are also picked up by the periodic one-minute reconciliation.
+Peer intent and endpoints are checked again after the agent read and immediately before Ensure. Peer Switch changes requeue affected local claims; peer MLAG changes are also picked up by the periodic one-minute reconciliation. With `--deliver-switchconfig` the MLAG is part of the switch's `SwitchConfig` generation, and the checks are repeated directly before the generation is sent (see [Ports, MLAG and EVPN in a generation](agent.md#ports-mlag-and-evpn-in-a-generation)).
 
 ### Peer preflight
 

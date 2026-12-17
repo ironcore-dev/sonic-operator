@@ -31,18 +31,15 @@ import (
 // switchConfigDelivers reports whether writes of kind go through
 // SwitchConfig delivery when it is enabled (agent.SwitchConfigDeliveredKind).
 // Each such kind is a network kind whose complete pre-write check sequence
-// (NetworkReconciler) runs for the delivery and whose last checks can be
+// (NetworkReconciler) runs for the delivery and whose last checks are
 // repeated immediately before the generation is sent. The agent uses the
 // same list to decide which pending network operations a delivery may
 // complete.
 //
-// Kinds that stay on their per-kind write path:
-//   - Port: SwitchInterface also carries admin state, written by the
-//     SwitchInterface reconciler, so one source would have two writers.
-//   - MLAG and EVPNPeer: the write is guarded by a peer freshness check bound
-//     to the moment of the per-object write.
-//   - EVPN: its resolved mapping snapshot is guarded by a dependency freshness
-//     check bound to the moment of the per-object write.
+// What stays on its own write path:
+//   - the admin state of a SwitchInterface: the SwitchInterface reconciler
+//     writes it. Only speed, MTU and FEC are delivered, and the object is
+//     applied when both are (adminPending).
 //   - FRRMigration: the write is approved against an observation taken in the
 //     same reconcile.
 //   - an authoritative VLAN, PortBreakout, Management and System: they use their own agent
@@ -517,6 +514,9 @@ type stagedEntry struct {
 	sw      *api.Switch
 	target  string
 	request *agent.NetworkRequest
+	// fresh repeats the checks of the objects the request depends on (see
+	// networkStage.run); nil when there are none.
+	fresh func() error
 }
 
 // recoveryOnSwitch reports whether the manager leaves recovery of the
@@ -546,7 +546,7 @@ func (d *SwitchConfigDelivery) deliver(ctx context.Context, sc *api.SwitchConfig
 		if !ok || !outcome.Compiled || outcome.Observed {
 			continue
 		}
-		if !switchConfigDelivers(s.Kind) {
+		if !deliversSource(s) {
 			report.sources[id] = perKindApply(s)
 			continue
 		}
@@ -557,6 +557,7 @@ func (d *SwitchConfigDelivery) deliver(ctx context.Context, sc *api.SwitchConfig
 		}
 	}
 	staged = d.recheck(ctx, staged, report)
+	report.waitForAdmin(sources)
 	if len(staged) > 0 && sc.Status.FailedGeneration == sc.Generation {
 		// The switch latched this generation; it is not sent again until
 		// the generation changes.
@@ -584,6 +585,7 @@ func (d *SwitchConfigDelivery) deliver(ctx context.Context, sc *api.SwitchConfig
 			// did not answer changes nothing on the switch.
 			report.resendFailed, report.round = report.round, nil
 		}
+		report.waitForAdmin(sources)
 	}
 	if report.round == nil && report.resendFailed == nil && !report.pending() && d.sendOwnershipOnly(sc) {
 		// The switch has not accepted this generation's ownership, so it
@@ -649,7 +651,7 @@ func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, 
 	nr := d.network(s.Kind)
 	var entry *stagedEntry
 	stage := &networkStage{bind: true}
-	stage.run = func(obj client.Object, sw *api.Switch, target string, desired *agent.NetworkRequest) (string, string) {
+	stage.run = func(obj client.Object, sw *api.Switch, target string, desired *agent.NetworkRequest, fresh func() error) (string, string) {
 		// Only the object revision that was compiled into this generation
 		// may be delivered with it.
 		if obj.GetUID() != s.Obj.GetUID() || obj.GetGeneration() != s.Obj.GetGeneration() {
@@ -657,7 +659,7 @@ func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, 
 		}
 		request := *desired
 		request.Spec = append([]byte(nil), desired.Spec...)
-		entry = &stagedEntry{id: id, kind: s.Kind, obj: obj.DeepCopyObject().(client.Object), sw: sw.DeepCopy(), target: target, request: &request}
+		entry = &stagedEntry{id: id, kind: s.Kind, obj: obj.DeepCopyObject().(client.Object), sw: sw.DeepCopy(), target: target, request: &request, fresh: fresh}
 		return networkReasonSwitchConfigStaged, fmt.Sprintf("All checks passed; staged for SwitchConfig generation %d", sc.Generation)
 	}
 	out := &networkOutcome{}
@@ -666,14 +668,17 @@ func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, 
 		err = out.Err
 	}
 	switch {
+	case out.InSync:
+		// Also with an error, such as an MLAG peer that cannot be reached: the
+		// object's own conditions report it. It must not hold back the
+		// generations of a switch that needs no write for the object.
+		return networkApply(out.Status, networkRuntimeManaged(s.Obj)), nil
 	case err != nil:
 		reason := out.Reason
 		if reason == "" {
 			reason = appliedReasonFailed
 		}
 		return failedApply(reason, err.Error()), nil
-	case out.InSync:
-		return networkApply(out.Status, networkRuntimeManaged(s.Obj)), nil
 	case entry != nil:
 		return pendingApply("Staged for the SwitchConfig generation"), entry
 	case out.Reason == "WritesDisabled":
@@ -717,6 +722,26 @@ func (d *SwitchConfigDelivery) recheckEntry(ctx context.Context, e *stagedEntry)
 		return "TargetChanged", err
 	}
 	return "", nil
+}
+
+// refresh repeats the dependency checks of the staged entries. The delivery
+// calls it once the agent has answered, directly before it sends: connecting
+// can take long enough for the other side of an MLAG pair to change. An entry
+// that fails is left out of the generation and staged again in a later round.
+// It returns false when no entry is left of those there were: their objects
+// are pending, so the ownership is not delivered alone either.
+func refresh(staged []*stagedEntry, report *deliveryReport) ([]*stagedEntry, bool) {
+	var kept []*stagedEntry
+	for _, e := range staged {
+		if e.fresh != nil {
+			if err := e.fresh(); err != nil {
+				report.sources[e.id] = pendingApply("DependencyChanged: " + err.Error())
+				continue
+			}
+		}
+		kept = append(kept, e)
+	}
+	return kept, len(kept) > 0 || len(staged) == 0
 }
 
 func sameSwitchTarget(a, b *api.Switch) bool {
@@ -846,6 +871,10 @@ func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, s
 	}
 	if err := probeAgent(ctx, current); err != nil {
 		unreached(appliedReasonFailed, fmt.Sprintf("the agent did not answer a read-only call, so nothing was sent: %v", err))
+		return nil
+	}
+	staged, ready := refresh(staged, report)
+	if !ready {
 		return nil
 	}
 	// From here on a call that can change the switch may be issued: record
@@ -1038,31 +1067,73 @@ func networkApply(st api.NetworkResourceStatus, runtimeManaged bool) sourceApply
 	return s
 }
 
+// deliversSource reports whether the delivery writes the object: its kind is
+// delivered and, for a SwitchInterface, it manages speed, MTU or FEC.
+func deliversSource(s compileSource) bool {
+	port, ok := s.Obj.(*api.SwitchInterface)
+	return switchConfigDelivers(s.Kind) && (!ok || (port.Spec.ManagementPolicy == api.NetworkManagementPolicyManage && managesPortFields(port)))
+}
+
+func managesPortFields(port *api.SwitchInterface) bool {
+	return port.Spec.Speed != nil || port.Spec.MTU != nil || port.Spec.FEC != ""
+}
+
+// waitForAdmin holds back every port whose delivered fields are applied but
+// whose admin state its own reconciler has not confirmed yet.
+func (r *deliveryReport) waitForAdmin(sources []compileSource) {
+	for _, s := range sources {
+		id := sourceID(s.Kind, s.Obj.GetName())
+		if !r.sources[id].applied {
+			continue
+		}
+		if message := adminPending(s.Obj); message != "" {
+			r.sources[id] = pendingApply(message)
+		}
+	}
+}
+
+// adminPending returns what a SwitchInterface with a managed admin state
+// waits for, or "".
+func adminPending(obj client.Object) string {
+	if _, ok := obj.(*api.SwitchInterface); !ok || obj.GetAnnotations()[interfaceManageAdminAnnotation] != "true" {
+		return ""
+	}
+	if ok, message := readyAt("Port", obj, "AdminPersistenceReady"); !ok {
+		return message
+	}
+	return ""
+}
+
+// readyAt reports whether the object's own reconciler reports the condition
+// as True for the object's generation, and a message that says what it does
+// report.
+func readyAt(kind string, obj client.Object, conditionType string) (bool, string) {
+	gen := obj.GetGeneration()
+	c := meta.FindStatusCondition(*compileSourceConditions(obj), conditionType)
+	if c == nil {
+		return false, fmt.Sprintf("Waiting for the %s reconciler to report %s", kind, conditionType)
+	}
+	if c.ObservedGeneration != gen {
+		return false, fmt.Sprintf("Waiting for the %s reconciler to report %s for generation %d", kind, conditionType, gen)
+	}
+	return c.Status == metav1.ConditionTrue, fmt.Sprintf("%s reconciler reports %s=%s: %s: %s", kind, conditionType, c.Status, c.Reason, c.Message)
+}
+
 // perKindApply derives the state of an object that its own reconciler writes
 // from the status that reconciler reports for the object's generation.
 func perKindApply(s compileSource) sourceApply {
 	obj := s.Obj
 	gen := obj.GetGeneration()
-	readyAt := func(conditionType string) (bool, string) {
-		c := meta.FindStatusCondition(*compileSourceConditions(obj), conditionType)
-		if c == nil {
-			return false, fmt.Sprintf("Waiting for the %s reconciler to report %s", s.Kind, conditionType)
-		}
-		if c.ObservedGeneration != gen {
-			return false, fmt.Sprintf("Waiting for the %s reconciler to report %s for generation %d", s.Kind, conditionType, gen)
-		}
-		return c.Status == metav1.ConditionTrue, fmt.Sprintf("%s reconciler reports %s=%s: %s: %s", s.Kind, conditionType, c.Status, c.Reason, c.Message)
-	}
 	switch s.Kind {
 	case compileKindBreakout, compileKindManagement, compileKindSystem:
-		if ok, message := readyAt("Ready"); !ok {
+		if ok, message := readyAt(s.Kind, obj, "Ready"); !ok {
 			return pendingApply(message)
 		}
 		return sourceApply{applied: true, configured: true, running: true, persisted: true}
 	}
 	_, status, _ := networkFields(obj)
 	state := sourceApply{applied: true, configured: true, running: true, persisted: true}
-	if port, ok := obj.(*api.SwitchInterface); !ok || port.Spec.Speed != nil || port.Spec.MTU != nil || port.Spec.FEC != "" {
+	if port, ok := obj.(*api.SwitchInterface); !ok || managesPortFields(port) {
 		if status.ObservedGeneration != gen {
 			return pendingApply(fmt.Sprintf("Waiting for the %s reconciler to observe generation %d", s.Kind, gen))
 		}
@@ -1071,12 +1142,8 @@ func perKindApply(s compileSource) sourceApply {
 			return pendingApply(fmt.Sprintf("Waiting for the %s reconciler: %s", s.Kind, state.message))
 		}
 	}
-	if obj.GetAnnotations()[interfaceManageAdminAnnotation] == "true" {
-		if _, ok := obj.(*api.SwitchInterface); ok {
-			if ok, message := readyAt("AdminPersistenceReady"); !ok {
-				return pendingApply(message)
-			}
-		}
+	if message := adminPending(obj); message != "" {
+		return pendingApply(message)
 	}
 	return state
 }

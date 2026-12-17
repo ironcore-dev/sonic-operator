@@ -78,6 +78,9 @@ type SonicAgent struct {
 	// network table group saves after confirmation and runs these checks.
 	// Guarded by configMutex.
 	txnPersistChecks []func(context.Context, *SonicAgent) (bool, error)
+	// txnPreflightWait is what is left of networkPreflightWait in the
+	// transaction in flight. Guarded by configMutex.
+	txnPreflightWait time.Duration
 }
 
 func getRedisDBIDByName(name string) int {

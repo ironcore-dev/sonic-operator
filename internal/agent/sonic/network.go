@@ -811,8 +811,13 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 			}
 		}
 	}
-	if p.Preflight != nil && !migrationUpdate {
-		if err := p.Preflight(ctx, m); err != nil {
+	// A transaction sends a completed entry again only to save it: nothing is
+	// written for it, so there is nothing to check. A check that fails because
+	// a link or neighbor is down would roll back and latch the generation.
+	resave := txn.IsWithin(ctx) && record != nil && p.Activate == nil && p.BufferProof == nil && !reapply &&
+		reflect.DeepEqual(record.Fields, p.Desired) && networkSubset(db, p.Desired)
+	if !migrationUpdate && !resave {
+		if err := m.networkPreflight(ctx, p); err != nil {
 			return fail("network preflight failed: " + err.Error())
 		}
 	}
@@ -885,6 +890,38 @@ func (m *SonicAgent) finishRecordedNetwork(ctx context.Context, j *vlanAuthority
 // saved while a transaction may hold unsaved writes.
 func (m *SonicAgent) networkRecordSaved(ctx context.Context, db vlanChangeDB, p *networkPlan, r *networkRecord) bool {
 	return r != nil && r.Pending == nil && reflect.DeepEqual(r.Fields, p.Desired) && r.Fingerprint == vlanAuthorityHash(db) && !m.transactionUnsaved(ctx)
+}
+
+// networkPreflightWait is how long the checks before the writes of one
+// transaction may wait in total for the switch to converge, and
+// networkPreflightRetry the time between two attempts.
+const (
+	networkPreflightWait  = 15 * time.Second
+	networkPreflightRetry = time.Second
+)
+
+// networkPreflight runs the plan's read-only checks before a write. Inside a
+// transaction they may depend on what an earlier entry of the same generation
+// wrote a moment ago and SONiC has not taken over yet, for example a BGP
+// instance that FRR does not run yet. A failed check is therefore repeated
+// for a bounded time, which all entries of the transaction share, before it
+// fails the generation.
+func (m *SonicAgent) networkPreflight(ctx context.Context, p *networkPlan) error {
+	if p.Preflight == nil {
+		return nil
+	}
+	for {
+		err := p.Preflight(ctx, m)
+		if err == nil || !txn.IsWithin(ctx) || m.txnPreflightWait < networkPreflightRetry || ctx.Err() != nil {
+			return err
+		}
+		m.txnPreflightWait -= networkPreflightRetry
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(networkPreflightRetry):
+		}
+	}
 }
 
 type runtimeDeferredKey struct{}
@@ -970,10 +1007,8 @@ func (m *SonicAgent) finishNetwork(ctx context.Context, j *vlanAuthorityJournal,
 		return fail("configuration reverted after activation dispatch; manual inspection required")
 	}
 	if hash != p.PostHash || p.BufferReapply {
-		if plan.Preflight != nil {
-			if err := plan.Preflight(ctx, m); err != nil {
-				return fail("network preflight failed: " + err.Error())
-			}
+		if err := m.networkPreflight(ctx, plan); err != nil {
+			return fail("network preflight failed: " + err.Error())
 		}
 		m.configDirty = true
 		from := p.Before

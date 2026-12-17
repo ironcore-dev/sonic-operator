@@ -291,7 +291,7 @@ func TestNetworkRecoveryOnSwitch(t *testing.T) {
 				obj, _, a, c, r := networkFixture(t, resource.kind, resource.spec)
 				r.DeliverThroughSwitchConfig, r.RecoveryOnSwitch = true, onSwitch
 				staged := 0
-				stage := &networkStage{bind: true, run: func(client.Object, *api.Switch, string, *agent.NetworkRequest) (string, string) {
+				stage := &networkStage{bind: true, run: func(client.Object, *api.Switch, string, *agent.NetworkRequest, func() error) (string, string) {
 					staged++
 					return networkReasonSwitchConfigStaged, "staged"
 				}}
@@ -1048,7 +1048,7 @@ func TestSwitchConfigDeliveryRetryBackoff(t *testing.T) {
 func TestAwaitSwitchConfigReportsObjectsLeftOut(t *testing.T) {
 	t.Parallel()
 	vrf := &api.SwitchVRF{ObjectMeta: metav1.ObjectMeta{Name: "v", Generation: 2}}
-	run := func() (string, string) { return awaitSwitchConfig.run(vrf, nil, "", nil) }
+	run := func() (string, string) { return awaitSwitchConfig.run(vrf, nil, "", nil, nil) }
 	if reason, message := run(); reason != networkReasonAwaitingSwitchConfig || !strings.Contains(message, "compile generation 2") {
 		t.Fatalf("not yet compiled: %s %s", reason, message)
 	}
