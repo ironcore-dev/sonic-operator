@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	pb "github.com/kubermatic-labs/sonic-operator/pkg/agent/proto"
 )
 
@@ -36,8 +37,9 @@ type runtimeBaseline struct {
 	// daemons are the core daemons that ran; nil when they are unknown.
 	daemons map[string]string
 	// broken are the sources that were configured as requested but not in
-	// effect. The generation did not cause that.
-	broken map[string]bool
+	// effect, with the message that says why. The generation did not cause
+	// that.
+	broken map[string]string
 }
 
 // runtimeBaselines holds the baseline of the transaction in flight. It is
@@ -69,7 +71,7 @@ type daemonBackend interface {
 
 // observeBaseline reads the runtime state before a generation is applied.
 func (s *proxyServer) observeBaseline(ctx context.Context, request *pb.ApplySwitchConfigRequest) runtimeBaseline {
-	out := runtimeBaseline{broken: map[string]bool{}}
+	out := runtimeBaseline{broken: map[string]string{}}
 	if b, ok := s.SwitchAgent.(daemonBackend); ok {
 		daemons, err := b.RunningDaemons(ctx)
 		if err != nil {
@@ -84,8 +86,11 @@ func (s *proxyServer) observeBaseline(ctx context.Context, request *pb.ApplySwit
 			continue
 		}
 		response, err := resource(i)
-		if err == nil && response.GetStatus().GetCode() == 0 && response.GetResult().GetConfigurationVerified() && !response.GetResult().GetRuntimeVerified() {
-			out.broken[entry.GetSource()] = true
+		// A VLAN that is about to change counts too: its message names each
+		// problem, so that only those are excused (see excused).
+		if err == nil && response.GetStatus().GetCode() == 0 && !response.GetResult().GetRuntimeVerified() &&
+			(response.GetResult().GetConfigurationVerified() || entry.GetNetwork().GetKind() == kindVLAN) {
+			out.broken[entry.GetSource()] = response.GetResult().GetMessage()
 		}
 	}
 	return out
@@ -127,12 +132,30 @@ func (s *proxyServer) verifyGeneration(ctx context.Context, request *pb.ApplySwi
 	}
 }
 
+// excused reports whether an entry was not in effect before the generation
+// already. A VLAN is shared by many members: one that was broken before does
+// not excuse another that the generation adds or removes, so every problem
+// must have been there before.
+func (b runtimeBaseline) excused(entry *pb.SwitchConfigEntry, message string) bool {
+	before, broken := b.broken[entry.GetSource()]
+	if !broken || entry.GetNetwork().GetKind() != kindVLAN {
+		return broken
+	}
+	known := strings.Split(before, agent.RuntimeProblemSeparator)
+	for _, problem := range strings.Split(message, agent.RuntimeProblemSeparator) {
+		if problem == "" || !slices.Contains(known, problem) {
+			return false
+		}
+	}
+	return true
+}
+
 func requireRuntime(request *pb.ApplySwitchConfigRequest, response *pb.ApplySwitchConfigResponse, baseline runtimeBaseline) error {
 	for i, entry := range request.GetEntries() {
-		if !slices.Contains(runtimeRequiredKinds, entry.GetNetwork().GetKind()) || baseline.broken[entry.GetSource()] {
+		if !slices.Contains(runtimeRequiredKinds, entry.GetNetwork().GetKind()) {
 			continue
 		}
-		if network := response.GetResults()[i].GetNetwork(); !network.GetRuntimeVerified() {
+		if network := response.GetResults()[i].GetNetwork(); !network.GetRuntimeVerified() && !baseline.excused(entry, network.GetMessage()) {
 			message := fmt.Sprintf("%s: configured, but not in effect on the switch", entry.GetSource())
 			if network.GetMessage() != "" {
 				message += ": " + network.GetMessage()

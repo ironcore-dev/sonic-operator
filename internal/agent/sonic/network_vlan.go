@@ -439,7 +439,8 @@ func (m *SonicAgent) observeNetworkVLANs(ctx context.Context, state *networkJour
 			out.Message = "runtime observation failed: " + runtimeErr.Error()
 			statuses[i] = agenterrors.NewErrorStatus(agenterrors.SERVER_ERROR, out.Message)
 		} else {
-			out.RuntimeVerified = appl.inEffect(db, p)
+			out.Message = strings.Join(appl.problems(db, p), agent.RuntimeProblemSeparator)
+			out.RuntimeVerified = out.Message == ""
 		}
 		results[i] = out
 	}
@@ -449,26 +450,35 @@ func (m *SonicAgent) observeNetworkVLANs(ctx context.Context, state *networkJour
 // members per VLAN in APPL_DB. It is not evidence of forwarding.
 type networkVLANRuntime map[string]map[string]string
 
-// inEffect reports whether APPL_DB holds the VLAN with the requested members
-// and no member that CONFIG_DB does not have, which would be a removal that
-// is not in effect. A member of somebody else that is configured and not in
-// effect does not count against the request.
-func (a networkVLANRuntime) inEffect(db vlanChangeDB, p *networkVLANPlan) bool {
+// problems says what keeps the VLAN from being in effect: APPL_DB must hold it
+// with the requested members and no member that CONFIG_DB does not have, which
+// would be a removal that is not in effect. A member of somebody else that is
+// configured and not in effect does not count against the request. The texts
+// tell what is not configured yet from what is configured and not in effect,
+// so that a problem from before a write is not taken for one of the write.
+func (a networkVLANRuntime) problems(db vlanChangeDB, p *networkVLANPlan) []string {
+	missing := func(key, what string) string {
+		if db[key] == nil {
+			return what + " is not configured"
+		}
+		return what + " is not in effect"
+	}
 	members, ok := a[p.vlan()]
 	if !ok {
-		return false
+		return []string{missing("VLAN|"+p.vlan(), p.vlan())}
 	}
+	var out []string
 	for _, m := range p.members {
 		if members[m.InterfaceName] != m.TaggingMode {
-			return false
+			out = append(out, missing("VLAN_MEMBER|"+p.vlan()+"|"+m.InterfaceName, fmt.Sprintf("%s member %s", m.TaggingMode, m.InterfaceName)))
 		}
 	}
-	for name := range members {
+	for _, name := range slices.Sorted(maps.Keys(members)) {
 		if db["VLAN_MEMBER|"+p.vlan()+"|"+name] == nil {
-			return false
+			out = append(out, fmt.Sprintf("removed member %s is still in effect", name))
 		}
 	}
-	return true
+	return out
 }
 
 // networkVLANRuntimeScript returns the VLANs of APPL_DB and their members as

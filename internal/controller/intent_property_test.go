@@ -425,6 +425,7 @@ func runIntentProperty(seed uint64, steps int, policy, deliver bool) {
 			}
 			meta.SetStatusCondition(&v.Status.Conditions, metav1.Condition{Type: ConditionCompiled, Status: metav1.ConditionTrue, Reason: "Compiled", ObservedGeneration: v.Generation})
 			meta.SetStatusCondition(&v.Status.Conditions, metav1.Condition{Type: ConditionApplied, Status: status, Reason: reason, ObservedGeneration: v.Generation})
+			meta.SetStatusCondition(&v.Status.Conditions, metav1.Condition{Type: "Ready", Status: status, Reason: reason, ObservedGeneration: v.Generation})
 			step("  deliver %s to %s: %s, members %v", v.Name, sw, reason, v.Status.Members)
 			Expect(k8sClient.Status().Update(ctx, v)).To(Succeed())
 		}

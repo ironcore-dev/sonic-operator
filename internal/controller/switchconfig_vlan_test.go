@@ -174,6 +174,7 @@ func TestMemberGone(t *testing.T) {
 		v := &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Generation: 4}, Status: api.SwitchVLANStatus{ObservedGeneration: 4, Exists: ptrTo(true), Conditions: []metav1.Condition{
 			{Type: ConditionCompiled, Status: metav1.ConditionTrue, ObservedGeneration: 4},
 			{Type: ConditionApplied, Status: metav1.ConditionTrue, ObservedGeneration: 4},
+			{Type: "Ready", Status: metav1.ConditionTrue, ObservedGeneration: 4},
 		}}}
 		change(v)
 		return memberGone(v, "Ethernet0")
@@ -186,11 +187,13 @@ func TestMemberGone(t *testing.T) {
 		"still on the switch": func(v *api.SwitchVLAN) {
 			v.Status.Members = []api.SwitchVLANObservedMember{{InterfaceName: "Ethernet0"}}
 		},
-		"observation is old":       func(v *api.SwitchVLAN) { v.Status.ObservedGeneration = 3 },
-		"observation failed":       func(v *api.SwitchVLAN) { v.Status.Exists = nil },
-		"not applied":              func(v *api.SwitchVLAN) { v.Status.Conditions[1].Status = metav1.ConditionFalse },
-		"older generation applied": func(v *api.SwitchVLAN) { v.Status.Conditions[1].ObservedGeneration = 3 },
-		"being deleted":            func(v *api.SwitchVLAN) { v.DeletionTimestamp = ptrTo(metav1.Now()) },
+		"observation is old":           func(v *api.SwitchVLAN) { v.Status.ObservedGeneration = 3 },
+		"observation failed":           func(v *api.SwitchVLAN) { v.Status.Exists = nil },
+		"not applied":                  func(v *api.SwitchVLAN) { v.Status.Conditions[1].Status = metav1.ConditionFalse },
+		"older generation applied":     func(v *api.SwitchVLAN) { v.Status.Conditions[1].ObservedGeneration = 3 },
+		"read before the confirmation": func(v *api.SwitchVLAN) { v.Status.Conditions[2].Status = metav1.ConditionFalse },
+		"Ready is old":                 func(v *api.SwitchVLAN) { v.Status.Conditions[2].ObservedGeneration = 3 },
+		"being deleted":                func(v *api.SwitchVLAN) { v.DeletionTimestamp = ptrTo(metav1.Now()) },
 	} {
 		if gone(change) {
 			t.Errorf("%s: the port counts as gone", name)

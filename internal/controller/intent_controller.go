@@ -248,16 +248,19 @@ func sameVLANProductSpec(a, b api.SwitchVLANSpec) bool {
 
 // memberGone reports whether the port is proven to be off the switch's VLAN:
 // the SwitchVLAN does not list it, the SwitchConfig delivery confirmed that
-// generation of it, and the VLAN was read from the switch for that generation
-// without the port. An unknown observation proves nothing.
+// generation of it, and the VLAN was read from the switch after that without
+// the port. Only Ready tells that the read came after the confirmation: an
+// earlier one may have missed a port that a delivery in flight was adding. An
+// unknown observation proves nothing.
 func memberGone(v *api.SwitchVLAN, port string) bool {
 	if v == nil || !v.DeletionTimestamp.IsZero() || v.Status.ObservedGeneration != v.Generation || v.Status.Exists == nil ||
 		slices.ContainsFunc(v.Spec.Members, func(m api.SwitchVLANMember) bool { return m.InterfaceName == port }) ||
 		slices.ContainsFunc(v.Status.Members, func(m api.SwitchVLANObservedMember) bool { return m.InterfaceName == port }) {
 		return false
 	}
+	ready := meta.FindStatusCondition(v.Status.Conditions, "Ready")
 	applied, _, _ := vlanDeliveryState(v)
-	return applied
+	return applied && ready != nil && ready.Status == metav1.ConditionTrue && ready.ObservedGeneration == v.Generation
 }
 
 // releaseGroup is the release group named in messages.

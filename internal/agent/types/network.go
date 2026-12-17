@@ -27,6 +27,10 @@ type NetworkRequest struct {
 	Spec    json.RawMessage `json:"spec"`
 }
 
+// RuntimeProblemSeparator separates the problems in the Message of a VLAN's
+// NetworkResult that is not in effect.
+const RuntimeProblemSeparator = "; "
+
 type NetworkResult struct {
 	Exists                bool `json:"exists"`
 	ConfigurationVerified bool `json:"configurationVerified"`
