@@ -29,7 +29,7 @@ const (
 // as a reachable next hop or a first mapping, or fails on configuration of
 // someone else (BGP), or the platform offers no evidence (buffers, QoS,
 // ACL).
-var runtimeRequiredKinds = []string{"VRF", "L3Interface", "PortChannel"}
+var runtimeRequiredKinds = []string{"VRF", "L3Interface", "PortChannel", "VLAN"}
 
 // runtimeBaseline is what was true before a generation was applied.
 type runtimeBaseline struct {
@@ -78,11 +78,12 @@ func (s *proxyServer) observeBaseline(ctx context.Context, request *pb.ApplySwit
 			out.daemons = daemons
 		}
 	}
-	for _, entry := range request.GetEntries() {
+	resource := s.generationResources(ctx, request, "get", vlanEntries(request))
+	for i, entry := range request.GetEntries() {
 		if !slices.Contains(runtimeRequiredKinds, entry.GetNetwork().GetKind()) {
 			continue
 		}
-		response, err := s.networkResource(ctx, entry.GetNetwork(), "get")
+		response, err := resource(i)
 		if err == nil && response.GetStatus().GetCode() == 0 && response.GetResult().GetConfigurationVerified() && !response.GetResult().GetRuntimeVerified() {
 			out.broken[entry.GetSource()] = true
 		}

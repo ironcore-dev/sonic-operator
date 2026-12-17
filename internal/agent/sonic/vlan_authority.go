@@ -99,6 +99,11 @@ func (m *SonicAgent) ReconcileVLANAuthority(ctx context.Context, request *agent.
 	if record != nil && record.Pending != nil {
 		ctx = context.WithValue(ctx, artifactRecoveryKey{}, true)
 	}
+	if record == nil {
+		if err := m.checkNetworkVLANRecord(ctx, id); err != nil {
+			return nil, agenterrors.NewErrorStatus(agenterrors.ALREADY_EXISTS, err.Error())
+		}
+	}
 	breakoutUnlock, err := m.guardBreakoutWrites(ctx)
 	if err != nil {
 		return nil, agenterrors.NewErrorStatus(agenterrors.ALREADY_EXISTS, err.Error())

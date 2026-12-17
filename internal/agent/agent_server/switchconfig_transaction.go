@@ -59,10 +59,11 @@ func switchConfigDigest(request *pb.ApplySwitchConfigRequest) (string, error) {
 func (s *proxyServer) verifySwitchConfig(ctx context.Context, request *pb.ApplySwitchConfigRequest) (*pb.ApplySwitchConfigResponse, error) {
 	out := &pb.ApplySwitchConfigResponse{Status: &pb.Status{}, Generation: request.GetGeneration()}
 	var failed error
-	for _, entry := range request.GetEntries() {
+	resource := s.generationResources(ctx, request, "get", vlanEntries(request))
+	for i, entry := range request.GetEntries() {
 		result := &pb.SwitchConfigEntryResult{Source: entry.GetSource(), Attempted: true}
 		out.Results = append(out.Results, result)
-		response, err := s.networkResource(ctx, entry.GetNetwork(), "get")
+		response, err := resource(i)
 		switch {
 		case err != nil:
 			result.Status = &pb.Status{Code: agenterrors.SERVER_ERROR, Message: err.Error()}

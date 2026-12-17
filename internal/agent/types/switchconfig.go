@@ -19,7 +19,7 @@ var switchConfigDeliveredKinds = map[string]bool{
 	"PortChannel": true, "VRF": true, "L3Interface": true, "StaticRoute": true, "BGP": true, "BGPPeer": true, "DHCPRelay": true,
 	"ACLPolicy": true, "ACLBinding": true, "QoSMap": true, "Scheduler": true, "QoSBinding": true,
 	"BufferPool": true, "BufferProfile": true, "BufferPG": true, "BufferQueue": true,
-	"VXLANTunnel": true, "VLANVNI": true,
+	"VXLANTunnel": true, "VLANVNI": true, "VLAN": true,
 }
 
 // SwitchConfigDeliveredKind reports whether kind is written through

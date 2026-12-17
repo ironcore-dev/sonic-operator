@@ -5,6 +5,7 @@ package agent_server
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
 	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
@@ -88,7 +89,20 @@ func (s *proxyServer) dispatchSwitchConfig(ctx context.Context, request *pb.Appl
 	out := &pb.ApplySwitchConfigResponse{Status: &pb.Status{}, Generation: request.GetGeneration()}
 	var failure, interrupted *pb.Status
 	failures := 0
-	for _, entry := range request.GetEntries() {
+	type refusal struct{ reason, message string }
+	refused := map[int]refusal{}
+	refuse := func(i int) refusal {
+		r, known := refused[i]
+		if !known {
+			r.reason, r.message = s.ownershipRefusal(ctx, request.GetOwnership(), request.GetEntries()[i].GetNetwork())
+			refused[i] = r
+		}
+		return r
+	}
+	// A refused VLAN is not written with the others.
+	vlans := slices.DeleteFunc(vlanEntries(request), func(i int) bool { return refuse(i).reason != "" })
+	resource := s.generationResources(ctx, request, "ensure", vlans)
+	for i, entry := range request.GetEntries() {
 		result := &pb.SwitchConfigEntryResult{Source: entry.GetSource()}
 		out.Results = append(out.Results, result)
 		if interrupted == nil {
@@ -100,7 +114,7 @@ func (s *proxyServer) dispatchSwitchConfig(ctx context.Context, request *pb.Appl
 			result.Status = &pb.Status{Code: agenterrors.SERVER_ERROR, Message: "not attempted: " + interrupted.GetMessage()}
 			continue
 		}
-		if reason, message := s.ownershipRefusal(ctx, request.GetOwnership(), entry.GetNetwork()); reason != "" {
+		if reason, message := refuse(i).reason, refuse(i).message; reason != "" {
 			result.Attempted, result.Reason = true, reason
 			result.Status = &pb.Status{Code: agenterrors.OWNERSHIP_REFUSED, Message: message}
 			failures++
@@ -110,7 +124,7 @@ func (s *proxyServer) dispatchSwitchConfig(ctx context.Context, request *pb.Appl
 			continue
 		}
 		result.Attempted = true
-		response, err := s.networkResource(ctx, entry.GetNetwork(), "ensure")
+		response, err := resource(i)
 		switch {
 		case err != nil:
 			result.Status = &pb.Status{Code: agenterrors.SERVER_ERROR, Message: err.Error()}

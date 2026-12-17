@@ -97,7 +97,7 @@ func TestApplySwitchConfigRejectsInvalidGenerationsBeforeAnyWrite(t *testing.T) 
 		"no generation":    {SwitchConfigUid: "sc", Entries: switchConfigRequest([2]string{"VRF", "a"}).Entries},
 		"no uid":           {Generation: 1, Entries: switchConfigRequest([2]string{"VRF", "a"}).Entries},
 		"duplicate source": switchConfigRequest([2]string{"VRF", "a"}, [2]string{"VRF", "a"}),
-		"unknown kind":     switchConfigRequest([2]string{"VRF", "a"}, [2]string{"VLAN", "b"}),
+		"unknown kind":     switchConfigRequest([2]string{"VRF", "a"}, [2]string{"Port", "b"}),
 		"missing owner":    switchConfigRequest([2]string{"VRF", "a"}, [2]string{"VRF", ""}),
 		"missing request":  {SwitchConfigUid: "sc", Generation: 1, Entries: []*pb.SwitchConfigEntry{{Source: "VRF/a"}}},
 	} {
