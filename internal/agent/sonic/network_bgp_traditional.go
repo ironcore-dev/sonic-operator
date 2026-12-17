@@ -87,8 +87,10 @@ func planTraditionalBGP(db vlanChangeDB, s routingBGPSpec) (*networkPlan, error)
 			if err := traditionalRequireLoopbackState(ctx, m, s); err != nil {
 				return err
 			}
-			_, err := runFRRMigration(ctx, frrMigrationRestart)
-			return err
+			return m.restartDaemon(ctx, "bgp.service", func() error {
+				_, err := runFRRMigration(ctx, frrMigrationRestart)
+				return err
+			})
 		},
 	}, nil
 }

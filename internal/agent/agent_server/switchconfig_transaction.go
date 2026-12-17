@@ -137,6 +137,7 @@ func (s *proxyServer) switchConfigPlan(request *pb.ApplySwitchConfigRequest, dig
 		Generation: txn.Generation{UID: request.GetSwitchConfigUid(), Number: request.GetGeneration(), Digest: digest},
 		Groups:     []string{sonic.NetworkTableGroup},
 		Apply: func(ctx context.Context) error {
+			s.baselines.set(digest, s.observeBaseline(ctx, request))
 			// Dropped claims are deleted first, so that their fields are
 			// free for the entries of this generation.
 			if round != nil {
@@ -152,7 +153,7 @@ func (s *proxyServer) switchConfigPlan(request *pb.ApplySwitchConfigRequest, dig
 		},
 		Verify: func(ctx context.Context) error {
 			var err error
-			*verified, err = s.verifySwitchConfig(ctx, request)
+			*verified, err = s.verifyGeneration(ctx, request, s.baselines.get(digest))
 			return err
 		},
 	}
@@ -343,6 +344,7 @@ func configureTransactions(ctx context.Context, backend any, server *proxyServer
 	}
 	b.SetTransactionGuard(engine.Guard)
 	server.transactions = engine
+	server.verifyWait = switchConfigVerifyWait
 	go func() {
 		for {
 			err := engine.Recover(ctx)

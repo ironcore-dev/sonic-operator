@@ -63,6 +63,9 @@ type SonicAgent struct {
 	breakoutCAS            func(context.Context, string, vlanChangeDB, vlanChangeDB) (bool, error)
 	verifyBreakoutRuntime  func(context.Context, *breakoutPlatform, vlanChangeDB) error
 
+	readDaemons    func(context.Context) (map[string]string, error) // Optional systemd reader, for tests.
+	daemonRestarts ownRestarts
+
 	networkJournalDir    string
 	hostJournalDir       string
 	hostRecoverySnapshot func(context.Context) (host.Snapshot, error)

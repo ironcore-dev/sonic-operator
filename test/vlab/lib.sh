@@ -145,6 +145,76 @@ vlab::sync_saved_config() {
   vlab::ssh "${ip}" "sudo config save -y" >/dev/null
 }
 
+# vlab::saved_config_sum IP [COPY] prints the checksum of config_db.json once
+# no save is in progress, and keeps what it read in the file COPY on the
+# switch. "config save" first empties the file, then writes the export, then
+# writes it again sorted: a checksum taken meanwhile differs from the one of
+# the finished file although the configuration did not change. The manager can
+# deliver a generation more than once, so a save can still run after the
+# scenario that caused it ended.
+vlab::saved_config_sum() {
+  vlab::ssh "$1" "sudo python3 - ${2:-}" <<'EOF'
+import hashlib, json, os, sys, time
+path = "/etc/sonic/config_db.json"
+end = time.monotonic() + 60
+while time.monotonic() < end:
+    with open(path, "rb") as f:
+        data = f.read()
+        before = os.fstat(f.fileno()).st_mtime_ns
+    time.sleep(5)
+    if os.stat(path).st_mtime_ns != before:
+        continue
+    try:
+        json.loads(data)
+    except ValueError:
+        continue
+    if len(sys.argv) > 1:
+        with open(os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+            f.write(data)
+    print(hashlib.sha256(data).hexdigest())
+    sys.exit(0)
+sys.exit(path + " is not a finished file after 60s")
+EOF
+}
+
+# vlab::keep_saved_config IP keeps a copy of config_db.json on the switch and
+# prints its checksum, for vlab::check_saved_config.
+vlab::keep_saved_config() {
+  vlab::saved_config_sum "$1" /root/vlab-saved-before.json | tr -d '\r'
+}
+
+# vlab::check_saved_config IP SUM fails if config_db.json is not the file that
+# vlab::keep_saved_config kept. It logs when the file was written and which
+# fields differ, without their values, because they can be secrets.
+vlab::check_saved_config() {
+  local ip="$1" before="$2" now
+  now="$(vlab::saved_config_sum "${ip}" | tr -d '\r')" || true
+  if [[ -z "${now}" ]]; then
+    vlab::log "${ip}: cannot read config_db.json"
+    return 1
+  fi
+  [[ "${now}" == "${before}" ]] && return 0
+  vlab::ssh "${ip}" "sudo python3 -" <<'EOF' || true
+import datetime, json, os
+def flat(path):
+    with open(path) as f:
+        d = json.load(f)
+    return {(t, k, n): v for t, rows in d.items() for k, r in rows.items()
+            for n, v in (list(r.items()) if isinstance(r, dict) else [("", r)]) + [("<row>", "")]}
+old, new = "/root/vlab-saved-before.json", "/etc/sonic/config_db.json"
+for p in (old, new):
+    st = os.stat(p)
+    print(p, "written", datetime.datetime.fromtimestamp(st.st_mtime), "size", st.st_size)
+print("now", datetime.datetime.now())
+a, b = flat(old), flat(new)
+diff = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+for k in diff[:40]:
+    print("added" if k not in a else "removed" if k not in b else "changed", "|".join(map(str, k)))
+print(len(diff), "fields differ" if diff else "fields differ: same content, other formatting or order")
+EOF
+  return 1
+}
+
 # vlab::agent_tls_ok IP checks that the agent at IP presents a certificate from
 # the CA in VLAB_TLS_DIR for VLAB_TLS_SERVER_NAME.
 vlab::agent_tls_ok() {

@@ -36,6 +36,17 @@ type txBackend struct {
 	ensured []string
 	failOwn string
 	guard   func(context.Context) error
+	// runtime overrides the runtime state of an owner's resource; it is in
+	// effect as soon as it is applied otherwise.
+	runtime map[string]func() (bool, *agent.Status)
+	daemons func() (map[string]string, error)
+}
+
+func (b *txBackend) RunningDaemons(context.Context) (map[string]string, error) {
+	if b.daemons == nil {
+		return map[string]string{"swss.service": "1", "bgp.service": "1"}, nil
+	}
+	return b.daemons()
 }
 
 func (b *txBackend) GetNetworkResource(ctx context.Context, r *agent.NetworkRequest) (*agent.NetworkResult, *agent.Status) {
@@ -43,7 +54,11 @@ func (b *txBackend) GetNetworkResource(ctx context.Context, r *agent.NetworkRequ
 	defer b.mu.Unlock()
 	ok := b.applied[r.OwnerID]
 	unsaved := txn.IsWithin(ctx) || (b.guard != nil && b.guard(ctx) != nil)
-	return &agent.NetworkResult{Exists: ok, ConfigurationVerified: ok, PersistenceVerified: ok && b.saved[r.OwnerID] && !unsaved, Observed: json.RawMessage(`{}`)}, nil
+	running, st := ok, (*agent.Status)(nil)
+	if probe := b.runtime[r.OwnerID]; probe != nil && ok {
+		running, st = probe()
+	}
+	return &agent.NetworkResult{Exists: ok, ConfigurationVerified: ok, RuntimeVerified: running, PersistenceVerified: ok && b.saved[r.OwnerID] && !unsaved, Observed: json.RawMessage(`{}`)}, st
 }
 
 func (b *txBackend) EnsureNetworkResource(ctx context.Context, r *agent.NetworkRequest) (*agent.NetworkResult, *agent.Status) {
