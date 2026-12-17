@@ -75,6 +75,7 @@ func (m *SonicAgent) GetVLANAuthority(ctx context.Context, id uint32) (*agent.VL
 	return result, nil
 }
 
+//nolint:gocyclo // One guarded sequence: journals, ownership, adoption, write, confirmation.
 func (m *SonicAgent) ReconcileVLANAuthority(ctx context.Context, request *agent.VLANAuthorityRequest) (*agent.VLANAuthorityResult, *agent.Status) {
 	if err := validateVLANAuthority(request); err != nil {
 		return nil, agenterrors.NewErrorStatus(agenterrors.BAD_REQUEST, err.Error())

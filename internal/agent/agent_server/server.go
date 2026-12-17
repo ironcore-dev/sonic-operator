@@ -99,7 +99,7 @@ func baseWriteGate(c ceiling.Ceiling) grpc.UnaryServerInterceptor {
 				return nil, grpcstatus.Errorf(codes.PermissionDenied, "outside the local write ceiling (%s): requires group %s", c, ceiling.Base)
 			}
 		case pb.SwitchAgentService_EnsureNetworkResource_FullMethodName, pb.SwitchAgentService_RecoverNetworkResource_FullMethodName, pb.SwitchAgentService_ApplySwitchConfig_FullMethodName:
-			if writesVLAN(req) && !c.AllowsNetworkKind("VLAN") {
+			if writesVLAN(req) && !c.AllowsNetworkKind(kindVLAN) {
 				return nil, grpcstatus.Errorf(codes.PermissionDenied, "VLANs are outside the local write ceiling (%s): requires groups %s and %s", c, ceiling.Base, ceiling.Network)
 			}
 		}
@@ -107,13 +107,16 @@ func baseWriteGate(c ceiling.Ceiling) grpc.UnaryServerInterceptor {
 	}
 }
 
+// kindVLAN is the network kind of a VLAN in a SwitchConfig generation.
+const kindVLAN = "VLAN"
+
 // writesVLAN reports whether a network write or a generation contains a VLAN.
 func writesVLAN(req any) bool {
 	switch r := req.(type) {
 	case *pb.NetworkRequest:
-		return r.GetKind() == "VLAN"
+		return r.GetKind() == kindVLAN
 	case *pb.ApplySwitchConfigRequest:
-		return slices.ContainsFunc(r.GetEntries(), func(e *pb.SwitchConfigEntry) bool { return e.GetNetwork().GetKind() == "VLAN" })
+		return slices.ContainsFunc(r.GetEntries(), func(e *pb.SwitchConfigEntry) bool { return e.GetNetwork().GetKind() == kindVLAN })
 	}
 	return false
 }

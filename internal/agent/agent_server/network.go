@@ -105,7 +105,7 @@ func (s *proxyServer) generationResources(ctx context.Context, request *pb.Apply
 func vlanEntries(request *pb.ApplySwitchConfigRequest) []int {
 	var out []int
 	for i, entry := range request.GetEntries() {
-		if entry.GetNetwork().GetKind() == "VLAN" {
+		if entry.GetNetwork().GetKind() == kindVLAN {
 			out = append(out, i)
 		}
 	}

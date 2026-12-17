@@ -6,15 +6,16 @@ and never removes anything else.
 
 `SwitchVLAN` is a cluster-scoped resource describing one VLAN on one `Switch`.
 It supports VLAN IDs 1-4094 and explicit canonical SONiC Ethernet members, such
-as `Ethernet0` or `Ethernet129`. Aliases, abstract handles, `Ethernet00`, and
-`PortChannel` interfaces are not accepted in the desired member list. Every
+as `Ethernet0` or `Ethernet129`, and `PortChannel` interfaces. Aliases,
+abstract handles and `Ethernet00` are not accepted in the desired member list. Every
 member requires `taggingMode: tagged` or `taggingMode: untagged`.
 
 This feature manages Layer-2 configuration only. It does **not** configure VLAN
 IP addresses, SVIs, DHCP relay, routing, or dataplane health checks.
 
 `reconcilePolicy` defaults to `Additive`; the additive behavior below remains the
-default. For automatic full membership pruning and tagging-mode replacement,
+default. `Owned` also removes members the operator added itself; see
+[Delivery with the SwitchConfig](#delivery-with-the-switchconfig). For automatic full membership pruning and tagging-mode replacement,
 see [authoritative VLANs](vlan-authoritative.md). That policy requires separate
 controller and agent opt-ins plus explicit adoption of existing VLANs.
 `deletionPolicy` defaults to `Orphan`.
@@ -110,6 +111,64 @@ tagged and spec requests untagged, reconciliation fails without calling ensure.
 Use the separately opted-in Authoritative policy for a planned migration
 (consider its traffic impact), or migrate outside this additive API.
 
+## Delivery with the SwitchConfig
+
+With the manager flag `--deliver-switchconfig`, `SwitchVLAN`s in `Additive` and
+`Owned` policy are written together with the rest of the switch's
+[SwitchConfig](/concepts/resources) generation. The agent applies the generation
+as one transaction: it checks that the VLANs are in effect (CONFIG_DB and
+APPL_DB), saves only after the manager confirmed it over a new connection, and
+otherwise rolls everything back. VLAN changes then also wait for their batch in
+a [staged rollout](/usage/staged-rollout). The `SwitchVLAN` reconciler only
+observes; `Ready` is `True` once the current generation is applied and observed.
+
+What this needs, beyond the opt-ins above:
+
+- the manager with `--enable-switchconfig-compiler`, `--deliver-switchconfig` and
+  `--allow-network-config`. A manager that delivered SwitchConfigs before without
+  `--allow-network-config` no longer writes VLANs (`Applied=False`, reason
+  `WritesDisabled`);
+- the agent with `--switchconfig-transactions` and both groups `base` and
+  `network` in its [write ceiling](/usage/agent). Without the transaction engine
+  the agent refuses VLANs in a generation;
+- agents that know VLANs in a generation: **upgrade the agents before the
+  manager**.
+
+An agent records the VLANs it delivered in its network journal. An older agent
+cannot read such a journal, so do not downgrade an agent afterwards without
+removing the VLANs from delivery first.
+
+### Removing members: `Owned`
+
+| `reconcilePolicy` | Removes |
+| --- | --- |
+| `Additive` (default) | nothing |
+| `Owned` | members that the operator added for this `SwitchVLAN` and that the spec no longer lists |
+| `Authoritative` | every member the spec does not list |
+
+`Owned` needs `--deliver-switchconfig`; without it the object is not written and
+reports `Ready=False`, reason `RequiresSwitchConfigDelivery`.
+
+- A member that was on the switch before the operator managed the VLAN, or that
+  someone else added, is never removed, also when the spec listed it for a while.
+  Members added before the switch to delivery count as already there.
+- A member whose tagging mode someone changed on the switch is no longer the
+  operator's and stays.
+- To change a tagging mode, or to move an untagged port to another VLAN, first
+  remove the member, wait for `Ready=True`, then add it again. SONiC does not
+  change the mode of an existing member, and adding a port to its new VLAN before
+  it left the old one is refused.
+- `deletionPolicy: Delete` is not available; deleting the `SwitchVLAN` leaves the
+  VLAN and its members on the switch.
+- A `SwitchVLAN` that is deleted and created again has a new UID, and the agent
+  refuses it while its journal names the old one. With
+  `--switchconfig-ownership` on the manager and `--switchconfig-ownership-file`
+  on the agent, the old claim is released with the next generation.
+
+An `Authoritative` `SwitchVLAN` is not delivered: it keeps its own write path and
+is not staged. Changing a delivered `SwitchVLAN` to `Authoritative` in place hands
+the VLAN over on the agent.
+
 ## Ownership and migration
 
 Only one CR may claim a given `switchRef.name` and `vlanID`, including Observe
@@ -130,7 +189,7 @@ rename a resource for the same target, first delete the old CR to avoid competin
 claims, then create the replacement in Observe mode. Check status before any
 later switch to Manage.
 
-Under Additive policy there is no pruning and no device cleanup on CR deletion. Removing a member from
+Without delivery, under Additive policy there is no pruning and no device cleanup on CR deletion. Removing a member from
 spec stops requiring it; it does **not** remove that member from SONiC. Deleting
 the CR leaves the VLAN and all memberships intact, without a finalizer. Any
 destructive cleanup or tagging-mode migration requires the explicit Authoritative

@@ -69,7 +69,7 @@ write gates and observe-only mode can be stricter; they never widen it.
 
 | Group | Covers | Former flag |
 | --- | --- | --- |
-| `base` | Interface admin state and alias, plain VLANs, config save | `--read-only=false` |
+| `base` | Interface admin state and alias, plain VLANs (in a SwitchConfig generation together with `network`), config save | `--read-only=false` |
 | `network` | Network kinds and SwitchConfig generations | `--allow-network-config` |
 | `traffic-policy` | ACL, QoS and buffer kinds; requires `network` | `--allow-traffic-policy` |
 | `redundancy` | MLAG and EVPN/VXLAN kinds; requires `network` | `--allow-redundancy` |
@@ -313,6 +313,6 @@ watchdog complete or roll back those writes:
   for it.
 
 Kinds that stay on their per-kind write path (Port, MLAG, EVPN, EVPNPeer,
-FRRMigration, VLAN, breakout, management and system) and every per-kind
+FRRMigration, authoritative VLANs, breakout, management and system) and every per-kind
 `Ensure` write keep controller-driven recovery, finalizers and their own
 journals.
