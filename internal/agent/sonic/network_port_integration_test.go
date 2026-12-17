@@ -168,7 +168,7 @@ func TestNetworkPortEngineOwnershipRecovery(t *testing.T) {
 	if value := db.HGet(ctx, "PORT|Ethernet0", "speed").Val(); value != "1000" {
 		t.Fatalf("did not repair owned speed: %s", value)
 	}
-	restarted := &SonicAgent{networkJournalDir: m.networkJournalDir,SonicAgent{networkJournalDir: m.networkJournalDir, readSavedPortConfig: m.readSavedPortConfig, clientPool: m.clientPool, saveConfig: m.saveConfig}
+	restarted := &SonicAgent{networkJournalDir: m.networkJournalDir, clientPool: m.clientPool, readSavedPortConfig: m.readSavedPortConfig, saveConfig: m.saveConfig}
 	failSave = false
 	got, st = restarted.EnsureNetworkResource(ctx, r)
 	if st != nil || !got.PersistenceVerified || !got.RuntimeVerified {
