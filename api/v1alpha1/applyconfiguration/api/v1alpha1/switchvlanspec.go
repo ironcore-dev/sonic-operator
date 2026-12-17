@@ -21,8 +21,12 @@ type SwitchVLANSpecApplyConfiguration struct {
 	// ManagementPolicy defaults to observation. Manage also requires both the
 	// controller's observe-only gate and the agent's read-only gate to be disabled.
 	ManagementPolicy *apiv1alpha1.VLANManagementPolicy `json:"managementPolicy,omitempty"`
-	// ReconcilePolicy defaults to Additive. Authoritative owns the entire VLAN
-	// membership, pruning omitted members and replacing tagging modes.
+	// ReconcilePolicy defaults to Additive, which never removes a member.
+	// Owned also removes members that the operator added itself and that are
+	// no longer declared; it never removes members that were there before or
+	// that others added, and needs the manager flag --deliver-switchconfig.
+	// Authoritative owns the entire VLAN membership, pruning omitted members
+	// and replacing tagging modes.
 	ReconcilePolicy *apiv1alpha1.VLANReconcilePolicy `json:"reconcilePolicy,omitempty"`
 	// DeletionPolicy defaults to Orphan. Delete applies only to agent-confirmed
 	// ownership by this CR UID, with all authoritative write gates enabled.
@@ -30,7 +34,8 @@ type SwitchVLANSpecApplyConfiguration struct {
 	// AdoptionDigest approves the exact agent snapshot for first takeover of an
 	// existing VLAN. Review status.adoptionDigest; newly created VLANs need none.
 	AdoptionDigest *string `json:"adoptionDigest,omitempty"`
-	// Members are additive by default, or the complete set under Authoritative.
+	// Members are the members the VLAN must have; the complete set under
+	// Authoritative. ReconcilePolicy says what happens to a removed one.
 	Members []SwitchVLANMemberApplyConfiguration `json:"members,omitempty"`
 }
 

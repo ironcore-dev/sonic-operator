@@ -100,7 +100,7 @@ func (m *SonicAgent) ReconcileVLANAuthority(ctx context.Context, request *agent.
 		ctx = context.WithValue(ctx, artifactRecoveryKey{}, true)
 	}
 	if record == nil {
-		if err := m.checkNetworkVLANRecord(ctx, id); err != nil {
+		if err := m.releaseNetworkVLANRecord(ctx, id, r.OwnerID); err != nil {
 			return nil, agenterrors.NewErrorStatus(agenterrors.ALREADY_EXISTS, err.Error())
 		}
 	}

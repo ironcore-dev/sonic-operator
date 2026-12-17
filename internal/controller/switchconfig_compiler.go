@@ -532,7 +532,7 @@ func (c *compiler) compileVLAN(v *api.SwitchVLAN) (compileOutcome, error) {
 	if policy != api.VLANManagementPolicyObserve && policy != api.VLANManagementPolicyManage {
 		return compileOutcome{}, fmt.Errorf("invalid management policy %q", policy)
 	}
-	if p := v.Spec.ReconcilePolicy; p != "" && p != api.VLANReconcilePolicyAdditive && p != api.VLANReconcilePolicyAuthoritative {
+	if p := v.Spec.ReconcilePolicy; p != "" && p != api.VLANReconcilePolicyAdditive && p != api.VLANReconcilePolicyOwned && p != api.VLANReconcilePolicyAuthoritative {
 		return compileOutcome{}, fmt.Errorf("invalid reconcile policy %q", p)
 	}
 	seen := map[string]bool{}

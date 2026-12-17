@@ -28,7 +28,7 @@ func TestValidateSwitchConfigDelivery(t *testing.T) {
 		"duplicate source": func(d *SwitchConfigDelivery) { d.Entries[1].Source = "VRF/a" },
 		"duplicate owner":  func(d *SwitchConfigDelivery) { d.Entries[1] = entry("VRF/c", "VRF", "a") },
 		"nil request":      func(d *SwitchConfigDelivery) { d.Entries[0].Network = nil },
-		"unknown kind":     func(d *SwitchConfigDelivery) { d.Entries[0].Network.Kind = "Port" },
+		"unknown kind":     func(d *SwitchConfigDelivery) { d.Entries[0].Network.Kind = "Unknown" },
 		"missing owner":    func(d *SwitchConfigDelivery) { d.Entries[0].Network.OwnerID = "" },
 		"invalid spec":     func(d *SwitchConfigDelivery) { d.Entries[0].Network.Spec = json.RawMessage(`[]`) },
 		"too many": func(d *SwitchConfigDelivery) {

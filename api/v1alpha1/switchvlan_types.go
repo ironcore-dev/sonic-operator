@@ -17,12 +17,15 @@ const (
 	VLANManagementPolicyManage  VLANManagementPolicy = "Manage"
 )
 
-// VLANReconcilePolicy selects additive assertions or entire VLAN membership.
-// +kubebuilder:validation:Enum=Additive;Authoritative
+// VLANReconcilePolicy selects which members the operator may remove: none
+// (Additive), those it added itself (Owned), or all undeclared ones
+// (Authoritative).
+// +kubebuilder:validation:Enum=Additive;Owned;Authoritative
 type VLANReconcilePolicy string
 
 const (
 	VLANReconcilePolicyAdditive      VLANReconcilePolicy = "Additive"
+	VLANReconcilePolicyOwned         VLANReconcilePolicy = "Owned"
 	VLANReconcilePolicyAuthoritative VLANReconcilePolicy = "Authoritative"
 )
 
@@ -57,6 +60,7 @@ type SwitchVLANMember struct {
 }
 
 // SwitchVLANSpec declares a VLAN and the members that must exist.
+// +kubebuilder:validation:XValidation:rule="!has(self.reconcilePolicy) || self.reconcilePolicy != 'Owned' || !has(self.deletionPolicy) || self.deletionPolicy != 'Delete'",message="deletionPolicy Delete requires reconcilePolicy Authoritative"
 type SwitchVLANSpec struct {
 	// SwitchRef is immutable. Only one CR may claim a switch/VLAN pair.
 	// +required
@@ -73,8 +77,12 @@ type SwitchVLANSpec struct {
 	// +optional
 	// +kubebuilder:default=Observe
 	ManagementPolicy VLANManagementPolicy `json:"managementPolicy,omitempty"`
-	// ReconcilePolicy defaults to Additive. Authoritative owns the entire VLAN
-	// membership, pruning omitted members and replacing tagging modes.
+	// ReconcilePolicy defaults to Additive, which never removes a member.
+	// Owned also removes members that the operator added itself and that are
+	// no longer declared; it never removes members that were there before or
+	// that others added, and needs the manager flag --deliver-switchconfig.
+	// Authoritative owns the entire VLAN membership, pruning omitted members
+	// and replacing tagging modes.
 	// +optional
 	// +kubebuilder:default=Additive
 	ReconcilePolicy VLANReconcilePolicy `json:"reconcilePolicy,omitempty"`
@@ -88,7 +96,8 @@ type SwitchVLANSpec struct {
 	// +optional
 	// +kubebuilder:validation:Pattern=`^[a-f0-9]{64}$`
 	AdoptionDigest string `json:"adoptionDigest,omitempty"`
-	// Members are additive by default, or the complete set under Authoritative.
+	// Members are the members the VLAN must have; the complete set under
+	// Authoritative. ReconcilePolicy says what happens to a removed one.
 	// +optional
 	// +listType=map
 	// +listMapKey=interfaceName

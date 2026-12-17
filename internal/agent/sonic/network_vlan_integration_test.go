@@ -246,9 +246,20 @@ func TestNetworkVLANExcludesAuthoritativeOwnership(t *testing.T) {
 	if err := networkVLANEnsure(ctx, m, networkVLANRequest(10, "Owned", "Ethernet0=untagged")); err != nil {
 		t.Fatal(err)
 	}
-	authority := &agent.VLANAuthorityRequest{OwnerID: "uid-a", VLAN: &agent.VLAN{ID: 10}, AdoptionDigest: vlanAuthorityDigest(mustRunning(t, b), 10)}
+	authority := &agent.VLANAuthorityRequest{OwnerID: "uid-other", VLAN: &agent.VLAN{ID: 10}, AdoptionDigest: vlanAuthorityDigest(mustRunning(t, b), 10)}
 	if _, st := m.ReconcileVLANAuthority(t.Context(), authority); st == nil || !strings.Contains(st.Message, "SwitchConfig") {
 		t.Fatalf("authoritative ownership of a delivered VLAN: %+v", st)
+	}
+	// The same SwitchVLAN changed its reconcilePolicy: its record gives way.
+	same := networkVLANRequest(10, "Owned")
+	if err := m.releaseNetworkVLANRecord(t.Context(), 10, same.OwnerID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.releaseNetworkVLANRecord(t.Context(), 10, authority.OwnerID); err != nil {
+		t.Fatalf("the released record still refuses authoritative ownership: %v", err)
+	}
+	if len(b.row(t, "VLAN_MEMBER|Vlan10|Ethernet0")) == 0 {
+		t.Fatal("releasing the record changed the switch")
 	}
 	authority = &agent.VLANAuthorityRequest{OwnerID: "uid-b", VLAN: &agent.VLAN{ID: 11}}
 	j, err := m.lockVLANAuthorityJournal(t.Context())

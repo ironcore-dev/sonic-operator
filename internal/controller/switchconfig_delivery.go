@@ -45,7 +45,7 @@ import (
 //     check bound to the moment of the per-object write.
 //   - FRRMigration: the write is approved against an observation taken in the
 //     same reconcile.
-//   - VLAN, PortBreakout, Management and System: they use their own agent
+//   - an authoritative VLAN, PortBreakout, Management and System: they use their own agent
 //     RPCs, journals and recovery, not EnsureNetworkResource.
 func switchConfigDelivers(kind string) bool { return agent.SwitchConfigDeliveredKind(kind) }
 
@@ -643,6 +643,9 @@ func recordSend(st *api.SwitchConfigStatus, generation int64) {
 // stage runs the full per-kind check sequence for one object. If every check
 // passes, the request is returned for the generation instead of being written.
 func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, s compileSource, id string) (sourceApply, *stagedEntry) {
+	if s.Kind == compileKindVLAN {
+		return d.stageVLAN(ctx, sc, s, id)
+	}
 	nr := d.network(s.Kind)
 	var entry *stagedEntry
 	stage := &networkStage{bind: true}
@@ -686,13 +689,11 @@ func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, 
 func (d *SwitchConfigDelivery) recheck(ctx context.Context, staged []*stagedEntry, report *deliveryReport) []*stagedEntry {
 	var kept []*stagedEntry
 	for _, e := range staged {
-		nr := d.network(e.kind)
-		if err := nr.checkNetworkClaims(ctx, e.obj, e.sw, e.target); err != nil {
-			report.sources[e.id] = failedApply("ConflictingClaim", err.Error())
-			continue
-		}
-		if err := nr.checkNetworkCurrent(ctx, e.obj, e.sw, e.target); err != nil {
-			report.sources[e.id] = pendingApply("TargetChanged: " + err.Error())
+		if reason, err := d.recheckEntry(ctx, e); err != nil {
+			report.sources[e.id] = pendingApply(reason + ": " + err.Error())
+			if reason == "ConflictingClaim" {
+				report.sources[e.id] = failedApply(reason, err.Error())
+			}
 			continue
 		}
 		if len(kept) > 0 && !sameSwitchTarget(kept[0].sw, e.sw) {
@@ -702,6 +703,20 @@ func (d *SwitchConfigDelivery) recheck(ctx context.Context, staged []*stagedEntr
 		kept = append(kept, e)
 	}
 	return kept
+}
+
+func (d *SwitchConfigDelivery) recheckEntry(ctx context.Context, e *stagedEntry) (reason string, err error) {
+	if e.kind == compileKindVLAN {
+		return d.recheckVLAN(ctx, e)
+	}
+	nr := d.network(e.kind)
+	if err := nr.checkNetworkClaims(ctx, e.obj, e.sw, e.target); err != nil {
+		return "ConflictingClaim", err
+	}
+	if err := nr.checkNetworkCurrent(ctx, e.obj, e.sw, e.target); err != nil {
+		return "TargetChanged", err
+	}
+	return "", nil
 }
 
 func sameSwitchTarget(a, b *api.Switch) bool {
@@ -1039,7 +1054,7 @@ func perKindApply(s compileSource) sourceApply {
 		return c.Status == metav1.ConditionTrue, fmt.Sprintf("%s reconciler reports %s=%s: %s: %s", s.Kind, conditionType, c.Status, c.Reason, c.Message)
 	}
 	switch s.Kind {
-	case compileKindVLAN, compileKindBreakout, compileKindManagement, compileKindSystem:
+	case compileKindBreakout, compileKindManagement, compileKindSystem:
 		if ok, message := readyAt("Ready"); !ok {
 			return pendingApply(message)
 		}

@@ -22,7 +22,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
@@ -37,7 +36,11 @@ type SwitchVLANReconciler struct {
 	// ObserveOnly disables device writes; the manager defaults this to true.
 	ObserveOnly             bool
 	AllowAuthoritativeVLANs bool
-	NewAgentClient          func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error)
+	// DeliverThroughSwitchConfig leaves the write to the SwitchConfig
+	// delivery; the reconciler then only observes. Authoritative VLANs are
+	// not delivered and are written here regardless.
+	DeliverThroughSwitchConfig bool
+	NewAgentClient             func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error)
 }
 
 // +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchvlans,verbs=get;list;watch;update;patch
@@ -51,7 +54,7 @@ func (r *SwitchVLANReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err := r.Get(ctx, req.NamespacedName, v); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if v.Spec.ReconcilePolicy == api.VLANReconcilePolicyAuthoritative || controllerutil.ContainsFinalizer(v, vlanAuthorityFinalizer) || v.Status.OwnerID != "" || v.Annotations[vlanAuthorityTargetAnnotation] != "" {
+	if vlanHoldsAuthority(v) {
 		return r.reconcileVLANAuthority(ctx, req)
 	}
 	if !v.DeletionTimestamp.IsZero() {
@@ -81,31 +84,17 @@ func (r *SwitchVLANReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			})
 		}
 		if !reflect.DeepEqual(original.Status, v.Status) {
-			if err := r.Status().Patch(ctx, v, client.MergeFrom(original)); err != nil {
+			if err := r.Status().Patch(ctx, v, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
 				retErr = errors.Join(retErr, fmt.Errorf("update SwitchVLAN status: %w", err))
 			}
 		}
 	}()
 
-	if v.Spec.SwitchRef.Name == "" || v.Spec.VLANID < 1 || v.Spec.VLANID > 4094 {
-		return ctrl.Result{}, fmt.Errorf("SwitchVLAN requires a switch reference and VLAN ID in 1-4094")
-	}
-	if v.Spec.ReconcilePolicy != "" && v.Spec.ReconcilePolicy != api.VLANReconcilePolicyAdditive {
-		return ctrl.Result{}, fmt.Errorf("invalid reconcile policy %q", v.Spec.ReconcilePolicy)
+	desired, err := vlanDesired(v)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 	policy := v.Spec.ManagementPolicy
-	if policy != "" && policy != api.VLANManagementPolicyObserve && policy != api.VLANManagementPolicyManage {
-		return ctrl.Result{}, fmt.Errorf("invalid management policy %q", policy)
-	}
-	desired := &agent.VLAN{ID: v.Spec.VLANID}
-	seen := make(map[string]bool, len(v.Spec.Members))
-	for _, member := range v.Spec.Members {
-		if !vlanEthernetName.MatchString(member.InterfaceName) || (member.TaggingMode != "tagged" && member.TaggingMode != "untagged") || seen[member.InterfaceName] {
-			return ctrl.Result{}, fmt.Errorf("invalid or duplicate desired VLAN member %q with mode %q", member.InterfaceName, member.TaggingMode)
-		}
-		seen[member.InterfaceName] = true
-		desired.Members = append(desired.Members, agent.VLANMember{InterfaceName: member.InterfaceName, TaggingMode: member.TaggingMode})
-	}
 	if err := r.checkVLANClaim(ctx, v); err != nil {
 		reason = "ClaimConflict"
 		return ctrl.Result{}, err
@@ -145,7 +134,17 @@ func (r *SwitchVLANReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		reason, message = "ConfigurationMismatch", "One or more desired members are missing"
 	}
-	if policy == api.VLANManagementPolicyManage && !r.ObserveOnly {
+	manage := policy == api.VLANManagementPolicyManage && !r.ObserveOnly
+	if manage && r.DeliverThroughSwitchConfig {
+		// Observed only: Ready waits for the delivery to confirm the save,
+		// and the removal of members that the spec no longer lists.
+		applied, waitReason, waitMessage := vlanDeliveryState(v)
+		if !applied {
+			synced, reason, message = false, waitReason, waitMessage
+		}
+	} else if manage && v.Spec.ReconcilePolicy == api.VLANReconcilePolicyOwned {
+		synced, reason, message = false, vlanReasonRequiresDelivery, "Not written: reconcilePolicy Owned needs the manager flag --deliver-switchconfig, because only the SwitchConfig delivery can remove members with a rollback"
+	} else if manage {
 		// Matching Redis state does not prove SaveConfig succeeded. Ensure also
 		// saves no-op configurations, making persistence retries restart-safe.
 		// Recheck after the device read: never write for a CR deleted or changed
@@ -179,11 +178,41 @@ func (r *SwitchVLANReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	return ctrl.Result{RequeueAfter: 60 * time.Second}, nil
 }
 
+// vlanDesired validates a SwitchVLAN that is not authoritative.
+func vlanDesired(v *api.SwitchVLAN) (*agent.VLAN, error) {
+	if v.Spec.SwitchRef.Name == "" || v.Spec.VLANID < 1 || v.Spec.VLANID > 4094 {
+		return nil, fmt.Errorf("SwitchVLAN requires a switch reference and VLAN ID in 1-4094")
+	}
+	if p := v.Spec.ReconcilePolicy; p != "" && p != api.VLANReconcilePolicyAdditive && p != api.VLANReconcilePolicyOwned {
+		return nil, fmt.Errorf("invalid reconcile policy %q", p)
+	}
+	if v.Spec.ReconcilePolicy == api.VLANReconcilePolicyOwned && v.Spec.DeletionPolicy == api.VLANDeletionPolicyDelete {
+		return nil, fmt.Errorf("deletionPolicy Delete requires reconcilePolicy Authoritative")
+	}
+	if p := v.Spec.ManagementPolicy; p != "" && p != api.VLANManagementPolicyObserve && p != api.VLANManagementPolicyManage {
+		return nil, fmt.Errorf("invalid management policy %q", p)
+	}
+	desired := &agent.VLAN{ID: v.Spec.VLANID}
+	seen := make(map[string]bool, len(v.Spec.Members))
+	for _, member := range v.Spec.Members {
+		if !vlanEthernetName.MatchString(member.InterfaceName) || (member.TaggingMode != "tagged" && member.TaggingMode != "untagged") || seen[member.InterfaceName] {
+			return nil, fmt.Errorf("invalid or duplicate desired VLAN member %q with mode %q", member.InterfaceName, member.TaggingMode)
+		}
+		seen[member.InterfaceName] = true
+		desired.Members = append(desired.Members, agent.VLANMember{InterfaceName: member.InterfaceName, TaggingMode: member.TaggingMode})
+	}
+	return desired, nil
+}
+
 func (r *SwitchVLANReconciler) checkVLANClaim(ctx context.Context, v *api.SwitchVLAN) error {
 	reader := r.APIReader
 	if reader == nil {
 		reader = r.Client
 	}
+	return checkVLANClaim(ctx, reader, v)
+}
+
+func checkVLANClaim(ctx context.Context, reader client.Reader, v *api.SwitchVLAN) error {
 	latest := &api.SwitchVLAN{}
 	if err := reader.Get(ctx, client.ObjectKeyFromObject(v), latest); err != nil {
 		return fmt.Errorf("verify current VLAN claim: %w", err)
@@ -233,6 +262,22 @@ func observeVLAN(v *api.SwitchVLAN, current *agent.VLAN) (bool, error) {
 	return synced, nil
 }
 
+// vlanDeliveryChanged reports whether the SwitchConfig delivery wrote a new
+// result, after which the VLAN is observed again.
+func vlanDeliveryChanged(a, b client.Object) bool {
+	before, ok := a.(*api.SwitchVLAN)
+	after, same := b.(*api.SwitchVLAN)
+	if !ok || !same {
+		return false
+	}
+	for _, t := range []string{ConditionCompiled, ConditionApplied} {
+		if !reflect.DeepEqual(meta.FindStatusCondition(before.Status.Conditions, t), meta.FindStatusCondition(after.Status.Conditions, t)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *SwitchVLANReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
@@ -241,7 +286,7 @@ func (r *SwitchVLANReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&api.SwitchVLAN{}).
 		WithEventFilter(predicate.Or(predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}, predicate.Funcs{
 			UpdateFunc: func(e event.UpdateEvent) bool {
-				return !reflect.DeepEqual(e.ObjectOld.GetFinalizers(), e.ObjectNew.GetFinalizers()) || !reflect.DeepEqual(e.ObjectOld.GetDeletionTimestamp(), e.ObjectNew.GetDeletionTimestamp())
+				return !reflect.DeepEqual(e.ObjectOld.GetFinalizers(), e.ObjectNew.GetFinalizers()) || !reflect.DeepEqual(e.ObjectOld.GetDeletionTimestamp(), e.ObjectNew.GetDeletionTimestamp()) || vlanDeliveryChanged(e.ObjectOld, e.ObjectNew)
 			},
 		})).
 		Named("switchvlan").

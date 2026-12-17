@@ -98,8 +98,9 @@ spec:
                 - Manage
                 type: string
               members:
-                description: Members are additive by default, or the complete set
-                  under Authoritative.
+                description: |-
+                  Members are the members the VLAN must have; the complete set under
+                  Authoritative. ReconcilePolicy says what happens to a removed one.
                 items:
                   description: SwitchVLANMember declares a Layer-2 membership.
                   properties:
@@ -126,10 +127,15 @@ spec:
               reconcilePolicy:
                 default: Additive
                 description: |-
-                  ReconcilePolicy defaults to Additive. Authoritative owns the entire VLAN
-                  membership, pruning omitted members and replacing tagging modes.
+                  ReconcilePolicy defaults to Additive, which never removes a member.
+                  Owned also removes members that the operator added itself and that are
+                  no longer declared; it never removes members that were there before or
+                  that others added, and needs the manager flag --deliver-switchconfig.
+                  Authoritative owns the entire VLAN membership, pruning omitted members
+                  and replacing tagging modes.
                 enum:
                 - Additive
+                - Owned
                 - Authoritative
                 type: string
               switchRef:
@@ -160,6 +166,10 @@ spec:
             - switchRef
             - vlanID
             type: object
+            x-kubernetes-validations:
+            - message: deletionPolicy Delete requires reconcilePolicy Authoritative
+              rule: '!has(self.reconcilePolicy) || self.reconcilePolicy != ''Owned''
+                || !has(self.deletionPolicy) || self.deletionPolicy != ''Delete'''
           status:
             description: SwitchVLANStatus reports configuration, not dataplane or
               forwarding health.

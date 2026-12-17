@@ -585,10 +585,11 @@ func networkVLANPlannedKeys(state *networkJournalState, r *agent.NetworkRequest)
 	return out, nil
 }
 
-// checkNetworkVLANRecord refuses authoritative ownership of a VLAN that a
-// SwitchVLAN delivered through a SwitchConfig owns. The caller holds
+// releaseNetworkVLANRecord refuses authoritative ownership of a VLAN that
+// another SwitchVLAN, delivered through a SwitchConfig, owns. A record of the
+// same owner is released: its reconcilePolicy changed. The caller holds
 // configMutex and the VLAN authority journal, so no such write can start.
-func (m *SonicAgent) checkNetworkVLANRecord(ctx context.Context, id uint32) error {
+func (m *SonicAgent) releaseNetworkVLANRecord(ctx context.Context, id uint32, ownerID string) error {
 	if m.networkJournalDir == "" {
 		return nil
 	}
@@ -601,8 +602,17 @@ func (m *SonicAgent) checkNetworkVLANRecord(ctx context.Context, id uint32) erro
 	if err != nil {
 		return err
 	}
-	if r := state.Records[fmt.Sprintf("VLAN|%d", id)]; r != nil {
+	identity := fmt.Sprintf("VLAN|%d", id)
+	r := state.Records[identity]
+	if r == nil {
+		return nil
+	}
+	if r.OwnerID != ownerID {
 		return fmt.Errorf("the VLAN is managed by a SwitchVLAN delivered through a SwitchConfig (owner %s); delete that SwitchVLAN, which leaves the VLAN on the switch, before taking authoritative ownership", r.OwnerID)
 	}
-	return nil
+	if err := m.checkTransactionGuard(ctx); err != nil {
+		return err
+	}
+	delete(state.Records, identity)
+	return storeNetworkJournal(j, state)
 }

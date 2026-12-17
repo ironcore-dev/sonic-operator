@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"slices"
@@ -59,6 +60,12 @@ import (
 // asks untagged, a routed interface, a released VLAN, or the attachment of a
 // Subnet that precedes and can get the port).
 //
+// With delivery (DeliverThroughSwitchConfig) a model of the switches applies
+// the SwitchVLANs as the agent does, fails at random, and removes the members
+// it added itself. Then also a port that is in a tenant's VLAN on the
+// modelled switch is recorded for no other tenant, and at the end no record
+// holds a port that the switch let go of.
+//
 // Seeded and bounded: a failure prints the seed and the steps. By default
 // three seeds run (two without the policy, one with it), which keeps the
 // package's test time down; INTENT_PROPERTY=full runs all six, for example
@@ -68,18 +75,23 @@ import (
 var _ = Describe("Intent trust rule under random interleavings", func() {
 	BeforeEach(ensureSwitchConfigNamespace)
 
-	without, with := []uint64{1, 2}, []uint64{5}
+	without, with, deliver := []uint64{1, 2}, []uint64{5}, []uint64{7, 8}
 	if os.Getenv("INTENT_PROPERTY") == "full" {
-		without, with = []uint64{1, 2, 3, 4}, []uint64{5, 6}
+		without, with, deliver = []uint64{1, 2, 3, 4}, []uint64{5, 6}, []uint64{7, 8, 9, 10, 11, 12}
 	}
 	for _, seed := range without {
 		It(fmt.Sprintf("keeps tenants apart and converges (seed %d)", seed), func() {
-			runIntentProperty(seed, 40, false)
+			runIntentProperty(seed, 40, false, false)
 		})
 	}
 	for _, seed := range with {
 		It(fmt.Sprintf("keeps tenants apart and converges with the policy in force (seed %d)", seed), func() {
-			runIntentProperty(seed, 40, true)
+			runIntentProperty(seed, 40, true, false)
+		})
+	}
+	for _, seed := range deliver {
+		It(fmt.Sprintf("keeps tenants apart while the SwitchConfig delivery removes ports (seed %d)", seed), func() {
+			runIntentProperty(seed, 60, true, true)
 		})
 	}
 })
@@ -88,7 +100,7 @@ var _ = Describe("Intent trust rule under random interleavings", func() {
 const tenantFinalizer = "tenant.example.com/keep"
 
 //nolint:gocyclo // One case per actor and action, and the checks.
-func runIntentProperty(seed uint64, steps int, policy bool) {
+func runIntentProperty(seed uint64, steps int, policy, deliver bool) {
 	rng := rand.New(rand.NewPCG(seed, 0x5eed))
 	p := fmt.Sprintf("pp%d-", seed)
 	switches := []string{p + "s1", p + "s2"}
@@ -100,7 +112,7 @@ func runIntentProperty(seed uint64, steps int, policy bool) {
 		state = NewProductPolicyState("")
 	}
 	compilerOn := func(cl client.Client) *IntentCompiler {
-		c := &IntentCompiler{Client: cl, APIReader: k8sClient, VLANMin: base, VLANMax: base + 5, VNIMin: 7700000 + base, VNIMax: 7700005 + base, RouteTargetASN: 65000, ProductPolicy: state}
+		c := &IntentCompiler{Client: cl, APIReader: k8sClient, VLANMin: base, VLANMax: base + 5, VNIMin: 7700000 + base, VNIMax: 7700005 + base, RouteTargetASN: 65000, ProductPolicy: state, DeliverThroughSwitchConfig: deliver}
 		Expect(c.Validate()).To(Succeed())
 		return c
 	}
@@ -353,6 +365,71 @@ func runIntentProperty(seed uint64, steps int, policy bool) {
 		return out
 	}
 
+	// device is the modelled switch: switch -> VLAN ID -> port.
+	type membership struct {
+		mode        string
+		vlan, owner types.UID // the SwitchVLAN that added it, and its Subnet
+	}
+	device := map[string]map[uint32]map[string]membership{switches[0]: {}, switches[1]: {}}
+	lostSubnets := map[types.UID]bool{}
+	cleanSwitch := func(o client.Object) {
+		v := o.(*api.SwitchVLAN)
+		delete(device[v.Spec.SwitchRef.Name], v.Spec.VLANID)
+	}
+	deliverTo := func(sw string, mayFail bool) {
+		GinkgoHelper()
+		var claims []*api.SwitchVLAN
+		count := map[uint32]int{}
+		for _, o := range deviceObjects(compileKindVLAN) {
+			if v := o.(*api.SwitchVLAN); v.Spec.SwitchRef.Name == sw {
+				claims = append(claims, v)
+				count[v.Spec.VLANID]++
+			}
+		}
+		for _, v := range claims {
+			if v.Spec.ManagementPolicy != api.VLANManagementPolicyManage || !v.DeletionTimestamp.IsZero() || count[v.Spec.VLANID] > 1 {
+				continue
+			}
+			members := maps.Clone(device[sw][v.Spec.VLANID])
+			if members == nil {
+				members = map[string]membership{}
+			}
+			ok := !mayFail || rng.IntN(4) > 0
+			if v.Spec.ReconcilePolicy == api.VLANReconcilePolicyOwned {
+				maps.DeleteFunc(members, func(port string, m membership) bool {
+					return m.vlan == v.UID && !slices.ContainsFunc(v.Spec.Members, func(w api.SwitchVLANMember) bool { return w.InterfaceName == port })
+				})
+			}
+			for _, w := range v.Spec.Members {
+				if have, there := members[w.InterfaceName]; there {
+					ok = ok && have.mode == w.TaggingMode
+					continue
+				}
+				for vlan, others := range device[sw] {
+					ok = ok && (vlan == v.Spec.VLANID || w.TaggingMode != "untagged" || others[w.InterfaceName].mode != "untagged")
+				}
+				m := membership{mode: w.TaggingMode, vlan: v.UID}
+				if _, uid := intentControllerOf(v); !forgedUIDs[v.UID] {
+					m.owner = uid
+				}
+				members[w.InterfaceName] = m
+			}
+			status, reason := metav1.ConditionFalse, "Failed"
+			if ok {
+				device[sw][v.Spec.VLANID] = members
+				status, reason = metav1.ConditionTrue, "Applied"
+			}
+			v.Status.ObservedGeneration, v.Status.Exists, v.Status.Members = v.Generation, ptrTo(true), nil
+			for _, port := range sortedStrings(slices.Collect(maps.Keys(device[sw][v.Spec.VLANID]))) {
+				v.Status.Members = append(v.Status.Members, api.SwitchVLANObservedMember{InterfaceName: port, TaggingMode: device[sw][v.Spec.VLANID][port].mode})
+			}
+			meta.SetStatusCondition(&v.Status.Conditions, metav1.Condition{Type: ConditionCompiled, Status: metav1.ConditionTrue, Reason: "Compiled", ObservedGeneration: v.Generation})
+			meta.SetStatusCondition(&v.Status.Conditions, metav1.Condition{Type: ConditionApplied, Status: status, Reason: reason, ObservedGeneration: v.Generation})
+			step("  deliver %s to %s: %s, members %v", v.Name, sw, reason, v.Status.Members)
+			Expect(k8sClient.Status().Update(ctx, v)).To(Succeed())
+		}
+	}
+
 	check := func() {
 		GinkgoHelper()
 		for _, s := range listSubnets() {
@@ -455,6 +532,41 @@ func runIntentProperty(seed uint64, steps int, policy bool) {
 			claimVLAN(v.Spec.SwitchRef.Name, v.Spec.VLANID, vpc, what)
 			for _, m := range v.Spec.Members {
 				claimPort(v.Spec.SwitchRef.Name, m.InterfaceName, vpc, what)
+			}
+		}
+		for sw, vlans := range device {
+			for vlan, members := range vlans {
+				for port, m := range members {
+					if m.owner != "" && !lostSubnets[m.owner] {
+						Expect(portOwner).To(HaveKey(sw+"/"+port), "seed %d: %s is in VLAN %d on %s, and nothing holds it any more", seed, port, vlan, sw)
+						claimPort(sw, port, vpcOf[m.owner], fmt.Sprintf("VLAN %d on the switch", vlan))
+					}
+				}
+			}
+		}
+	}
+	// removed checks that no Subnet still holds a port that it does not ask
+	// for and that the switch let go of.
+	removed := func() {
+		GinkgoHelper()
+		sel := selects()
+		for _, s := range listSubnets() {
+			if !s.DeletionTimestamp.IsZero() || lostSubnets[s.UID] || subnetRefused(listSubnets(), &s) {
+				continue
+			}
+			for _, o := range deviceObjects(compileKindVLAN) {
+				v := o.(*api.SwitchVLAN)
+				sw := v.Spec.SwitchRef.Name
+				tunnels, _, err := c.tunnels(ctx)
+				Expect(err).NotTo(HaveOccurred())
+				if !provenBy(&s.Status.IntentStatus, v) || !sel[s.Spec.VPC][sw] || tunnels[sw] == nil || !meta.IsStatusConditionTrue(v.Status.Conditions, ConditionApplied) {
+					continue
+				}
+				for _, m := range recordedVLANMembers(&s)[sw] {
+					asks := slices.ContainsFunc(s.Spec.Attachments, func(a api.SubnetAttachment) bool { return a.Switch == sw && a.InterfaceName == m.InterfaceName })
+					_, there := device[sw][v.Spec.VLANID][m.InterfaceName]
+					Expect(asks || there).To(BeTrue(), "seed %d: Subnet %s still holds %s on %s, which it does not ask for and which is off the switch", seed, s.Name, m.InterfaceName, sw)
+				}
 			}
 		}
 	}
@@ -646,7 +758,10 @@ func runIntentProperty(seed uint64, steps int, policy bool) {
 		}
 		for _, name := range heldFor() {
 			step("the release group deletes %s", name)
-			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: name}}))).To(Succeed())
+			v := &api.SwitchVLAN{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name}, v)).To(Succeed())
+			cleanSwitch(v)
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, v))).To(Succeed())
 		}
 		for _, s := range terminating {
 			// An event of the Subnet.
@@ -736,6 +851,20 @@ func runIntentProperty(seed uint64, steps int, policy bool) {
 	forged, externals := 0, 0
 	for i := range steps {
 		subnets := listSubnets()
+		if deliver {
+			// A tenant replaces its attachments, and the switches get what
+			// is compiled by now.
+			if len(subnets) > 0 && rng.IntN(3) == 0 {
+				s := subnets[rng.IntN(len(subnets))]
+				s.Spec.Attachments = randomAttachments()
+				step("%d tenant replaces the attachments of %s by %v", i, s.Name, s.Spec.Attachments)
+				Expect(k8sClient.Update(ctx, &s)).To(Succeed())
+				remember(&s)
+				subnets = listSubnets()
+			}
+			deliverTo(switches[rng.IntN(2)], true)
+			check()
+		}
 		switch action := rng.IntN(14); action {
 		case 0, 1: // create a Subnet
 			name := subnetNames[rng.IntN(len(subnetNames))]
@@ -892,6 +1021,7 @@ func runIntentProperty(seed uint64, steps int, policy bool) {
 			for _, r := range s.Status.ReleasedVLANs {
 				lostUIDs[r.UID] = true
 			}
+			lostSubnets[s.UID] = true
 			s.Status = api.SubnetStatus{}
 			step("%d the status of Subnet %s is lost", i, s.Name)
 			if err := k8sClient.Status().Update(ctx, &s); err != nil {
@@ -909,6 +1039,7 @@ func runIntentProperty(seed uint64, steps int, policy bool) {
 			}
 			o := released[rng.IntN(len(released))]
 			step("%d the release group deletes %s", i, o.GetName())
+			cleanSwitch(o)
 			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, o))).To(Succeed())
 		case 11: // a tenant connects a VPC to the outside on s1
 			if externals >= 2 {
@@ -942,6 +1073,17 @@ func runIntentProperty(seed uint64, steps int, policy bool) {
 	for range 4 {
 		manager(true)
 		check()
+	}
+	if deliver {
+		for range 6 {
+			for _, sw := range switches {
+				deliverTo(sw, false)
+				check()
+			}
+			manager(true)
+			check()
+		}
+		removed()
 	}
 	liveness()
 	externalLiveness()
