@@ -8,8 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
-
-	"github.com/redis/go-redis/v9"
 )
 
 const vlanAuthorityRuntimeTimeout = 10 * time.Second
@@ -44,21 +42,7 @@ func (m *SonicAgent) checkVLANAuthorityRuntime(ctx context.Context, id uint32, t
 	if m.verifyVLANRuntime != nil {
 		return m.verifyVLANRuntime(ctx, id, target)
 	}
-	// Do not use Connect's background-context health probes in a bounded wait.
-	// go-redis connects lazily and this observation carries the deadline through
-	// dialing and I/O. The same pool remains available to ordinary agent methods.
-	m.poolMutex.Lock()
-	if m.clientPool == nil {
-		m.clientPool = map[string]*redis.Client{}
-	}
-	rdb := m.clientPool["APPL_DB"]
-	if rdb == nil {
-		rdb = redis.NewClient(&redis.Options{Addr: m.redisAddr, DB: getRedisDBIDByName("APPL_DB"),
-			DialTimeout: RedisDefaultTimeout, ReadTimeout: RedisReadTimeout, WriteTimeout: RedisWriteTimeout,
-			PoolTimeout: RedisDefaultTimeout, MaxRetries: -1, ContextTimeoutEnabled: true, DisableIndentity: true})
-		m.clientPool["APPL_DB"] = rdb
-	}
-	m.poolMutex.Unlock()
+	rdb := m.applDB()
 	payload, err := json.Marshal(target)
 	if err != nil {
 		return err

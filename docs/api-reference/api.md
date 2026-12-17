@@ -1437,7 +1437,7 @@ _Appears in:_
 | `vni` _integer_ | VNI is the L2VNI allocated to the Subnet. Allocated like VLANID. |  |  |
 | `routeTarget` _[RouteIdentifier](#routeidentifier)_ | RouteTarget is the import and export route target of the Subnet's<br />L2VNI. Allocated like VLANID. |  | MaxLength: 21 <br />Pattern: `^((0\|[1-9][0-9]\{0,9\})\|([0-9]\{1,3\}\.)\{3\}[0-9]\{1,3\}):(0\|[1-9][0-9]\{0,9\})$` <br /> |
 | `releasedVLANs` _[SubnetReleasedVLAN](#subnetreleasedvlan) array_ | ReleasedVLANs records the SwitchVLANs with members that the intent<br />compiler released while the Subnet exists, for example because their<br />switch left the VPC. Only the intent compiler writes the Subnet's<br />status, so a record here proves that the SwitchVLAN object (by UID) is<br />one the Subnet itself released. The Subnet takes such a SwitchVLAN back<br />when its switch is in the VPC again and the object is unchanged since<br />the release. |  | MaxItems: 512 <br /> |
-| `vlanMembers` _[SubnetVLANMembers](#subnetvlanmembers) array_ | VLANMembers records, per switch, every port the intent compiler has<br />decided to put into the Subnet's SwitchVLAN on that switch. A port is<br />recorded before the SwitchVLAN carries it, and stays recorded while it<br />may be in the VLAN on the switch (the VLAN write path never removes a<br />member), until the SwitchVLAN is released. Only the intent compiler<br />writes the Subnet's status, so a member of the Subnet's SwitchVLAN that<br />is not recorded here was not put there by the intent compiler; a<br />recorded port is held by the Subnet even while its SwitchVLAN does not<br />exist. |  | MaxItems: 1024 <br /> |
+| `vlanMembers` _[SubnetVLANMembers](#subnetvlanmembers) array_ | VLANMembers records, per switch, every port the intent compiler has<br />decided to put into the Subnet's SwitchVLAN on that switch. A port is<br />recorded before the SwitchVLAN carries it, and stays recorded while it<br />may be in the VLAN on the switch: until the SwitchVLAN is released or,<br />with --deliver-switchconfig, until the switch confirmed that the port<br />is no longer a member. Only the intent compiler<br />writes the Subnet's status, so a member of the Subnet's SwitchVLAN that<br />is not recorded here was not put there by the intent compiler; a<br />recorded port is held by the Subnet even while its SwitchVLAN does not<br />exist. |  | MaxItems: 1024 <br /> |
 | `vlanMembersRecorded` _boolean_ | VLANMembersRecorded is set by an intent compiler that records members<br />in VLANMembers, at its first write of the Subnet's status. A status<br />that lists device objects but does not have it was written by a<br />version without member records: only then are the members of the<br />Subnet's SwitchVLANs that the status lists and an attachment asks for<br />recorded from the SwitchVLANs. A Subnet whose status was lost never<br />re-learns members or values from device objects. |  |  |
 
 
@@ -3724,10 +3724,10 @@ _Appears in:_
 | `switchRef` _[SwitchVLANReference](#switchvlanreference)_ | SwitchRef is immutable. Only one CR may claim a switch/VLAN pair. |  |  |
 | `vlanID` _integer_ | VLANID is immutable and excludes reserved VLAN IDs. |  | Maximum: 4094 <br />Minimum: 1 <br /> |
 | `managementPolicy` _[VLANManagementPolicy](#vlanmanagementpolicy)_ | ManagementPolicy defaults to observation. Manage also requires both the<br />controller's observe-only gate and the agent's read-only gate to be disabled. | Observe | Enum: [Observe Manage] <br /> |
-| `reconcilePolicy` _[VLANReconcilePolicy](#vlanreconcilepolicy)_ | ReconcilePolicy defaults to Additive. Authoritative owns the entire VLAN<br />membership, pruning omitted members and replacing tagging modes. | Additive | Enum: [Additive Authoritative] <br /> |
+| `reconcilePolicy` _[VLANReconcilePolicy](#vlanreconcilepolicy)_ | ReconcilePolicy defaults to Additive, which never removes a member.<br />Owned also removes members that the operator added itself and that are<br />no longer declared; it never removes members that were there before or<br />that others added, and needs the manager flag --deliver-switchconfig.<br />Authoritative owns the entire VLAN membership, pruning omitted members<br />and replacing tagging modes. | Additive | Enum: [Additive Owned Authoritative] <br /> |
 | `deletionPolicy` _[VLANDeletionPolicy](#vlandeletionpolicy)_ | DeletionPolicy defaults to Orphan. Delete applies only to agent-confirmed<br />ownership by this CR UID, with all authoritative write gates enabled. | Orphan | Enum: [Orphan Delete] <br /> |
 | `adoptionDigest` _string_ | AdoptionDigest approves the exact agent snapshot for first takeover of an<br />existing VLAN. Review status.adoptionDigest; newly created VLANs need none. |  | Pattern: `^[a-f0-9]\{64\}$` <br /> |
-| `members` _[SwitchVLANMember](#switchvlanmember) array_ | Members are additive by default, or the complete set under Authoritative. |  |  |
+| `members` _[SwitchVLANMember](#switchvlanmember) array_ | Members are the members the VLAN must have; the complete set under<br />Authoritative. ReconcilePolicy says what happens to a removed one. |  |  |
 
 
 #### SwitchVLANStatus
@@ -4008,10 +4008,12 @@ _Appears in:_
 
 _Underlying type:_ _string_
 
-VLANReconcilePolicy selects additive assertions or entire VLAN membership.
+VLANReconcilePolicy selects which members the operator may remove: none
+(Additive), those it added itself (Owned), or all undeclared ones
+(Authoritative).
 
 _Validation:_
-- Enum: [Additive Authoritative]
+- Enum: [Additive Owned Authoritative]
 
 _Appears in:_
 - [SwitchVLANSpec](#switchvlanspec)
@@ -4019,6 +4021,7 @@ _Appears in:_
 | Field | Description |
 | --- | --- |
 | `Additive` |  |
+| `Owned` |  |
 | `Authoritative` |  |
 
 

@@ -189,6 +189,9 @@ func loadNetworkJournal(j *vlanAuthorityJournal) (*networkJournalState, error) {
 			}
 		}
 		if p := r.Pending; p != nil {
+			if r.Kind == networkKindVLAN {
+				return nil, fmt.Errorf("VLAN writes are never pending")
+			}
 			if r.BufferProof != nil && (p.BufferProof == nil || p.BufferProof.Fingerprint != r.BufferProof.Fingerprint) {
 				return nil, fmt.Errorf("pending buffer operation changed its qualified native identity")
 			}

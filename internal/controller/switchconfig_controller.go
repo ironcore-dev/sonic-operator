@@ -22,6 +22,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -248,6 +249,25 @@ func (r *SwitchConfigReconciler) secretNotWritten(ctx context.Context, sw *api.S
 	return ctrl.Result{}, err
 }
 
+// sourceRevision identifies the spec of a source object.
+type sourceRevision struct {
+	uid        types.UID
+	generation int64
+}
+
+func revisionOf(obj client.Object) sourceRevision {
+	return sourceRevision{obj.GetUID(), obj.GetGeneration()}
+}
+
+// sourceRevisions are the revisions of the sources as they are compiled.
+func sourceRevisions(sources []compileSource) map[string]sourceRevision {
+	out := map[string]sourceRevision{}
+	for _, s := range sources {
+		out[sourceID(s.Kind, s.Obj.GetName())] = revisionOf(s.Obj)
+	}
+	return out
+}
+
 func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	sw := &api.Switch{}
 	if err := r.Get(ctx, client.ObjectKey{Name: req.Name}, sw); err != nil {
@@ -284,6 +304,7 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		version = 1
 	}
 	result := compileSwitchConfig(version, sources, r.resolveSecret(ctx))
+	compiledAs := sourceRevisions(sources)
 	desired := r.desiredSwitchConfig(sw, result.Spec)
 	size, err := encodedSize(desired)
 	if err != nil {
@@ -343,6 +364,15 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	errs = append(errs, r.setSwitchCompiled(ctx, sw, metav1.ConditionTrue, compiledReasonCompiled,
 		fmt.Sprintf("SwitchConfig %s/%s is %d bytes (budget %d)", written.Namespace, written.Name, size, r.budget())))
+	errs = append(errs, r.reportSources(ctx, sources, compiledAs, result, written, report))
+	return ctrl.Result{RequeueAfter: requeue}, errors.Join(errs...)
+}
+
+// reportSources writes the Compiled and Applied conditions of every source
+// object. compiledAs are the revisions that were compiled, and report is the
+// result of their delivery, nil when the manager does not deliver.
+func (r *SwitchConfigReconciler) reportSources(ctx context.Context, sources []compileSource, compiledAs map[string]sourceRevision, result compileResult, written *api.SwitchConfig, report *deliveryReport) error {
+	var errs []error
 	for _, s := range sources {
 		id := sourceID(s.Kind, s.Obj.GetName())
 		outcome, ok := result.Outcomes[id]
@@ -355,14 +385,21 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 		if report != nil {
 			// The delivery may have updated the object since it was listed.
+			// The result is that of the compiled generation: an object that
+			// changed since gets its conditions from its own compilation,
+			// which the change triggers.
+			compiled := compiledAs[id]
 			if err := r.reader().Get(ctx, client.ObjectKeyFromObject(s.Obj), s.Obj); err != nil {
 				errs = append(errs, client.IgnoreNotFound(err))
+				continue
+			}
+			if compiled != revisionOf(s.Obj) {
 				continue
 			}
 		}
 		errs = append(errs, r.setSourceConditions(ctx, s.Obj, compiledCondition(outcome), applied))
 	}
-	return ctrl.Result{RequeueAfter: requeue}, errors.Join(errs...)
+	return errors.Join(errs...)
 }
 
 // unwritable returns the reason and message why a compiled SwitchConfig

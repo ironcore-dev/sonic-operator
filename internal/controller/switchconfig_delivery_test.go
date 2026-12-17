@@ -958,17 +958,17 @@ var _ = Describe("SwitchConfig delivery", func() {
 // their own reconciler reports them verified for the current generation.
 func TestPerKindApply(t *testing.T) {
 	t.Parallel()
-	vlan := &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: "v", Generation: 2}}
-	if perKindApply(compileSource{Kind: compileKindVLAN, Obj: vlan}).applied {
-		t.Fatal("VLAN without Ready applied")
+	system := &api.SwitchSystem{ObjectMeta: metav1.ObjectMeta{Name: "v", Generation: 2}}
+	if perKindApply(compileSource{Kind: compileKindSystem, Obj: system}).applied {
+		t.Fatal("System without Ready applied")
 	}
-	vlan.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, ObservedGeneration: 1}}
-	if perKindApply(compileSource{Kind: compileKindVLAN, Obj: vlan}).applied {
+	system.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, ObservedGeneration: 1}}
+	if perKindApply(compileSource{Kind: compileKindSystem, Obj: system}).applied {
 		t.Fatal("Ready for an older generation counted")
 	}
-	vlan.Status.Conditions[0].ObservedGeneration = 2
-	if !perKindApply(compileSource{Kind: compileKindVLAN, Obj: vlan}).applied {
-		t.Fatal("Ready VLAN not applied")
+	system.Status.Conditions[0].ObservedGeneration = 2
+	if !perKindApply(compileSource{Kind: compileKindSystem, Obj: system}).applied {
+		t.Fatal("Ready System not applied")
 	}
 
 	mlag := &api.SwitchMLAG{ObjectMeta: metav1.ObjectMeta{Name: "m", Generation: 3}}

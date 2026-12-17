@@ -196,6 +196,9 @@ func (c Ceiling) String() string {
 // group the kind's former --allow-* flag stood for.
 func NetworkKindGroup(kind string) Group {
 	switch kind {
+	case "VLAN":
+		// Plain VLANs stay under the group that EnsureVLAN needs.
+		return Base
 	case "FRRMigration":
 		return FRRMigration
 	case "MLAG", "VXLANTunnel", "VLANVNI", "EVPNPeer", "EVPN":

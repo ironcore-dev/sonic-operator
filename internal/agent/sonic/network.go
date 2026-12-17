@@ -135,6 +135,11 @@ func networkIdentity(r *agent.NetworkRequest) (string, error) {
 		if evpnName.MatchString(name) {
 			return r.Kind + "|" + name, nil
 		}
+	case networkKindVLAN:
+		var id uint32
+		if json.Unmarshal(fields["vlanID"], &id) == nil && id > 0 && id <= 4094 {
+			return fmt.Sprintf("VLAN|%d", id), nil
+		}
 	case "VLANVNI":
 		var id uint32
 		if json.Unmarshal(fields["vlanID"], &id) == nil && id > 0 && id <= 4094 && evpnName.MatchString(text("tunnel")) {
@@ -273,6 +278,7 @@ func validateNetworkFields(kind string, desired vlanChangeDB) error {
 		"FRRMigration": {"DEVICE_METADATA": "frr_mgmt_framework_config docker_routing_config_mode"},
 		"PortChannel":  {"PORTCHANNEL": "admin_status mtu min_links fast_rate", "PORTCHANNEL_MEMBER": "NULL"},
 		"VRF":          {"VRF": "NULL"},
+		"VLAN":         {"VLAN": "vlanid", "VLAN_MEMBER": "tagging_mode"},
 		"L3Interface":  {"INTERFACE": "NULL vrf_name", "PORTCHANNEL_INTERFACE": "NULL vrf_name", "VLAN_INTERFACE": "NULL vrf_name", "LOOPBACK_INTERFACE": "NULL vrf_name"},
 		"StaticRoute":  {"STATIC_ROUTE": "nexthop ifname distance advertise"},
 		"BGP":          {"DEVICE_METADATA": "bgp_asn type", "BGP_GLOBALS": "local_asn router_id default_ipv4_unicast default_shutdown", "BGP_GLOBALS_AF_NETWORK": "backdoor", "PREFIX_SET": "mode", "PREFIX": "action"},
@@ -300,6 +306,11 @@ func validateNetworkFields(kind string, desired vlanChangeDB) error {
 	}
 	if kind == "FRRMigration" && !reflect.DeepEqual(desired, frrMigrationDesired()) && !reflect.DeepEqual(desired, frrMigrationDesired("Traditional")) {
 		return fmt.Errorf("FRR migration requires exactly the target mode metadata")
+	}
+	if kind == networkKindVLAN {
+		if err := validateNetworkVLANFields(desired); err != nil {
+			return err
+		}
 	}
 	for key, fields := range desired {
 		if kind == "BGP" && strings.HasPrefix(key, "DEVICE_METADATA|") {
@@ -517,6 +528,9 @@ func (m *SonicAgent) RecoverNetworkResource(ctx context.Context, r *agent.Networ
 
 //nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.
 func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkRequest, operation string) (*agent.NetworkResult, *agent.Status) {
+	if r != nil && r.Kind == networkKindVLAN {
+		return m.networkVLAN(ctx, r, operation)
+	}
 	write := operation != "get"
 	if err := agent.ValidateNetworkRequest(r, write); err != nil {
 		return nil, agenterrors.NewErrorStatus(agenterrors.BAD_REQUEST, err.Error())

@@ -123,14 +123,16 @@ const (
 // edited) is not reconstructed from device objects: see the documentation for
 // what happens and what to do.
 //
-// SwitchVLAN members are still written by the per-kind VLAN reconciler,
-// which only adds members (reconcile policy Additive) and never deletes a
-// VLAN (deletion policy Orphan). A member the intent layer wrote therefore
-// stays on the switch until someone removes it there. The intent layer keeps
-// such a VLAN visible instead of losing track of it:
+// SwitchVLAN members are written by the per-kind VLAN reconciler, which only
+// adds members (reconcile policy Additive), or, with --deliver-switchconfig,
+// by the SwitchConfig delivery, which also removes those it added (Owned).
+// Neither deletes a VLAN (deletion policy Orphan). A member the intent layer
+// wrote therefore may stay on the switch until someone removes it there. The
+// intent layer keeps such a VLAN visible instead of losing track of it:
 //
 //   - a member the intent compiler put into a produced SwitchVLAN is never
-//     taken out, so that the port cannot be attached to another tenant's
+//     taken out without delivery, and with it stays recorded until it is
+//     proven to be off the switch (memberGone), so that the port cannot be attached to another tenant's
 //     Subnet while it is still in this one on the switch (see
 //     SubnetStatus.VLANMembers). A recorded port is held also while the
 //     SwitchVLAN does not exist, and a produced SwitchVLAN carries the
@@ -215,6 +217,50 @@ type IntentCompiler struct {
 	// released SwitchVLAN or a placeholder (see config/intent-products). It
 	// is only named in messages.
 	ReleaseGroup string
+	// DeliverThroughSwitchConfig tells that SwitchVLANs are written by the
+	// SwitchConfig delivery, which can take a member off a switch. Produced
+	// SwitchVLANs then have the reconcile policy Owned, and a port that no
+	// attachment asks for any more leaves its SwitchVLAN.
+	DeliverThroughSwitchConfig bool
+}
+
+// vlanPolicy is the reconcile policy of produced SwitchVLANs.
+func (c *IntentCompiler) vlanPolicy() api.VLANReconcilePolicy {
+	if c.DeliverThroughSwitchConfig {
+		return api.VLANReconcilePolicyOwned
+	}
+	return api.VLANReconcilePolicyAdditive
+}
+
+// sameVLANProductSpec compares two specs of a produced SwitchVLAN without
+// their members. The policies Additive and Owned are equal here: which one a
+// product has depends on a manager flag, and the product is rewritten when
+// that changes.
+func sameVLANProductSpec(a, b api.SwitchVLANSpec) bool {
+	for _, s := range []*api.SwitchVLANSpec{&a, &b} {
+		s.Members = nil
+		if s.ReconcilePolicy == "" || s.ReconcilePolicy == api.VLANReconcilePolicyOwned {
+			s.ReconcilePolicy = api.VLANReconcilePolicyAdditive
+		}
+	}
+	return equality.Semantic.DeepEqual(a, b)
+}
+
+// memberGone reports whether the port is proven to be off the switch's VLAN:
+// the SwitchVLAN does not list it, the SwitchConfig delivery confirmed that
+// generation of it, and the VLAN was read from the switch after that without
+// the port. Only Ready tells that the read came after the confirmation: an
+// earlier one may have missed a port that a delivery in flight was adding. An
+// unknown observation proves nothing.
+func memberGone(v *api.SwitchVLAN, port string) bool {
+	if v == nil || !v.DeletionTimestamp.IsZero() || v.Status.ObservedGeneration != v.Generation || v.Status.Exists == nil ||
+		slices.ContainsFunc(v.Spec.Members, func(m api.SwitchVLANMember) bool { return m.InterfaceName == port }) ||
+		slices.ContainsFunc(v.Status.Members, func(m api.SwitchVLANObservedMember) bool { return m.InterfaceName == port }) {
+		return false
+	}
+	ready := meta.FindStatusCondition(v.Status.Conditions, "Ready")
+	applied, _, _ := vlanDeliveryState(v)
+	return applied && ready != nil && ready.Status == metav1.ConditionTrue && ready.ObservedGeneration == v.Generation
 }
 
 // releaseGroup is the release group named in messages.
@@ -886,10 +932,8 @@ func ownCreation(owner intentOwner, obj client.Object, want client.Object) bool 
 	}
 	allowed := owner.recorded[v.Spec.SwitchRef.Name]
 	if w, ok := want.(*api.SwitchVLAN); ok && w != nil {
-		have, wanted := v.Spec.DeepCopy(), w.Spec.DeepCopy()
-		allowed = unionMembers(wanted.Members, allowed)
-		have.Members, wanted.Members = nil, nil
-		if !equality.Semantic.DeepEqual(have, wanted) {
+		allowed = unionMembers(w.Spec.Members, allowed)
+		if !sameVLANProductSpec(v.Spec, w.Spec) {
 			return false
 		}
 	} else {
@@ -944,9 +988,7 @@ func (c *IntentCompiler) policyCreated(owner intentOwner, obj client.Object, p i
 	}
 	if v, ok := obj.(*api.SwitchVLAN); ok {
 		w := p.object.(*api.SwitchVLAN)
-		haveSpec, wantSpec := v.Spec.DeepCopy(), w.Spec.DeepCopy()
-		haveSpec.Members, wantSpec.Members = nil, nil
-		return equality.Semantic.DeepEqual(haveSpec, wantSpec) && containsMembers(unionMembers(w.Spec.Members, owner.recorded[p.sw]), v.Spec.Members)
+		return sameVLANProductSpec(v.Spec, w.Spec) && containsMembers(unionMembers(w.Spec.Members, owner.recorded[p.sw]), v.Spec.Members)
 	}
 	return true
 }
@@ -1004,13 +1046,8 @@ func takeable(owner intentOwner, p intentProduct, obj client.Object) bool {
 		return false
 	}
 	if want, ok := p.object.(*api.SwitchVLAN); ok {
-		have := obj.(*api.SwitchVLAN).Spec.DeepCopy()
-		wanted := want.Spec.DeepCopy()
-		if !containsMembers(wanted.Members, have.Members) {
-			return false
-		}
-		have.Members, wanted.Members = nil, nil
-		return equality.Semantic.DeepEqual(have, wanted)
+		have := obj.(*api.SwitchVLAN)
+		return containsMembers(want.Spec.Members, have.Spec.Members) && sameVLANProductSpec(have.Spec, want.Spec)
 	}
 	probe := obj.DeepCopyObject().(client.Object)
 	setProductSpec(probe, p.object)
@@ -2184,7 +2221,7 @@ func (r *SubnetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			vlan := r.newProduct(owner, compileKindVLAN, sw, name)
 			vlan.object.(*api.SwitchVLAN).Spec = api.SwitchVLANSpec{
 				SwitchRef: api.SwitchVLANReference{Name: sw}, VLANID: subnet.Status.VLANID,
-				ManagementPolicy: api.VLANManagementPolicyManage, ReconcilePolicy: api.VLANReconcilePolicyAdditive,
+				ManagementPolicy: api.VLANManagementPolicyManage, ReconcilePolicy: r.vlanPolicy(),
 				DeletionPolicy: api.VLANDeletionPolicyOrphan, Members: members[sw],
 			}
 			vni := r.newProduct(owner, "VLANVNI", sw, name)
@@ -3063,6 +3100,9 @@ type memberDecision struct {
 	// record are the members to record per switch before any SwitchVLAN
 	// carries them (see SubnetStatus.VLANMembers).
 	record map[string][]api.SwitchVLANMember
+	// gone are the recorded ports per switch that are proven to be off the
+	// switch (memberGone) and leave the record.
+	gone map[string]map[string]bool
 	// reclaim maps switches to the released SwitchVLAN to take back there,
 	// in its verified resourceVersion.
 	reclaim map[string]reclaimRef
@@ -3110,8 +3150,12 @@ func listedVLANs(subnet *api.Subnet) map[string]bool {
 //
 // The members of the Subnet's SwitchVLAN on a switch are the members its
 // status records (SubnetStatus.VLANMembers), which must stay held because
-// the VLAN write path cannot remove a member or change its tagging mode, plus
-// the attachments its spec asks for that pass the check of a new attachment.
+// the per-kind VLAN write path cannot remove a member or change its tagging
+// mode, plus the attachments its spec asks for that pass the check of a new
+// attachment. With DeliverThroughSwitchConfig a recorded member that no
+// attachment asks for leaves the SwitchVLAN, and the record, which keeps the
+// port from every other tenant, once it is proven to be off the switch
+// (memberGone). A new tagging mode is added after that.
 // Nothing is learned from a SwitchVLAN: a member of the Subnet's own
 // SwitchVLAN (by its status) that the status does not record was not put
 // there by the intent compiler; it stays only when an attachment asks for it
@@ -3161,6 +3205,28 @@ func (r *SubnetReconciler) checkMembers(ctx context.Context, subnet *api.Subnet,
 		}
 	}
 	legacy, listed := legacyRecord(subnet), listedVLANs(subnet)
+	// A recorded port that no attachment asks for (in its tagging mode)
+	// leaves the record only once it is proven to be off the switch.
+	gone := map[string]map[string]bool{}
+	if r.DeliverThroughSwitchConfig {
+		own := map[string]*api.SwitchVLAN{}
+		for i := range use.vlans {
+			if v := &use.vlans[i]; provenBy(&subnet.Status.IntentStatus, v) && v.Spec.VLANID == subnet.Status.VLANID {
+				own[v.Spec.SwitchRef.Name] = v
+			}
+		}
+		for sw, members := range current {
+			for port, mode := range members {
+				if slices.Contains(switches, sw) && !slices.Contains(desired[sw], api.SwitchVLANMember{InterfaceName: port, TaggingMode: mode}) && memberGone(own[sw], port) {
+					if gone[sw] == nil {
+						gone[sw] = map[string]bool{}
+					}
+					gone[sw][port] = true
+					delete(members, port)
+				}
+			}
+		}
+	}
 	keep := map[string]bool{}
 	var problems []intentProblem
 	freeze := func(sw, why string) {
@@ -3259,6 +3325,11 @@ func (r *SubnetReconciler) checkMembers(ctx context.Context, subnet *api.Subnet,
 	for _, sw := range sortedStrings(slices.Collect(maps.Keys(desired))) {
 		for _, m := range desired[sw] {
 			if mode, ok := current[sw][m.InterfaceName]; ok {
+				if mode != m.TaggingMode && r.DeliverThroughSwitchConfig {
+					// Left out of the SwitchVLAN below, and added in the new
+					// mode once the old membership is off the switch.
+					continue
+				}
 				if mode != m.TaggingMode {
 					problems = append(problems, intentProblem{intentReasonNotRepresentable, fmt.Sprintf(
 						"attachment %s/%s: the per-kind VLAN write path cannot change a member's tagging mode; it stays %s", sw, m.InterfaceName, mode)})
@@ -3285,6 +3356,7 @@ func (r *SubnetReconciler) checkMembers(ctx context.Context, subnet *api.Subnet,
 		}
 	}
 	record := map[string][]api.SwitchVLANMember{}
+	leaving := map[string][]api.SwitchVLANMember{}
 	for _, sw := range sortedStrings(slices.Collect(maps.Keys(current))) {
 		var held []api.SwitchVLANMember
 		for _, port := range sortedStrings(slices.Collect(maps.Keys(current[sw]))) {
@@ -3304,6 +3376,13 @@ func (r *SubnetReconciler) checkMembers(ctx context.Context, subnet *api.Subnet,
 			if inOut[m.InterfaceName] {
 				continue
 			}
+			if r.DeliverThroughSwitchConfig {
+				leaving[sw] = append(leaving[sw], m)
+				problems = append(problems, intentProblem{intentReasonPending, fmt.Sprintf(
+					"port %s (%s) is being removed from VLAN %d on switch %s; it stays held by this Subnet until the switch confirms that it is gone. A membership that was on the switch before the operator managed the VLAN is not removed: remove it there",
+					m.InterfaceName, m.TaggingMode, subnet.Status.VLANID, sw)})
+				continue
+			}
 			out[sw] = append(out[sw], m)
 			problems = append(problems, intentProblem{intentReasonNotRepresentable, fmt.Sprintf(
 				"attachment %s/%s was removed, but the per-kind VLAN write path cannot remove a VLAN member: the port stays in VLAN %d on the switch and in its SwitchVLAN", sw, m.InterfaceName, subnet.Status.VLANID)})
@@ -3311,13 +3390,16 @@ func (r *SubnetReconciler) checkMembers(ctx context.Context, subnet *api.Subnet,
 		sort.Slice(out[sw], func(i, j int) bool { return out[sw][i].InterfaceName < out[sw][j].InterfaceName })
 	}
 	for sw, members := range out {
-		record[sw] = members
+		record[sw] = unionMembers(members, leaving[sw])
+	}
+	for sw, members := range leaving {
+		record[sw] = unionMembers(out[sw], members)
 	}
 	for sw := range keep {
 		delete(out, sw)
 		delete(record, sw)
 	}
-	return &memberDecision{members: out, record: record, reclaim: reclaim, keep: keep}, problems, nil
+	return &memberDecision{members: out, record: record, gone: gone, reclaim: reclaim, keep: keep}, problems, nil
 }
 
 // countRecorded counts the members of out that current records already.
@@ -3334,13 +3416,17 @@ func countRecorded(current map[string]string, out []api.SwitchVLANMember) int {
 // recordMembers records the decided members in the Subnet's status before
 // any SwitchVLAN carries them (write-ahead), and an entry for every switch
 // whose SwitchVLAN is about to be written, also without members: an entry
-// tells that the intent compiler writes that switch's SwitchVLAN. A record is
-// only ever extended here; pruneVLANMembers drops it once another object
-// holds the ports.
+// tells that the intent compiler writes that switch's SwitchVLAN. A record
+// loses only the ports that are proven to be off the switch
+// (memberDecision.gone); pruneVLANMembers drops it once another object holds
+// the ports.
 func (r *SubnetReconciler) recordMembers(ctx context.Context, subnet *api.Subnet, owner *intentOwner, decision *memberDecision, desired []intentProduct, keepOn map[string]bool) error {
 	record := map[string][]api.SwitchVLANMember{}
 	for sw, members := range owner.recorded {
 		record[sw] = slices.Clone(members)
+		if !keepOn[sw] {
+			record[sw] = slices.DeleteFunc(record[sw], func(m api.SwitchVLANMember) bool { return decision.gone[sw][m.InterfaceName] })
+		}
 	}
 	for sw, members := range decision.record {
 		if !keepOn[sw] {

@@ -358,6 +358,8 @@ func main() {
 		APIReader:               mgr.GetAPIReader(),
 		ObserveOnly:             observeOnly,
 		AllowAuthoritativeVLANs: allowAuthoritativeVLANs,
+		// Only with delivery enabled do VLANs stop being written here.
+		DeliverThroughSwitchConfig: deliverSwitchConfig,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "SwitchVLAN")
 		os.Exit(1)
@@ -428,7 +430,7 @@ func main() {
 			}
 		}
 		if enableIntentCompiler {
-			intent := &controller.IntentCompiler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader()}
+			intent := &controller.IntentCompiler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), DeliverThroughSwitchConfig: deliverSwitchConfig}
 			var err error
 			if intent.VLANMin, intent.VLANMax, err = parseUintRange(intentVLANRange); err != nil {
 				setupLog.Error(err, "invalid --intent-vlan-range")

@@ -67,7 +67,7 @@ jobs:
             clos) echo "VLAB_TOPOLOGY=clos.clab.yml" >> "${GITHUB_ENV}" ;;
             *) echo "unknown topology ${TOPOLOGY}"; exit 1 ;;
           esac
-          # The rollback and adoption scenarios (020, 030, 040) skip unless
+          # The rollback and adoption scenarios (020, 030, 040, 042) skip unless
           # the agent runs its transaction engine with an ownership record and
           # the manager delivers SwitchConfig with network writes. Every flag
           # here is off by default in the product; this is lab-only.

@@ -75,6 +75,7 @@ func (m *SonicAgent) GetVLANAuthority(ctx context.Context, id uint32) (*agent.VL
 	return result, nil
 }
 
+//nolint:gocyclo // One guarded sequence: journals, ownership, adoption, write, confirmation.
 func (m *SonicAgent) ReconcileVLANAuthority(ctx context.Context, request *agent.VLANAuthorityRequest) (*agent.VLANAuthorityResult, *agent.Status) {
 	if err := validateVLANAuthority(request); err != nil {
 		return nil, agenterrors.NewErrorStatus(agenterrors.BAD_REQUEST, err.Error())
@@ -98,6 +99,11 @@ func (m *SonicAgent) ReconcileVLANAuthority(ctx context.Context, request *agent.
 	}
 	if record != nil && record.Pending != nil {
 		ctx = context.WithValue(ctx, artifactRecoveryKey{}, true)
+	}
+	if record == nil {
+		if err := m.releaseNetworkVLANRecord(ctx, id, r.OwnerID); err != nil {
+			return nil, agenterrors.NewErrorStatus(agenterrors.ALREADY_EXISTS, err.Error())
+		}
 	}
 	breakoutUnlock, err := m.guardBreakoutWrites(ctx)
 	if err != nil {
