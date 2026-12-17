@@ -10,7 +10,8 @@ import (
 )
 
 // savedConfigFile reads the saved startup configuration
-// (/etc/sonic/config_db.json), never Redis or the save command's response.
+// (/etc/sonic/config_db.json), never Redis or the save command's response. It
+// runs no command: the agent image contains none.
 func (m *SonicAgent) savedConfigFile() ([]byte, error) {
 	if m.readSavedPortConfig != nil {
 		return m.readSavedPortConfig()
