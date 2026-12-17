@@ -69,7 +69,7 @@ func vlanDeliveryState(v *api.SwitchVLAN) (applied bool, reason, message string)
 		}
 		return false, networkReasonAwaitingSwitchConfig, fmt.Sprintf("The write is delivered with the switch's SwitchConfig generation: %s: %s", c.Reason, c.Message)
 	}
-	reason, message = awaitSwitchConfig.run(v, nil, "", nil)
+	reason, message = awaitSwitchConfig.run(v, nil, "", nil, nil)
 	return false, reason, message
 }
 

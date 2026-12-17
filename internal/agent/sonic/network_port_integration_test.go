@@ -21,6 +21,15 @@ import (
 	"github.com/vishvananda/netlink"
 )
 
+// noCommands fails the test when the agent runs a command. The agent image
+// contains none, so port management must not need any.
+func noCommands(t *testing.T) context.Context {
+	return context.WithValue(t.Context(), routingCommandRunnerKey{}, routingCommandRunner(func(cmd *exec.Cmd) ([]byte, error) {
+		t.Errorf("unexpected command %v", cmd.Args)
+		return nil, fmt.Errorf("unexpected command %v", cmd.Args)
+	}))
+}
+
 func TestNetworkPortEngineOwnershipRecovery(t *testing.T) {
 	m, db, _, _ := networkEngineFixture(t)
 	m.planNetwork = nil
@@ -56,12 +65,8 @@ func TestNetworkPortEngineOwnershipRecovery(t *testing.T) {
 		return string(data)
 	}
 	saved := savedPort(seed)
-	ctx := context.WithValue(t.Context(), routingCommandRunnerKey{}, routingCommandRunner(func(cmd *exec.Cmd) ([]byte, error) {
-		if !reflect.DeepEqual(cmd.Args, []string{"cat", "/etc/sonic/config_db.json"}) {
-			return nil, fmt.Errorf("unexpected command %v", cmd.Args)
-		}
-		return []byte(saved), nil
-	}))
+	m.readSavedPortConfig = func() ([]byte, error) { return []byte(saved), nil }
+	ctx := noCommands(t)
 	saves, failSave := 0, false
 	keepWrongSaved := false
 	m.saveConfig = func(context.Context) *agent.Status {
@@ -163,7 +168,7 @@ func TestNetworkPortEngineOwnershipRecovery(t *testing.T) {
 	if value := db.HGet(ctx, "PORT|Ethernet0", "speed").Val(); value != "1000" {
 		t.Fatalf("did not repair owned speed: %s", value)
 	}
-	restarted := &SonicAgent{networkJournalDir: m.networkJournalDir, clientPool: m.clientPool, saveConfig: m.saveConfig}
+	restarted := &SonicAgent{networkJournalDir: m.networkJournalDir, clientPool: m.clientPool, readSavedPortConfig: m.readSavedPortConfig, saveConfig: m.saveConfig}
 	failSave = false
 	got, st = restarted.EnsureNetworkResource(ctx, r)
 	if st != nil || !got.PersistenceVerified || !got.RuntimeVerified {

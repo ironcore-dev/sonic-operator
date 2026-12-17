@@ -13,8 +13,8 @@ import (
 // to write lanes. The engine separately requires this live context to match the
 // durable adoption record and rejects concurrent CONFIG_DB changes.
 func networkPortPersistence(desired vlanChangeDB, name string, layout map[string]string) func(context.Context, *SonicAgent) (bool, error) {
-	return func(ctx context.Context, _ *SonicAgent) (bool, error) {
-		data, err := lagL3Run(ctx, "cat", "/etc/sonic/config_db.json")
+	return func(_ context.Context, m *SonicAgent) (bool, error) {
+		data, err := m.savedConfigFile()
 		if err != nil {
 			return false, fmt.Errorf("saved CONFIG_DB read failed")
 		}

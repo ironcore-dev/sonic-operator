@@ -125,7 +125,7 @@ Ownership between the BGP and EVPN resources is strict:
 
 ## Deployment order
 
-Each step is journaled independently. There is no atomic transaction across resources or switches.
+Each step is journaled independently. There is no atomic transaction across switches. With `--deliver-switchconfig` the resources of one switch are written as one `SwitchConfig` generation, which is rolled back as a whole; keep the steps that change `adminState` apart all the same, because a later step needs the earlier one saved.
 
 1. Configure the underlay and stage BGP peers `Down`.
 2. Create the `SwitchVXLANTunnel` (tunnel and NVO).

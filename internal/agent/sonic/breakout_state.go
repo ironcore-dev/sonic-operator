@@ -47,7 +47,8 @@ func breakoutNames(p *breakoutPlatform) map[string]bool {
 }
 
 // Caller holds the network journal lock. Confirmed Port ownership survives API
-// deletion and must fence topology changes, including names absent from the
+// deletion, until a confirmed SwitchConfig generation drops its claim
+// (DeleteNetworkClaim), and must fence topology changes, including names absent from the
 // current mode that a transition would recreate. Equal-state adoption bypasses
 // this breakout-specific check; ordinary admin writes retain their own guard.
 func breakoutNetworkDependencies(p *breakoutPlatform, state *networkJournalState) error {

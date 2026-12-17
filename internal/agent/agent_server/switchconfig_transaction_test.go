@@ -579,11 +579,11 @@ func TestSwitchConfigRequireTransactionLeavesUnauthorisedPendingNetwork(t *testi
 		why     string
 	}{{
 		// A per-kind kind: its controller's recovery finalizer, under the
-		// manager's gates (--allow-redundancy), is the only driver.
+		// manager's gates (--allow-frr-migration), is the only driver.
 		name:    "per-kind kind",
-		record:  agent.NetworkRequest{Kind: "MLAG", OwnerID: "m", Spec: json.RawMessage(`{"domainID":1}`)},
+		record:  agent.NetworkRequest{Kind: "FRRMigration", OwnerID: "m", Spec: json.RawMessage(`{"mode":"unified"}`)},
 		entries: [][2]string{{"VRF", "a"}},
-		why:     "MLAG/m: its kind is not delivered through SwitchConfig",
+		why:     "FRRMigration/m: its kind is not delivered through SwitchConfig",
 	}, {
 		// A delivered kind whose object the manager did not stage: a closed
 		// manager gate or ManagementPolicy Observe keeps it out of the

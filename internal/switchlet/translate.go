@@ -276,7 +276,8 @@ func ownership(spec *api.SwitchConfigSpec, entries []agent.SwitchConfigEntry, co
 func deliveredKinds() []string {
 	all := []string{"PortChannel", "VRF", "L3Interface", "StaticRoute", "BGP", "BGPPeer", "DHCPRelay",
 		"ACLPolicy", "ACLBinding", "QoSMap", "Scheduler", "QoSBinding",
-		"BufferPool", "BufferProfile", "BufferPG", "BufferQueue", "VXLANTunnel", "VLANVNI", "VLAN"}
+		"BufferPool", "BufferProfile", "BufferPG", "BufferQueue", "VXLANTunnel", "VLANVNI", "VLAN",
+		"Port", "EVPN", "EVPNPeer", "MLAG"}
 	out := all[:0:0]
 	for _, k := range all {
 		if agent.SwitchConfigDeliveredKind(k) {

@@ -112,9 +112,12 @@ operator's confirmation.
   that existed before (adopted) and foreign fields stay. It is blocked,
   writes nothing and stays claimed when the kind is outside the write
   ceiling or behind a closed manager write gate, an owned field drifted, or
-  a key it would remove is still referenced by other configuration. Port,
-  BGP, DHCPRelay, buffer, MLAG, EVPN, EVPNPeer and FRRMigration
-  configuration is never deleted by the agent.
+  a key it would remove is still referenced by other configuration. BGP,
+  DHCPRelay and buffer configuration is never deleted by the agent: the
+  dropped claim is reported as blocked and stays. MLAG, EVPN, EVPNPeer and
+  FRRMigration configuration is not deleted either; the manager does not ask
+  for it, so the configuration of a deleted object stays without a report. A dropped Port or VLAN claim only removes the agent's record; the
+  port or VLAN stays as it is.
 - **OwnershipUnknown.** A switch that starts without an ownership file and
   holds no network records starts with an empty record. If the file is
   missing or unusable on a switch that holds network records, the agent
@@ -302,8 +305,8 @@ watchdog complete or roll back those writes:
   give. Every other record stays pending for its own recovery: the
   controller's recovery finalizer, under the gates of the per-kind recovery,
   or a later delivery that carries the object. Examples are a record of a
-  per-kind kind such as MLAG, or one of an object the manager did not stage
-  because of `--allow-redundancy=false` or `Observe`. In that case, or when
+  kind that is not delivered such as FRRMigration, or one of an object the
+  manager did not stage because of `--allow-redundancy=false` or `Observe`. In that case, or when
   completion fails, the agent does not start the transaction and writes
   nothing. It answers `NETWORK_OPERATION_PENDING` (305) and names each record
   and why it stays. The objects report `Applied=False`, reason
@@ -312,7 +315,32 @@ watchdog complete or roll back those writes:
   `ROLLED_BACK` before pending records are looked at: no record is completed
   for it.
 
-Kinds that stay on their per-kind write path (Port, MLAG, EVPN, EVPNPeer,
-FRRMigration, authoritative VLANs, breakout, management and system) and every per-kind
-`Ensure` write keep controller-driven recovery, finalizers and their own
-journals.
+What stays on its own write path (FRRMigration, the admin state of a
+`SwitchInterface`, authoritative VLANs, breakout, management and system) and
+every per-kind `Ensure` write keep controller-driven recovery, finalizers and
+their own journals.
+
+### Ports, MLAG and EVPN in a generation
+
+- **Checks that depend on other objects.** Directly before the manager sends a
+  generation it repeats the checks of the MLAG peer, of the mappings an EVPN
+  object refers to and of the BGP neighbor an EVPN peer extends. An object
+  that fails is left out (`Applied` reports `DependencyChanged`) and is sent in
+  a later round of the same generation.
+- **Several rounds.** An MLAG waits until both agents report its LAGs and peer
+  address in place, and an EVPN peer until its BGP neighbor is saved. They
+  follow in a later round, so the generation is applied only after that.
+- **Waiting for SONiC.** Some of the agent's checks read FRR, the kernel and the
+  ASIC database, which lag behind entries written a moment ago. Inside
+  a transaction a failed check is repeated for up to 15 seconds, shared by all
+  entries of the generation. If it still fails, the generation is rolled back
+  and, like every rolled-back generation, not attempted again until the
+  `SwitchConfig` changes. That includes a port whose speed, MTU or FEC differs
+  from the configured value: ports are adopted, not changed. It also includes
+  an EVPN underlay that is down while the generation is applied.
+- **An unreachable MLAG peer** does not hold back a switch whose own MLAG
+  configuration is applied and saved. It shows on the `SwitchMLAG`
+  (`PeerNotReady`).
+- **Port admin state** is written by the `SwitchInterface` reconciler, not by
+  the generation, so a rollback does not restore it. The generation counts as
+  applied once both the port fields and the admin state are saved.

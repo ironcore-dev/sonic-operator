@@ -97,7 +97,12 @@ func (r *NetworkReconciler) checkEVPNNeighborClaims(ctx context.Context, obj cli
 
 // checkEVPNStaged reads actual shared-neighbor state; Kubernetes status alone
 // cannot prove the neighbor is configured, persisted, or still staged Down.
-func (r *NetworkReconciler) checkEVPNStaged(ctx context.Context, obj *api.SwitchEVPNPeer, sw *api.Switch, nc agentclient.NetworkClient) (func() error, error) {
+//
+// written tells that the switch already holds the EVPN peer's configuration.
+// The neighbor then only has to be configured: while a generation waits for
+// its confirmation the agent reports nothing as saved, and the generation can
+// only be confirmed with the same entries.
+func (r *NetworkReconciler) checkEVPNStaged(ctx context.Context, obj *api.SwitchEVPNPeer, sw *api.Switch, nc agentclient.NetworkClient, written bool) (func() error, error) {
 	request, _, err := networkDesired("EVPNPeer", obj)
 	if err != nil {
 		return nil, err
@@ -152,7 +157,7 @@ func (r *NetworkReconciler) checkEVPNStaged(ctx context.Context, obj *api.Switch
 	if err != nil {
 		return nil, fmt.Errorf("observe shared BGP neighbor: %w", err)
 	}
-	if result == nil || !result.Exists || !result.ConfigurationVerified || !result.PersistenceVerified {
+	if result == nil || !result.Exists || !result.ConfigurationVerified || (!result.PersistenceVerified && !written) {
 		return nil, fmt.Errorf("shared BGP neighbor must be configured and persisted Down before EVPN staging")
 	}
 	return fresh, fresh()

@@ -101,12 +101,7 @@ func TestBreakoutTypedPortOwnership(t *testing.T) {
 				return nil
 			}
 			m.readSavedPortConfig = func() ([]byte, error) { return saved, nil }
-			ctx := context.WithValue(t.Context(), routingCommandRunnerKey{}, routingCommandRunner(func(cmd *exec.Cmd) ([]byte, error) {
-				if !reflect.DeepEqual(cmd.Args, []string{"cat", "/etc/sonic/config_db.json"}) {
-					t.Fatalf("unexpected command: %v", cmd.Args)
-				}
-				return saved, nil
-			}))
+			ctx := noCommands(t)
 			request := &agent.NetworkRequest{Kind: "Port", OwnerID: "typed-interface-uid", Spec: json.RawMessage(fmt.Sprintf(`{"nativeName":%q,"speed":%s,"mtu":9100}`, tc.port, (*initial)["PORT|"+tc.port]["speed"]))}
 			if got, st := m.EnsureNetworkResource(ctx, request); st != nil || !got.ConfigurationVerified || !got.RuntimeVerified || !got.PersistenceVerified {
 				t.Fatalf("typed adoption: %+v %+v", got, st)

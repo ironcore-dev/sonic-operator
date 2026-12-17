@@ -12,14 +12,15 @@ import (
 const MaxSwitchConfigEntries = 4096
 
 // switchConfigDeliveredKinds are the network kinds the manager writes
-// through SwitchConfig delivery when it is enabled. Every other network kind
-// (Port, MLAG, EVPN, EVPNPeer, FRRMigration) stays on its per-kind write
-// path, whose controller also drives recovery of its journaled operations.
+// through SwitchConfig delivery when it is enabled. FRRMigration, the only
+// other network kind, stays on its per-kind write path, whose controller also
+// drives recovery of its journaled operations.
 var switchConfigDeliveredKinds = map[string]bool{
 	"PortChannel": true, "VRF": true, "L3Interface": true, "StaticRoute": true, "BGP": true, "BGPPeer": true, "DHCPRelay": true,
 	"ACLPolicy": true, "ACLBinding": true, "QoSMap": true, "Scheduler": true, "QoSBinding": true,
 	"BufferPool": true, "BufferProfile": true, "BufferPG": true, "BufferQueue": true,
 	"VXLANTunnel": true, "VLANVNI": true, "VLAN": true,
+	"Port": true, "EVPN": true, "EVPNPeer": true, "MLAG": true,
 }
 
 // SwitchConfigDeliveredKind reports whether kind is written through

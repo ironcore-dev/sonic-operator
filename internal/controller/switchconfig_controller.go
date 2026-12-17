@@ -109,6 +109,19 @@ func compileObjects(kind string) (client.Object, client.ObjectList) {
 	return obj, list
 }
 
+// mlagSwitches maps a SwitchMLAG to both switches of its pair.
+func mlagSwitches(_ context.Context, obj client.Object) []reconcile.Request {
+	var out []reconcile.Request
+	if mlag, ok := obj.(*api.SwitchMLAG); ok {
+		for _, name := range []string{mlag.Spec.SwitchRef.Name, mlag.Spec.PeerSwitchRef.Name} {
+			if name != "" {
+				out = append(out, reconcile.Request{NamespacedName: client.ObjectKey{Name: name}})
+			}
+		}
+	}
+	return out
+}
+
 // compileSourceSwitch returns the name of the switch a source object targets.
 func compileSourceSwitch(obj client.Object) string {
 	switch o := obj.(type) {
@@ -822,6 +835,11 @@ func (r *SwitchConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			// The approval gate reads the published preflight, so status
 			// changes of a migration recompile its switch as well.
 			b = b.Watches(obj, toSwitch, builder.WithPredicates(predicate.Or(sourceChangedPredicate, frrMigrationEvidenceChanged)))
+			continue
+		}
+		if kind == "MLAG" {
+			// The other side of the pair waits for this object too.
+			b = b.Watches(obj, handler.EnqueueRequestsFromMapFunc(mlagSwitches), builder.WithPredicates(sourceChangedPredicate))
 			continue
 		}
 		if kind == "VLANVNI" {

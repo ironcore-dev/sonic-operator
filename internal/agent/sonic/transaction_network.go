@@ -240,6 +240,7 @@ func (g *networkGroup) Snapshot(ctx context.Context) ([]byte, error) {
 		return nil, fmt.Errorf("the saved configuration is not valid JSON")
 	}
 	g.m.txnPersistChecks = nil
+	g.m.txnPreflightWait = networkPreflightWait
 	return json.Marshal(networkSnapshot{Version: networkSnapshotVersion, DB: db, Journal: state, Saved: saved})
 }
 

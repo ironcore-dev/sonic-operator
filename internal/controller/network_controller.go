@@ -79,8 +79,10 @@ type networkStage struct {
 	// run is called only after every pre-write check passed and the binding,
 	// request annotation and recovery finalizer are persisted. It must not
 	// write to the switch. It returns the reason and message reported on the
-	// object.
-	run func(obj client.Object, sw *api.Switch, target string, desired *agent.NetworkRequest) (reason, message string)
+	// object. fresh repeats the checks of other objects that the request
+	// depends on (the MLAG peer, the EVPN mappings, the shared BGP neighbor);
+	// it must pass immediately before the request is sent.
+	run func(obj client.Object, sw *api.Switch, target string, desired *agent.NetworkRequest, fresh func() error) (reason, message string)
 }
 
 // networkOutcome reports how one reconcile ended, for the SwitchConfig
@@ -140,7 +142,7 @@ func switchletRefused(switchName string, err error) (string, bool) {
 // object's Compiled condition, written by the compiler, tells whether a
 // delivery will come at all: an object left out of the SwitchConfig (invalid,
 // over the size budget, or no supported schema version) is not written.
-var awaitSwitchConfig = &networkStage{run: func(obj client.Object, _ *api.Switch, _ string, _ *agent.NetworkRequest) (string, string) {
+var awaitSwitchConfig = &networkStage{run: func(obj client.Object, _ *api.Switch, _ string, _ *agent.NetworkRequest, _ func() error) (string, string) {
 	compiled := meta.FindStatusCondition(*compileSourceConditions(obj), ConditionCompiled)
 	switch {
 	case compiled == nil || compiled.ObservedGeneration != obj.GetGeneration():
@@ -373,6 +375,11 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 				status.RuntimeVerified = false
 				return result, nil
 			}
+			if out != nil && current.Exists && current.ConfigurationVerified && current.PersistenceVerified {
+				// Nothing is left to write: the pair is not ready, but this
+				// side's configuration is applied and saved.
+				out.InSync = true
+			}
 			return result, err
 		}
 	}
@@ -396,7 +403,7 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 		return result, nil
 	}
 	if evpn, ok := obj.(*api.SwitchEVPNPeer); ok {
-		peerFresh, err = r.checkEVPNStaged(ctx, evpn, sw, nc)
+		peerFresh, err = r.checkEVPNStaged(ctx, evpn, sw, nc, stage != nil && current.Exists && current.ConfigurationVerified)
 		if err != nil {
 			reason = "SharedNeighborNotReady"
 			return result, err
@@ -428,7 +435,7 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 	}
 	if unbound {
 		if stage != nil && !stage.bind {
-			reason, message = stage.run(obj, sw, target, desired)
+			reason, message = stage.run(obj, sw, target, desired, nil)
 			return result, nil
 		}
 		patch := client.MergeFromWithOptions(obj.DeepCopyObject().(client.Object), client.MergeFromWithOptimisticLock{})
@@ -456,15 +463,16 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 		reason = "DependencyChanged"
 		return result, err
 	}
-	if peerFresh != nil {
-		if err := peerFresh(); err != nil {
-			reason = "PeerChanged"
-			return result, err
-		}
+	if peerFresh == nil {
+		peerFresh = func() error { return nil }
+	}
+	if err := peerFresh(); err != nil {
+		reason = "PeerChanged"
+		return result, err
 	}
 	if stage != nil {
 		// The write is delivered elsewhere; keep the fresh observation.
-		reason, message = stage.run(obj, sw, target, desired)
+		reason, message = stage.run(obj, sw, target, desired, func() error { return errors.Join(dependenciesFresh(), peerFresh()) })
 		return result, nil
 	}
 	observed = false

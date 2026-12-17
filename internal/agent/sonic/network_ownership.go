@@ -39,7 +39,8 @@ func IsDeleteBlocked(err error) bool {
 // networkDeleteOrder lists the kinds whose owned configuration the switch
 // deletes when a generation drops their claim, dependents first. Kinds that
 // are not listed are never deleted by the switch:
-//   - Port: the port row is hardware; its fields are released, not deleted.
+//   - Port: the port row is hardware and its fields were adopted; only the
+//     record goes.
 //   - BufferPool, BufferProfile, BufferPG, BufferQueue: adoption makes equal
 //     pre-existing values owned, so a delete could remove foreign buffers.
 //   - BGP: the traditional mode keeps FRR state that CONFIG_DB does not undo.
@@ -195,9 +196,9 @@ func (m *SonicAgent) DeleteNetworkClaim(ctx context.Context, kind, ownerID strin
 		return nil
 	}
 	sort.Strings(identities)
-	if kind == networkKindVLAN {
-		// A SwitchVLAN leaves its VLAN on the switch (deletionPolicy Orphan):
-		// the VLAN becomes foreign configuration.
+	if kind == networkKindVLAN || kind == "Port" {
+		// A SwitchVLAN leaves its VLAN on the switch (deletionPolicy Orphan),
+		// and a SwitchInterface its port: they become foreign configuration.
 		for _, identity := range identities {
 			delete(state.Records, identity)
 		}
