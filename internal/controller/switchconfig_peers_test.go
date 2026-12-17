@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -34,6 +35,17 @@ func (a *peerTestAgent) GetDeviceInfo(ctx context.Context) (*agent.SwitchDevice,
 		hook()
 	}
 	return a.switchConfigTestAgent.GetDeviceInfo(ctx)
+}
+
+// transactionalConn reports that the agent's transaction engine answered.
+type transactionalConn struct{ *switchConfigTxnConn }
+
+func (c *transactionalConn) ApplySwitchConfigReport(ctx context.Context, d *agent.SwitchConfigDelivery) ([]agent.SwitchConfigEntryResult, *agent.SwitchConfigReport, error) {
+	out, err := c.ApplySwitchConfig(ctx, d)
+	if out == nil {
+		return nil, nil, err
+	}
+	return out, &agent.SwitchConfigReport{Transactional: true}, err
 }
 
 var _ = Describe("SwitchConfig delivery of peer-dependent kinds", func() {
@@ -97,8 +109,8 @@ var _ = Describe("SwitchConfig delivery of peer-dependent kinds", func() {
 
 	It("does not send an MLAG whose peer changed after it was staged", func() {
 		const a, b = "mlag-send-a", "mlag-send-b"
-		newSwitch(a, "192.0.2.231")
-		newSwitch(b, "192.0.2.232")
+		newSwitch(a, "192.0.2.151")
+		newSwitch(b, "192.0.2.152")
 		pair := map[string]*api.SwitchMLAG{}
 		for local, remote := range map[string]string{a: b, b: a} {
 			addresses := []api.RedundancyIPv4{"198.51.100.1", "198.51.100.2"}
@@ -146,7 +158,7 @@ var _ = Describe("SwitchConfig delivery of peer-dependent kinds", func() {
 
 	It("leaves an EVPN whose mapping changed after it was staged out of the generation", func() {
 		const name = "evpn-send"
-		newSwitch(name, "192.0.2.233")
+		newSwitch(name, "192.0.2.153")
 		tunnel := &api.SwitchVXLANTunnel{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: api.SwitchVXLANTunnelSpec{NetworkResourceSpec: common(name), Name: "vtep", SourceAddress: "192.0.2.1", EVPNNVO: "nvo"}}
 		mapping := &api.SwitchVLANVNI{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: api.SwitchVLANVNISpec{NetworkResourceSpec: common(name), Tunnel: "vtep", VLANID: 10, VNI: 10010,
 			RouteDistinguisher: "65000:10", ImportRouteTargets: []api.RouteIdentifier{"65000:10"}, ExportRouteTargets: []api.RouteIdentifier{"65000:10"}}}
@@ -170,9 +182,40 @@ var _ = Describe("SwitchConfig delivery of peer-dependent kinds", func() {
 		Expect(status(name).AppliedGeneration).To(BeZero())
 	})
 
+	It("confirms a generation with an EVPN peer after the confirmation was lost and the manager restarted", func() {
+		const name = "evpn-peer-confirm"
+		newSwitch(name, "192.0.2.155")
+		bgp := &api.SwitchBGPPeer{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: api.SwitchBGPPeerSpec{NetworkResourceSpec: common(name), VRF: "default", Address: "192.0.2.2", RemoteASN: 65001, LocalAddress: "192.0.2.1", AddressFamilies: []string{"ipv4Unicast"}, AdminState: api.AdminStateDown}}
+		evpn := &api.SwitchEVPNPeer{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: api.SwitchEVPNPeerSpec{NetworkResourceSpec: common(name), Role: "Transit", Address: "192.0.2.2", RemoteASN: 65001, LocalAddress: "192.0.2.1",
+			ImportRouteTargets: []api.RouteIdentifier{"65000:1"}, ExportRouteTargets: []api.RouteIdentifier{"65000:1"}, AdminState: api.AdminStateDown}}
+		tunnel := &api.SwitchVXLANTunnel{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: api.SwitchVXLANTunnelSpec{NetworkResourceSpec: common(name), Name: "vtep", SourceAddress: "192.0.2.1", EVPNNVO: "nvo"}}
+		Expect(k8sClient.Create(ctx, tunnel)).To(Succeed())
+		Expect(k8sClient.Create(ctx, bgp)).To(Succeed())
+		Expect(k8sClient.Create(ctx, evpn)).To(Succeed())
+		a := &switchConfigTestAgent{networkTestAgent: &networkTestAgent{current: &agent.NetworkResult{Observed: json.RawMessage(`{}`)}}, txn: &txnAgent{applied: map[string]bool{}, saved: map[string]bool{}}}
+		manager := func() *SwitchConfigReconciler {
+			r := newReconciler(nil)
+			r.Delivery.ConfirmInterval = time.Millisecond
+			r.Delivery.Network.RecoveryOnSwitch = true
+			r.Delivery.Network.NewAgentClient = func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error) {
+				a.txn.connections++
+				return &transactionalConn{&switchConfigTxnConn{switchConfigTestAgent: a, id: a.txn.connections}}, nil
+			}
+			return r
+		}
+		r := manager()
+		settle(r, name, func() bool { return a.txn.saved[string(bgp.UID)] })
+		Expect(a.txn.applied[string(evpn.UID)]).To(BeFalse(), "sent before its neighbor was saved")
+		a.txn.dropConfirmations = 1
+		settle(r, name, func() bool { return a.txn.applied[string(evpn.UID)] })
+		Expect(a.txn.inflight).NotTo(BeNil())
+		settle(manager(), name, func() bool { return a.txn.inflight == nil })
+		Expect(a.txn.saved[string(evpn.UID)]).To(BeTrue())
+	})
+
 	It("delivers port fields and waits for the admin state its own reconciler writes", func() {
 		const name = "port-send"
-		newSwitch(name, "192.0.2.234")
+		newSwitch(name, "192.0.2.154")
 		mtu := uint32(9100)
 		port := func(suffix, native string, mtu *uint32) *api.SwitchInterface {
 			return &api.SwitchInterface{ObjectMeta: metav1.ObjectMeta{Name: name + "-" + suffix, Annotations: map[string]string{interfaceManageAdminAnnotation: "true"}}, Spec: api.SwitchInterfaceSpec{

@@ -403,7 +403,7 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 		return result, nil
 	}
 	if evpn, ok := obj.(*api.SwitchEVPNPeer); ok {
-		peerFresh, err = r.checkEVPNStaged(ctx, evpn, sw, nc)
+		peerFresh, err = r.checkEVPNStaged(ctx, evpn, sw, nc, stage != nil && current.Exists && current.ConfigurationVerified)
 		if err != nil {
 			reason = "SharedNeighborNotReady"
 			return result, err

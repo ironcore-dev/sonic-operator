@@ -566,6 +566,7 @@ var _ = Describe("SwitchConfig delivery", func() {
 		}
 		Expect(o.Claims).To(ContainElement(agent.KindClaim("ACLPolicy")), "a kind behind a closed manager gate is never deleted")
 		Expect(o.Claims).NotTo(ContainElement(agent.KindClaim("VRF")))
+		Expect(o.Claims).To(ContainElements(agent.KindClaim("MLAG"), agent.KindClaim("EVPN"), agent.KindClaim("EVPNPeer")), "kinds the agent never deletes")
 		Expect(o.ConfirmedGeneration).To(BeZero())
 
 		By("dropping the claim of a deleted object, in a delivery without entries")

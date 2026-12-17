@@ -113,9 +113,10 @@ operator's confirmation.
   writes nothing and stays claimed when the kind is outside the write
   ceiling or behind a closed manager write gate, an owned field drifted, or
   a key it would remove is still referenced by other configuration. BGP,
-  DHCPRelay, buffer, MLAG, EVPN, EVPNPeer and FRRMigration configuration is
-  never deleted by the agent: the dropped claim is reported as blocked and
-  stays. A dropped Port or VLAN claim only removes the agent's record; the
+  DHCPRelay and buffer configuration is never deleted by the agent: the
+  dropped claim is reported as blocked and stays. MLAG, EVPN, EVPNPeer and
+  FRRMigration configuration is not deleted either; the manager does not ask
+  for it, so the configuration of a deleted object stays without a report. A dropped Port or VLAN claim only removes the agent's record; the
   port or VLAN stays as it is.
 - **OwnershipUnknown.** A switch that starts without an ownership file and
   holds no network records starts with an empty record. If the file is
@@ -335,7 +336,8 @@ their own journals.
   entries of the generation. If it still fails, the generation is rolled back
   and, like every rolled-back generation, not attempted again until the
   `SwitchConfig` changes. That includes a port whose speed, MTU or FEC differs
-  from the configured value: ports are adopted, not changed.
+  from the configured value: ports are adopted, not changed. It also includes
+  an EVPN underlay that is down while the generation is applied.
 - **An unreachable MLAG peer** does not hold back a switch whose own MLAG
   configuration is applied and saved. It shows on the `SwitchMLAG`
   (`PeerNotReady`).

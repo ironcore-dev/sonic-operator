@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -281,8 +282,15 @@ func (d *SwitchConfigDelivery) ownership(ctx context.Context, sc *api.SwitchConf
 		}
 	}
 	// The manager may not write a kind whose write gates are closed, so it
-	// asks for none of its deletes either: the kind claim keeps them all.
+	// asks for none of its deletes either: the kind claim keeps them all. The
+	// same holds for MLAG and EVPN, which the agent never deletes: asking
+	// would report every later generation as DeleteBlocked and stop a staged
+	// rollout at this switch.
 	for _, kind := range compileOrder {
+		if slices.Contains([]string{"MLAG", "EVPN", "EVPNPeer"}, kind) {
+			claims[agent.KindClaim(kind)] = true
+			continue
+		}
 		if switchConfigDelivers(kind) && d.network(kind).networkWritesDisabled(&api.NetworkResourceSpec{ManagementPolicy: api.NetworkManagementPolicyManage}) {
 			claims[agent.KindClaim(kind)] = true
 		}
