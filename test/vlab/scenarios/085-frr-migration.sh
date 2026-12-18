@@ -12,8 +12,9 @@
 #
 # 1. The switch's routing configuration is removed (SwitchFRRMigration only
 #    migrates empty routing, and the lab's switches carry the image's preset
-#    and the lab's port addresses) and bgp.service is restarted, so FRR runs
-#    the empty traditional baseline.
+#    and the lab's port addresses), DEVICE_METADATA's hostname is set to the
+#    VM's, and bgp.service is restarted, so FRR runs the empty traditional
+#    baseline.
 # 2. The agent is restarted with frr-migration added to its write ceiling and
 #    with -sonic-container-socket /var/run/docker.sock.
 # 3. Traditional -> Unified: the preview is eligible, the approved digest
@@ -174,8 +175,10 @@ vlab::log "1. removing the routing configuration of ${sw}"
 # The tables and DEVICE_METADATA fields SwitchFRRMigration's preflight
 # refuses (internal/agent/sonic/network_frr_migration.go,
 # frrMigrationEmptyDB), and BGP_DEVICE_GLOBAL|STATE with exactly its defaults.
+# DEVICE_METADATA's hostname is set to the system hostname, which FRR also
+# reports.
 vlab::ssh "${ip}" "sudo python3 -" <<'EOF'
-import subprocess
+import socket
 from swsscommon.swsscommon import ConfigDBConnector
 db = ConfigDBConnector()
 db.connect()
@@ -194,6 +197,10 @@ for field in ("bgp_asn", "type", "subtype", "peer_switch", "deployment_id", "reg
     meta.pop(field, None)
 if meta.get("default_bgp_status") not in (None, "up", "down"):
     meta.pop("default_bgp_status")
+# FRR reports the system hostname next to DEVICE_METADATA's, and preflight
+# accepts only DEVICE_METADATA's. The lab image keeps "sonic" there while the
+# VM is named after the switch.
+meta["hostname"] = socket.gethostname()
 db.set_entry("DEVICE_METADATA", "localhost", meta)
 if db.get_entry("SYSTEM_DEFAULTS", "software_bfd"):
     db.mod_entry("SYSTEM_DEFAULTS", "software_bfd", {"status": "disabled"})
