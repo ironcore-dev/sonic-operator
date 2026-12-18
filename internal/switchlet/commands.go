@@ -76,6 +76,10 @@ type commandRunner struct {
 	// record is the switch's durable record of the destructive requests
 	// it started; nil without Config.CommandRecordDir.
 	record *executedRecord
+	// release, when set, releases the claim on the record (see
+	// executedRecord.claim) that this process keeps while the result of the
+	// destructive request it handled is pending.
+	release func()
 
 	mu sync.Mutex
 	// pending is a finished request whose status could not be written
@@ -361,7 +365,10 @@ func (s *Switchlet) currentCommand() *api.SwitchCommand {
 // or Config.RebootApplyHold passed.
 //
 // One switchlet serves a switch. A second switchlet process for the same
-// switch would take the first one's Running request for an interrupted one.
+// switch that shares the record directory leaves a destructive request alone
+// while the first one handles it (see executedRecord.claim); one that does
+// not share it would take the first one's Running request for an
+// interrupted one.
 func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 	if s.commands == nil {
 		return 0
@@ -378,6 +385,21 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 	if h := s.commands.handled; h.uid == cmd.UID && h.id == req.ID {
 		s.finishStaleRunning(ctx, cmd, now)
 		return 0
+	}
+	if def, ok := switchcommand.Lookup(req.Command); ok && def.Writes != "" && (cmd.Status.RequestID != req.ID || !api.SwitchCommandTerminal(cmd.Status.Phase)) {
+		// Another process that shares the record may be handling it: it
+		// holds the claim until its result is written. This process holds
+		// it likewise (see keepClaim).
+		release, err := s.commands.record.claim()
+		switch {
+		case errors.Is(err, errClaimed):
+			s.cfg.Logf("SwitchCommand %s: not handling it now: %v; trying again", req.ID, err)
+			return retryBackoff
+		case err != nil:
+			s.cfg.Logf("SwitchCommand %s: %v", req.ID, err)
+		default:
+			defer s.commands.keepClaim(release)
+		}
 	}
 	if cmd.Status.RequestID == req.ID {
 		return s.reportFoundRunning(ctx, cmd, now)
@@ -1017,8 +1039,30 @@ func (s *Switchlet) flushPendingResult(ctx context.Context) (time.Duration, bool
 	if s.commands.pending == p {
 		s.commands.pending = nil
 	}
+	var release func()
+	if s.commands.pending == nil {
+		release, s.commands.release = s.commands.release, nil
+	}
 	s.commands.mu.Unlock()
+	if release != nil {
+		release()
+	}
 	return 0, true
+}
+
+// keepClaim releases the claim on the record once the request it was taken
+// for is finished: at once, or, while its result is pending, when that is
+// written or given up (see flushPendingResult).
+func (r *commandRunner) keepClaim(release func()) {
+	r.mu.Lock()
+	pending := r.pending != nil
+	if pending {
+		r.release = release
+	}
+	r.mu.Unlock()
+	if !pending {
+		release()
+	}
 }
 
 // resultFits checks that p may replace cur's status: the result of a
