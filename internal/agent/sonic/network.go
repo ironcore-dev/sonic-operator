@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
 	"io"
 	"maps"
 	"net/netip"
@@ -19,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
 	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
