@@ -22,9 +22,10 @@
 # The lab Switch objects carry no spec.macAddress; the host kinds bind to it,
 # so the scenario sets it from status.macAddress and removes it again.
 #
-# Needs what 040-brownfield-adoption needs, the agent with host in its write
-# ceiling (-write-ceiling=base,network,host) and the manager with
-# --allow-host-config.
+# Needs what 040-brownfield-adoption needs and the manager with
+# --allow-host-config. The scenario restarts the agent with host added to its
+# write ceiling (the agent accepts host writes only once the rollback
+# watchdog is installed) and with its own flags at the end, as 040 does.
 
 # A && B || vlab::die is meant: vlab::die exits.
 # shellcheck disable=SC2015
@@ -51,9 +52,54 @@ for s in "${switches[@]}"; do
 done
 ip="$(kubectl get switch "${sw}" -o jsonpath='{.spec.management.host}')"
 [[ -n "${ip}" ]] || vlab::die "${sw}: no management host"
-agent_args="$(vlab::ssh "${ip}" "docker inspect -f '{{.Args}}' ${VLAB_AGENT_CONTAINER}")"
-grep -q -- '-switchconfig-transactions' <<<"${agent_args}" && grep -q -- '-host-journal-dir' <<<"${agent_args}" && grep -Eq -- '-write-ceiling=[^ ]*host' <<<"${agent_args}" ||
-  vlab::skip "the agent on ${sw} runs without -switchconfig-transactions, -host-journal-dir or host in -write-ceiling (set AGENT_ARGS for redeploy_agent.sh)"
+# The agent's own flags, without the ones redeploy_agent.sh always passes.
+mapfile -t container_args < <(vlab::ssh "${ip}" "docker inspect -f '{{range .Args}}{{println .}}{{end}}' ${VLAB_AGENT_CONTAINER}" | tr -d '\r' | sed '/^$/d')
+agent_args=()
+for ((i = 0; i < ${#container_args[@]}; i++)); do
+  case "${container_args[i]}" in
+  -port | -bind-address | -tls-cert-file | -tls-key-file | -tls-client-ca-file) i=$((i + 1)) ;;
+  *) agent_args+=("${container_args[i]}") ;;
+  esac
+done
+grep -q -- '-switchconfig-transactions' <<<"${agent_args[*]}" && grep -q -- '-host-journal-dir' <<<"${agent_args[*]}" ||
+  vlab::skip "the agent on ${sw} runs without -switchconfig-transactions or -host-journal-dir (set AGENT_ARGS for redeploy_agent.sh)"
+# The same flags with host in the write ceiling. The agent accepts host
+# writes only with the rollback watchdog installed, so the lab starts it
+# without and the scenario restarts it.
+host_args=()
+for a in "${agent_args[@]}"; do
+  case "${a}" in
+  -write-ceiling=*host* | --write-ceiling=*host*) host_args+=("${a}") ;;
+  -write-ceiling=* | --write-ceiling=*) host_args+=("${a},host") ;;
+  *) host_args+=("${a}") ;;
+  esac
+done
+grep -q -- 'write-ceiling=' <<<"${host_args[*]}" || vlab::skip "the agent on ${sw} runs without -write-ceiling"
+image="$(vlab::ssh "${ip}" "docker inspect -f '{{.Config.Image}}' ${VLAB_AGENT_CONTAINER}" | tr -d '\r')"
+
+# restart_agent ARGS... restarts the agent on the switch with other flags,
+# with the mounts and fixed flags of redeploy_agent.sh (as 040 does).
+restart_agent() {
+  vlab::ssh "${ip}" "bash -s -- $(printf '%q ' "${VLAB_AGENT_CONTAINER}" "${image}" "$@")" <<'EOF'
+set -eu
+name="$1" image="$2"
+shift 2
+tls=/etc/sonic-operator-agent-lab
+docker rm -f "${name}" >/dev/null
+docker run -d --user 0 --name "${name}" --entrypoint /switch-agent-server --network host --restart unless-stopped \
+  -v /var/run/dbus:/var/run/dbus:rw -v /etc/sonic:/etc/sonic:ro -v "${tls}:${tls}:ro" \
+  -v /var/lib/sonic-operator-network:/var/lib/sonic-operator-network:rw \
+  -v /var/lib/sonic-operator-txn:/var/lib/sonic-operator-txn:rw \
+  -v /var/lib/sonic-operator-host-journal:/var/lib/sonic-operator-host-journal:rw \
+  -v /var/lib/sonic-operator:/var/lib/sonic-operator:rw \
+  "${image}" -port 57400 -bind-address 0.0.0.0 \
+  -tls-cert-file "${tls}/server.crt" -tls-key-file "${tls}/server.key" -tls-client-ca-file "${tls}/ca.crt" \
+  "$@" >/dev/null
+sleep 3
+[ "$(docker inspect -f '{{.State.Running}}' "${name}")" = true ] || { docker logs --tail 20 "${name}"; exit 1; }
+EOF
+  vlab::wait_for 60 2 "the agent on ${sw}" vlab::agent_tls_ok "${ip}" || vlab::die "the agent on ${sw} did not come back"
+}
 
 cdb() { vlab::ssh "${ip}" "sonic-db-cli CONFIG_DB $*" | tr -d '\r'; }
 sc_field() { kubectl get switchconfig -n "${SC_NAMESPACE}" "${sw}" -o jsonpath="$1" 2>/dev/null || true; }
@@ -94,8 +140,12 @@ EOF
 mgmt="vlab-046-management"
 system="vlab-046-system"
 mac_set=""
+agent_restarted=0
 cleanup() {
   set +e
+  if ((agent_restarted)); then
+    restart_agent "${agent_args[@]}"
+  fi
   kubectl delete switchmanagement "${mgmt}" --ignore-not-found --wait=false >/dev/null 2>&1
   kubectl delete switchsystem "${system}" --ignore-not-found --wait=false >/dev/null 2>&1
   if [[ -n "${mac_set}" ]]; then
@@ -116,6 +166,10 @@ if [[ -z "$(kubectl get switch "${sw}" -o jsonpath='{.spec.macAddress}')" ]]; th
   mac_set="yes"
   kubectl patch switch "${sw}" --type merge -p "{\"spec\":{\"macAddress\":\"${mac}\"}}" >/dev/null
 fi
+
+agent_restarted=1
+restart_agent "${host_args[@]}"
+vlab::log "${sw}: agent restarted with ${host_args[*]}"
 
 vlab::sync_saved_config "${ip}"
 saved="$(vlab::keep_saved_config "${ip}")"
@@ -182,6 +236,8 @@ if [[ -n "${mac_set}" ]]; then
   kubectl patch switch "${sw}" --type merge -p '{"spec":{"macAddress":""}}' >/dev/null
   mac_set=""
 fi
+restart_agent "${agent_args[@]}"
+agent_restarted=0
 vlab::wait_for "${VLAB_CONVERGE_TIMEOUT}" 5 "the generation without the system object" generation_after appliedGeneration "${generation}" ||
   { dump; vlab::die "the generation without ${system} was not applied"; }
 vlab::log "${sw}: generation without the host objects applied"

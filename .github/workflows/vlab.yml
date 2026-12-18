@@ -70,10 +70,12 @@ jobs:
           # The rollback and adoption scenarios (020, 030, 040, 042, 044, 046)
           # skip unless the agent runs its transaction engine with an ownership
           # record and the manager delivers SwitchConfig with network writes;
-          # 046 also needs host writes on both. Every flag here is off by
-          # default in the product; this is lab-only.
+          # 046 also needs host writes in the manager (it restarts the agent
+          # with host in its write ceiling itself: the agent refuses host
+          # writes before the watchdog is installed). Every flag here is off
+          # by default in the product; this is lab-only.
           {
-            echo "AGENT_ARGS=-write-ceiling=base,network,host -network-journal-dir /var/lib/sonic-operator-network -switchconfig-transactions -transaction-journal-dir /var/lib/sonic-operator-txn -host-journal-dir /var/lib/sonic-operator-host-journal -switchconfig-ownership-file /var/lib/sonic-operator-txn/ownership.json"
+            echo "AGENT_ARGS=-write-ceiling=base,network -network-journal-dir /var/lib/sonic-operator-network -switchconfig-transactions -transaction-journal-dir /var/lib/sonic-operator-txn -host-journal-dir /var/lib/sonic-operator-host-journal -switchconfig-ownership-file /var/lib/sonic-operator-txn/ownership.json"
             echo "VLAB_MANAGER_ARGS=--observe-only=false --allow-network-config --enable-switchconfig-compiler --deliver-switchconfig --switchconfig-ownership --switchconfig-recovery-on-switch --allow-host-config"
           } >> "${GITHUB_ENV}"
 
