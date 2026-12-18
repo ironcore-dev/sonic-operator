@@ -110,9 +110,8 @@ type hostTxnSnapshot struct {
 	Rows Database `json:"rows"`
 	// Files maps each native file to its content; nil when it was absent.
 	Files map[string]*[]byte `json:"files"`
-	// Runtime is the management runtime (addresses, routes, active MAC);
-	// nil when it could not be read, for example without the ip program.
-	// Then no management change can have been applied either.
+	// Runtime is the management runtime (addresses, routes, active MAC).
+	// A management snapshot always holds it: Snapshot fails without it.
 	Runtime *Snapshot `json:"runtime,omitempty"`
 	// Candidate is the management configuration the transaction applies.
 	Candidate *Management `json:"candidate,omitempty"`
@@ -461,20 +460,37 @@ func (g *hostGroup) restoreManagement(ctx context.Context, snap *hostTxnSnapshot
 }
 
 func (g *hostGroup) restoreSystem(ctx context.Context, snap *hostTxnSnapshot) error {
+	// The SNMP daemon restart is owed from the moment the SNMP rows or files
+	// are put back until it has run: a retried restore finds them restored
+	// already and would skip it. A durable marker records it first.
+	snmpOwed, err := g.n.runtimeMarked(snmpRestartOwed)
+	if err != nil {
+		return err
+	}
+	if !snmpOwed {
+		differs, err := g.snmpDiffers(ctx, snap)
+		if err != nil {
+			return err
+		}
+		if differs {
+			if err := g.n.writeRuntime(snmpRestartOwed, struct{}{}); err != nil {
+				return fmt.Errorf("record the owed SNMP restart: %w", err)
+			}
+			snmpOwed = true
+		}
+	}
 	ntpRows, err := g.restoreRows(ctx, snap.Rows, ntpTables)
 	if err != nil {
 		return err
 	}
-	snmpRows, err := g.restoreRows(ctx, snap.Rows, snmpTables)
-	if err != nil {
+	if _, err := g.restoreRows(ctx, snap.Rows, snmpTables); err != nil {
 		return err
 	}
 	ntpChanged, err := g.n.restoreFiles(snap.Files, ntpFiles)
 	if err != nil {
 		return err
 	}
-	snmpChanged, err := g.n.restoreFiles(snap.Files, snmpFiles)
-	if err != nil {
+	if _, err := g.n.restoreFiles(snap.Files, snmpFiles); err != nil {
 		return err
 	}
 	if ntpRows || len(ntpChanged) > 0 {
@@ -488,16 +504,70 @@ func (g *hostGroup) restoreSystem(ctx context.Context, snap *hostTxnSnapshot) er
 			return fmt.Errorf("restart %s after the NTP restore: %w", service, err)
 		}
 	}
-	if snmpRows || len(snmpChanged) > 0 {
-		command := []string{"systemctl", "restart", "snmp.service"}
-		if _, prepared, err := g.n.prepareSNMPActivation(ctx, "snmp.service"); err == nil {
-			command = prepared
+	if snmpOwed {
+		if err := g.restartSNMP(ctx, snap); err != nil {
+			return err
 		}
-		if _, err := g.n.run(ctx, command...); err != nil {
-			return fmt.Errorf("restart snmp after the SNMP restore: %w", err)
+		if err := g.n.removeRuntime(snmpRestartOwed); err != nil {
+			return fmt.Errorf("clear the owed SNMP restart: %w", err)
 		}
 	}
 	return nil
+}
+
+// snmpRestartOwed marks, in the native runtime state, an SNMP restore whose
+// daemon restart has not completed.
+const snmpRestartOwed = "snmp.restore-restart.json"
+
+// snmpDiffers reports whether the SNMP rows or files differ from snap.
+func (g *hostGroup) snmpDiffers(ctx context.Context, snap *hostTxnSnapshot) (bool, error) {
+	db, err := g.n.Load(ctx)
+	if err != nil {
+		return false, err
+	}
+	if !rowsEqual(db, snap.Rows, snmpTables) {
+		return true, nil
+	}
+	files, err := g.n.readFiles(snmpFiles)
+	if err != nil {
+		return false, err
+	}
+	for path, content := range files {
+		if !fileEqual(content, snap.Files[path]) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// restartSNMP restarts snmpd on the restored configuration. A stopping
+// snmpd persists its loaded USM users, so a daemon with persisted users is
+// stopped, scrubbed and started (prepareSNMPActivation); there is no plain
+// restart to fall back to, which would bring a rolled-back user back. The
+// restart is verified: the daemon persists exactly the users of the restored
+// SNMP_USER rows.
+func (g *hostGroup) restartSNMP(ctx context.Context, snap *hostTxnSnapshot) error {
+	_, command, err := g.n.prepareSNMPActivation(ctx, "snmp.service")
+	if err != nil {
+		return fmt.Errorf("prepare the snmp restart after the SNMP restore: %w", err)
+	}
+	if _, err := g.n.run(ctx, command...); err != nil {
+		return fmt.Errorf("restart snmp after the SNMP restore: %w", err)
+	}
+	want := slices.Sorted(maps.Keys(snap.Rows["SNMP_USER"]))
+	ready, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	for {
+		evidence, err := g.n.daemonEvidence(ready, "snmp")
+		if err == nil && slices.Equal(want, slices.Sorted(slices.Values(evidence.PersistedUsers))) {
+			return nil
+		}
+		select {
+		case <-ready.Done():
+			return fmt.Errorf("snmp does not run the restored SNMPv3 users after the SNMP restore")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 // EnsureWithin applies q inside the agent's transaction engine. It records

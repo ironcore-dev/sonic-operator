@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
@@ -201,5 +202,54 @@ func TestHostGroupDeadlines(t *testing.T) {
 	}
 	if ManagementDeadline <= txn.DefaultDeadline {
 		t.Fatal("a management change must get a longer deadline than the default")
+	}
+}
+
+// A rollback that removes an SNMPv3 user must not restart snmpd with a plain
+// restart when the persistent USM state cannot be read: the stopping daemon
+// would persist the user again and it would come back. The restore fails
+// and is retried until the daemon runs without the user.
+func TestSystemRollbackDoesNotRepersistRemovedSNMPUser(t *testing.T) {
+	s := newSystemTransaction(t)
+	ctx := t.Context()
+	user := fixtureUSMUser(SNMPAuthPriv)
+	q := s.f.request(SNMP{Location: "public", Users: []SNMPUser{user}})
+	if r, err := s.engine.Apply(ctx, s.plan(1, q), "c1"); err != nil || r.Outcome != txn.OutcomeAwaitingConfirmation {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if _, ok := s.f.usm[user.Name]; !ok {
+		t.Fatal("the generation did not load the user")
+	}
+
+	run := s.f.n.Run
+	failures := 1
+	s.f.n.Run = func(ctx context.Context, args []string, input []byte) ([]byte, error) {
+		if failures > 0 && len(args) == 4 && args[0] == "docker" && args[1] == "cp" && args[3] == "-" {
+			failures--
+			return nil, ErrNative
+		}
+		return run(ctx, args, input)
+	}
+	s.clock.seconds += txn.DefaultDeadline.Seconds()
+	for attempt := 0; ; attempt++ {
+		done, err := s.engine.Expire(ctx)
+		if done && err == nil {
+			break
+		}
+		if attempt > 3 {
+			t.Fatalf("the rollback did not finish: %v %v", done, err)
+		}
+	}
+	if failures != 0 {
+		t.Fatal("the restore did not read the persistent USM state")
+	}
+	if _, ok := s.f.usm[user.Name]; ok {
+		t.Fatal("the rolled-back user is still loaded")
+	}
+	if slices.Contains(s.f.persistedUsers(), user.Name) {
+		t.Fatal("the rolled-back user is persisted and would come back")
+	}
+	if len(s.f.db["SNMP_USER"]) != 0 {
+		t.Fatalf("SNMP_USER not restored: %v", s.f.db["SNMP_USER"])
 	}
 }
