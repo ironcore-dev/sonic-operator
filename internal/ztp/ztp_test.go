@@ -5,6 +5,7 @@ package ztp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -174,7 +175,6 @@ func TestGeneratedHandlerRendersCompleteSwitchScript(t *testing.T) {
 		"#!/bin/bash",
 		"set -euo pipefail",
 		"config hostname 'switch-1.lab.example'",
-		"config save -y",
 		"printf '%s' 'YXBpVmVyc2lvbjogdjEKa2luZDogQ29uZmlnCg==' | base64 -d >'/etc/sonic-operator/credentials/wirelet/control-kubeconfig'",
 		"chown 65532:65532 '/etc/sonic-operator/credentials/wirelet/control-kubeconfig'",
 		"chmod 0600 '/etc/sonic-operator/credentials/wirelet/control-kubeconfig'",
@@ -376,5 +376,95 @@ func TestGeneratedHandlerServesScriptWithoutTokenOnceTheWindowIsSpent(t *testing
 				t.Fatalf("script is not valid Bash: %v: %s", err, output)
 			}
 		})
+	}
+}
+
+// TestGeneratedScriptPersistsOnlyTheHostname runs the rendered script against
+// a saved configuration. It must not run config save, which would also write
+// an applied but unconfirmed SwitchConfig generation (#161), and must keep
+// every other saved entry.
+func TestGeneratedScriptPersistsOnlyTheHostname(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+	script, err := renderGeneratedScript(&networkingv1alpha1.Switch{
+		ObjectMeta: metav1.ObjectMeta{Name: "leaf-1"},
+		Spec:       networkingv1alpha1.SwitchSpec{Hostname: "leaf-1.lab.example"},
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(script, "config save") {
+		t.Fatalf("generated script runs config save:\n%s", script)
+	}
+	dir := t.TempDir()
+	configDB := filepath.Join(dir, "config_db.json")
+	script = strings.ReplaceAll(script, "/etc/sonic/config_db.json", configDB)
+	bin := filepath.Join(dir, "bin")
+	calls := filepath.Join(dir, "calls")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stub := "#!/bin/sh\necho \"$*\" >>" + shellQuote(calls) + "\n[ \"$1\" != save ]\n"
+	if err := os.WriteFile(filepath.Join(bin, "config"), []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "sync"), []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	scriptPath := filepath.Join(dir, "ztp.sh")
+	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := func() {
+		t.Helper()
+		cmd := exec.Command("bash", scriptPath)
+		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("script failed: %v: %s", err, out)
+		}
+	}
+
+	saved := `{"DEVICE_METADATA":{"localhost":{"hostname":"sonic","hwsku":"Force10-S6000"}},"VLAN":{"Vlan10":{"vlanid":"10"}}}`
+	if err := os.WriteFile(configDB, []byte(saved), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	var got map[string]map[string]map[string]string
+	data, err := os.ReadFile(configDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("saved configuration is not valid JSON: %v: %s", err, data)
+	}
+	if got["DEVICE_METADATA"]["localhost"]["hostname"] != "leaf-1.lab.example" ||
+		got["DEVICE_METADATA"]["localhost"]["hwsku"] != "Force10-S6000" ||
+		got["VLAN"]["Vlan10"]["vlanid"] != "10" {
+		t.Errorf("saved configuration = %s", data)
+	}
+	if info, err := os.Stat(configDB); err != nil || info.Mode().Perm() != 0o644 {
+		t.Errorf("saved configuration mode = %v, %v; want 0644", info.Mode(), err)
+	}
+	callLog, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(callLog) != "hostname leaf-1.lab.example\n" {
+		t.Errorf("config calls = %q, want only the hostname", callLog)
+	}
+
+	// A re-run with the hostname already saved leaves the file untouched.
+	before, err := os.Stat(configDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run()
+	after, err := os.Stat(configDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
+		t.Error("a re-run rewrote the saved configuration although the hostname was saved")
 	}
 }
