@@ -12,10 +12,14 @@
 #
 # 1. The switch's routing configuration is removed (SwitchFRRMigration only
 #    migrates empty routing, and the lab's switches carry the image's preset
-#    and the lab's port addresses), its ports are taken down (their IPv6
-#    link-local routes count as routing state), DEVICE_METADATA's hostname is
-#    set to the VM's, and bgp.service is restarted, so FRR runs the empty
-#    traditional baseline.
+#    and the lab's port addresses), DEVICE_METADATA's hostname is set to the
+#    VM's, and bgp.service is restarted, so FRR runs the empty traditional
+#    baseline. The lab VM's QEMU management network gives eth0 a site-local
+#    IPv6 prefix (fec0::/64, by SLAAC) and a static IPv6 default route via
+#    2001:db8::1, which the preflight's management evidence does not cover
+#    (it takes eth0's global addresses and link-local gateways): both are
+#    removed for the scenario and put back at the end. The manager reaches
+#    the switch over IPv4.
 # 2. The agent is restarted with frr-migration added to its write ceiling and
 #    with -sonic-container-socket /var/run/docker.sock.
 # 3. Traditional -> Unified: the preview is eligible, the approved digest
@@ -145,6 +149,8 @@ bgp_running() { [[ "$(vlab::ssh "${ip}" "systemctl is-active bgp" | tr -d '\r')"
 
 stripped=""
 restarted=""
+eth0_changed=""
+eth0_v6=""
 cleanup() {
   local rc=$?
   set +e
@@ -161,6 +167,13 @@ cleanup() {
     # the VM's own name, as the lab deployed it.
     vlab::ssh "${ip}" "echo ${vm_hostname} | sudo tee /etc/hostname >/dev/null && sudo hostname ${vm_hostname}"
     vlab::wait_for 300 10 "bgp on ${sw}" bgp_running || { vlab::log "bgp on ${sw} does not run after the reload"; rc=1; }
+  fi
+  if [[ -n "${eth0_changed}" ]]; then
+    # Router advertisements add the site-local prefix again once
+    # accept_ra_pinfo is back; the static default routes are added here.
+    read -r -a v6 <<<"${eth0_v6}"
+    vlab::ssh "${ip}" "sudo sysctl -qw net.ipv6.conf.eth0.accept_ra_pinfo=${v6[0]:-1}; for gw in ${v6[*]:1}; do sudo ip -6 route replace default via \${gw} dev eth0; done" ||
+      { vlab::log "cannot restore the IPv6 management settings of ${sw}"; rc=1; }
   fi
   if [[ -n "${restarted}" ]]; then
     vlab::log "restarting the agent on ${sw} with its own flags"
@@ -208,22 +221,28 @@ if meta.get("default_bgp_status") not in (None, "up", "down"):
 # VM is named after the switch.
 meta["hostname"] = socket.gethostname()
 db.set_entry("DEVICE_METADATA", "localhost", meta)
-# Up ports carry IPv6 link-local addresses, and their connected routes are
-# routing state the preflight refuses: take every port down.
-for port in db.get_keys("PORT"):
-    db.mod_entry("PORT", port, {"admin_status": "down"})
 if db.get_entry("SYSTEM_DEFAULTS", "software_bfd"):
     db.mod_entry("SYSTEM_DEFAULTS", "software_bfd", {"status": "disabled"})
 print("removed tables:", " ".join(removed))
 EOF
+vlab::log "1. removing the QEMU network's site-local IPv6 prefix and static IPv6 default route from eth0"
+eth0_v6="$(vlab::ssh "${ip}" "sysctl -n net.ipv6.conf.eth0.accept_ra_pinfo; ip -6 route show default dev eth0 | grep -v ' proto ra ' | awk '{print \$3}'" | tr -d '\r' | paste -sd' ')"
+vlab::log "eth0 accept_ra_pinfo and static IPv6 gateways before: ${eth0_v6}"
+eth0_changed=yes
+vlab::ssh "${ip}" "sudo bash -s" <<'EOS'
+set -eu
+# No prefix from router advertisements: neither the SLAAC address nor the
+# on-link route.
+sysctl -qw net.ipv6.conf.eth0.accept_ra_pinfo=0
+ip -6 addr flush dev eth0 scope site
+ip -6 route show dev eth0 | awk '$1 ~ /^fe[c-f]/ {print $1}' | while read -r p; do
+  ip -6 route del "${p}" dev eth0
+done
+ip -6 route show default dev eth0 | grep -v ' proto ra ' | awk '{print $3}' | while read -r gw; do
+  ip -6 route del default via "${gw}" dev eth0
+done
+EOS
 vlab::ssh "${ip}" "sudo systemctl restart bgp.service"
-# no_port_routes succeeds once no front-panel port has an IPv6 route left.
-no_port_routes() {
-  local n
-  n="$(vlab::ssh "${ip}" "ip -6 route show table all | grep -c ' dev Ethernet' || true" | tr -d '\r')"
-  [[ "${n}" == 0 ]]
-}
-vlab::wait_for 120 5 "no IPv6 routes on the ports of ${sw}" no_port_routes || vlab::die "the ports of ${sw} keep IPv6 routes"
 bgp_traditional() {
   local d
   d="$(daemons)"
