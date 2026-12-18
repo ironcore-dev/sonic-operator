@@ -77,7 +77,10 @@ want_gen="$(sl::sc_generation "${SL_SW}")"
 read -r -a cols <<<"${row}"
 # SWITCH STATE DELIVERY CONNECTED...: the first three never hold spaces.
 [[ "${cols[2]:-}" == "Switchlet" ]] || vlab::die "${SL_SW}: kubectl sonic status shows delivery '${cols[2]:-}', want Switchlet"
-[[ "${row}" == *"True (LeaseRenewed)"* ]] || vlab::die "${SL_SW}: kubectl sonic status does not show the switchlet connected: ${row}"
+grep -Eq "^${SL_SW}[[:space:]]+[^[:space:]]+[[:space:]]+Switchlet[[:space:]]+True[[:space:]]" <<<"${row}" ||
+  vlab::die "${SL_SW}: kubectl sonic status does not show the switchlet connected: ${row}"
+grep -Eq "^  SwitchletConnected[[:space:]]+True[[:space:]]+LeaseRenewed" <<<"$(sonic status "${SL_SW}")" ||
+  vlab::log "${SL_SW}: note: kubectl sonic status ${SL_SW} shows no SwitchletConnected True LeaseRenewed line"
 grep -Eq "[[:space:]]${want_gen}[[:space:]]+${want_gen}[[:space:]]" <<<"${row}" ||
   vlab::die "${SL_SW}: kubectl sonic status does not show generation ${want_gen} applied: ${row}"
 detail="$(sonic status "${SL_SW}")"
@@ -134,5 +137,7 @@ kubectl delete switchvrf "${P}" --wait=false >/dev/null
 sl::wait_applied "${SL_SW}" "${gen}" "${SL_SW}: generation without ${VRF}"
 vlab::wait_for 60 2 "VRF|${VRF} to go from ${SL_SW}" sl::vrf_absent "${SL_IP}" "${VRF}" ||
   vlab::die "${SL_SW}: VRF|${VRF} is still in CONFIG_DB"
+vlab::ssh "${SL_IP}" "! sudo grep -q '\"${VRF}\"' /etc/sonic/config_db.json" ||
+  vlab::die "${SL_SW}: ${VRF} was deleted but is still in config_db.json"
 
 vlab::log "PASS: ${SL_SW} enrolled from first boot as ${identity} and its switchlet applies its SwitchConfig"

@@ -433,6 +433,9 @@ sl::to_push() {
   gen="$(sl::switch_field "${SL_SW}" '{.spec.provisioningGeneration}')"
   vlab::log "${SL_SW}: back to push delivery; revoking the switchlet's identity with provisioning generation $((gen + 1))"
   kubectl patch switch "${SL_SW}" --type=merge -p "{\"spec\": {\"configDelivery\": \"Push\", \"provisioningGeneration\": $((gen + 1))}}" >/dev/null
+  # Keep the switchlet's log: collect.sh only sees the agent that replaces it.
+  mkdir -p "${VLAB_ARTIFACTS_DIR}/switches/${SL_SW}"
+  sl::agent_log "" >"${VLAB_ARTIFACTS_DIR}/switches/${SL_SW}/switchlet.log" 2>&1 || true
   sl::run_agent "${args[@]}"
   vlab::ssh "${SL_IP}" "sudo rm -rf ${SL_CREDENTIALS_DIR} ${SL_BOOTSTRAP}"
   vlab::wait_for 60 2 "the agent on ${SL_SW}" vlab::agent_tls_ok "${SL_IP}" || vlab::die "the agent on ${SL_SW} did not come back"
