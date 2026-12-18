@@ -36,6 +36,9 @@ func (m *SonicAgent) GetPortBreakout(ctx context.Context, port string) (*agent.P
 	if _, valid := ethernetNumber(port); !valid {
 		return nil, agenterrors.NewErrorStatus(agenterrors.BAD_REQUEST, "canonical Ethernet parent required")
 	}
+	if err := m.breakoutHostPrograms(false); err != nil {
+		return nil, agenterrors.NewErrorStatus(agenterrors.BAD_REQUEST, err.Error())
+	}
 	m.configMutex.Lock()
 	defer m.configMutex.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -104,6 +107,9 @@ func (m *SonicAgent) GetPortBreakout(ctx context.Context, port string) (*agent.P
 //nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.
 func (m *SonicAgent) ReconcilePortBreakout(ctx context.Context, request *agent.PortBreakoutRequest) (*agent.PortBreakout, *agent.Status) {
 	if err := validateBreakoutRequest(request); err != nil {
+		return nil, agenterrors.NewErrorStatus(agenterrors.BAD_REQUEST, err.Error())
+	}
+	if err := m.breakoutHostPrograms(false); err != nil {
 		return nil, agenterrors.NewErrorStatus(agenterrors.BAD_REQUEST, err.Error())
 	}
 	r := *request
@@ -207,6 +213,13 @@ func (m *SonicAgent) ReconcilePortBreakout(ctx context.Context, request *agent.P
 		out := breakoutResult(latest, p, record)
 		out.ConfigurationVerified, out.RuntimeVerified, out.PersistenceVerified = true, true, true
 		return out, nil
+	}
+	if transition {
+		// The CLI does the change: refuse before anything is recorded when
+		// the agent cannot run it.
+		if err := m.breakoutHostPrograms(true); err != nil {
+			return fail(err.Error())
+		}
 	}
 	record = &breakoutRecord{Version: 1, Request: r, Platform: *p, Before: before, Native: native, After: after, UnrelatedHash: breakoutUnrelatedHash(db, p), Pending: true, NativeSucceeded: !transition}
 	if err := storeBreakoutRecord(j, record); err != nil {
