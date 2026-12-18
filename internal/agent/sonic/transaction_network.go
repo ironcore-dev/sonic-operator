@@ -405,34 +405,8 @@ func (g *networkGroup) Restore(ctx context.Context, data []byte) error {
 	}
 	touched := touchedNetworkFields(snap.Journal, current, snap.DB, db)
 	to := touched.restrict(snap.DB)
-	// A port that moved between VLANs moves back in two steps, as it moved
-	// (see casVLANChangeOrdered).
-	covered := vlanChangeDB{}
-	for _, r := range current.Records {
-		maps.Copy(covered, r.Owned)
-	}
-	for step := 0; ; step++ {
-		from := touched.restrict(db)
-		if reflect.DeepEqual(from, to) {
-			break
-		}
-		if step == 2 {
-			return fmt.Errorf("CONFIG_DB changed during network restore; retrying")
-		}
-		m.configDirty = true
-		applied, done, err := m.casVLANChangeOrdered(ctx, raw, from, to, covered)
-		if err != nil {
-			return fmt.Errorf("network restore write outcome uncertain: %w", err)
-		}
-		if !applied {
-			return fmt.Errorf("CONFIG_DB changed during network restore; retrying")
-		}
-		if done {
-			break
-		}
-		if db, raw, err = m.vlanChangeSnapshot(ctx); err != nil {
-			return err
-		}
+	if err := m.restoreNetworkFields(ctx, db, raw, touched, to, current); err != nil {
+		return err
 	}
 	restored := *snap.Journal
 	restored.Records = maps.Clone(snap.Journal.Records)
@@ -480,6 +454,39 @@ func (g *networkGroup) Restore(ctx context.Context, data []byte) error {
 		}
 	}
 	return nil
+}
+
+// restoreNetworkFields writes the touched fields back to their values in to.
+// A port that moved between VLANs moves back in two steps, as it moved (see
+// casVLANChangeOrdered); current is the network journal before the restore.
+func (m *SonicAgent) restoreNetworkFields(ctx context.Context, db vlanChangeDB, raw string, touched networkFieldSet, to vlanChangeDB, current *networkJournalState) error {
+	covered := vlanChangeDB{}
+	for _, r := range current.Records {
+		maps.Copy(covered, r.Owned)
+	}
+	for step := 0; ; step++ {
+		from := touched.restrict(db)
+		if reflect.DeepEqual(from, to) {
+			return nil
+		}
+		if step == 2 {
+			return fmt.Errorf("CONFIG_DB changed during network restore; retrying")
+		}
+		m.configDirty = true
+		applied, done, err := m.casVLANChangeOrdered(ctx, raw, from, to, covered)
+		if err != nil {
+			return fmt.Errorf("network restore write outcome uncertain: %w", err)
+		}
+		if !applied {
+			return fmt.Errorf("CONFIG_DB changed during network restore; retrying")
+		}
+		if done {
+			return nil
+		}
+		if db, raw, err = m.vlanChangeSnapshot(ctx); err != nil {
+			return err
+		}
+	}
 }
 
 // savedRowsDiffer returns the touched keys whose rows differ between two
