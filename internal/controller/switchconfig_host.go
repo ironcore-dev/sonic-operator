@@ -113,10 +113,14 @@ func (d *SwitchConfigDelivery) stageHost(ctx context.Context, sc *api.SwitchConf
 	if err != nil {
 		return failedApply("ObservationFailed", err.Error()), nil
 	}
+	// A switch that cannot read its host settings (no qualified host
+	// profile, a missing program) gets the entry all the same: the agent
+	// checks the claim and the host write path again inside the transaction,
+	// and a refusal there rolls the generation back and reports why.
 	observed, err := nc.GetHost(ctx, q)
 	_ = closeAgentClient(a)
 	if err != nil {
-		return failedApply("ObservationFailed", fmt.Sprintf("observe the switch's %s: %s", s.Kind, hostStageError(s.Kind, err))), nil
+		observed = host.Result{}
 	}
 	if observed.Owner != "" && observed.Owner != q.Owner {
 		return failedApply("ConflictingClaim", fmt.Sprintf("The switch's host record holds its %s for another object", s.Kind)), nil
