@@ -121,7 +121,7 @@ dump() {
 }
 # rows NAME... prints the PORT entries of the names, one field per line.
 rows() {
-  vlab::ssh "${ip}" "sudo python3 - $*" <<'EOF'
+  vlab::ssh "${ip}" "sudo python3 - $(printf '%q ' "$@")" <<'EOF'
 import sys
 from swsscommon.swsscommon import ConfigDBConnector
 c = ConfigDBConnector()
@@ -138,7 +138,7 @@ native() { grep -E ' (alias|lanes|speed|index|subport|fec) ' <<<"$1" || true; }
 # on the switch; restore FILE PATTERN... deletes what matches them now and
 # writes the kept entries back.
 snapshot() {
-  vlab::ssh "${ip}" "sudo python3 - $*" <<'EOF'
+  vlab::ssh "${ip}" "sudo python3 - $(printf '%q ' "$@")" <<'EOF'
 import json, os, sys
 from swsscommon.swsscommon import SonicV2Connector
 d = SonicV2Connector(use_unix_socket_path=False)
@@ -152,7 +152,7 @@ with open(os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w
 EOF
 }
 restore() {
-  vlab::ssh "${ip}" "sudo python3 - $*" <<'EOF'
+  vlab::ssh "${ip}" "sudo python3 - $(printf '%q ' "$@")" <<'EOF'
 import json, sys
 from swsscommon.swsscommon import ConfigDBConnector, SonicV2Connector
 d = SonicV2Connector(use_unix_socket_path=False)
