@@ -172,9 +172,10 @@ import json, sys
 run, saved = json.load(sys.stdin), json.load(open(\"/etc/sonic/config_db.json\"))
 keys = lambda d: {(t, k): v for t, rows in d.items() for k, v in (rows.items() if isinstance(rows, dict) else [(\"\", rows)])}
 a, b = keys(saved), keys(run)
-for k in sorted(set(a) | set(b), key=str)[:200]:
-    if a.get(k) != b.get(k):
-        print(\"  only running:\" if k not in a else \"  only saved:\" if k not in b else \"  differs:\", \"|\".join(k))
+diff = [k for k in sorted(set(a) | set(b), key=str) if a.get(k) != b.get(k)]
+for k in diff[:30]:
+    print(\"  only running:\" if k not in a else \"  only saved:\" if k not in b else \"  differs:\", \"|\".join(k))
+print(\" \", len(diff), \"keys differ\")
 "' >&2 || true
   vlab::ssh "${ip}" "sudo config save -y" >/dev/null
 }
