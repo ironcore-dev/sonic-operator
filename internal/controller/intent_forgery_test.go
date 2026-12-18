@@ -344,4 +344,53 @@ var _ = Describe("Intent compiler against forged device objects", func() {
 		Expect(v.Spec.Members).To(ContainElement(HaveField("InterfaceName", "Ethernet9")), "the Subnet's switch is frozen after the upgrade")
 	})
 
+	// kubermatic-labs/sonic-operator#132: a forged SwitchVLAN that names a
+	// Subnet as its controller and carries a port of another VPC must not
+	// turn that port into a hold of the Subnet when it is deleted.
+	It("never holds, for a deleted Subnet, a port of another VPC that a forged product carried", func() {
+		const sw = "rv7-leaf"
+		Expect(k8sClient.Create(ctx, &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: sw, Labels: map[string]string{"rv7-a": "y", "rv7-b": "y"}}})).To(Succeed())
+		Expect(k8sClient.Create(ctx, tunnel(sw, "10.255.97.1"))).To(Succeed())
+		Expect(k8sClient.Create(ctx, vpc("rv7-a"))).To(Succeed())
+		Expect(k8sClient.Create(ctx, vpc("rv7-b"))).To(Succeed())
+		Expect(k8sClient.Create(ctx, subnet("rv7-a1", "rv7-a", "10.99.1.0/24", api.SubnetAttachment{Switch: sw, InterfaceName: "Ethernet1"}))).To(Succeed())
+		Expect(k8sClient.Create(ctx, subnet("rv7-b1", "rv7-b", "10.99.2.0/24", api.SubnetAttachment{Switch: sw, InterfaceName: "Ethernet5"}))).To(Succeed())
+		c := compiler(3770)
+		reconcileVPC(c, "rv7-a")
+		reconcileVPC(c, "rv7-b")
+		for range 2 {
+			reconcileSubnet(c, "rv7-a1")
+			reconcileSubnet(c, "rv7-b1")
+		}
+		a1 := getSubnet("rv7-a1")
+		Expect(recordedVLANMembers(getSubnet("rv7-b1"))[sw]).To(ConsistOf(HaveField("InterfaceName", "Ethernet5")))
+
+		By("someone who can write device objects forges a product of rv7-a1 that carries rv7-b's port, with the intent finalizer")
+		forged := forge("rv7-a1", string(a1.UID), sw, a1.Status.VLANID, api.SwitchVLANMember{InterfaceName: "Ethernet5", TaggingMode: "untagged"},
+			api.SwitchVLANMember{InterfaceName: "Ethernet1", TaggingMode: "untagged"})
+		forged.Name = "zz-rv7-forged"
+		forged.Finalizers = []string{intentVLANFinalizer}
+		Expect(k8sClient.Create(ctx, forged)).To(Succeed())
+
+		By("rv7-a1 is deleted")
+		Expect(k8sClient.Delete(ctx, a1)).To(Succeed())
+		for range 3 {
+			reconcileSubnet(c, "rv7-a1")
+		}
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: "rv7-a1"}, &api.Subnet{}))).To(BeTrue(), "the Subnet is gone")
+
+		var heldPorts []string
+		for _, v := range vlansOn(sw) {
+			if v.Annotations[IntentReleasedByAnnotation] != releasedBy(intentKindSubnet, a1) {
+				continue
+			}
+			for _, m := range v.Spec.Members {
+				heldPorts = append(heldPorts, m.InterfaceName)
+			}
+		}
+		Expect(heldPorts).To(ContainElement("Ethernet1"), "rv7-a1's own port is no longer held")
+		Expect(heldPorts).NotTo(ContainElement("Ethernet5"), "rv7-b's port is held for the deleted Subnet rv7-a1, which never recorded or asked for it")
+		Expect(recordedVLANMembers(getSubnet("rv7-b1"))[sw]).To(ConsistOf(HaveField("InterfaceName", "Ethernet5")))
+	})
+
 })
