@@ -363,7 +363,9 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if r.Delivery != nil && !switchlet {
 		// A switchlet watches its SwitchConfig and writes its status
 		// itself; the manager never dials it.
-		report, err = r.Delivery.deliver(ctx, written, sources, result)
+		report, err = r.Delivery.deliverGated(ctx, written, sources, result, func(ctx context.Context, sc *api.SwitchConfig) (string, error) {
+			return r.rolloutHoldsSend(ctx, sw, sc)
+		})
 		if err != nil {
 			return ctrl.Result{}, err
 		}
