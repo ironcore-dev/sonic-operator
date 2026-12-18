@@ -432,6 +432,11 @@ func TestRecordLocationWarning(t *testing.T) {
 	if w := recordLocationWarning(dir, legacy); !strings.Contains(w, "earlier releases") || !strings.Contains(w, legacy) || strings.Contains(w, "does not exist") {
 		t.Fatalf("record at the old default: %q", w)
 	}
+	// kubermatic-labs/sonic-operator#129: an upgraded switch starts with a
+	// new record, which refuses Reboots for a while; the warning says so.
+	if w := recordLocationWarning(dir, legacy); !strings.Contains(w, "refuses every Reboot issued before") || !strings.Contains(w, freshRecordMargin.String()) {
+		t.Fatalf("the warning about the old default does not say that Reboots are refused for %s: %q", freshRecordMargin, w)
+	}
 	if w := recordLocationWarning(legacy, legacy); w != "" {
 		t.Fatalf("record directory that exists: %q", w)
 	}

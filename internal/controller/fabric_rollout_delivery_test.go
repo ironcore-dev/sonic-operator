@@ -184,6 +184,59 @@ var _ = Describe("Fabric staged rollout with SwitchConfig delivery", func() {
 		}
 	})
 
+	// kubermatic-labs/sonic-operator#123: the compiler decides from the
+	// batch it read; a rollout step that withdraws the release or aborts
+	// before the send must still stop it.
+	for _, tc := range []struct {
+		name   string
+		subnet string
+		change func(st *api.FabricRolloutStatus)
+	}{
+		{"aborts", "198.51.102.", func(st *api.FabricRolloutStatus) { st.Aborted = true }},
+		{"withdraws the release", "198.51.103.", func(st *api.FabricRolloutStatus) { st.Batch = nil; st.BatchStartedAt = nil }},
+	} {
+		It("does not send a released revision when the rollout "+tc.name+" after the compile read the batch", func() {
+			f := "rod-race-" + strings.ReplaceAll(tc.name, " ", "-")
+			names := []string{f + "-a", f + "-b"}
+			sws := setup(f, tc.subnet, names...)
+			change("Base", names...)
+			converged(sws, names...)
+			step(f)
+			Expect(fabricRollout(f).Phase).To(Equal(api.FabricRolloutComplete))
+
+			change("One", names...)
+			compile(sws, names...)
+			step(f)
+			Expect(releaseNames(fabricRollout(f).Batch)).To(Equal([]string{names[0]}))
+
+			By("the rollout changing its status while the delivery connects, after the compile read the batch")
+			d := sws[names[0]].compiler.Delivery
+			connect := d.Network.NewAgentClient
+			d.Network.NewAgentClient = func(ctx context.Context, c client.Reader, ref *corev1.LocalObjectReference, ns string) (agentclient.SwitchAgentClient, error) {
+				Eventually(func() error {
+					fb := &api.Fabric{}
+					if err := k8sClient.Get(ctx, client.ObjectKey{Name: f}, fb); err != nil {
+						return err
+					}
+					tc.change(fb.Status.Rollout)
+					return k8sClient.Status().Update(ctx, fb)
+				}).Should(Succeed())
+				d.Network.NewAgentClient = connect
+				return connect(ctx, c, ref, ns)
+			}
+			sent := len(sws[names[0]].agent.deliveries)
+			compile(sws, names[0])
+			Expect(vrfs(names[0])).To(ContainElement("VrfOne"), "the compile wrote the released revision")
+			Expect(sws[names[0]].agent.deliveries).To(HaveLen(sent), "nothing is sent once the rollout no longer releases the revision")
+			sc := switchConfig(names[0])
+			Expect(sc.Status.AttemptedGeneration).To(BeNumerically("<", sc.Generation), "the generation is not recorded as attempted")
+
+			By("holding the written generation in later rounds")
+			compile(sws, names[0])
+			Expect(sws[names[0]].agent.deliveries).To(HaveLen(sent))
+		})
+	}
+
 	It("pauses at once when a sent revision that has not applied is superseded, and continues on resume", func() {
 		const f = "rod-sent"
 		names := []string{f + "-a", f + "-b"}
