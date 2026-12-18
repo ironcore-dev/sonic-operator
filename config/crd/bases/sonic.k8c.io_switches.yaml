@@ -522,6 +522,43 @@ spec:
               macAddress:
                 description: MACAddress is the MAC address assigned to this switch.
                 type: string
+              pendingEnrollmentGrant:
+                description: |-
+                  PendingEnrollmentGrant is set while enrolledProvisioningGeneration was
+                  recorded for an enrollment certificate request that is not approved
+                  yet: the approver records it, and writes the identity's access, just
+                  before it approves the request. If the request is denied instead (the
+                  approver restarted in between and the request no longer passes its
+                  checks), enrolledProvisioningGeneration is set back, so that it never
+                  names a generation for which no certificate was issued. It is removed
+                  once the request is approved or denied. It is written only while the
+                  CSR approver is enabled.
+                properties:
+                  certificateSigningRequest:
+                    description: CertificateSigningRequest is the name of the request.
+                    maxLength: 253
+                    type: string
+                  previousEnrolledProvisioningGeneration:
+                    description: |-
+                      PreviousEnrolledProvisioningGeneration is
+                      status.enrolledProvisioningGeneration before it was recorded for the
+                      request; it is set back to it if the request is denied.
+                    format: int64
+                    type: integer
+                  provisioningGeneration:
+                    description: ProvisioningGeneration is the generation recorded
+                      for the request.
+                    format: int64
+                    type: integer
+                  uid:
+                    description: UID is the UID of the request.
+                    maxLength: 128
+                    type: string
+                required:
+                - certificateSigningRequest
+                - provisioningGeneration
+                - uid
+                type: object
               pendingSwitchConfig:
                 description: |-
                   PendingSwitchConfig is set while the compiler holds back a newer

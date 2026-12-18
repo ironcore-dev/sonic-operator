@@ -280,10 +280,16 @@ func (r *CSRApproverReconciler) reconcileEnrollment(ctx context.Context, csr *ce
 			log.Info("Approved enrollment request fails the approver's checks; granting no access", "csr", csr.Name, "reason", checkErr.Error())
 			return nil
 		}
-		return r.grant(ctx, sw)
+		return r.grant(ctx, sw, csr, true)
 	}
 
 	if checkErr != nil {
+		// A grant recorded for this request before a restart of the
+		// approver, which never approved it, is taken back first: once the
+		// request is denied it is not reconciled again.
+		if err := r.withdrawGrant(ctx, sw, csr); err != nil {
+			return err
+		}
 		// Denied enrollment requests are kept until the signer's cleanup,
 		// so that the provisioning server can tell the switch it was
 		// denied. Their names cannot be taken by switches: they are derived
@@ -302,25 +308,118 @@ func (r *CSRApproverReconciler) reconcileEnrollment(ctx context.Context, csr *ce
 
 	// Access before approval: a binding for a user name with no
 	// certificate grants nothing.
-	if err := r.grant(ctx, sw); err != nil {
+	if err := r.grant(ctx, sw, csr, false); err != nil {
 		return err
 	}
 	csrApproverDecisions.WithLabelValues(enrollment.CSREnrollment.String(), "approved").Inc()
 	r.event(sw, corev1.EventTypeNormal, "EnrollmentApproved", "Approved CertificateSigningRequest %s for %s",
 		csr.Name, api.SwitchIdentityUsername(sw.Name, sw.UID, sw.Spec.ProvisioningGeneration))
 	log.Info("Approving enrollment request", "csr", csr.Name, "switch", sw.Name, "provisioningGeneration", sw.Spec.ProvisioningGeneration)
-	return r.setCondition(ctx, csr, certificatesv1.CertificateApproved,
-		fmt.Sprintf("Enrollment of switch %s at provisioning generation %d inside its provisioning window", sw.Name, sw.Spec.ProvisioningGeneration))
+	if err := r.setCondition(ctx, csr, certificatesv1.CertificateApproved,
+		fmt.Sprintf("Enrollment of switch %s at provisioning generation %d inside its provisioning window", sw.Name, sw.Spec.ProvisioningGeneration)); err != nil {
+		return err
+	}
+	// If this fails, the approved request is reconciled again, and its grant
+	// removes the marker.
+	return r.settlePendingGrant(ctx, sw, sw.Spec.ProvisioningGeneration)
+}
+
+// pendingGrantFor returns the marker that the generation was recorded for
+// request csr before it was approved.
+func pendingGrantFor(csr *certificatesv1.CertificateSigningRequest, gen, previous int64) *api.PendingEnrollmentGrant {
+	return &api.PendingEnrollmentGrant{
+		CertificateSigningRequest: csr.Name, UID: string(csr.UID),
+		ProvisioningGeneration: gen, PreviousEnrolledProvisioningGeneration: previous,
+	}
+}
+
+// settlePendingGrant removes status.pendingEnrollmentGrant of generation gen
+// from the Switch: a request of that generation was approved, so a
+// certificate was issued for it, and the recorded generation stands
+// whichever request the marker names.
+func (r *CSRApproverReconciler) settlePendingGrant(ctx context.Context, sw *api.Switch, gen int64) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &api.Switch{}
+		if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(sw), current); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		p := current.Status.PendingEnrollmentGrant
+		if current.UID != sw.UID || p == nil || p.ProvisioningGeneration != gen {
+			return nil
+		}
+		original := current.DeepCopy()
+		current.Status.PendingEnrollmentGrant = nil
+		return r.Status().Patch(ctx, current, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))
+	})
+}
+
+// withdrawGrant takes back the enrolled generation the approver recorded
+// for enrollment request csr before it approved it, when csr is denied
+// instead: the approver restarted between the grant and the approval, and
+// the request no longer passes its checks (kubermatic-labs/sonic-operator#125).
+// No certificate was issued for csr, so status.enrolledProvisioningGeneration
+// goes back to the value before the grant, and the access written for it is
+// removed. Nothing changes unless status.pendingEnrollmentGrant names csr
+// (by UID) and the enrolled generation is still the one recorded for it: an
+// approved request of the generation removes the marker (settlePendingGrant),
+// and a later grant moves it to its own request (grant).
+func (r *CSRApproverReconciler) withdrawGrant(ctx context.Context, sw *api.Switch, csr *certificatesv1.CertificateSigningRequest) error {
+	if sw == nil {
+		return nil
+	}
+	var withdrawn *api.PendingEnrollmentGrant
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		withdrawn = nil
+		current := &api.Switch{}
+		if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(sw), current); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		p := current.Status.PendingEnrollmentGrant
+		if current.UID != sw.UID || p == nil || p.UID != string(csr.UID) {
+			return nil
+		}
+		original := current.DeepCopy()
+		current.Status.PendingEnrollmentGrant = nil
+		if current.Status.EnrolledProvisioningGeneration == p.ProvisioningGeneration {
+			current.Status.EnrolledProvisioningGeneration = p.PreviousEnrolledProvisioningGeneration
+			withdrawn = p
+		}
+		return r.Status().Patch(ctx, current, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))
+	})
+	if err != nil {
+		return fmt.Errorf("taking back the enrolled generation of switch %q recorded for request %s: %w", sw.Name, csr.Name, err)
+	}
+	if withdrawn == nil {
+		return nil
+	}
+	logf.FromContext(ctx).Info("Took back the enrolled generation recorded for an enrollment request that is denied instead of approved",
+		"csr", csr.Name, "switch", sw.Name, "provisioningGeneration", withdrawn.ProvisioningGeneration, "enrolledProvisioningGeneration", withdrawn.PreviousEnrolledProvisioningGeneration)
+	r.event(sw, corev1.EventTypeWarning, "EnrollmentGrantWithdrawn",
+		"CertificateSigningRequest %s is denied, so no certificate was issued for provisioning generation %d: status.enrolledProvisioningGeneration, recorded for it before the approver restarted, is set back to %d and its access is removed",
+		csr.Name, withdrawn.ProvisioningGeneration, withdrawn.PreviousEnrolledProvisioningGeneration)
+	if err := r.Access.Revoke(ctx, sw.Name, string(sw.UID)); err != nil {
+		return fmt.Errorf("removing the access of switch %q granted for request %s: %w", sw.Name, csr.Name, err)
+	}
+	return nil
 }
 
 // grant records the enrolled generation on the Switch and writes its RBAC.
 // If writing the RBAC fails, the recorded generation is taken back, so the
 // Switch never reports an enrollment whose access was not granted.
-func (r *CSRApproverReconciler) grant(ctx context.Context, sw *api.Switch) error {
+//
+// For a request that is not approved yet (approved false) the generation is
+// recorded together with status.pendingEnrollmentGrant, which names csr and
+// the generation recorded before: if the approver restarts before it
+// approves csr and csr is denied afterwards, withdrawGrant sets it back. A
+// marker of an earlier request of the same generation that was never
+// approved moves to csr. For an approved request the marker of its
+// generation is removed (settlePendingGrant).
+func (r *CSRApproverReconciler) grant(ctx context.Context, sw *api.Switch, csr *certificatesv1.CertificateSigningRequest, approved bool) error {
 	gen := sw.Spec.ProvisioningGeneration
 	var recorded bool
 	var previous int64
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		recorded = false
 		current := &api.Switch{}
 		if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(sw), current); err != nil {
 			return err
@@ -328,13 +427,33 @@ func (r *CSRApproverReconciler) grant(ctx context.Context, sw *api.Switch) error
 		if current.UID != sw.UID || current.Spec.ProvisioningGeneration != gen {
 			return fmt.Errorf("switch %q changed while its enrollment was approved", sw.Name)
 		}
+		original := current.DeepCopy()
+		p := current.Status.PendingEnrollmentGrant
 		if current.Status.EnrolledProvisioningGeneration == gen {
+			switch {
+			case p == nil || p.ProvisioningGeneration != gen:
+				sw = current
+				return nil
+			case approved:
+				current.Status.PendingEnrollmentGrant = nil
+			case p.UID == string(csr.UID):
+				sw = current
+				return nil
+			default:
+				current.Status.PendingEnrollmentGrant = pendingGrantFor(csr, gen, p.PreviousEnrolledProvisioningGeneration)
+			}
+			if err := r.Status().Patch(ctx, current, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
+				return err
+			}
 			sw = current
 			return nil
 		}
-		original := current.DeepCopy()
 		previous = current.Status.EnrolledProvisioningGeneration
 		current.Status.EnrolledProvisioningGeneration = gen
+		current.Status.PendingEnrollmentGrant = nil
+		if !approved {
+			current.Status.PendingEnrollmentGrant = pendingGrantFor(csr, gen, previous)
+		}
 		if err := r.Status().Patch(ctx, current, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
@@ -390,6 +509,9 @@ func (r *CSRApproverReconciler) ungrant(ctx context.Context, granted *api.Switch
 		}
 		original := current.DeepCopy()
 		current.Status.EnrolledProvisioningGeneration = previous
+		if p := current.Status.PendingEnrollmentGrant; p != nil && p.ProvisioningGeneration == gen {
+			current.Status.PendingEnrollmentGrant = nil
+		}
 		return r.Status().Patch(ctx, current, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))
 	})
 	if err != nil {

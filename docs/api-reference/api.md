@@ -1153,6 +1153,27 @@ _Appears in:_
 
 
 
+#### PendingEnrollmentGrant
+
+
+
+PendingEnrollmentGrant names the enrollment certificate request for which
+the CSR approver recorded status.enrolledProvisioningGeneration before it
+approved the request.
+
+
+
+_Appears in:_
+- [SwitchStatus](#switchstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `certificateSigningRequest` _string_ | CertificateSigningRequest is the name of the request. |  | MaxLength: 253 <br /> |
+| `uid` _string_ | UID is the UID of the request. |  | MaxLength: 128 <br /> |
+| `provisioningGeneration` _integer_ | ProvisioningGeneration is the generation recorded for the request. |  |  |
+| `previousEnrolledProvisioningGeneration` _integer_ | PreviousEnrolledProvisioningGeneration is<br />status.enrolledProvisioningGeneration before it was recorded for the<br />request; it is set back to it if the request is denied. |  |  |
+
+
 #### PendingSwitchConfig
 
 
@@ -3594,6 +3615,7 @@ _Appears in:_
 | `pendingSwitchConfig` _[PendingSwitchConfig](#pendingswitchconfig)_ | PendingSwitchConfig is set while the compiler holds back a newer<br />revision of the switch's SwitchConfig until the switch's batch of the<br />Fabric's staged rollout is released. The switch keeps its current<br />SwitchConfig meanwhile. |  |  |
 | `enrollment` _[SwitchEnrollmentStatus](#switchenrollmentstatus)_ | Enrollment reports the provisioning window and enrollment of the<br />current provisioning generation. It is written only while enrollment<br />is enabled. |  |  |
 | `enrolledProvisioningGeneration` _integer_ | EnrolledProvisioningGeneration is the provisioning generation whose<br />enrollment certificate request was approved, by the manager's approver<br />or by an operator. While it equals spec.provisioningGeneration, the<br />manager grants the identity switch:<name>:<generation> access to the<br />switch's own objects in sonic-switches. Bumping<br />spec.provisioningGeneration or deleting the Switch removes that access.<br />It is written only while the CSR approver is enabled. |  |  |
+| `pendingEnrollmentGrant` _[PendingEnrollmentGrant](#pendingenrollmentgrant)_ | PendingEnrollmentGrant is set while enrolledProvisioningGeneration was<br />recorded for an enrollment certificate request that is not approved<br />yet: the approver records it, and writes the identity's access, just<br />before it approves the request. If the request is denied instead (the<br />approver restarted in between and the request no longer passes its<br />checks), enrolledProvisioningGeneration is set back, so that it never<br />names a generation for which no certificate was issued. It is removed<br />once the request is approved or denied. It is written only while the<br />CSR approver is enabled. |  |  |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#condition-v1-meta) array_ | The status of each condition is one of True, False, or Unknown. |  |  |
 
 

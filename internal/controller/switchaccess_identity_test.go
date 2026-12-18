@@ -633,7 +633,7 @@ var _ = Describe("Switch access of revoked identities and objects of others", Or
 		Expect(k8sClient.Create(ctx, role)).To(Succeed())
 		approver := &CSRApproverReconciler{Client: approverClient, APIReader: approverClient, Access: access, Recorder: recorder}
 
-		err := approver.grant(ctx, getSwitch(name))
+		err := approver.grant(ctx, getSwitch(name), &certificatesv1.CertificateSigningRequest{}, true)
 		stuck, blocks := incomplete(err)
 		Expect(stuck).To(BeTrue(), "%v", err)
 		Expect(blocks).To(BeTrue(), "%v", err)
@@ -658,7 +658,7 @@ var _ = Describe("Switch access of revoked identities and objects of others", Or
 		Expect(k8sClient.Create(ctx, legacyRole)).To(Succeed())
 		Expect(reconcile(name)).To(Succeed())
 		Expect(condition(name)).To(BeNil(), "gone with its cause")
-		Expect(approver.grant(ctx, getSwitch(name))).To(Succeed())
+		Expect(approver.grant(ctx, getSwitch(name), &certificatesv1.CertificateSigningRequest{}, true)).To(Succeed())
 		Expect(reconcile(name)).To(Succeed())
 		Expect(condition(name)).To(BeNil())
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(legacyRole), legacyRole)).To(Succeed(), "left alone")

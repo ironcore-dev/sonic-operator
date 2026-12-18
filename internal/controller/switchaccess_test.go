@@ -1089,6 +1089,65 @@ var _ = Describe("Switch API access", Ordered, func() {
 		Expect(getSwitch(f.name).Status.EnrolledProvisioningGeneration).To(BeEquivalentTo(1))
 	})
 
+	// kubermatic-labs/sonic-operator#125: the approver records the enrolled
+	// generation and writes the access before it approves. If it stops in
+	// between and the request is denied afterwards, the Switch no longer
+	// shows an enrolled generation for which no certificate was issued.
+	It("takes back an enrolled generation whose request is denied after the approver stopped before approving it", func() {
+		// stopsBeforeApproval is the approver until a restart: it records
+		// the generation and writes the access, and is gone before its
+		// approval reaches kube-apiserver.
+		stopsBeforeApproval := *approver
+		stopsBeforeApproval.Client = interceptor.NewClient(approverClient, interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if sub == "approval" {
+					return apierrors.NewServiceUnavailable("the approver stopped")
+				}
+				return c.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		})
+
+		// Approved after the restart: the marker goes, the generation stays.
+		a := newSwitch("access-restart-approved", "192.0.2.39", "")
+		name := enroll(a)
+		_, err := stopsBeforeApproval.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
+		Expect(err).To(HaveOccurred())
+		sw := getSwitch(a.name)
+		Expect(sw.Status.EnrolledProvisioningGeneration).To(BeEquivalentTo(1))
+		Expect(sw.Status.PendingEnrollmentGrant).NotTo(BeNil())
+		Expect(sw.Status.PendingEnrollmentGrant.CertificateSigningRequest).To(Equal(name))
+		reconcileCSR(name)
+		Expect(conditionTypes(getCSR(name))).To(ConsistOf(certificatesv1.CertificateApproved))
+		sw = getSwitch(a.name)
+		Expect(sw.Status.EnrolledProvisioningGeneration).To(BeEquivalentTo(1))
+		Expect(sw.Status.PendingEnrollmentGrant).To(BeNil())
+		_, err = binding(a.name)
+		Expect(err).NotTo(HaveOccurred())
+
+		// Denied after the restart (its window was replaced meanwhile): the
+		// generation is set back and the access written for it removed.
+		d := newSwitch("access-restart-denied", "192.0.2.40", "")
+		name = enroll(d)
+		_, err = stopsBeforeApproval.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
+		Expect(err).To(HaveOccurred())
+		Expect(getSwitch(d.name).Status.EnrolledProvisioningGeneration).To(BeEquivalentTo(1))
+		_, err = binding(d.name)
+		Expect(err).NotTo(HaveOccurred())
+		sw = getSwitch(d.name)
+		sw.Spec.Enrollment = &api.SwitchEnrollment{ReopenWindow: "again"}
+		Expect(k8sClient.Update(ctx, sw)).To(Succeed())
+		now = now.Add(time.Minute)
+		_, err = windows.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: d.name}})
+		Expect(err).NotTo(HaveOccurred())
+		reconcileCSR(name)
+		Expect(conditionTypes(getCSR(name))).To(ConsistOf(certificatesv1.CertificateDenied))
+		sw = getSwitch(d.name)
+		Expect(sw.Status.EnrolledProvisioningGeneration).To(BeZero())
+		Expect(sw.Status.PendingEnrollmentGrant).To(BeNil())
+		Expect(accessLeft(d.name)).To(BeEmpty())
+		Expect(recorder.has(d.name, "EnrollmentGrantWithdrawn")).To(BeTrue())
+	})
+
 	It("denies an enrollment request that is not the one the join token was redeemed for, and does not approve after the window", func() {
 		// The provisioning server's identity creates a request that the
 		// token was not redeemed for.
@@ -2083,7 +2142,7 @@ var _ = Describe("Switch API access", Ordered, func() {
 		sw = getSwitch(name)
 		sw.Status.EnrolledProvisioningGeneration = 1
 		Expect(k8sClient.Status().Update(ctx, sw)).To(Succeed())
-		Expect(approver.grant(ctx, getSwitch(name))).NotTo(Succeed())
+		Expect(approver.grant(ctx, getSwitch(name), &certificatesv1.CertificateSigningRequest{}, true)).NotTo(Succeed())
 		Expect(getSwitch(name).Status.EnrolledProvisioningGeneration).To(Equal(int64(1)), "the approver takes the enrolled generation back")
 		for _, o := range perSwitchObjects(name, sw.UID, 2) {
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(o), o)).To(Satisfy(apierrors.IsNotFound), "%T is not written", o)

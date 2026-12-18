@@ -571,7 +571,14 @@ writes the switch's Lease, Role and RoleBinding in `sonic-switches`, so the
 new certificate works at once; if writing the RBAC fails, it takes the
 generation back and leaves the request pending to try again, and raises an
 `EnrollmentAccessFailed` warning on the Switch with the cause (at most once
-every 5 minutes per Switch while the failure persists). An operator's
+every 5 minutes per Switch while the failure persists). Until the request is
+approved, `status.pendingEnrollmentGrant` names it and the generation
+recorded before; if the approver stops in between and the request is denied
+when it is checked again (its window was replaced meanwhile, for example),
+the approver sets `status.enrolledProvisioningGeneration` back, removes the
+access it wrote for it and raises an `EnrollmentGrantWithdrawn` warning, so
+the Switch never shows a generation for which no certificate was issued.
+An operator's
 approval is followed by the same RBAC only if the request passes the same
 checks. A pending request is checked again whenever its Switch's spec or
 annotations change, so bumping `spec.provisioningGeneration`, reopening the
