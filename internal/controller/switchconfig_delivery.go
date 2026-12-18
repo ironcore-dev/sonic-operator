@@ -210,6 +210,21 @@ type SwitchConfigDelivery struct {
 	// agent applied a delivery without its transaction engine although
 	// Network.RecoveryOnSwitch required it.
 	notTransactional map[string]types.UID
+	// inflight holds, per switch name, the entries of the last send that
+	// the switch applied and verified and that awaits its confirmation
+	// (restageInFlight).
+	inflight map[string]inflightDelivery
+}
+
+// inflightDelivery is a generation the switch applied and verified, and
+// rolls back unless the same entries arrive again before its deadline.
+type inflightDelivery struct {
+	uid        types.UID
+	generation int64
+	entries    map[string]*stagedEntry
+	// until bounds how long the entries are kept; the switch's deadline
+	// ends the transaction earlier.
+	until time.Time
 }
 
 // ownershipSent is the generation and confirmation an agent accepted.
@@ -426,6 +441,7 @@ func (d *SwitchConfigDelivery) forget(switchName string) {
 	delete(d.unapplied, switchName)
 	delete(d.ownershipSent, switchName)
 	delete(d.switchReports, switchName)
+	delete(d.inflight, switchName)
 }
 
 // sourceApply is the delivery state of one compiled source object.
@@ -435,6 +451,11 @@ type sourceApply struct {
 	status  metav1.ConditionStatus
 	reason  string
 	message string
+	// onSwitch: staging failed with an error, but the switch reported the
+	// object's configuration in place (configurationVerified) when it was
+	// observed for the staging. Only a generation awaiting confirmation
+	// uses it (restageInFlight); it is not reported.
+	onSwitch bool
 }
 
 func (s sourceApply) condition() *metav1.Condition {
@@ -590,6 +611,7 @@ func (d *SwitchConfigDelivery) deliverGated(ctx context.Context, sc *api.SwitchC
 		}
 	}
 	staged = d.recheck(ctx, staged, report)
+	staged = d.restageInFlight(ctx, sc, sources, staged, report)
 	report.waitForAdmin(sources)
 	if len(staged) > 0 && sc.Status.FailedGeneration == sc.Generation {
 		// The switch latched this generation; it is not sent again until
@@ -675,6 +697,105 @@ func recordSend(st *api.SwitchConfigStatus, generation int64) {
 	}
 }
 
+// rememberInFlight keeps the entries of a send that the switch applied and
+// verified and that still awaits its confirmation, or forgets them once
+// the switch answered anything else for the switch.
+func (d *SwitchConfigDelivery) rememberInFlight(sc *api.SwitchConfig, staged []*stagedEntry, results []agent.SwitchConfigEntryResult, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	switch {
+	case results != nil && agentclient.SwitchConfigStatusCode(err) == agenterrors.CONFIRMATION_REQUIRED && len(staged) > 0:
+		if d.inflight == nil {
+			d.inflight = map[string]inflightDelivery{}
+		}
+		entries := make(map[string]*stagedEntry, len(staged))
+		for _, e := range staged {
+			entries[e.id] = e
+		}
+		d.inflight[sc.Name] = inflightDelivery{uid: sc.UID, generation: sc.Generation, entries: entries, until: time.Now().Add(switchConfigConfirmTimeout)}
+	case results != nil:
+		delete(d.inflight, sc.Name)
+	}
+}
+
+// restageInFlight puts back into the round the entries of the generation
+// that awaits its confirmation on the switch and that could not be staged
+// again in this round (#144).
+//
+// The switch confirms a generation only when it receives every entry it
+// applied, unchanged. When the confirmation was lost, the next round stages
+// the objects again; if one of them fails to stage for a reason outside the
+// switch, such as an MLAG peer whose agent does not answer, the round would
+// leave it out, and the switch would roll the whole generation back at its
+// deadline and latch it. Such an entry is sent again as it was sent before,
+// so that the round confirms the generation, only when all of this holds:
+//
+//   - it is of the same SwitchConfig UID and generation, its object is the
+//     same revision as the one in this round, and the remembered send is
+//     recent;
+//   - its staging failed with an error (an object that changed, is in sync
+//     or is pending is not sent again) and the switch reported its
+//     configuration in place when it was observed in this round, so that
+//     the entry rewrites nothing if the transaction is no longer in flight;
+//   - the checks that guard any write pass again: claims, target, and the
+//     objects it depends on (for MLAG, the peer's objects) are unchanged
+//     since the send. A peer whose objects changed still prevents it.
+func (d *SwitchConfigDelivery) restageInFlight(ctx context.Context, sc *api.SwitchConfig, sources []compileSource, staged []*stagedEntry, report *deliveryReport) []*stagedEntry {
+	d.mu.Lock()
+	prior, ok := d.inflight[sc.Name]
+	d.mu.Unlock()
+	if !ok || prior.uid != sc.UID || prior.generation != sc.Generation || time.Now().After(prior.until) {
+		return staged
+	}
+	have := make(map[string]*stagedEntry, len(staged))
+	for _, e := range staged {
+		have[e.id] = e
+	}
+	restaged := false
+	var target *api.Switch
+	if len(staged) > 0 {
+		target = staged[0].sw
+	}
+	out := make([]*stagedEntry, 0, len(staged)+len(prior.entries))
+	for _, s := range sources {
+		id := sourceID(s.Kind, s.Obj.GetName())
+		if e := have[id]; e != nil {
+			out = append(out, e)
+			delete(have, id)
+			continue
+		}
+		e := prior.entries[id]
+		state, observed := report.sources[id]
+		if e == nil || !observed || state.status != metav1.ConditionFalse || !state.onSwitch || e.obj.GetUID() != s.Obj.GetUID() || e.obj.GetGeneration() != s.Obj.GetGeneration() {
+			continue
+		}
+		if _, err := d.recheckEntry(ctx, e); err != nil {
+			continue
+		}
+		if e.fresh != nil && e.fresh() != nil {
+			continue
+		}
+		if target != nil && !sameSwitchTarget(target, e.sw) {
+			continue
+		}
+		target = e.sw
+		report.sources[id] = pendingApply(fmt.Sprintf("Sent again unchanged to confirm generation %d, which the switch applied and verified; staging it again failed: %s", sc.Generation, state.message))
+		out = append(out, e)
+		restaged = true
+	}
+	if !restaged {
+		return staged
+	}
+	// Entries whose source is not in this round's list keep their place
+	// after the others.
+	for _, e := range staged {
+		if have[e.id] != nil {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 // stage runs the full per-kind check sequence for one object. If every check
 // passes, the request is returned for the generation instead of being written.
 func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, s compileSource, id string) (sourceApply, *stagedEntry) {
@@ -714,7 +835,9 @@ func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, 
 		if reason == "" {
 			reason = appliedReasonFailed
 		}
-		return failedApply(reason, err.Error()), nil
+		state := failedApply(reason, err.Error())
+		state.onSwitch = out.Status.Exists && out.Status.ConfigurationVerified
+		return state, nil
 	case entry != nil:
 		return pendingApply("Staged for the SwitchConfig generation"), entry
 	case out.Reason == "WritesDisabled":
@@ -974,6 +1097,7 @@ func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, s
 		return nil
 	}
 	results, switchReport, problem, err = d.confirm(ctx, connect, delivery, results, switchReport, err)
+	d.rememberInFlight(sc, staged, results, err)
 	if refused, ok := switchletRefused(sw.Name, err); ok {
 		// Refused before any handler ran: the outcome is known, nothing
 		// was written. The round fails as a whole, also a delivery of the
