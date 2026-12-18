@@ -169,9 +169,25 @@ reports `Ready=False`, reason `RequiresSwitchConfigDelivery`.
   `--switchconfig-ownership` on the manager and `--switchconfig-ownership-file`
   on the agent, the old claim is released with the next generation.
 
-An `Authoritative` `SwitchVLAN` is not delivered: it keeps its own write path and
-is not staged. Changing a delivered `SwitchVLAN` to `Authoritative` in place hands
-the VLAN over on the agent.
+An `Authoritative` `SwitchVLAN` is not delivered, and stays separate from the
+SwitchConfig generation by design: schema version 1 cannot express "remove every
+member the spec does not list", and the authoritative path has its own agent RPC,
+journal, save and recovery. So:
+
+- its write is not part of a generation's verification, confirmation or
+  rollback. The agent writes it and saves it at once, and confirms the save
+  itself;
+- the agent refuses it while a SwitchConfig generation is in flight, so a
+  rollback can neither undo it nor be undone by it;
+- the manager holds it while the staged rollout of the switch's Fabric holds
+  back the switch (Switch `status.pendingSwitchConfig`): the `SwitchVLAN`
+  reports `Ready=False`, reason `RolloutHeld`, and writes once the switch's batch
+  is released. This also holds a deletion with `deletionPolicy: Delete`; a
+  release (`Orphan`) changes no configuration and is not held.
+
+To get a generation's rollback for a VLAN, use `Owned` instead. Changing a
+delivered `SwitchVLAN` to `Authoritative` in place hands the VLAN over on the
+agent.
 
 ## Ownership and migration
 

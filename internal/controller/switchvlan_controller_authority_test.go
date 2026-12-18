@@ -581,3 +581,68 @@ func TestSwitchVLANAuthorityUnknownOwnership(t *testing.T) {
 		})
 	}
 }
+
+// An authoritative VLAN is not part of the SwitchConfig generation. While the
+// staged rollout holds back the switch, its writes wait too, and resume once
+// the switch is released (#141).
+func TestSwitchVLANAuthorityWaitsForTheStagedRollout(t *testing.T) {
+	t.Parallel()
+	v, s, a, c, r := authorityFixture(t)
+	hold := func(held bool) {
+		t.Helper()
+		sw := &api.Switch{}
+		if err := c.Get(t.Context(), client.ObjectKeyFromObject(s), sw); err != nil {
+			t.Fatal(err)
+		}
+		sw.Status.PendingSwitchConfig = nil
+		if held {
+			sw.Status.PendingSwitchConfig = &api.PendingSwitchConfig{Revision: "rev-2", Fabric: "fabric-a", Since: metav1.Now()}
+		}
+		if err := c.Update(t.Context(), sw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hold(true)
+	for range 4 {
+		if err := authorityReconcile(t, r, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(a.requests) != 0 {
+		t.Fatalf("an authoritative write reached a switch the rollout holds back: %#v", a.requests)
+	}
+	ready := meta.FindStatusCondition(getAuthorityVLAN(t, c, v).Status.Conditions, "Ready")
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != vlanReasonRolloutHeld || !strings.Contains(ready.Message, "fabric-a") {
+		t.Fatalf("Ready = %#v, want False with reason %s", ready, vlanReasonRolloutHeld)
+	}
+	hold(false)
+	acquireAuthority(t, r, v, a)
+	if !meta.IsStatusConditionTrue(getAuthorityVLAN(t, c, v).Status.Conditions, "Ready") {
+		t.Fatal("not ready after the rollout released the switch")
+	}
+
+	// Deletion with deletionPolicy Delete changes the switch and waits too.
+	hold(true)
+	got := getAuthorityVLAN(t, c, v)
+	got.Spec.DeletionPolicy = api.VLANDeletionPolicyDelete
+	if err := c.Update(t.Context(), got); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(t.Context(), got); err != nil {
+		t.Fatal(err)
+	}
+	requests := len(a.requests)
+	if err := authorityReconcile(t, r, v); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.requests) != requests || len(a.releases) != 0 {
+		t.Fatalf("deleting wrote to a switch the rollout holds back: %#v %#v", a.requests, a.releases)
+	}
+	hold(false)
+	if err := authorityReconcile(t, r, v); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.requests) != requests+1 || !a.requests[requests].Delete || len(a.releases) != 1 {
+		t.Fatalf("the deletion did not resume after the release: %#v %#v", a.requests, a.releases)
+	}
+}
