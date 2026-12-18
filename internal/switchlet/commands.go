@@ -385,7 +385,9 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 	st := api.SwitchCommandStatus{RequestID: req.ID, Command: req.Command, StartTime: &now, ExecutedBy: s.Username()}
 	def, verified, reason, err := s.admitCommand(ctx, cmd, now.Time)
 	switch {
-	case errors.Is(err, errServerTimeUnavailable):
+	case errors.Is(err, errServerTimeUnavailable), errors.Is(err, errRecordLocked):
+		// Both pass: the request is tried again, and refused as Expired if
+		// it is no longer valid by then.
 		s.cfg.Logf("not running SwitchCommand %s yet: %v", req.ID, err)
 		return retryBackoff
 	case err != nil:
@@ -435,7 +437,7 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 			reason, msg := api.SwitchCommandReasonRecordUnavailable, fmt.Sprintf("%v; the %s did not run", err, def.Name)
 			if errors.Is(err, errAlreadyRecorded) {
 				reason = api.SwitchCommandReasonAlreadyRun
-				msg = fmt.Sprintf("%v: the switch runs each id at most once, and the %s did not run again. Issue a new command with a new id", err, def.Name)
+				msg = alreadyRecordedMessage(s.commands.record, req, def.Name)
 			}
 			finish(&st, metav1.NewTime(s.cfg.Now()), api.SwitchCommandRefused, reason, msg, nil)
 			s.cfg.Logf("SwitchCommand %s refused: %s", req.ID, msg)
@@ -472,6 +474,22 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 	}
 	s.cfg.Logf("SwitchCommand %s: %s %s", req.ID, st.Phase, st.Reason)
 	return s.finishCommand(ctx, cmd, st, true)
+}
+
+// alreadyRecordedMessage says why a destructive request that was admitted
+// could not be recorded because the record holds its id by now: another
+// switchlet process that shares the record recorded it in between, as one
+// it started or as one it found Running without an entry.
+func alreadyRecordedMessage(rec *executedRecord, req *api.SwitchCommandRequest, name api.SwitchCommandName) string {
+	e, err := rec.Lookup(req.ID)
+	switch {
+	case err != nil:
+		return fmt.Sprintf("another switchlet process for this switch recorded request %s after this one admitted it, and the record cannot be read now (%v); the %s did not run on this process. Issue a new command with a new id", req.ID, err, name)
+	case e != nil && e.NeverStarted:
+		return fmt.Sprintf("another switchlet process for this switch found request %s Running before this one recorded it, and recorded it as never started, so it never runs; the %s did not run. Issue a new command with a new id", req.ID, name)
+	default:
+		return fmt.Sprintf("another switchlet process for this switch recorded request %s as started after this one admitted it; the switch runs each id at most once, and this process did not run the %s", req.ID, name)
+	}
 }
 
 // reportFoundRunning reports a request that status shows as started by
@@ -545,7 +563,12 @@ func (s *Switchlet) reportFoundRunning(ctx context.Context, cmd *api.SwitchComma
 			// The final status says the id never runs; that is true only
 			// once the record holds it, whatever status says later. Until
 			// then status stays Running and says why, and this is retried.
-			if err := s.recordNeverStarted(cmd, server); err != nil {
+			if err := s.recordNeverStarted(cmd, server); errors.Is(err, errRecordedAsStarted) {
+				// Another switchlet process started it after the lookup:
+				// it is judged again by its entry.
+				s.cfg.Logf("SwitchCommand %s: %v since it was found Running without an entry; judging it again", req.ID, err)
+				return retryBackoff
+			} else if err != nil {
 				return s.reportRecordPending(ctx, cmd, err)
 			}
 			msg = "status showed the reboot request running, but the switch's record of executed requests, which it writes before every reboot, held no entry for it: this switch never started it (the switchlet stopped before it could, or status was written by someone else). It did not run, and its id is now recorded, so it is not run again on this switch; issue a new command with a new id if the reboot is still wanted"
@@ -556,15 +579,31 @@ func (s *Switchlet) reportFoundRunning(ctx context.Context, cmd *api.SwitchComma
 	return s.finishCommand(ctx, cmd, st, true)
 }
 
+// errRecordedAsStarted marks an id that the record holds as a Reboot a
+// switchlet started, found when recording it as never started: another
+// process recorded it in between (see recordNeverStarted).
+var errRecordedAsStarted = errors.New("the record holds the request as started")
+
 // recordNeverStarted records the Reboot of cmd, found Running without an
 // entry in a record that vouches for it, as never started (see
 // neverStartedEntry), so that it is not run later. verified is
 // kube-apiserver's clock as just read: a full record may drop an entry
 // only with it (see droppable).
+//
+// An id that is already recorded counts only if it is recorded as never
+// started: an entry of a started Reboot, written by another switchlet
+// process since the lookup, is errRecordedAsStarted.
 func (s *Switchlet) recordNeverStarted(cmd *api.SwitchCommand, verified time.Time) error {
 	err := s.commands.record.Add(neverStartedEntry(cmd.Spec.Request, cmd.UID, verified), verified)
-	if err != nil && !errors.Is(err, errAlreadyRecorded) {
+	if !errors.Is(err, errAlreadyRecorded) {
 		return err
+	}
+	e, lerr := s.commands.record.Lookup(cmd.Spec.Request.ID)
+	switch {
+	case lerr != nil:
+		return lerr
+	case e == nil || !e.NeverStarted:
+		return fmt.Errorf("request %s: %w", cmd.Spec.Request.ID, errRecordedAsStarted)
 	}
 	return nil
 }

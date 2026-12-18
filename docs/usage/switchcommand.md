@@ -105,8 +105,12 @@ status:
   Grant that write to nobody but the switch.
 - One switchlet serves a switch. A second switchlet process for the same
   switch (for example a second agent started by hand) would find the first
-  one's `Running` request and report it `Interrupted` while it still runs;
-  run one agent in switchlet mode per switch.
+  one's `Running` request and report it `Interrupted` while it still runs.
+  If both share the record, a `Reboot` still runs at most once: when one
+  records the id as never started before the other records it as started,
+  the `Reboot` does not run and both say so (reason `AlreadyRun` names the
+  other process); a process never claims that a `Reboot` the other one
+  started was never started. Run one agent in switchlet mode per switch.
 - The switch runs requests only from a `SwitchCommand` whose controller
   owner reference is its own `Switch` object: the tag in the switch's
   identity is derived from that object's UID. A `SwitchCommand` left behind
@@ -208,9 +212,12 @@ object's UID.
   `flock` on the directory, from reading the file to replacing it, so two
   agents that share the directory (which they must not: one switchlet
   serves a switch) cannot write over each other's entries. An agent that
-  cannot take the lock within 2 seconds refuses the `Reboot` with reason
-  `RecordUnavailable` ("another process holds its lock") rather than
-  wait; the kernel releases the lock when the process that holds it ends,
+  cannot take the lock within 2 seconds while it checks a new `Reboot`
+  writes nothing and tries again later (the request is refused as
+  `Expired` if it is no longer valid by then); one that cannot take it
+  when it records a `Reboot` it already marked `Running` refuses that
+  `Reboot` with reason `RecordUnavailable` ("another process holds its
+  lock") rather than wait; the kernel releases the lock when the process that holds it ends,
   so an agent that died leaves none behind. Each write also carries a
   random name, so that a write over this agent's own by one that did not
   read it is noticed like a record that went back (see below).
