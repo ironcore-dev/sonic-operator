@@ -7,8 +7,6 @@ package sonic
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"os/exec"
 	"reflect"
 	"testing"
 
@@ -42,15 +40,8 @@ func TestNetworkLoopbackEnginePersistenceRecovery(t *testing.T) {
 	saved := `{}`
 	readSaved := func() ([]byte, error) { return []byte(saved), nil }
 	m.readSavedPortConfig = readSaved
-	kernel := `[{"ifname":"Loopback0","addr_info":[{"family":"inet","local":"10.1.0.1","prefixlen":32,"scope":"global"}]}]`
-	ctx := context.WithValue(t.Context(), routingCommandRunnerKey{}, routingCommandRunner(func(cmd *exec.Cmd) ([]byte, error) {
-		switch {
-		case reflect.DeepEqual(cmd.Args, []string{"ip", "-j", "address", "show", "dev", "Loopback0"}):
-			return []byte(kernel), nil
-		default:
-			return nil, fmt.Errorf("unexpected command %v", cmd.Args)
-		}
-	}))
+	kernel := &fakeKernel{addrs: map[string][]netlink.Addr{"Loopback0": {kernelAddr(t, "10.1.0.1/32", 0)}}}
+	ctx := withKernel(noCommands(t), kernel)
 	r := &agent.NetworkRequest{Kind: "L3Interface", OwnerID: "loopback-owner", Spec: json.RawMessage(`{"name":"Loopback0","addresses":["10.1.0.1/32"]}`)}
 	got, st := m.GetNetworkResource(ctx, r)
 	if st != nil || !got.ConfigurationVerified || !got.RuntimeVerified || got.PersistenceVerified || *saves != 0 {
@@ -63,7 +54,7 @@ func TestNetworkLoopbackEnginePersistenceRecovery(t *testing.T) {
 	// Simulate restart: only durable journal and native database survive.
 	m = &SonicAgent{networkJournalDir: m.networkJournalDir, clientPool: m.clientPool, linkByName: m.linkByName, readSavedPortConfig: readSaved, saveConfig: func(context.Context) *agent.Status { *saves++; return nil }}
 	saved = `{"LOOPBACK_INTERFACE":{"Loopback0":{},"Loopback0|10.1.0.1/32":{}}}`
-	kernel = `[{"ifname":"Loopback0","addr_info":[]}]`
+	kernel.addrs = map[string][]netlink.Addr{}
 	got, st = m.EnsureNetworkResource(ctx, r)
 	if st != nil || !got.ConfigurationVerified || !got.PersistenceVerified || got.RuntimeVerified {
 		t.Fatalf("recovered persistence must be independent of missing kernel address: %+v %+v", got, st)

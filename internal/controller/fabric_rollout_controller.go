@@ -700,9 +700,12 @@ func (in *rolloutInput) recordFailures(st *api.FabricRolloutStatus, names []stri
 // do not fit into the list; naming them could take the message, and the
 // object, past any size): they count as reported from this step on, and
 // the resume that ends the pause acknowledges them, so a resume
-// acknowledges only failures a message named or counted.
+// acknowledges only failures a message named or counted. An aborted
+// rollout does not pause for them (the phase Aborted lists them), but a
+// sticky pause that replaced the phase Aborted still names them: its resume
+// ends the abort as well.
 func (in *rolloutInput) pauseForFailures(st *api.FabricRolloutStatus, failedNow []string, unlisted int, unknown string) {
-	if (len(failedNow) == 0 && unlisted == 0) || !in.pauseOnFailure() || st.Aborted {
+	if (len(failedNow) == 0 && unlisted == 0) || !in.pauseOnFailure() || (st.Aborted && !stickyPause(st)) {
 		return
 	}
 	failed := strings.Join(failedNow, ", ")
@@ -963,8 +966,10 @@ func (in *rolloutInput) joinOutOfOrderApplies(st *api.FabricRolloutStatus, names
 // change a second member of the group, so the compiler holds it again (a
 // written generation like a change, see rolloutDecision), and gate releases
 // it after that member. A switch that may be changing whatever the manager
-// sends (rank 0) is never withdrawn. A compile that read the batch before
-// this step may still send it once, as after an abort.
+// sends (rank 0) is never withdrawn. The delivery checks the release again
+// immediately before it records the attempt (see rolloutHoldsSend); only a
+// step between that check and the record can still be followed by one send,
+// as after an abort.
 func (in *rolloutInput) withdrawUnsent(st *api.FabricRolloutStatus, names []string) []string {
 	var withdrawn []string
 	st.Batch = slices.DeleteFunc(st.Batch, func(r api.FabricRolloutRelease) bool {
@@ -1319,7 +1324,7 @@ func (in *rolloutInput) gate(st *api.FabricRolloutStatus, c string, groups []rel
 		}
 		for _, u := range unsettled {
 			if pendingRevision(in.members[u], in.fabric) == "" || inBatch(st, u) {
-				return false, "", fmt.Sprintf("%s (%s %s %s, and no newer revision is pending for it)", c, g.kind, u, in.unsettled(st, u))
+				return false, "", fmt.Sprintf("%s (%s %s %s, and no newer revision is pending for it%s)", c, g.kind, u, in.unsettled(st, u), in.heldUnsentNote(c))
 			}
 		}
 		if len(unsettled) == 0 {
@@ -1342,6 +1347,22 @@ func (in *rolloutInput) gate(st *api.FabricRolloutStatus, c string, groups []rel
 		}
 	}
 	return true, "", ""
+}
+
+// heldUnsentNote says, for a switch whose written generation the push
+// delivery never sent (see idleUnsent), that this push is what waits, and
+// why the compiler does not send it while the switch is stalled; "" for
+// any other switch.
+func (in *rolloutInput) heldUnsentNote(name string) string {
+	if !in.idleUnsent(name) {
+		return ""
+	}
+	sc := in.configs[name]
+	note := fmt.Sprintf("; %s's written generation %d was never sent, and the compiler holds it until %s is released", name, sc.Generation, name)
+	if refusesPush(sc) {
+		note += fmt.Sprintf(" (its agent refused a push as switchlet, reason %s, so it is not sent while %s is stalled)", networkReasonSwitchletRefusesPush, name)
+	}
+	return note
 }
 
 // selectBatch picks the next batch: at most batchSize switches from stage

@@ -50,6 +50,7 @@ var (
 	allowTrafficPolicy      = flag.Bool("allow-traffic-policy", false, "Deprecated: use the write ceiling group traffic-policy. Allow ACL and QoS configuration when network configuration is enabled and read-only is disabled")
 	allowRedundancy         = flag.Bool("allow-redundancy", false, "Deprecated: use the write ceiling group redundancy. Allow MLAG and EVPN/VXLAN configuration when network configuration is enabled and read-only is disabled")
 	networkJournalDir       = flag.String("network-journal-dir", "", "Private persistent absolute network journal directory; required for network writes and all cooperating writers after first use")
+	sonicContainerSocket    = flag.String("sonic-container-socket", "", "Docker Engine API socket of the switch (for example /var/run/docker.sock, mounted into the agent container). Needed by the kinds whose checks run in a SONiC container (StaticRoute, BGP, BGPPeer, DHCPRelay, MLAG, EVPN kinds, Scheduler, buffer kinds). Access to this socket is root on the switch. Unset: those checks are refused")
 	writeCeiling            = flag.String("write-ceiling", "", "Local write ceiling, fixed on the switch: \""+ceiling.ObserveOnly+"\" or a comma-separated list of the table groups the agent may write (base, network, traffic-policy, redundancy, frr-migration, authoritative-vlans, breakout, host, artifacts, reboot). The controller cannot raise it. Replaces --read-only and the --allow-* write flags; when those are also given, only what both permit is allowed. Unset: the deprecated flags apply, which default to observe-only")
 )
 
@@ -588,6 +589,10 @@ func StartServer() {
 	if err != nil {
 		log.Fatalf("failed to create SonicRedisAgent: %v", err)
 	}
+	if err := swAgent.SetContainerAccess(context.Background(), *sonicContainerSocket); err != nil {
+		log.Fatalf("invalid SONiC container access: %v", err)
+	}
+	sonic.LogContainerAccess(swAgent.ContainerAccess())
 	if err := configureVLANAuthorityJournal(swAgent, *vlanAuthorityJournalDir, writes.Allows(ceiling.AuthoritativeVLANs), writes.ObserveOnly()); err != nil {
 		log.Fatalf("invalid VLAN authority journal configuration: %v", err)
 	}

@@ -44,7 +44,7 @@ func TestEVPNRealRedisPreflightNoWrites(t *testing.T) {
 	}{
 		{"unreviewed consumer", "sha256sum", "unreviewed file"},
 		{"consumer stopped", "supervisorctl", "frrcfgd STOPPED"},
-		{"management underlay", "route get", `[{"dev":"eth0","from":"192.0.2.1"}]`},
+		{"management underlay", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, _ := evpnRedisFixture(t)
@@ -53,11 +53,18 @@ func TestEVPNRealRedisPreflightNoWrites(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx := evpnTestCommands(t, evpnTestFRR, func(cmd *exec.Cmd) ([]byte, error, bool) {
-				if strings.Contains(strings.Join(cmd.Args, " "), tc.command) {
+				if tc.command != "" && strings.Contains(strings.Join(cmd.Args, " "), tc.command) {
 					return []byte(tc.output), nil, true
 				}
 				return nil, nil, false
 			})
+			if tc.command == "" {
+				ctx = withKernel(ctx, evpnTestKernel(t, func(k *fakeKernel) {
+					r := k.routes["192.0.2.2 from 192.0.2.1"]
+					r.LinkIndex = 1 // eth0
+					k.routes["192.0.2.2 from 192.0.2.1"] = r
+				}))
+			}
 			if _, st := m.EnsureNetworkResource(ctx, evpnTestRequest("VLANVNI", evpnTestMap)); st == nil {
 				t.Fatal("unsafe native/underlay evidence passed")
 			}

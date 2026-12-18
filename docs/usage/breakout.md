@@ -107,6 +107,38 @@ device children, or prune interface CRs. There is no breakout finalizer. To merg
 back, explicitly change `spec.mode` to the supported original mode with write
 gates still enabled, confirm runtime/save status, then remove the claim if desired.
 
+## Not delivered through SwitchConfig
+
+Breakout stays on its own write path: the `SwitchPortBreakout` reconciler calls
+the agent directly. With `--deliver-switchconfig` the compiler still records an
+observed `BREAKOUT_CFG` key and a `Manage` breakout in `spec.breakouts`, but the
+agent's transaction engine does not apply them, a breakout is not staged, and a
+failed generation does not roll a breakout back. Moving breakout onto the
+transaction engine is on hold because a rollback could not yet be shown to
+restore the previous port layout on any switch the project tests against.
+
+What the agent runs on the switch:
+
+- `python3` with the SONiC Python packages (`portconfig`, `config_mgmt`), to
+  read the platform's breakout modes and to validate CONFIG_DB. This also
+  applies to observation.
+- the platform files under `/usr/share/sonic/device` (`platform.json`,
+  `hwsku.json`).
+- the `config` CLI of sonic-utilities (`config interface breakout`), only when
+  the layout changes.
+
+The published agent image is distroless and contains none of these, and the
+documented container run does not mount `/usr/share/sonic/device`. From that
+image the agent refuses breakout with a message that names what is missing,
+before it reads, records or changes anything. Breakout works only with an agent
+that runs where these programs and files are available.
+
+The SONiC-VS image of the lab (`x86_64-kvm_x86_64-r0`, HwSKU `Force10-S6000`)
+ships no `platform.json` and no `BREAKOUT_CFG`, so SONiC itself offers no
+breakout mode there. Lab scenario `047-port-breakout` checks that observing a
+breakout from the published image reports the missing programs and changes
+nothing.
+
 ## Development verification
 
 Controller tests use fake clients and no hardware:

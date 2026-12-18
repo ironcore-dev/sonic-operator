@@ -4,6 +4,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -552,9 +553,21 @@ func (d *SwitchConfigDelivery) network(kind string) *NetworkReconciler {
 	return &r
 }
 
+// sendGate returns why a generation must not be sent now, or "": it is
+// asked immediately before the generation is recorded as attempted, after
+// the connection and the agent's answer, which can take long enough for the
+// staged rollout to withdraw or abort a release the compiler read.
+type sendGate func(ctx context.Context, sc *api.SwitchConfig) (string, error)
+
 // deliver runs one delivery round for generation sc.Generation and writes
 // the SwitchConfig status.
 func (d *SwitchConfigDelivery) deliver(ctx context.Context, sc *api.SwitchConfig, sources []compileSource, result compileResult) (*deliveryReport, error) {
+	return d.deliverGated(ctx, sc, sources, result, nil)
+}
+
+// deliverGated is deliver with a gate asked right before the send (see
+// sendGate); nil asks nothing.
+func (d *SwitchConfigDelivery) deliverGated(ctx context.Context, sc *api.SwitchConfig, sources []compileSource, result compileResult, gate sendGate) (*deliveryReport, error) {
 	report := &deliveryReport{sources: map[string]sourceApply{}}
 	if sc.Generation <= 0 || sc.UID == "" {
 		return report, nil
@@ -593,7 +606,7 @@ func (d *SwitchConfigDelivery) deliver(ctx context.Context, sc *api.SwitchConfig
 	if len(staged) > 0 || ownership != nil {
 		// send records the attempt in attemptedGeneration itself,
 		// immediately before its first call that can change the switch.
-		if err := d.send(ctx, sc, staged, ownership, report); err != nil {
+		if err := d.send(ctx, sc, staged, ownership, report, gate); err != nil {
 			return nil, err
 		}
 		if ownership != nil && report.switchReport != nil {
@@ -829,13 +842,45 @@ func (d *SwitchConfigDelivery) sendTarget(ctx context.Context, sc *api.SwitchCon
 	return sw
 }
 
+// errNotSendable stops a round that sends nothing, without an error.
+var errNotSendable = errors.New("nothing is sent in this round")
+
+func ignoreNotSendable(err error) error {
+	if errors.Is(err, errNotSendable) {
+		return nil
+	}
+	return err
+}
+
+// sendable repeats the dependency checks of the staged entries (refresh)
+// and then asks gate, if any, whether the generation may be sent now. It
+// returns the entries to send, or errNotSendable when no entry is left of
+// those there were or gate holds the generation: the round then failed as
+// one that sent nothing, and the compiler holds the generation again.
+func sendable(ctx context.Context, gate sendGate, sc *api.SwitchConfig, staged []*stagedEntry, report *deliveryReport) ([]*stagedEntry, error) {
+	staged, ready := refresh(staged, report)
+	if !ready {
+		return nil, errNotSendable
+	}
+	if gate == nil {
+		return staged, nil
+	}
+	held, err := gate(ctx, sc)
+	if err != nil || held == "" {
+		return staged, err
+	}
+	report.nothingSent = true
+	report.failRound(staged, sourceApply{status: metav1.ConditionUnknown, reason: compiledReasonRolloutPending, message: held})
+	return nil, errNotSendable
+}
+
 // send delivers the staged entries as one generation and records each result.
 // Everything that can stop the round without contacting a handler is checked
 // first, and the agent must answer a read-only call on the connection; only
 // then is the generation recorded as attempted (recordSend, persisted), and
 // the first call that can change the switch follows. It returns an error only
 // when that record could not be written; nothing was sent then.
-func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, staged []*stagedEntry, ownership *agent.SwitchConfigOwnership, report *deliveryReport) error {
+func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, staged []*stagedEntry, ownership *agent.SwitchConfigOwnership, report *deliveryReport, gate sendGate) error {
 	// fail fails the round as a whole, whatever entries it carries: a
 	// delivery of the ownership only has none, and is not applied either.
 	fail := func(reason, message string) {
@@ -899,9 +944,9 @@ func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, s
 		unreached(appliedReasonFailed, fmt.Sprintf("the agent did not answer a read-only call, so nothing was sent: %v", err))
 		return nil
 	}
-	staged, ready := refresh(staged, report)
-	if !ready {
-		return nil
+	staged, err := sendable(ctx, gate, sc, staged, report)
+	if err != nil {
+		return ignoreNotSendable(err)
 	}
 	// From here on a call that can change the switch may be issued: record
 	// the attempt first, so that a send whose outcome is lost (a failed

@@ -4,7 +4,6 @@ package sonic
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
@@ -130,21 +129,16 @@ func mlagNativeStatus(ctx context.Context, s mlagSpec) (*mlagNativeEvidence, err
 	// Probe only required LAGs: unrelated interfaces such as pimreg can emit
 	// null fields. Keep strict evidence validation for every queried LAG.
 	for _, name := range append([]string{s.PeerLink}, s.Members...) {
-		data, err = mlagCommand(ctx, "ip", "-j", "link", "show", "dev", name)
+		state, err := kernelLinkState(ctx, name)
 		if err != nil {
 			return e, fmt.Errorf("MLAG kernel link probe: %w", err)
 		}
-		var links []map[string]json.RawMessage
-		if err := mlagJSON(data, &links, false); err != nil {
-			return e, err
+		link := mlagKernelLink{Name: state.Name, Flags: []string{}, OperState: state.OperState}
+		if state.Up {
+			link.Flags = append(link.Flags, "UP")
 		}
-		if len(links) != 1 {
-			return e, fmt.Errorf("MLAG kernel probe requires exactly one link for %s", name)
-		}
-		row := links[0]
-		var link mlagKernelLink
-		if json.Unmarshal(row["ifname"], &link.Name) != nil || json.Unmarshal(row["flags"], &link.Flags) != nil || json.Unmarshal(row["operstate"], &link.OperState) != nil || link.Name != name {
-			return e, fmt.Errorf("incomplete kernel link evidence")
+		if state.LowerUp {
+			link.Flags = append(link.Flags, "LOWER_UP")
 		}
 		if _, duplicate := e.Links[link.Name]; duplicate {
 			return e, fmt.Errorf("duplicate kernel link %s", link.Name)

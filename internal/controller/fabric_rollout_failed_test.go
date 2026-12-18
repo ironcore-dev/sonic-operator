@@ -353,3 +353,28 @@ func TestRolloutNamesEveryFailureAResumeAcknowledges(t *testing.T) {
 		}
 	})
 }
+
+// kubermatic-labs/sonic-operator#122 (seeds 26701 and 27383 of
+// TestRolloutRandomSteps): a switch rolls back while the rollout is aborted
+// and, at the same time, paused until a resume for another reason (here an
+// out-of-order apply; the pause replaces the phase Aborted). The resume ends
+// both and acknowledges the failure, so the pause's message names it.
+//
+// Before, an aborted rollout added no failure to the message of a sticky
+// pause, and only the phase Aborted listed failures: the resume acknowledged
+// a failure no message named.
+func TestRolloutFailureWhileAbortedAndPausedIsNamed(t *testing.T) {
+	f := newStepFixture(t, api.FabricRollout{})
+	f.converged("a", nil)
+	f.written("a", "R1", true)
+	prev := &api.FabricRolloutStatus{Phase: api.FabricRolloutPaused, Reason: api.FabricRolloutReasonOutOfOrderApply, Aborted: true,
+		BatchNumber: 2, Stalled: []string{"a"}, Message: "Batch 2: an out-of-order apply"}
+	f.failed("a")
+	st := f.step(prev)
+	if st.Reason != api.FabricRolloutReasonOutOfOrderApply || len(st.Failed) != 1 {
+		t.Fatalf("setup: want the sticky pause kept and the failure listed: %s/%s failed %v", st.Phase, st.Reason, st.Failed)
+	}
+	if !strings.Contains(st.Message, "a rolled back") {
+		t.Fatalf("the failure that the resume acknowledges is not named: %s", st.Message)
+	}
+}

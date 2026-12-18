@@ -198,6 +198,44 @@ func rolloutReleases(st *api.FabricRolloutStatus, name, revision string, changed
 	return released || (!changed && slices.Contains(st.Stalled, name) && !refusesPush(sc))
 }
 
+// rolloutHoldsSend says why the push delivery must not send the written
+// generation of sc now, or "": the compiler released it from a rollout
+// status it read before the delivery connected, and the rollout may have
+// withdrawn the release or aborted since. The Fabric and the SwitchConfig
+// are read again without the cache and decided as rolloutDecision would
+// decide a written generation that was never sent. A generation the
+// delivery may have sent already is retried, as by rolloutDecision. What
+// remains is the time between this read and the persisted attempt.
+func (r *SwitchConfigReconciler) rolloutHoldsSend(ctx context.Context, sw *api.Switch, sc *api.SwitchConfig) (string, error) {
+	name := sw.Labels[api.FabricLabel]
+	if !r.StagedRollout || name == "" {
+		return "", nil
+	}
+	fresh := &api.SwitchConfig{}
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(sc), fresh); err != nil {
+		return "", fmt.Errorf("get SwitchConfig %s/%s: %w", sc.Namespace, sc.Name, err)
+	}
+	if fresh.Generation != sc.Generation || !r.unsentGeneration(sw, fresh) {
+		// A newer generation is delivered by its own round.
+		return "", nil
+	}
+	fabric := &api.Fabric{}
+	if err := r.reader().Get(ctx, client.ObjectKey{Name: name}, fabric); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("get Fabric %s: %w", name, err)
+	}
+	if fabric.Spec.Rollout == nil || !fabric.DeletionTimestamp.IsZero() {
+		return "", nil
+	}
+	revision := switchConfigRevision(&fresh.Spec)
+	if rolloutReleases(fabric.Status.Rollout, sw.Name, revision, false, fresh) {
+		return "", nil
+	}
+	return fmt.Sprintf("the %s: the rollout withdrew the release or was aborted before the generation was sent, so generation %d was not sent", rolloutSummary(name, revision), sc.Generation), nil
+}
+
 // unsentGeneration reports whether the delivery never sent a changed
 // SwitchConfig generation, nor reported it applied. A switchlet switch
 // watches its SwitchConfig, so for it writing a generation is sending it.

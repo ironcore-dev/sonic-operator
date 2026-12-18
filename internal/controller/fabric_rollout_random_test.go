@@ -258,16 +258,18 @@ func (r *randomRollout) vrfOf(revision string) string {
 }
 
 // canDeliver reports whether the push delivery would send the switch's
-// written generation now: it was not sent, or its send was lost, no newer
-// revision is held, and the batch lists the revision, or the rollout lists
-// the switch as stalled and is not aborted. It changes nothing.
+// written generation now, while no newer revision is held: one it never
+// sent while the batch lists the revision, or the rollout lists the switch
+// as stalled and is not aborted; one whose send was lost at any time, as
+// the compiler does not hold a generation it may have sent (see
+// unsentPushGeneration). It changes nothing.
 func (r *randomRollout) canDeliver(name string) bool {
 	sw, sc := r.in.members[name], r.in.configs[name]
 	if sw == nil || sw.UsesSwitchlet() || !r.in.unconverged(name) || pendingRevision(sw, stepFabric) != "" || r.sending[name] == sc.Generation {
 		return false
 	}
-	if sc.Status.AttemptedGeneration >= sc.Generation && r.lost[name] != sc.Generation {
-		return false
+	if sc.Status.AttemptedGeneration >= sc.Generation {
+		return r.lost[name] == sc.Generation
 	}
 	return rolloutReleases(r.st, name, sw.Status.SwitchConfigRevision, false, sc)
 }
@@ -375,6 +377,22 @@ func (r *randomRollout) event() string {
 			r.setAgent(n, !r.agentSwitchlet[n])
 			return fmt.Sprintf("the agent of %s runs as switchlet: %t", n, r.agentSwitchlet[n])
 		}
+	default:
+		// A stale refusal: the agent of a push switch runs as switchlet for
+		// a while, refuses the delivery of the written generation
+		// (SwitchletRefusesPush; the generation counts as attempted), and
+		// runs as push agent again. Rare by the events above alone.
+		if n := r.pick(func(n string) bool { return r.canDeliver(n) && !r.agentSwitchlet[n] }); n != "" {
+			r.setAgent(n, true)
+			r.deliver(n, true)
+			r.setAgent(n, false)
+			// The switchlet was replaced before it applied anything, and a
+			// newer change follows.
+			delete(r.applying, n)
+			delete(r.hidden, n)
+			r.compile(n)
+			return fmt.Sprintf("the agent of %s refuses a push as switchlet and runs as push agent again; compile %s", n, n)
+		}
 	}
 	return "nothing"
 }
@@ -444,11 +462,32 @@ func (r *randomRollout) excuse(n string) {
 	}
 }
 
+// staleRefusalRoutes counts the steps that reached the routes of a stale
+// switchlet refusal: a push switch whose SwitchConfig records
+// SwitchletRefusesPush and whose written generation was never sent (any),
+// listed as stalled, or joined to the batch; and the steps that withdrew an
+// unsent release.
+var staleRefusalRoutes struct{ any, stalled, joined, withdrawn int }
+
 // step runs one rollout step and checks the properties.
 func (r *randomRollout) step() {
 	r.t.Helper()
 	r.in.now = r.in.now.Add(time.Second)
 	r.st = r.stepFixture.step(r.st)
+	if strings.Contains(r.st.Message, "is withdrawn before the manager sent it") {
+		staleRefusalRoutes.withdrawn++
+	}
+	for _, n := range r.names {
+		if sw, sc := r.in.members[n], r.in.configs[n]; sw != nil && !sw.UsesSwitchlet() && refusesPush(sc) && r.in.idleUnsent(n) {
+			if slices.ContainsFunc(r.st.Batch, func(rel api.FabricRolloutRelease) bool { return rel.Switch == n && rel.Joined }) {
+				staleRefusalRoutes.joined++
+			}
+			if slices.Contains(r.st.Stalled, n) {
+				staleRefusalRoutes.stalled++
+			}
+			staleRefusalRoutes.any++
+		}
+	}
 	msg := r.st.Message
 	// Who the message names.
 	for f := range r.failedAt {
@@ -626,12 +665,18 @@ func newRandomRollout(t *testing.T, seed uint64) *randomRollout {
 // complete once the events stop.
 func TestRolloutRandomSteps(t *testing.T) {
 	enableSwitchletDelivery(t, true)
-	// ROLLOUT_RANDOM_SEEDS runs more seeds locally.
-	seeds, events := uint64(300), 120
+	staleRefusalRoutes = struct{ any, stalled, joined, withdrawn int }{}
+	// ROLLOUT_RANDOM_SEEDS runs more seeds locally; ROLLOUT_RANDOM_FIRST_SEED
+	// starts at another seed (ROLLOUT_RANDOM_FIRST_SEED=26701
+	// ROLLOUT_RANDOM_SEEDS=1 runs seed 26701 only).
+	first, seeds, events := uint64(1), uint64(300), 120
 	if v, err := strconv.ParseUint(os.Getenv("ROLLOUT_RANDOM_SEEDS"), 10, 64); err == nil && v > 0 {
 		seeds = v
 	}
-	for seed := uint64(1); seed <= seeds; seed++ {
+	if v, err := strconv.ParseUint(os.Getenv("ROLLOUT_RANDOM_FIRST_SEED"), 10, 64); err == nil && v > 0 {
+		first = v
+	}
+	for seed := first; seed < first+seeds; seed++ {
 		r := newRandomRollout(t, seed)
 		r.trace = append(r.trace, fmt.Sprintf("seed %d, batchSize %d, groups %v", seed, r.in.batchSize(), r.groups))
 		for range events {
@@ -641,5 +686,13 @@ func TestRolloutRandomSteps(t *testing.T) {
 			r.trace = append(r.trace, fmt.Sprintf("%s -> %s/%s batch %v stalled %v", ev, r.st.Phase, r.st.Reason, releaseNames(r.st.Batch), r.st.Stalled))
 		}
 		r.drain()
+	}
+	rt := staleRefusalRoutes
+	t.Logf("steps with a stale switchlet refusal and a written generation never sent: %d, listed as stalled %d, joined %d; steps that withdrew an unsent release: %d",
+		rt.any, rt.stalled, rt.joined, rt.withdrawn)
+	// The joined route and the withdrawal next to a rejoined switch are
+	// rare here; fabric_rollout_stale_refusal_test.go covers them.
+	if first == 1 && seeds >= 300 && (rt.any == 0 || rt.stalled == 0) {
+		t.Errorf("the model no longer reaches a stale switchlet refusal (%d steps, %d listed as stalled)", rt.any, rt.stalled)
 	}
 }
