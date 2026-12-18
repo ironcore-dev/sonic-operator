@@ -154,10 +154,14 @@ reports `Ready=False`, reason `RequiresSwitchConfigDelivery`.
   Members added before the switch to delivery count as already there.
 - A member whose tagging mode someone changed on the switch is no longer the
   operator's and stays.
-- To change a tagging mode, or to move an untagged port to another VLAN, first
-  remove the member, wait for `Ready=True`, then add it again. SONiC does not
-  change the mode of an existing member, and adding a port to its new VLAN before
-  it left the old one is refused.
+- To change a tagging mode, first remove the member, wait for `Ready=True`,
+  then add it again. SONiC does not change the mode of an existing member.
+- An untagged port can move between two `Owned` VLANs in one generation: one
+  `SwitchVLAN` drops it, another adds it untagged. The agent writes the removal
+  first and adds the port to its new VLAN only once SONiC took it out of the old
+  one (APPL_DB), and a rollback moves it back in the same order. If SONiC does
+  not take it out within 15 seconds, the generation fails and is rolled back.
+  The port can also still be moved in two steps as before.
 - `deletionPolicy: Delete` is not available; deleting the `SwitchVLAN` leaves the
   VLAN and its members on the switch.
 - A `SwitchVLAN` that is deleted and created again has a new UID, and the agent

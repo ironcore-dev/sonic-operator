@@ -404,15 +404,34 @@ func (g *networkGroup) Restore(ctx context.Context, data []byte) error {
 		return err
 	}
 	touched := touchedNetworkFields(snap.Journal, current, snap.DB, db)
-	from, to := touched.restrict(db), touched.restrict(snap.DB)
-	if !reflect.DeepEqual(from, to) {
+	to := touched.restrict(snap.DB)
+	// A port that moved between VLANs moves back in two steps, as it moved
+	// (see casVLANChangeOrdered).
+	covered := vlanChangeDB{}
+	for _, r := range current.Records {
+		maps.Copy(covered, r.Owned)
+	}
+	for step := 0; ; step++ {
+		from := touched.restrict(db)
+		if reflect.DeepEqual(from, to) {
+			break
+		}
+		if step == 2 {
+			return fmt.Errorf("CONFIG_DB changed during network restore; retrying")
+		}
 		m.configDirty = true
-		applied, err := m.casVLANChange(ctx, raw, from, to)
+		applied, done, err := m.casVLANChangeOrdered(ctx, raw, from, to, covered)
 		if err != nil {
 			return fmt.Errorf("network restore write outcome uncertain: %w", err)
 		}
 		if !applied {
 			return fmt.Errorf("CONFIG_DB changed during network restore; retrying")
+		}
+		if done {
+			break
+		}
+		if db, raw, err = m.vlanChangeSnapshot(ctx); err != nil {
+			return err
 		}
 	}
 	restored := *snap.Journal
