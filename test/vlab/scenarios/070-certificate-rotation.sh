@@ -102,8 +102,20 @@ vlab::log "${SL_SW}: connected through the rotation and a minute past the old ce
 serial1="$(sl::cert_field -serial)"
 [[ -n "${serial1}" && "${serial1}" != "${serial0}" ]] || vlab::die "${SL_SW}: the switch still holds certificate ${serial0}"
 [[ "$(sl::cert_cn)" == "${identity}" ]] || vlab::die "${SL_SW}: the renewed certificate is for $(sl::cert_cn), want ${identity}"
-[[ "$(epoch "$(cert_date enddate)")" == "${na1}" ]] || vlab::die "${SL_SW}: the certificate on the switch does not match the Lease's notAfter"
-life1=$((na1 - $(epoch "$(cert_date startdate)")))
+# A short certificate is renewed when two thirds of its lifetime from its
+# backdated notBefore have passed, so the switch may have renewed again by
+# now: compare with what the Lease records now, which the switchlet writes
+# just after it installs a certificate.
+cert_matches_lease() {
+  local annotated
+  annotated="$(not_after_annotation)"
+  [[ -n "${annotated}" && "$(epoch "$(cert_date enddate)")" == "$(epoch "${annotated}")" ]]
+}
+vlab::wait_for 30 2 "the certificate on ${SL_SW} to match the Lease's notAfter" cert_matches_lease ||
+  vlab::die "${SL_SW}: the certificate on the switch (notAfter $(cert_date enddate)) does not match the Lease's notAfter $(not_after_annotation)"
+na_now="$(epoch "$(cert_date enddate)")"
+((na_now >= na1)) || vlab::die "${SL_SW}: the certificate on the switch ends before the one the Lease recorded at the rotation"
+life1=$((na_now - $(epoch "$(cert_date startdate)")))
 ((life1 <= life)) ||
   vlab::die "${SL_SW}: the renewed certificate is valid for ${life1}s, the one it replaced for ${life}s: the renewal grew the lifetime"
 grep -q "client certificate renewed" <<<"$(sl::agent_log "${since}")" ||
