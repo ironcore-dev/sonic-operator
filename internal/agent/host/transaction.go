@@ -288,9 +288,15 @@ func (g *hostGroup) Snapshot(ctx context.Context) ([]byte, error) {
 		snap := hostTxnSnapshot{Version: hostTxnSnapshotVersion, Claim: *g.claimOf(r), Rows: writableRows(db, g.tables()), Files: files}
 		if g.management {
 			snap.RolledBack = r.RolledBack
-			if rt, err := g.n.Snapshot(locked); err == nil {
-				snap.Runtime = &rt
+			// Without the runtime (addresses, routes, rules, active MAC) a
+			// restore could put back only the rows and files. A failed read
+			// refuses the transaction before anything is written, also when
+			// it would succeed moments later in EnsureWithin.
+			rt, err := g.n.Snapshot(locked)
+			if err != nil {
+				return fmt.Errorf("read the management runtime: %w", err)
 			}
+			snap.Runtime = &rt
 			if m, ok := ctx.Value(candidateKey{}).(Management); ok {
 				snap.Candidate = &m
 			}
@@ -417,28 +423,30 @@ func (g *hostGroup) restoreRows(ctx context.Context, want Database, tables []str
 }
 
 func (g *hostGroup) restoreManagement(ctx context.Context, snap *hostTxnSnapshot) error {
-	if snap.Runtime != nil {
-		current, err := g.n.Snapshot(ctx)
-		if err != nil {
-			return fmt.Errorf("read the management runtime: %w", err)
-		}
-		db, err := g.n.Load(ctx)
-		if err != nil {
-			return err
-		}
-		if !rowsEqual(db, snap.Rows, managementTables) || !managementEqual(current.Management, snap.Runtime.Management) || current.ActiveMAC != snap.Runtime.ActiveMAC {
-			candidate := snap.Runtime.Management
-			if snap.Candidate != nil {
-				candidate = *snap.Candidate
-			}
-			owned := candidate.MAC != ""
-			scope := RecoveryScope{MACOwned: &owned, Before: *snap.Runtime, Candidate: candidate, ObservedActiveMAC: snap.Runtime.ActiveMAC}
-			if err := g.n.RestoreManagement(ctx, scope); err != nil {
-				return fmt.Errorf("restore the management interface: %w", err)
-			}
-		}
-	} else if _, err := g.restoreRows(ctx, snap.Rows, managementTables); err != nil {
+	// Snapshot refuses a transaction whose management runtime it cannot
+	// read. A snapshot without it cannot prove the kernel restored: the
+	// restore stops with this error instead of reporting it done.
+	if snap.Runtime == nil {
+		return fmt.Errorf("the management snapshot holds no runtime state; restore the management interface by hand")
+	}
+	current, err := g.n.Snapshot(ctx)
+	if err != nil {
+		return fmt.Errorf("read the management runtime: %w", err)
+	}
+	db, err := g.n.Load(ctx)
+	if err != nil {
 		return err
+	}
+	if !rowsEqual(db, snap.Rows, managementTables) || !managementEqual(current.Management, snap.Runtime.Management) || current.ActiveMAC != snap.Runtime.ActiveMAC {
+		candidate := snap.Runtime.Management
+		if snap.Candidate != nil {
+			candidate = *snap.Candidate
+		}
+		owned := candidate.MAC != ""
+		scope := RecoveryScope{MACOwned: &owned, Before: *snap.Runtime, Candidate: candidate, ObservedActiveMAC: snap.Runtime.ActiveMAC}
+		if err := g.n.RestoreManagement(ctx, scope); err != nil {
+			return fmt.Errorf("restore the management interface: %w", err)
+		}
 	}
 	changed, err := g.n.restoreFiles(snap.Files, managementFiles)
 	if err != nil {

@@ -218,3 +218,36 @@ func TestManagementTransactionWatchdogRestores(t *testing.T) {
 		t.Fatalf("the watchdog saved %d times", k.saves)
 	}
 }
+
+// A management snapshot that cannot read the management runtime (here: one
+// failed `ip -j address show`) refuses the transaction before anything is
+// written. Without the runtime in the snapshot, a rollback could restore
+// only CONFIG_DB and the files, and the kernel would keep the candidate MAC,
+// address and default route.
+func TestManagementTransactionRefusesSnapshotWithoutRuntime(t *testing.T) {
+	k := newManagementTransaction(t)
+	q := hostChangeRequest()
+	before := k.state(t)
+	run := k.f.native.Run
+	failed := false
+	k.f.native.Run = func(ctx context.Context, args []string, input []byte) ([]byte, error) {
+		if !failed && strings.Join(args, " ") == "ip -j address show dev eth0" {
+			failed = true
+			return nil, errors.New("injected: ip failed once")
+		}
+		return run(ctx, args, input)
+	}
+	r, err := k.engine.Apply(host.WithManagementCandidate(t.Context(), *q.Management), k.plan(1, q), "c1")
+	if !failed {
+		t.Fatal("the snapshot did not read the management runtime")
+	}
+	if after := k.state(t); !reflect.DeepEqual(before.kernel, after.kernel) || !reflect.DeepEqual(before.db, after.db) {
+		t.Fatalf("the management change was applied without a runtime snapshot (%+v %v):\n%+v\n%+v", r, err, before.kernel, after.kernel)
+	}
+	if r.Outcome == txn.OutcomeAwaitingConfirmation || r.Outcome == txn.OutcomeApplied {
+		t.Fatalf("outcome %+v %v", r, err)
+	}
+	if k.saves != 0 {
+		t.Fatalf("the refused generation saved %d times", k.saves)
+	}
+}
