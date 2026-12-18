@@ -12,6 +12,7 @@ import (
 	"net"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/ceiling"
@@ -24,6 +25,7 @@ import (
 	switchAgent "github.com/kubermatic-labs/sonic-operator/internal/agent/interface"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/sonic"
 
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -102,6 +104,9 @@ func baseWriteGate(c ceiling.Ceiling) grpc.UnaryServerInterceptor {
 			if writesVLAN(req) && !c.AllowsNetworkKind(kindVLAN) {
 				return nil, grpcstatus.Errorf(codes.PermissionDenied, "VLANs are outside the local write ceiling (%s): requires groups %s and %s", c, ceiling.Base, ceiling.Network)
 			}
+			if r, ok := req.(*pb.ApplySwitchConfigRequest); ok && writesHost(r) && !c.Allows(ceiling.Host) {
+				return nil, grpcstatus.Errorf(codes.PermissionDenied, "management and system configuration is outside the local write ceiling (%s): requires group %s", c, ceiling.Host)
+			}
 		}
 		return handler(ctx, req)
 	}
@@ -137,6 +142,10 @@ type proxyServer struct {
 	inflight inflightSwitchConfig
 	// baselines is the runtime state before that transaction.
 	baselines runtimeBaselines
+	// hostEngine returns the host engine that applies Management and
+	// System entries; it is set once at start-up and unset without
+	// --host-journal-dir.
+	hostEngine atomic.Pointer[func(context.Context) (*host.Engine, error)]
 	// verifyWait bounds how long a generation may take to converge.
 	verifyWait time.Duration
 	// switchlet: generations come from kube-apiserver through the
@@ -591,15 +600,20 @@ func StartServer() {
 
 	server := &proxyServer{SwitchAgent: swAgent, writes: writes, switchlet: *switchletMode}
 	confirmer, confirm := newSwitchletConfirmerFor(*switchletMode)
-	if err := configureTransactions(context.Background(), swAgent, server, transactionOptions{Enabled: *switchConfigTransactions, Dir: *transactionJournalDir, Deadline: *transactionDeadline, ConfirmSettle: *transactionConfirmSettle, AllowWithoutWatchdog: *allowTransactionsWithoutWatchdog, Confirm: confirm}); err != nil {
+	if err := configureTransactions(context.Background(), swAgent, server, transactionOptions{Enabled: *switchConfigTransactions, Dir: *transactionJournalDir, Deadline: *transactionDeadline, ConfirmSettle: *transactionConfirmSettle, AllowWithoutWatchdog: *allowTransactionsWithoutWatchdog, Confirm: confirm, HostGroups: *hostJournalDir != ""}); err != nil {
 		log.Fatalf("invalid transaction engine configuration: %v", err)
 	}
 	if err := configureOwnership(context.Background(), server, *switchConfigOwnershipFile, *switchConfigTransactions); err != nil {
 		log.Fatalf("invalid ownership configuration: %v", err)
 	}
 	pb.RegisterSwitchAgentServiceServer(s, server)
-	if err := registerHost(s, swAgent, writes.Allows(ceiling.Host)); err != nil {
+	hosts, err := registerHost(s, swAgent, writes.Allows(ceiling.Host))
+	if err != nil {
 		log.Fatal("host recovery initialization failed")
+	}
+	if *hostJournalDir != "" {
+		resolve := hosts.hostEngine
+		server.hostEngine.Store(&resolve)
 	}
 	pb.RegisterArtifactServiceServer(s, &artifactServer{allow: writes.Allows(ceiling.Artifacts), execute: artifact.SupervisorRequest})
 

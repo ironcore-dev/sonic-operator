@@ -30,7 +30,11 @@ const (
 // as a reachable next hop or a first mapping, or fails on configuration of
 // someone else (BGP), or the platform offers no evidence (buffers, QoS,
 // ACL).
-var runtimeRequiredKinds = []string{"VRF", "L3Interface", "PortChannel", "VLAN"}
+//
+// Management and System are required too: their runtime evidence (addresses,
+// routes and a reachable gateway; the NTP and SNMP daemons with the new
+// configuration) is what commit-confirm protects.
+var runtimeRequiredKinds = []string{"VRF", "L3Interface", "PortChannel", "VLAN", "Management", "System"}
 
 // runtimeBaseline is what was true before a generation was applied.
 type runtimeBaseline struct {

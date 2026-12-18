@@ -14,7 +14,6 @@ import (
 	"time"
 
 	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
-	"github.com/kubermatic-labs/sonic-operator/internal/agent/sonic"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 	pb "github.com/kubermatic-labs/sonic-operator/pkg/agent/proto"
 	"google.golang.org/protobuf/proto"
@@ -38,6 +37,10 @@ type transactionOptions struct {
 	// AllowWithoutWatchdog skips the check that the independent rollback
 	// watchdog runs (--allow-transactions-without-watchdog).
 	AllowWithoutWatchdog bool
+	// HostGroups registers the management and system table groups
+	// (--host-journal-dir is set). Their engine is resolved through the
+	// server's hostEngine when they are used.
+	HostGroups bool
 	// Confirm, when set, confirms each generation synchronously after
 	// verification (the switchlet's status write over a new connection)
 	// instead of waiting for the same generation to be delivered again.
@@ -136,7 +139,7 @@ func (f *inflightSwitchConfig) containedIn(request *pb.ApplySwitchConfigRequest,
 func (s *proxyServer) switchConfigPlan(request *pb.ApplySwitchConfigRequest, digest string, round *ownershipRound, applied, verified **pb.ApplySwitchConfigResponse) txn.Plan {
 	return txn.Plan{
 		Generation: txn.Generation{UID: request.GetSwitchConfigUid(), Number: request.GetGeneration(), Digest: digest},
-		Groups:     []string{sonic.NetworkTableGroup},
+		Groups:     planGroups(request),
 		Apply: func(ctx context.Context) error {
 			s.baselines.set(digest, s.observeBaseline(ctx, request))
 			// Dropped claims are deleted first, so that their fields are
@@ -188,7 +191,7 @@ func (s *proxyServer) applySwitchConfigTransaction(ctx context.Context, request 
 	}
 	round := s.prepareOwnership(request)
 	var applied, verified *pb.ApplySwitchConfigResponse
-	report, err := s.transactions.Apply(ctx, s.switchConfigPlan(request, digest, round, &applied, &verified), conn)
+	report, err := s.transactions.Apply(withManagementCandidate(ctx, request), s.switchConfigPlan(request, digest, round, &applied, &verified), conn)
 	if err != nil && report.Outcome == "" {
 		return switchConfigNotAttempted(request, "transaction: "+err.Error())
 	}
@@ -331,6 +334,10 @@ func configureTransactions(ctx context.Context, backend any, server *proxyServer
 	if err != nil {
 		return err
 	}
+	groups := []txn.Group{group}
+	if o.HostGroups {
+		groups = append(groups, hostTransactionGroups(server.resolveHostEngine)...)
+	}
 	opts := txn.Options{Deadline: o.Deadline, ConfirmSettle: o.ConfirmSettle, Confirm: o.Confirm}
 	if o.AllowWithoutWatchdog {
 		log.Printf("WARNING: --allow-transactions-without-watchdog: SwitchConfig generations are applied without the independent rollback watchdog")
@@ -339,7 +346,7 @@ func configureTransactions(ctx context.Context, backend any, server *proxyServer
 		// recently completed a pass over this journal.
 		opts.Watchdog = &txn.HeartbeatWatchdog{Dir: o.Dir, Groups: []string{group.Name()}}
 	}
-	engine, err := txn.Open(o.Dir, []txn.Group{group}, opts)
+	engine, err := txn.Open(o.Dir, groups, opts)
 	if err != nil {
 		return err
 	}

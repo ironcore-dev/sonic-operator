@@ -161,16 +161,16 @@ func watchdogTransactionJournalDir() string {
 
 // registerHost registers the host service; writes is whether the local
 // write ceiling permits host configuration.
-func registerHost(s *grpc.Server, backend *sonic.SonicAgent, writes bool) error {
+func registerHost(s *grpc.Server, backend *sonic.SonicAgent, writes bool) (*hostServer, error) {
 	server := &hostServer{writes: writes}
 	if _, err := os.Lstat(host.RecoveryBootstrapDir); err == nil {
 		if *hostJournalDir != host.FleetRecoveryConfig().JournalDir {
-			return host.ErrStorage
+			return nil, host.ErrStorage
 		}
 		// Retain the host publication fence even when the suite needs repair. The
 		// independent Bootstrap RPC must remain reachable across process restart.
 		if err := backend.ConfigureHostJournal(*hostJournalDir); err != nil {
-			return err
+			return nil, err
 		}
 		server.loadEngine = func(ctx context.Context) (*host.Engine, error) {
 			cfg, err := host.ReadRecoveryConfig()
@@ -195,17 +195,17 @@ func registerHost(s *grpc.Server, backend *sonic.SonicAgent, writes bool) error 
 		// listener can repair its immutable suite. Lazy binding retries after repair.
 		_, _ = server.hostEngine(context.Background())
 		hp.RegisterHostServiceServer(s, server)
-		return nil
+		return server, nil
 	}
 	var cfg *host.RecoveryConfig
 	_, configErr := os.Lstat(host.RecoveryConfigFile)
 	if configErr != nil && !errors.Is(configErr, os.ErrNotExist) {
-		return host.ErrStorage
+		return nil, host.ErrStorage
 	}
 	if server.writes || configErr == nil {
 		installed, err := host.ReadRecoveryConfig()
 		if err != nil || installed != (host.RecoveryConfig{JournalDir: *hostJournalDir, RedisAddress: *redisAddr, VLANJournalDir: *vlanAuthorityJournalDir, BreakoutJournalDir: *breakoutJournalDir, NetworkJournalDir: *networkJournalDir, TransactionJournalDir: watchdogTransactionJournalDir()}) {
-			return host.ErrStorage
+			return nil, host.ErrStorage
 		}
 		cfg = &installed
 	}
@@ -216,22 +216,22 @@ func registerHost(s *grpc.Server, backend *sonic.SonicAgent, writes bool) error 
 			e, err = host.NewRecoveryEngine(*cfg, backend)
 		} else {
 			if err := backend.ConfigureHostJournal(*hostJournalDir); err != nil {
-				return err
+				return nil, err
 			}
 			e, err = host.NewEngine(*hostJournalDir, backend.NewHostNative())
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		server.engine = e
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 		if err = e.RecoverExpired(ctx); err != nil {
-			return err
+			return nil, err
 		}
 	} else if server.writes {
-		return host.ErrStorage
+		return nil, host.ErrStorage
 	}
 	hp.RegisterHostServiceServer(s, server)
-	return nil
+	return server, nil
 }
