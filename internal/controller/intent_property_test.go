@@ -516,9 +516,11 @@ func runIntentProperty(seed uint64, steps int, policy, deliver bool) {
 				uid := types.UID(parts[len(parts)-1])
 				// A port of a hold that the Subnet never asked for comes from
 				// a forged SwitchVLAN that named the Subnet as its controller
-				// (a released product carries only asked ones, see above, and
-				// finalizeSubnet holds only recorded or asked ports of a forged
-				// one). It belongs to no VPC and is skipped; the hold's VLAN ID
+				// (a released product carries only asked ones, see above;
+				// finalizeSubnet holds a forged one's members, which it cannot
+				// tell from those of a product whose status was lost, with the
+				// Subnet's own when the VLAN ID matches). It belongs to no VPC
+				// and is skipped; the hold's VLAN ID
 				// and its other ports are the Subnet's VPC's like any other
 				// hold (kubermatic-labs/sonic-operator#130).
 				for _, m := range v.Spec.Members {
