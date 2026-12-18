@@ -27,7 +27,7 @@ import (
 // The delivery must never write through the host write path.
 type hostDeliveryAgent struct {
 	*switchConfigTestAgent
-	host            host.Result
+	host             host.Result
 	gets, hostWrites int
 }
 
@@ -174,6 +174,80 @@ var _ = Describe("SwitchConfig delivery of management and system configuration",
 		Expect(sent).NotTo(BeEmpty())
 		Expect(sent[0].Network.Kind).To(Equal("Management"))
 		Expect(a.hostWrites).To(BeZero())
+	})
+
+	binding := func(obj client.Object) hostBinding {
+		GinkgoHelper()
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj)).To(Succeed())
+		saved := obj.GetAnnotations()[hostBindingAnnotation]
+		Expect(saved).NotTo(BeEmpty(), "the object is not bound to its switch")
+		var b hostBinding
+		Expect(json.Unmarshal([]byte(saved), &b)).To(Succeed())
+		return b
+	}
+	changeNTP := func(s *api.SwitchSystem, server string) {
+		GinkgoHelper()
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(s), s)).To(Succeed())
+		s.Spec.NTP.Servers = []string{server}
+		Expect(k8sClient.Update(ctx, s)).To(Succeed())
+	}
+	sentTo := func(a *hostDeliveryAgent, s *api.SwitchSystem, server string) []string {
+		GinkgoHelper()
+		var targets []string
+		for _, e := range entries(a, sourceID(compileKindSystem, s.Name)) {
+			q, err := host.DecodeRequest(e.Network.Spec)
+			Expect(err).NotTo(HaveOccurred())
+			if q.System.NTP.Servers[0] == server {
+				targets = append(targets, q.Target)
+			}
+		}
+		return targets
+	}
+
+	It("binds the object to its switch before the first send and refuses a replaced switch", func() {
+		const name = "host-delivery-f"
+		sw, a, r := setup(name, "192.0.2.226")
+		s := newSystem(name)
+		reconcile(r, name)
+		Expect(entries(a, sourceID(compileKindSystem, s.Name))).To(BeEmpty(), "sent before the binding was persisted")
+		Expect(binding(s)).To(Equal(bindingForHost(sw)))
+		for range 3 {
+			reconcile(r, name)
+		}
+		Expect(sentTo(a, s, "192.0.2.123")).To(And(Not(BeEmpty()), HaveEach(string(sw.UID))))
+
+		By("replacing the switch with another device under the same name")
+		Expect(k8sClient.Delete(ctx, sw)).To(Succeed())
+		replacement := &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: sw.Spec}
+		Expect(k8sClient.Create(ctx, replacement)).To(Succeed())
+		Expect(replacement.UID).NotTo(Equal(sw.UID))
+		changeNTP(s, "192.0.2.124")
+		for range 3 {
+			reconcile(r, name)
+		}
+		Expect(sentTo(a, s, "192.0.2.124")).To(BeEmpty())
+		Expect(applied(s)).To(HaveField("Reason", "TargetChanged"))
+		Expect(binding(s).UID).To(Equal(string(sw.UID)))
+	})
+
+	It("rebinds the object when the switch's endpoint moves and the agent there is the bound switch", func() {
+		const name = "host-delivery-g"
+		sw, a, r := setup(name, "192.0.2.227")
+		s := newSystem(name)
+		for range 3 {
+			reconcile(r, name)
+		}
+		Expect(sentTo(a, s, "192.0.2.123")).To(And(Not(BeEmpty()), HaveEach(string(sw.UID))))
+
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sw), sw)).To(Succeed())
+		sw.Spec.Management.Host = "192.0.2.237"
+		Expect(k8sClient.Update(ctx, sw)).To(Succeed())
+		changeNTP(s, "192.0.2.124")
+		for range 4 {
+			reconcile(r, name)
+		}
+		Expect(binding(s).Host).To(Equal("192.0.2.237"))
+		Expect(sentTo(a, s, "192.0.2.124")).To(And(Not(BeEmpty()), HaveEach(string(sw.UID))))
 	})
 })
 

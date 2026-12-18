@@ -100,10 +100,15 @@ func (d *SwitchConfigDelivery) stageHost(ctx context.Context, sc *api.SwitchConf
 	if err := r.checkHostClaims(ctx, obj, sc.Name); err != nil {
 		return failedApply("ConflictingClaim", fmt.Sprintf("another %s object claims switch %s", s.Kind, sc.Name)), nil
 	}
-	if saved := obj.GetAnnotations()[hostBindingAnnotation]; saved != "" {
+	// The object is bound to the switch identity (UID, MAC address, port,
+	// credentials) before its first entry is sent, as the network kinds are:
+	// a replaced switch (new UID or MAC) under the same name never gets it.
+	bound := bindingForHost(sw)
+	saved := obj.GetAnnotations()[hostBindingAnnotation]
+	if saved != "" {
 		var prior hostBinding
-		if json.Unmarshal([]byte(saved), &prior) != nil || !sameHostIdentity(prior, bindingForHost(sw)) || prior.Host != sw.Spec.Management.Host {
-			return failedApply("TargetChanged", "The object is bound to another switch identity or endpoint ("+hostBindingAnnotation+")"), nil
+		if json.Unmarshal([]byte(saved), &prior) != nil || !sameHostIdentity(prior, bound) {
+			return failedApply("TargetChanged", "The object is bound to another switch identity ("+hostBindingAnnotation+"); a replaced switch needs a new object"), nil
 		}
 	}
 	if q.Kind == hostKindManagement && candidateHost(q, sw.Spec.Management.Host) != sw.Spec.Management.Host {
@@ -112,6 +117,24 @@ func (d *SwitchConfigDelivery) stageHost(ctx context.Context, sc *api.SwitchConf
 	a, nc, err := r.hostClient(ctx, inputs, sw, sw.Spec.Management.Host)
 	if err != nil {
 		return failedApply("ObservationFailed", err.Error()), nil
+	}
+	// hostClient has checked that the agent at the endpoint reports the
+	// bound MAC address: an endpoint moved to the same switch (the second
+	// step of a management address move) is bound again; one that points
+	// at another device fails there.
+	if encoded := encodeHostBinding(bound); saved != encoded {
+		_ = closeAgentClient(a)
+		patch := client.MergeFromWithOptions(obj.DeepCopyObject().(client.Object), client.MergeFromWithOptimisticLock{})
+		annotations := obj.GetAnnotations()
+		if annotations == nil {
+			annotations = map[string]string{}
+		}
+		annotations[hostBindingAnnotation] = encoded
+		obj.SetAnnotations(annotations)
+		if err := r.Patch(ctx, obj, patch); err != nil {
+			return pendingApply("TargetBound: " + err.Error()), nil
+		}
+		return pendingApply("TargetBound: Target persisted; retry before writing"), nil
 	}
 	// A switch that cannot read its host settings (no qualified host
 	// profile, a missing program) gets the entry all the same: the agent
@@ -177,6 +200,16 @@ func (d *SwitchConfigDelivery) recheckHost(ctx context.Context, e *stagedEntry) 
 	}
 	if !sw.DeletionTimestamp.IsZero() || !sameSwitchTarget(sw, e.sw) {
 		return "TargetChanged", fmt.Errorf("switch identity or endpoint changed; retry without writing")
+	}
+	latest, _, err := hostObjects(e.kind)
+	if err != nil {
+		return "TargetChanged", err
+	}
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(e.obj), latest); err != nil {
+		return "TargetChanged", err
+	}
+	if latest.GetAnnotations()[hostBindingAnnotation] != encodeHostBinding(bindingForHost(sw)) {
+		return "TargetChanged", fmt.Errorf("the object is not bound to this switch; retry without writing")
 	}
 	return "", nil
 }

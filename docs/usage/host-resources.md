@@ -280,6 +280,17 @@ Behavior:
   reaching the switch again at that address, so it would always roll back. Add the
   new address next to the old one, update `Switch.spec.management.host`, then
   remove the old address in a later change.
+- **Binding.** Before its first entry is sent, the object is bound to the
+  switch (annotation `sonic.k8c.io/host-target`: Switch UID, MAC address,
+  agent port and credentials, endpoint), as the network kinds are. A replaced
+  switch under the same name (new UID or MAC address) is refused
+  (`TargetChanged`); it needs a new object. A moved endpoint is bound again
+  once the agent there reports the bound MAC address.
+- **Snapshot.** A management generation whose snapshot cannot read the
+  management runtime (addresses, routes, MAC) is refused before anything is
+  written. An SNMP rollback restarts the daemon only through the stop, scrub
+  and start of its persisted USM users; when that fails, the rollback is
+  retried until the daemon runs exactly the restored users.
 - **In place already.** A setting that the switch holds for the object and that is
   verified (configuration, runtime, gateway, persistence) is not sent again.
 - **Claims.** A setting that the switch's host record holds for another object is
