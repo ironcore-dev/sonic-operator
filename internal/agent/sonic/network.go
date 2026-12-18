@@ -37,6 +37,10 @@ type networkPlan struct {
 	Persisted func(context.Context, *SonicAgent) (bool, error)
 	// Preflight is read-only and repeatable; called before CAS (also on recovery).
 	Preflight func(context.Context, *SonicAgent) error
+	// AdoptNeedsContainer marks a plan whose target already exists and can
+	// be proven only inside a SONiC container. Without container access such
+	// an entry is adopted only by the owner that created it.
+	AdoptNeedsContainer bool
 	// Activate is an allowlisted planner closure, after CAS and durable dispatch.
 	// Keep it present in post-state plans; it is never replayed after Dispatched.
 	Activate func(context.Context, *SonicAgent) error
@@ -817,6 +821,9 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	// a link or neighbor is down would roll back and latch the generation.
 	resave := txn.IsWithin(ctx) && record != nil && p.Activate == nil && p.BufferProof == nil && !reapply &&
 		reflect.DeepEqual(record.Fields, p.Desired) && networkSubset(db, p.Desired)
+	if record == nil && p.AdoptNeedsContainer && !containerAccessOn(ctx) {
+		return fail("network preflight failed: adopting the existing " + p.Identity + " needs teamd's min_links: " + ErrContainerAccessOff.Error())
+	}
 	if !migrationUpdate && !resave {
 		if err := m.networkPreflight(ctx, p); err != nil {
 			return fail("network preflight failed: " + err.Error())

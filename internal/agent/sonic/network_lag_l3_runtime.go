@@ -156,9 +156,10 @@ func lagL3InterfaceRuntime(ctx context.Context, name, vrf string, addresses []st
 // tlm_teamd/values_store.h): runner.active and runner.fast_rate exist only
 // for the LACP runner, and team_device.ifinfo.ifindex binds the row to the
 // kernel device, so a row of an earlier device with the same name does not
-// count. teamd's min_ports is not in the state dump; teammgrd applies
-// min_links only when it creates the LAG and the planner refuses to change it
-// on an existing LAG.
+// count. teamd's min_ports is not in the state dump: with container access it
+// is read from teamd's configuration; without it, teammgrd applied min_links
+// when it created the LAG, and an existing LAG this agent did not create is
+// not adopted (networkPlan.AdoptNeedsContainer).
 func lagL3PortChannelRuntime(ctx context.Context, name string, members []string, want map[string]string, read, state lagL3AppReader, link lagL3LinkReader) (bool, json.RawMessage, error) {
 	if err := ctx.Err(); err != nil {
 		return false, nil, err
@@ -199,8 +200,37 @@ func lagL3PortChannelRuntime(ctx context.Context, name string, members []string,
 	}
 	valid = valid && runner["runner.active"] == "true" && runner["runner.fast_rate"] == fastRate &&
 		runner["setup.kernel_team_mode_name"] == "loadbalance" && runner["team_device.ifinfo.ifindex"] == strconv.Itoa(l.Attrs().Index)
+	if valid && containerAccessOn(ctx) {
+		// With container access, teamd's own configuration also proves
+		// min_links, which STATE_DB does not carry.
+		minPorts, err := lagL3TeamdMinPorts(ctx, name)
+		if err != nil {
+			return false, nil, err
+		}
+		runner["runner.min_ports"] = strconv.Itoa(minPorts)
+		valid = strconv.Itoa(minPorts) == want["min_links"]
+	}
 	observed, _ := json.Marshal(map[string]any{"name": name, "appl": fields, "teamd": runner})
 	return valid, observed, ctx.Err()
+}
+
+// lagL3TeamdMinPorts reads min_ports from teamd's configuration of the LAG.
+func lagL3TeamdMinPorts(ctx context.Context, name string) (int, error) {
+	raw, err := lagL3Run(ctx, "docker", "exec", "teamd", "teamdctl", name, "config", "dump")
+	if err != nil {
+		return 0, err
+	}
+	var config struct {
+		Device string `json:"device"`
+		Runner struct {
+			Name     string `json:"name"`
+			MinPorts *int   `json:"min_ports"`
+		} `json:"runner"`
+	}
+	if json.Unmarshal(raw, &config) != nil || config.Device != name || config.Runner.Name != "lacp" || config.Runner.MinPorts == nil {
+		return 0, fmt.Errorf("invalid teamd runtime JSON")
+	}
+	return *config.Runner.MinPorts, nil
 }
 
 func lagL3RouteRuntime(ctx context.Context, vrf, prefix string, hops []lagL3NextHop, expectedTag uint32, run lagL3CommandReader) (bool, json.RawMessage, error) {

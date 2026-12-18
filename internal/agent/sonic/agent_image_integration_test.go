@@ -7,7 +7,10 @@ package sonic
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
+	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
@@ -79,6 +82,17 @@ func TestAgentImageKindsStartNoProgram(t *testing.T) {
 			for _, access := range []*dockerClient{nil, newDockerClient("@sonic-agent-image-test-unused")} {
 				m.containers = access
 				ctx := withKernel(noCommands(t), kernel)
+				if access != nil && r.Kind == "PortChannel" {
+					// With container access, teamd's min_links is read through
+					// the Docker API (no program); nothing else is.
+					ctx = context.WithValue(ctx, routingCommandRunnerKey{}, routingCommandRunner(func(cmd *exec.Cmd) ([]byte, error) {
+						if !slices.Equal(cmd.Args, []string{"docker", "exec", "teamd", "teamdctl", "PortChannel10", "config", "dump"}) {
+							t.Errorf("unexpected command %v", cmd.Args)
+							return nil, fmt.Errorf("unexpected command %v", cmd.Args)
+						}
+						return []byte(`{"device":"PortChannel10","runner":{"name":"lacp","min_ports":1}}`), nil
+					}))
+				}
 				got, st := m.GetNetworkResource(ctx, r)
 				if st != nil || !got.ConfigurationVerified || !got.RuntimeVerified {
 					t.Fatalf("observe: %+v %+v", got, st)

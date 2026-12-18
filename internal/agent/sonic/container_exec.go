@@ -77,6 +77,12 @@ func (m *SonicAgent) SetContainerAccess(ctx context.Context, socket string) erro
 	return nil
 }
 
+// containerAccessOn reports whether checks under ctx may use SONiC containers.
+func containerAccessOn(ctx context.Context) bool {
+	c, _ := ctx.Value(containerAccessKey{}).(*dockerClient)
+	return c != nil
+}
+
 // ContainerAccess reports whether the agent has SONiC container access.
 func (m *SonicAgent) ContainerAccess() bool { return m.containers != nil }
 
@@ -333,7 +339,7 @@ func LogContainerAccess(on bool) {
 		log.Printf("SONiC container access on: the checks of %s use the Docker Engine API", strings.Join(containerKindNames(), ", "))
 		return
 	}
-	log.Printf("SONiC container access off: the checks of %s need a SONiC container; their preflights are refused and their runtime is never verified (see -sonic-container-socket)", strings.Join(containerKindNames(), ", "))
+	log.Printf("SONiC container access off: the checks of %s need a SONiC container; a check that needs one fails, so these kinds are refused where their preflight needs a container and otherwise not verified (see -sonic-container-socket)", strings.Join(containerKindNames(), ", "))
 }
 
 func containerKindNames() []string {

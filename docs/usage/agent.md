@@ -83,10 +83,13 @@ answer. It runs only fixed, read-only commands in the containers; nothing
 from a request reaches a command.
 
 Without container access these kinds are not available. The agent says so in
-its log at start, refuses a write whose preflight needs a container (the
-message names the container and `--sonic-container-socket`, and nothing is
-written), and reports their runtime as not verified with the same reason. It
-never waits for container access.
+its log at start. Where a kind's preflight needs a container, the write is
+refused before anything is written, with a message that names the container
+and `--sonic-container-socket`. Not every write has such a preflight: a
+`StaticRoute`, a `BGPPeer` created administratively down, or `BGP` fields
+already in CONFIG_DB are written and then reported as not verified, with the
+same reason. These kinds are not among those a generation rolls back, so such
+a generation is still confirmed. The agent never waits for container access.
 
 | Kind | Needs the container for |
 | --- | --- |
@@ -105,8 +108,11 @@ container access:
 - addresses, links and routes come from the kernel over netlink;
 - a `PortChannel`'s LACP runner comes from `STATE_DB` `LAG_TABLE`, which
   `tlm_teamd` in the `teamd` container fills from teamd's state. teamd does
-  not report `min_links` there; the agent relies on SONiC applying it when the
-  LAG is created and refuses to change it on an existing LAG.
+  not report `min_links` there. SONiC applies it only when it creates the LAG,
+  so a LAG the generation creates has it. With container access the agent also
+  reads it from teamd's configuration. Without it, an existing LAG that the
+  agent did not create is not adopted, because its `min_links` in CONFIG_DB
+  may not be what teamd runs.
 
 Restarting the DHCP relay (`DHCPRelay`) goes to systemd over the system D-Bus,
 which the agent already uses to save the configuration.
