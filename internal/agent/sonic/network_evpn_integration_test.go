@@ -6,12 +6,14 @@ package sonic
 
 import (
 	"context"
+	"encoding/json"
 	"maps"
 	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
 
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"github.com/redis/go-redis/v9"
 )
@@ -65,8 +67,22 @@ func TestEVPNRealRedisPreflightNoWrites(t *testing.T) {
 					k.routes["192.0.2.2 from 192.0.2.1"] = r
 				}))
 			}
-			if _, st := m.EnsureNetworkResource(ctx, evpnTestRequest("VLANVNI", evpnTestMap)); st == nil {
+			_, st := m.EnsureNetworkResource(ctx, evpnTestRequest("VLANVNI", evpnTestMap))
+			if st == nil {
 				t.Fatal("unsafe native/underlay evidence passed")
+			}
+			if (st.Code == agenterrors.NOT_READY) != (tc.command == "") {
+				// Only the underlay recovers by itself (#145).
+				t.Fatalf("status %+v", st)
+			}
+			if tc.command == "" {
+				out, _ := m.GetNetworkResource(ctx, evpnTestRequest("VLANVNI", evpnTestMap))
+				var observed struct {
+					Ready *bool `json:"underlayReady"`
+				}
+				if out == nil || json.Unmarshal(out.Observed, &observed) != nil || observed.Ready == nil || *observed.Ready {
+					t.Fatalf("the observation does not report the underlay down: %+v", out)
+				}
 			}
 			after, _, err := m.vlanChangeSnapshot(t.Context())
 			if err != nil || !reflect.DeepEqual(before, after) {

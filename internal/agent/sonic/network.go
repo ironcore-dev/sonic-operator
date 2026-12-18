@@ -45,6 +45,11 @@ type networkPlan struct {
 	// Activate is an allowlisted planner closure, after CAS and durable dispatch.
 	// Keep it present in post-state plans; it is never replayed after Dispatched.
 	Activate func(context.Context, *SonicAgent) error
+	// Underlay, if set, is the read-only check of the EVPN underlay that
+	// Preflight also runs. Observations report its result as underlayReady
+	// (and underlayReason), so that the manager does not stage a write that
+	// the preflight would refuse while the underlay is down.
+	Underlay func(context.Context) error
 }
 
 var _ agent.NetworkAgent = (*SonicAgent)(nil)
@@ -839,7 +844,13 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	}
 	if !migrationUpdate && !resave {
 		if err := m.networkPreflight(ctx, p); err != nil {
-			return fail("network preflight failed: " + err.Error())
+			out, st := fail("network preflight failed: " + err.Error())
+			if errors.Is(err, errNetworkNotReady) {
+				// A runtime precondition, such as the EVPN underlay, that
+				// holds again later; nothing was written.
+				st = agenterrors.NewErrorStatus(agenterrors.NOT_READY, st.Message)
+			}
+			return out, st
 		}
 	}
 	if p.BufferProof != nil {
@@ -965,6 +976,24 @@ func networkNotReady(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, artifactstate.ErrReserved) || errors.Is(err, errNetworkNotReady)
 }
 
+// withUnderlay adds the result of the underlay check to an observation
+// that is a JSON object; any other observation is returned as it is.
+func withUnderlay(observed json.RawMessage, err error) json.RawMessage {
+	fields := map[string]json.RawMessage{}
+	if len(observed) != 0 && json.Unmarshal(observed, &fields) != nil {
+		return observed
+	}
+	fields["underlayReady"], _ = json.Marshal(err == nil)
+	if err != nil {
+		fields["underlayReason"], _ = json.Marshal(err.Error())
+	}
+	out, merr := json.Marshal(fields)
+	if merr != nil {
+		return observed
+	}
+	return out
+}
+
 // lockConfigMutex takes configMutex, or gives up when ctx ends.
 func (m *SonicAgent) lockConfigMutex(ctx context.Context) error {
 	for !m.configMutex.TryLock() {
@@ -1031,6 +1060,9 @@ func (m *SonicAgent) observeNetwork(ctx context.Context, db vlanChangeDB, p *net
 		}
 	} else {
 		out.Message = "runtime verification unavailable"
+	}
+	if p.Underlay != nil {
+		out.Observed = withUnderlay(out.Observed, p.Underlay(ctx))
 	}
 	if r != nil && r.Kind == "Port" && r.PortLayout != networkPortLayout(db, p) {
 		out.RuntimeVerified, out.PersistenceVerified = false, false
