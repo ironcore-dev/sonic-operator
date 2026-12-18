@@ -45,8 +45,8 @@ REMOTE_STATE_DIR="/var/lib/sonic-operator"
 # it would be lost with the container on every redeploy; the switchlet then
 # creates a new record and refuses every Reboot issued before it plus an
 # hour, so no Reboot id runs twice, but none issued before runs either.
-# The lab does not run the switchlet yet (AGENT_ARGS has no --switchlet
-# flags); the directory is created and mounted always.
+# The directory is created and mounted always; the VLAB switchlet scenarios
+# (test/vlab/switchlet.sh) restart the agent of one switch as switchlet.
 REMOTE_RECORD_DIR="/host/sonic-operator-switchlet-commands"
 
 # Extra agent flags. The default lets the operator write network configuration;

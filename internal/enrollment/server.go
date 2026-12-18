@@ -186,6 +186,7 @@ type Server struct {
 	recorder  events.EventRecorder
 	namespace string
 	requester string
+	lifetime  time.Duration
 	now       func() time.Time
 	limiter   *limiter
 
@@ -210,6 +211,12 @@ type Options struct {
 	Requester string
 	// RateLimit bounds the requests the enrollment endpoints accept.
 	RateLimit RateLimit
+	// CertificateLifetime is the lifetime enrollment requests ask for.
+	// Zero means CertificateLifetime. Renewals ask for the lifetime of the
+	// certificate they replace, so this sets the lifetime of a switch's
+	// certificates from enrollment on. Check it with
+	// ValidateCertificateLifetime.
+	CertificateLifetime time.Duration
 	// Now overrides the clock in tests.
 	Now func() time.Time
 }
@@ -225,9 +232,13 @@ func NewServer(c client.Client, reader client.Reader, o Options) *Server {
 	if now == nil {
 		now = time.Now
 	}
+	lifetime := o.CertificateLifetime
+	if lifetime == 0 {
+		lifetime = CertificateLifetime
+	}
 	return &Server{
 		reader: reader, secrets: secretWriter{c: c, namespace: ns}, status: c.Status(),
-		csrs: csrCreator{c: c, r: reader}, recorder: o.Recorder, namespace: ns, requester: o.Requester, now: now,
+		csrs: csrCreator{c: c, r: reader}, recorder: o.Recorder, namespace: ns, requester: o.Requester, lifetime: lifetime, now: now,
 		limiter: newLimiter(o.RateLimit, now), lastEvents: map[eventKey]time.Time{},
 	}
 }
@@ -680,7 +691,7 @@ func (s *Server) ensureCSR(ctx context.Context, sw *api.Switch, name string, der
 		Username:                      api.SwitchIdentityUsername(sw.Name, sw.UID, sw.Spec.ProvisioningGeneration),
 		Approval:                      Approval(sw),
 	}
-	want := newCSR(sw, name, der, *sw.Status.Enrollment.WindowExpiresAt)
+	want := newCSR(sw, name, der, *sw.Status.Enrollment.WindowExpiresAt, s.lifetime)
 	err := s.csrs.Create(ctx, want.DeepCopy())
 	switch {
 	case err == nil:

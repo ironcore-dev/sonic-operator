@@ -517,15 +517,19 @@ func main() {
 				os.Exit(1)
 			}
 			rateLimit, err := enrollmentOpts.rateLimit()
+			if err == nil {
+				err = enrollment.ValidateCertificateLifetime(enrollmentOpts.certLifetime)
+			}
 			if err != nil {
 				setupLog.Error(err, "invalid enrollment configuration")
 				os.Exit(1)
 			}
 			enrollmentServer = enrollment.NewServer(mgr.GetClient(), mgr.GetAPIReader(), enrollment.Options{
-				Namespace: enrollmentOpts.namespace,
-				Recorder:  mgr.GetEventRecorder("sonic-provisioning-server"),
-				Requester: self,
-				RateLimit: rateLimit,
+				Namespace:           enrollmentOpts.namespace,
+				Recorder:            mgr.GetEventRecorder("sonic-provisioning-server"),
+				Requester:           self,
+				RateLimit:           rateLimit,
+				CertificateLifetime: enrollmentOpts.certLifetime,
 			})
 		}
 	}

@@ -790,7 +790,7 @@ func TestForeignRequestUnderTheEnrollmentNameIsNotAnswered(t *testing.T) {
 			// The squatter copies labels and annotations; only the server's
 			// identity and the request itself tell it apart.
 			name := csrName("leaf-1", 3, WindowKey(f.sw), csrHash(der))
-			squat := newCSR(f.sw, name, der, *f.sw.Status.Enrollment.WindowExpiresAt)
+			squat := newCSR(f.sw, name, der, *f.sw.Status.Enrollment.WindowExpiresAt, CertificateLifetime)
 			squat.Spec.Username = fixtureRequester
 			other := f.request(t, "x").CertificateSigningRequest
 			tc.mutate(squat, []byte(other))
@@ -1155,5 +1155,39 @@ func TestCorrectRedemptionSurvivesAConcurrentMismatchCount(t *testing.T) {
 	f.server = NewServer(c, c, Options{Requester: fixtureRequester, Now: func() time.Time { return f.now }})
 	if _, _, err := f.server.Redeem(context.Background(), f.request(t, token)); status(err) != http.StatusConflict {
 		t.Fatalf("redemption while the mismatch limit was reached: %v", err)
+	}
+}
+
+// The provisioning server asks for the configured certificate lifetime, and
+// for 30 days without one.
+func TestEnrollmentRequestAsksForTheConfiguredLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		lifetime time.Duration
+		want     int32
+	}{
+		{0, int32(CertificateLifetime / time.Second)},
+		{10 * time.Minute, 600},
+	} {
+		f := newFixture(t)
+		f.server = NewServer(f.c, f.c, Options{Requester: fixtureRequester, CertificateLifetime: tc.lifetime, Now: func() time.Time { return f.now }})
+		resp, code, err := f.server.Redeem(context.Background(), f.request(t, f.issue(t)))
+		if err != nil || code != http.StatusCreated {
+			t.Fatalf("lifetime %s: redeeming: %d %v", tc.lifetime, code, err)
+		}
+		csr := &certificatesv1.CertificateSigningRequest{}
+		if err := f.raw.Get(context.Background(), client.ObjectKey{Name: resp.CertificateSigningRequestName}, csr); err != nil {
+			t.Fatal(err)
+		}
+		if csr.Spec.ExpirationSeconds == nil || *csr.Spec.ExpirationSeconds != tc.want {
+			t.Errorf("lifetime %s: expirationSeconds %v, want %d", tc.lifetime, csr.Spec.ExpirationSeconds, tc.want)
+		}
+		if err := ValidateCertificateLifetime(time.Duration(tc.want) * time.Second); err != nil {
+			t.Errorf("lifetime %s: the approver would refuse it: %v", tc.lifetime, err)
+		}
+	}
+	for _, d := range []time.Duration{0, 9 * time.Minute, CertificateLifetime + time.Second} {
+		if ValidateCertificateLifetime(d) == nil {
+			t.Errorf("ValidateCertificateLifetime accepted %s", d)
+		}
 	}
 }

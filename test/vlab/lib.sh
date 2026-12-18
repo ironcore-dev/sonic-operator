@@ -30,6 +30,21 @@ VLAB_TLS_DIR="${VLAB_LAB_DIR}/.lab-tls"
 : "${VLAB_SSH_USER:=admin}"
 : "${VLAB_SSH_PASSWORD:=admin}"
 : "${VLAB_CONVERGE_TIMEOUT:=600}"
+# 1 runs switch enrollment for the switchlet scenarios (050, 060, 070):
+# up.sh applies the manager's and the CSR approver's RBAC
+# (config/default, config/switchconfig, config/enrollment,
+# config/switch-access), runs the CSR approver as a second process under its
+# own ServiceAccount, and runs the manager under its ServiceAccount with
+# enrollment, generated ZTP and the provisioning server on the kind network's
+# gateway address. The manager with --enable-enrollment refuses to run with
+# the cluster-admin kubeconfig. Off by default.
+: "${VLAB_ENROLLMENT:=}"
+# Port of the provisioning server (ZTP and enrollment) with VLAB_ENROLLMENT=1.
+: "${VLAB_PROVISIONING_PORT:=18090}"
+# Lifetime of enrolled switch certificates with VLAB_ENROLLMENT=1, so that
+# the rotation scenario sees a renewal within minutes. The product default
+# is 30 days; 10m is the shortest the signer accepts.
+: "${VLAB_CERT_LIFETIME:=10m}"
 
 # Fixed by the lab scripts.
 VLAB_KIND_CLUSTER="clos-lab-kind"
@@ -50,6 +65,15 @@ VLAB_SWITCH_LABEL="vlab.sonic.k8c.io/lab=clos"
   VLAB_MANAGER_PID="${VLAB_WORK_DIR}/manager.pid"
   VLAB_MANAGER_LOG="${VLAB_WORK_DIR}/manager.log"
   VLAB_MANAGER_HEALTH_ADDR="127.0.0.1:18081"
+  # With VLAB_ENROLLMENT=1: the ServiceAccount kubeconfigs of the manager and
+  # the CSR approver (they hold bearer tokens; never copied to artifacts),
+  # the approver's pid and log, and the addresses the scenarios need.
+  VLAB_MANAGER_SA_KUBECONFIG="${VLAB_WORK_DIR}/manager-sa.kubeconfig"
+  VLAB_APPROVER_KUBECONFIG="${VLAB_WORK_DIR}/approver-sa.kubeconfig"
+  VLAB_APPROVER_PID="${VLAB_WORK_DIR}/approver.pid"
+  VLAB_APPROVER_LOG="${VLAB_WORK_DIR}/approver.log"
+  VLAB_APPROVER_HEALTH_ADDR="127.0.0.1:18083"
+  VLAB_ENROLLMENT_ENV="${VLAB_WORK_DIR}/enrollment.env"
 }
 
 # Exit code a scenario uses to report that it was skipped.
@@ -142,6 +166,17 @@ vlab::sync_saved_config() {
     return 0
   fi
   vlab::log "${ip}: the running configuration differs from config_db.json; saving it before the scenario"
+  # Which keys differ, without their values, which can be secrets.
+  vlab::ssh "${ip}" 'sonic-cfggen -d --print-data | sudo python3 -c "
+import json, sys
+run, saved = json.load(sys.stdin), json.load(open(\"/etc/sonic/config_db.json\"))
+keys = lambda d: {(t, k): v for t, rows in d.items() for k, v in (rows.items() if isinstance(rows, dict) else [(\"\", rows)])}
+a, b = keys(saved), keys(run)
+diff = [k for k in sorted(set(a) | set(b), key=str) if a.get(k) != b.get(k)]
+for k in diff[:30]:
+    print(\"  only running:\" if k not in a else \"  only saved:\" if k not in b else \"  differs:\", \"|\".join(k))
+print(\" \", len(diff), \"keys differ\")
+"' >&2 || true
   vlab::ssh "${ip}" "sudo config save -y" >/dev/null
 }
 
@@ -227,19 +262,58 @@ vlab::agent_tls_ok() {
     -alpn h2 </dev/null >/dev/null 2>&1
 }
 
-vlab::manager_running() {
-  [[ -s "${VLAB_MANAGER_PID}" ]] && kill -0 "$(cat "${VLAB_MANAGER_PID}")" 2>/dev/null
+# vlab::pid_running PIDFILE succeeds while the process in PIDFILE runs.
+vlab::pid_running() {
+  [[ -s "$1" ]] && kill -0 "$(cat "$1")" 2>/dev/null
 }
 
-vlab::stop_manager() {
-  if vlab::manager_running; then
-    vlab::log "stopping manager (pid $(cat "${VLAB_MANAGER_PID}"))"
-    kill "$(cat "${VLAB_MANAGER_PID}")" 2>/dev/null || true
+# vlab::stop_pid PIDFILE WHAT stops the process in PIDFILE.
+vlab::stop_pid() {
+  local pidfile="$1" what="$2"
+  if vlab::pid_running "${pidfile}"; then
+    vlab::log "stopping ${what} (pid $(cat "${pidfile}"))"
+    kill "$(cat "${pidfile}")" 2>/dev/null || true
     local _
     for _ in $(seq 1 20); do
-      vlab::manager_running || break
+      vlab::pid_running "${pidfile}" || break
       sleep 1
     done
   fi
-  rm -f "${VLAB_MANAGER_PID}"
+  rm -f "${pidfile}"
+}
+
+vlab::manager_running() {
+  vlab::pid_running "${VLAB_MANAGER_PID}"
+}
+
+vlab::stop_manager() {
+  vlab::stop_pid "${VLAB_MANAGER_PID}" manager
+}
+
+vlab::stop_approver() {
+  vlab::stop_pid "${VLAB_APPROVER_PID}" "CSR approver"
+}
+
+# vlab::kind_gateway prints the IPv4 gateway of the kind Docker network: the
+# host's address as the switches reach it.
+vlab::kind_gateway() {
+  local gw
+  gw="$(docker network inspect kind 2>/dev/null |
+    jq -r '[.[0].IPAM.Config[] | select((.Subnet // "") | test("^[0-9.]+/")) | .Gateway // empty][0] // empty')"
+  if [[ -z "${gw}" ]]; then
+    # Some Docker versions do not report the gateway: take the bridge's own
+    # IPv4 address.
+    local id
+    id="$(docker network inspect kind -f '{{.Id}}' 2>/dev/null)"
+    gw="$(ip -4 -o addr show dev "br-${id:0:12}" 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4; exit}')"
+  fi
+  [[ -n "${gw}" ]] || return 1
+  printf '%s\n' "${gw}"
+}
+
+# vlab::apiserver_address prints the kind control plane's address on the kind
+# network. Its kube-apiserver certificate names it (kubeadm adds the
+# advertise address), so the switches can verify it.
+vlab::apiserver_address() {
+  docker inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' "${VLAB_KIND_CLUSTER}-control-plane" 2>/dev/null
 }

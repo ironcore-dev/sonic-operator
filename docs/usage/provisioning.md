@@ -242,7 +242,13 @@ spec:
    the token, the binding and the request, consumes the token and creates a
    `CertificateSigningRequest` named
    `sonic-enrollment-<name>-g<provisioningGeneration>-<hash>` for the
-   `kubernetes.io/kube-apiserver-client` signer with a 30-day lifetime. It can create requests but not approve
+   `kubernetes.io/kube-apiserver-client` signer with a 30-day lifetime
+   (`--enrollment-certificate-lifetime`, from 10 minutes to 30 days; the
+   switch's renewals ask for the lifetime of the certificate they replace,
+   so a shorter one is meant for exercising rotation, for example in the
+   virtual lab. Below 8 hours the kubeadm signer backdates `notBefore` by 5
+   minutes without moving `notAfter`, so each renewal of such a certificate
+   asks for 5 minutes more than the one before). It can create requests but not approve
    them. The `sonic.k8c.io/enrollment-approval` annotation carries
    `spec.enrollment.approval`.
 4. The switch polls `GET /enroll/certificate/<name>` until the certificate is

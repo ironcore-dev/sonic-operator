@@ -14,6 +14,7 @@ set -uo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 
 vlab::stop_manager
+vlab::stop_approver
 
 if vlab::cluster_exists; then
   # destroy.sh deletes namespaces in the current kubectl context, so it only
@@ -28,5 +29,5 @@ else
   rm -rf "${VLAB_TLS_DIR}"
 fi
 
-rm -f "${VLAB_KUBECONFIG}"
+rm -f "${VLAB_KUBECONFIG}" "${VLAB_MANAGER_SA_KUBECONFIG}" "${VLAB_APPROVER_KUBECONFIG}" "${VLAB_ENROLLMENT_ENV}"
 vlab::log "lab is down"
