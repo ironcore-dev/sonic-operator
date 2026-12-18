@@ -6,12 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os/exec"
 	"reflect"
 	"testing"
 
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 func TestNetworkLoopbackPlan(t *testing.T) {
@@ -49,22 +49,18 @@ func TestNetworkLoopbackPlan(t *testing.T) {
 func TestNetworkLoopbackRuntime(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name, kernel string
-		want         bool
+		name  string
+		addrs map[string][]netlink.Addr
+		want  bool
 	}{
-		{"matching carrier unknown", `[{"ifname":"Loopback0","addr_info":[{"family":"inet","local":"10.1.0.1","prefixlen":32,"scope":"global"}]}]`, true},
-		{"missing address", `[{"ifname":"Loopback0","addr_info":[]}]`, false},
-		{"wrong prefix", `[{"ifname":"Loopback0","addr_info":[{"family":"inet","local":"10.1.0.1","prefixlen":24,"scope":"global"}]}]`, false},
-		{"tentative address", `[{"ifname":"Loopback0","addr_info":[{"family":"inet","local":"10.1.0.1","prefixlen":32,"scope":"global","tentative":true}]}]`, false},
-		{"other interface", `[{"ifname":"Ethernet0","addr_info":[{"family":"inet","local":"10.1.0.1","prefixlen":32,"scope":"global"}]}]`, false},
+		{"matching carrier unknown", map[string][]netlink.Addr{"Loopback0": {kernelAddr(t, "10.1.0.1/32", 0)}}, true},
+		{"missing address", map[string][]netlink.Addr{}, false},
+		{"wrong prefix", map[string][]netlink.Addr{"Loopback0": {kernelAddr(t, "10.1.0.1/24", 0)}}, false},
+		{"tentative address", map[string][]netlink.Addr{"Loopback0": {kernelAddr(t, "10.1.0.1/32", unix.IFA_F_TENTATIVE)}}, false},
+		{"other interface", map[string][]netlink.Addr{"Ethernet0": {kernelAddr(t, "10.1.0.1/32", 0)}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.WithValue(t.Context(), routingCommandRunnerKey{}, routingCommandRunner(func(cmd *exec.Cmd) ([]byte, error) {
-				if !reflect.DeepEqual(cmd.Args, []string{"ip", "-j", "address", "show", "dev", "Loopback0"}) {
-					t.Fatalf("unexpected command: %v", cmd.Args)
-				}
-				return []byte(tc.kernel), nil
-			}))
+			ctx := withKernel(noCommands(t), &fakeKernel{addrs: tc.addrs})
 			read := func(_ context.Context, key string) (map[string]string, error) {
 				switch key {
 				case "INTF_TABLE:Loopback0":

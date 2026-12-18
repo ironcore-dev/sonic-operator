@@ -50,7 +50,7 @@ func TestNetworkLAGL3ExpectedLinkAbsence(t *testing.T) {
 					read := func(context.Context, string) (map[string]string, error) {
 						return map[string]string{"NULL": "NULL", "vrf_name": "VrfBlue", "mtu": "9100"}, nil
 					}
-					run := func(context.Context, ...string) ([]byte, error) {
+					state := func(context.Context, string) (map[string]string, error) {
 						t.Fatal("teamd must not be queried when an expected link is absent or unreadable")
 						return nil, nil
 					}
@@ -63,7 +63,7 @@ func TestNetworkLAGL3ExpectedLinkAbsence(t *testing.T) {
 					case "L3", "L3 master":
 						ok, raw, err = lagL3InterfaceRuntime(t.Context(), "Ethernet0", "VrfBlue", nil, read, link)
 					case "LAG", "LAG member":
-						ok, raw, err = lagL3PortChannelRuntime(t.Context(), "PortChannel10", []string{"Ethernet0"}, map[string]string{"mtu": "9100", "admin_status": "down"}, read, link, run)
+						ok, raw, err = lagL3PortChannelRuntime(t.Context(), "PortChannel10", []string{"Ethernet0"}, map[string]string{"mtu": "9100", "admin_status": "down"}, read, state, link)
 					}
 					if ok || reads == 0 {
 						t.Fatalf("unexpected runtime result: verified=%t reads=%d", ok, reads)
