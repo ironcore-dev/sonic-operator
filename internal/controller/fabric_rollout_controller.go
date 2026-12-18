@@ -700,9 +700,12 @@ func (in *rolloutInput) recordFailures(st *api.FabricRolloutStatus, names []stri
 // do not fit into the list; naming them could take the message, and the
 // object, past any size): they count as reported from this step on, and
 // the resume that ends the pause acknowledges them, so a resume
-// acknowledges only failures a message named or counted.
+// acknowledges only failures a message named or counted. An aborted
+// rollout does not pause for them (the phase Aborted lists them), but a
+// sticky pause that replaced the phase Aborted still names them: its resume
+// ends the abort as well.
 func (in *rolloutInput) pauseForFailures(st *api.FabricRolloutStatus, failedNow []string, unlisted int, unknown string) {
-	if (len(failedNow) == 0 && unlisted == 0) || !in.pauseOnFailure() || st.Aborted {
+	if (len(failedNow) == 0 && unlisted == 0) || !in.pauseOnFailure() || (st.Aborted && !stickyPause(st)) {
 		return
 	}
 	failed := strings.Join(failedNow, ", ")
