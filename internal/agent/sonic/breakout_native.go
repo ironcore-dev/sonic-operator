@@ -16,6 +16,42 @@ import (
 const breakoutNativeTimeout = 120 * time.Second
 const breakoutConvergenceTimeout = 30 * time.Second
 
+// breakoutDeviceRoot is where SONiC installs the platform and HwSKU files
+// (platform.json, hwsku.json) that the capability resolver reads.
+const breakoutDeviceRoot = "/usr/share/sonic/device"
+
+// breakoutHostPrograms checks, before anything is read, recorded or changed,
+// that what this path runs on the host is available to the agent: python3
+// with SONiC's Python packages (the capability resolver and the CONFIG_DB
+// validation), the platform files and, when write is set because the layout
+// changes, the config CLI of sonic-utilities ("config interface breakout"). The published agent image
+// is distroless and contains none of them, so without this check the first
+// missing program shows as an unexplained resolver failure.
+func (m *SonicAgent) breakoutHostPrograms(write bool) error {
+	var missing []string
+	if m.runBreakout == nil {
+		if m.resolveBreakout == nil || (write && m.validateBreakoutConfig == nil) {
+			if _, err := exec.LookPath("python3"); err != nil {
+				missing = append(missing, "python3 with the SONiC Python packages")
+			}
+		}
+		if write {
+			if _, err := exec.LookPath("config"); err != nil {
+				missing = append(missing, "the config CLI (sonic-utilities)")
+			}
+		}
+	}
+	if m.resolveBreakout == nil {
+		if _, err := os.Stat(breakoutDeviceRoot); err != nil {
+			missing = append(missing, "the platform files in "+breakoutDeviceRoot)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return fmt.Errorf("port breakout runs programs on the switch that the agent cannot reach: %s. The published agent image does not contain them, so breakout can be neither observed nor changed from it; nothing was changed", strings.Join(missing, ", "))
+}
+
 // Suppress Python and native-library diagnostics: only fixed classification
 // tokens cross the process boundary, never addresses, credentials or config.
 const breakoutValidationPython = `

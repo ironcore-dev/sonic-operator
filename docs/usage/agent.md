@@ -20,8 +20,11 @@ configuration.
   FRR mode migration, ACL/QoS and redundancy features. See the respective
   usage pages.
 
-The agent uses SONiC Redis (CONFIG_DB, APPL_DB) as its data source for switch
-state.
+The agent uses SONiC Redis (CONFIG_DB, APPL_DB, STATE_DB, ASIC_DB) and the
+kernel (netlink) as its data sources for switch state. The agent image holds
+only the two agent binaries: no shell, no `ip`, no `docker`, no `python3`.
+Checks that must look into a SONiC container need [container
+access](#sonic-container-access).
 
 ## Flags
 
@@ -51,6 +54,7 @@ state.
 | `--transaction-deadline` | `60s` | Commit-confirm deadline of a SwitchConfig generation, on the boot-relative clock. |
 | `--allow-transactions-without-watchdog` | `false` | Apply SwitchConfig generations although the independent rollback watchdog is not running. Lab use only: a crashed or hung agent then cannot roll back. |
 | `--transaction-confirm-settle` | `5s` | How long after verification a confirmation is refused as too early. Capped at half the confirm window (a quarter of the deadline). |
+| `--sonic-container-socket` | unset | Docker Engine API socket of the switch, for example `/var/run/docker.sock`, mounted into the agent container. Turns on [SONiC container access](#sonic-container-access). Unset: kinds that need it are refused or not verified. |
 | `--switchconfig-ownership-file` | | Private, absolute path of the local ownership record (see [Ownership and deletes](#ownership-and-deletes)). Requires `--switchconfig-transactions`. Unset: the agent never deletes. |
 
 The agent requires mTLS. The controller connects using the
@@ -60,6 +64,63 @@ The agent requires mTLS. The controller connects using the
 Keep journal directories across agent restarts. They are used to recover
 interrupted operations and to track ownership; never delete them to force
 recovery.
+
+## SONiC container access
+
+Most checks read Redis and the kernel. Some kinds can only be checked inside a
+SONiC container, for example in FRR (`vtysh` in `bgp`), in `iccpd` or in
+`swss`. For those the agent uses the Docker Engine API, and only when it is
+started with `--sonic-container-socket` and the socket is mounted:
+
+```bash
+docker run ... -v /var/run/docker.sock:/var/run/docker.sock \
+  <agent image> ... -sonic-container-socket /var/run/docker.sock
+```
+
+Access to the Docker socket is root on the switch, so it is off by default.
+The agent checks the socket at start and does not start if it does not
+answer. It runs only fixed, read-only commands in the containers; nothing
+from a request reaches a command.
+
+Without container access these kinds are not available. The agent says so in
+its log at start. Where a kind's preflight needs a container, the write is
+refused before anything is written, with a message that names the container
+and `--sonic-container-socket`. Not every write has such a preflight: a
+`StaticRoute`, a `BGPPeer` created administratively down, or `BGP` fields
+already in CONFIG_DB are written and then reported as not verified, with the
+same reason. These kinds are not among those a generation rolls back, so such
+a generation is still confirmed. The agent never waits for container access.
+
+| Kind | Needs the container for |
+| --- | --- |
+| `StaticRoute` | FRR route state: protocol, distance, tag, active next hop (`bgp`) |
+| `BGP`, `BGPPeer` | FRR configuration, daemons and sessions (`bgp`) |
+| `DHCPRelay` | relay processes and rendered configuration (`dhcp_relay`) |
+| `MLAG` | `iccpd`/`mclagsyncd` release and session state (`iccpd`) |
+| `EVPN`, `EVPNPeer`, `VXLANTunnel`, `VLANVNI` | FRR release and EVPN configuration (`bgp`, `swss`) |
+| `Scheduler` | release check of `orchagent` (`swss`) |
+| `BufferPool`, `BufferProfile`, `BufferPG`, `BufferQueue` | release check of `orchagent` and `buffermgrd` (`swss`) |
+
+The kinds that a generation rolls back when they are not in effect (`VRF`,
+`L3Interface` including loopbacks, `PortChannel`, `VLAN`) and `Port` need no
+container access:
+
+- addresses, links and routes come from the kernel over netlink;
+- a `PortChannel`'s LACP runner comes from `STATE_DB` `LAG_TABLE`, which
+  `tlm_teamd` in the `teamd` container fills from teamd's state. teamd does
+  not report `min_links` there. SONiC applies it only when it creates the LAG,
+  so a LAG the generation creates has it. With container access the agent also
+  reads it from teamd's configuration. Without it, an existing LAG that the
+  agent did not create is not adopted, because its `min_links` in CONFIG_DB
+  may not be what teamd runs.
+
+Restarting the DHCP relay (`DHCPRelay`) goes to systemd over the system D-Bus,
+which the agent already uses to save the configuration.
+
+The kinds that other parts of the agent handle on their own paths (port
+breakout, traditional BGP, FRR migration, management and system
+configuration) still start programs on the switch and do not work with the
+published image yet.
 
 ## Local write ceiling
 
@@ -116,7 +177,8 @@ operator's confirmation.
   DHCPRelay and buffer configuration is never deleted by the agent: the
   dropped claim is reported as blocked and stays. MLAG, EVPN, EVPNPeer and
   FRRMigration configuration is not deleted either; the manager does not ask
-  for it, so the configuration of a deleted object stays without a report. A dropped Port or VLAN claim only removes the agent's record; the
+  for it, so the configuration of a deleted object stays without a report. The
+  same holds for management and system configuration. A dropped Port or VLAN claim only removes the agent's record; the
   port or VLAN stays as it is.
 - **OwnershipUnknown.** A switch that starts without an ownership file and
   holds no network records starts with an empty record. If the file is
@@ -316,9 +378,26 @@ watchdog complete or roll back those writes:
   for it.
 
 What stays on its own write path (FRRMigration, the admin state of a
-`SwitchInterface`, authoritative VLANs, breakout, management and system) and
-every per-kind `Ensure` write keep controller-driven recovery, finalizers and
-their own journals.
+`SwitchInterface`, authoritative VLANs and breakout) and every per-kind
+`Ensure` write keep controller-driven recovery, finalizers and their own
+journals.
+
+### Management and system in a generation
+
+`SwitchManagement` and `SwitchSystem` entries carry the host request and are
+applied only inside the transaction engine; an agent without
+`--switchconfig-transactions` refuses them. They need `host` in the write
+ceiling and `--host-journal-dir`. Each host kind has its own table group
+(`management`, `system`), listed after `network` in the plan, so its restore
+runs before the network group's, which decides whether the saved
+configuration has to be written again. The `management` group's deadline is
+120 seconds and raises the generation's deadline; see
+[Delivery through SwitchConfig](host-resources.md#delivery-through-switchconfig).
+The watchdog must restore every group of the generation: the agent arms a
+transaction only when the watchdog's heartbeat lists all its groups, so a
+watchdog of an older release refuses host entries instead of meeting a
+journal it cannot restore. A pending change of the host write path blocks
+the transaction until its own recovery has finished.
 
 ### Ports, MLAG and EVPN in a generation
 

@@ -487,8 +487,10 @@ func planNetworkPortChannel(db vlanChangeDB, r *agent.NetworkRequest) (*networkP
 			return nil, fmt.Errorf("member MTU differs from LAG; normalize explicitly before assignment")
 		}
 	}
-	return &networkPlan{Identity: "PortChannel|" + spec.Name, Desired: desired, Runtime: func(ctx context.Context, m *SonicAgent) (bool, json.RawMessage, error) {
-		return lagL3PortChannelRuntime(ctx, spec.Name, spec.Members, want, m.lagL3ReadApp, m.getLinkByName, lagL3Run)
+	// teammgrd applies min_links only when it creates the LAG, so CONFIG_DB
+	// of an existing LAG may differ from what teamd runs.
+	return &networkPlan{Identity: "PortChannel|" + spec.Name, Desired: desired, AdoptNeedsContainer: db["PORTCHANNEL|"+spec.Name] != nil, Runtime: func(ctx context.Context, m *SonicAgent) (bool, json.RawMessage, error) {
+		return lagL3PortChannelRuntime(ctx, spec.Name, spec.Members, want, m.lagL3ReadApp, m.lagL3ReadState, m.getLinkByName)
 	}}, nil
 }
 

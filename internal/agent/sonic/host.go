@@ -127,9 +127,18 @@ func (m *SonicAgent) NewHostNative() *host.Native {
 			}
 			return nil
 		},
-		WithMutation:      m.withHostMutation,
-		WithRecovery:      m.withHostRecordedRecovery,
-		BeforePublication: func(context.Context) error { return artifactstate.CheckPending(m.artifactStateDir) },
+		// Persist saves also where Save is not called: inside a
+		// transaction (see host.Native.Persist).
+		Persist: func(ctx context.Context) error {
+			if st := m.saveConfigLocked(ctx); st != nil && st.Code != 0 {
+				return host.ErrNative
+			}
+			return nil
+		},
+		WithTransactionLocks: m.withHostTransactionLocks,
+		WithMutation:         m.withHostMutation,
+		WithRecovery:         m.withHostRecordedRecovery,
+		BeforePublication:    func(context.Context) error { return artifactstate.CheckPending(m.artifactStateDir) },
 		// Host writes save the whole CONFIG_DB, which would persist an
 		// unconfirmed transaction.
 		BeforeChange:   m.checkTransactionGuard,
@@ -145,6 +154,16 @@ func (m *SonicAgent) withHostMutation(ctx context.Context, fn func() error) erro
 			return err
 		}
 		return fn()
+	})
+}
+
+// withHostTransactionLocks holds the writer locks for the transaction
+// engine's host table groups, without the admission checks: a restore must
+// finish while a network operation that the network group restores after it
+// is pending, and the engine already checked those before its snapshot.
+func (m *SonicAgent) withHostTransactionLocks(ctx context.Context, fn func(context.Context) error) error {
+	return m.withHostWriterLocks(ctx, func(hostWriterLocks) error {
+		return fn(context.WithValue(ctx, artifactRecoveryKey{}, true))
 	})
 }
 

@@ -198,7 +198,7 @@ func routingRelayOperations(m *SonicAgent) routingRelayOps {
 			return db, err
 		},
 		restart: func(ctx context.Context) error {
-			return restartRoutingRelay(ctx, func(cmd *exec.Cmd) error { return cmd.Run() })
+			return restartRoutingRelay(ctx, restartSystemdUnit)
 		},
 		load: func() (routingRelayReceipt, error) { return routingRelayReceiptFile(m.networkJournalDir, nil) },
 		store: func(r routingRelayReceipt) error {
@@ -217,17 +217,18 @@ func routingRelayOperations(m *SonicAgent) routingRelayOps {
 }
 
 // Only the shared writer invokes Activate, after durable intent and CONFIG_DB
-// CAS. Get/Runtime never call this function. No caller input reaches argv.
-func restartRoutingRelay(ctx context.Context, run func(*exec.Cmd) error) error {
+// CAS. Get/Runtime never call this function. No caller input reaches the
+// unit name. The restart goes to systemd over D-Bus, as `systemctl restart`
+// does: the agent image has no systemctl.
+func restartRoutingRelay(ctx context.Context, restart func(context.Context, string) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "systemctl", "restart", "dhcp_relay.service")
-	cmd.WaitDelay = time.Second
+	const unit = "dhcp_relay.service"
 	if fixture, ok := ctx.Value(routingCommandRunnerKey{}).(routingCommandRunner); ok {
-		_, err := fixture(cmd)
+		_, err := fixture(exec.CommandContext(ctx, "systemctl", "restart", unit))
 		return err
 	}
-	if err := run(cmd); err != nil {
+	if err := restart(ctx, unit); err != nil {
 		return fmt.Errorf("DHCP relay restart failed or outcome uncertain: %w", err)
 	}
 	return nil

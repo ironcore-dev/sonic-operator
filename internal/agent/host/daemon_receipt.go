@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -96,6 +97,41 @@ func (n *Native) writeRuntime(name string, v any) error {
 	}
 	return nil
 }
+
+// runtimeMarked reports whether the runtime state holds the file name.
+func (n *Native) runtimeMarked(name string) (bool, error) {
+	if n.stateDir == "" {
+		return false, ErrStorage
+	}
+	info, err := os.Lstat(filepath.Join(n.stateDir, name))
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return false, nil
+	case err != nil || secureFile(info, false) != nil:
+		return false, ErrStorage
+	}
+	return true, nil
+}
+
+// removeRuntime removes the file name of the runtime state durably.
+func (n *Native) removeRuntime(name string) error {
+	if n.stateDir == "" {
+		return ErrStorage
+	}
+	if err := os.Remove(filepath.Join(n.stateDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return ErrStorage
+	}
+	d, err := os.Open(n.stateDir)
+	if err != nil {
+		return ErrStorage
+	}
+	defer func() { _ = d.Close() }()
+	if d.Sync() != nil {
+		return ErrStorage
+	}
+	return nil
+}
+
 func (n *Native) readDaemonReceipt(mode string) (*daemonReceipt, error) {
 	if !runtimeMode(mode) || n.stateDir == "" {
 		return nil, ErrStorage

@@ -7,12 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"net"
 	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
 
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 const evpnTestMap = `{"tunnel":"vtep1","vlanID":10,"vni":100,"routeDistinguisher":"65001:100","importRouteTargets":["65001:100"],"exportRouteTargets":["65001:100","65001:101"]}`
@@ -166,6 +169,7 @@ func evpnTestCommands(t *testing.T, config string, override func(*exec.Cmd) ([]b
 		}
 		return nil, errors.New("unexpected routing command")
 	}))
+	ctx = withKernel(ctx, evpnTestKernel(t))
 	return context.WithValue(ctx, evpnCommandRunnerKey{}, evpnCommandRunner(func(cmd *exec.Cmd) ([]byte, error) {
 		if override != nil {
 			if data, err, ok := override(cmd); ok {
@@ -182,16 +186,25 @@ func evpnTestCommands(t *testing.T, config string, override func(*exec.Cmd) ([]b
 			return []byte("FRRouting 10.4.1 (fixture)"), nil
 		case strings.Contains(args, "supervisorctl status"):
 			return []byte("frrcfgd RUNNING\nbgpd RUNNING\nzebra RUNNING\norchagent RUNNING\nvxlanmgrd RUNNING\n"), nil
-		case args == "ip -j -4 address show dev Loopback0":
-			return []byte(`[{"ifname":"Loopback0","flags":["UP"],"addr_info":[{"local":"192.0.2.1","scope":"global"}]}]`), nil
-		case args == "ip -j -4 route get 192.0.2.2 from 192.0.2.1":
-			return []byte(`[{"dev":"Ethernet0","from":"192.0.2.1"}]`), nil
-		case args == "ip -j link show dev Ethernet0":
-			return []byte(`[{"ifname":"Ethernet0","operstate":"UP","flags":["UP","LOWER_UP"]}]`), nil
 		default:
 			return nil, errors.New("unexpected EVPN command: " + args)
 		}
 	}))
+}
+
+// evpnTestKernel is the kernel of evpnTestDB: Loopback0 carries the source
+// and the peer resolves through Ethernet0.
+func evpnTestKernel(t *testing.T, edits ...func(*fakeKernel)) *fakeKernel {
+	k := &fakeKernel{
+		links: map[string]netlink.Link{"eth0": kernelLinkFixture("eth0", 1), "Ethernet0": kernelLinkFixture("Ethernet0", 2),
+			"Loopback0": &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "Loopback0", Index: 5, Flags: net.FlagUp, RawFlags: unix.IFF_UP | unix.IFF_LOWER_UP}}},
+		addrs:  map[string][]netlink.Addr{"Loopback0": {kernelAddr(t, "192.0.2.1/32", 0)}},
+		routes: map[string]netlink.Route{"192.0.2.2 from 192.0.2.1": kernelRouteFixture("192.0.2.2", 2)},
+	}
+	for _, edit := range edits {
+		edit(k)
+	}
+	return k
 }
 
 func TestEVPNNativeAndUnderlay(t *testing.T) {
@@ -207,12 +220,6 @@ func TestEVPNNativeAndUnderlay(t *testing.T) {
 		{"different consumer", "sha256sum", "deadbeef file"},
 		{"daemon down", "supervisorctl", "frrcfgd STOPPED\nbgpd RUNNING"},
 		{"different FRR", "show version", "FRRouting 9.0"},
-		{"source absent", "address show", `[{"ifname":"Loopback0","flags":["UP"],"addr_info":[]}]`},
-		{"management route", "route get", `[{"dev":"eth0","from":"192.0.2.1"}]`},
-		{"wrong source", "route get", `[{"dev":"Ethernet0","from":"10.1.1.1"}]`},
-		{"unreachable", "route get", `[{"dev":"Ethernet0","from":"192.0.2.1","type":"unreachable"}]`},
-		{"link down", "route get", `[{"dev":"Ethernet0","from":"192.0.2.1","flags":["linkdown"]}]`},
-		{"no carrier", "link show", `[{"ifname":"Ethernet0","operstate":"DOWN","flags":["UP"]}]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := evpnTestCommands(t, evpnTestFRR, func(cmd *exec.Cmd) ([]byte, error, bool) {
@@ -227,6 +234,36 @@ func TestEVPNNativeAndUnderlay(t *testing.T) {
 			}
 			if err == nil {
 				t.Fatal("unsafe native/underlay evidence accepted")
+			}
+		})
+	}
+	route := func(edit func(*netlink.Route)) func(*fakeKernel) {
+		return func(k *fakeKernel) {
+			r := k.routes["192.0.2.2 from 192.0.2.1"]
+			edit(&r)
+			k.routes["192.0.2.2 from 192.0.2.1"] = r
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*fakeKernel)
+	}{
+		{"source absent", func(k *fakeKernel) { delete(k.addrs, "Loopback0") }},
+		{"source not global", func(k *fakeKernel) { k.addrs["Loopback0"][0].Scope = unix.RT_SCOPE_HOST }},
+		{"source in a VRF", func(k *fakeKernel) { k.links["Loopback0"].Attrs().MasterIndex = 9 }},
+		{"source down", func(k *fakeKernel) { k.links["Loopback0"].Attrs().Flags = 0 }},
+		{"management route", route(func(r *netlink.Route) { r.LinkIndex = 1 })},
+		{"source not local", func(k *fakeKernel) { clear(k.routes) }},
+		{"unreachable", route(func(r *netlink.Route) { r.Type = unix.RTN_UNREACHABLE })},
+		{"link down", route(func(r *netlink.Route) { r.Flags = unix.RTNH_F_LINKDOWN })},
+		{"no carrier", func(k *fakeKernel) { k.links["Ethernet0"].Attrs().RawFlags = unix.IFF_UP }},
+		{"oper down", func(k *fakeKernel) { k.links["Ethernet0"].Attrs().OperState = netlink.OperDown }},
+		{"kernel unreadable", func(k *fakeKernel) { k.err = errors.New("permission denied") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := withKernel(evpnTestCommands(t, evpnTestFRR, nil), evpnTestKernel(t, tc.edit))
+			if err := evpnUnderlay(ctx, evpnTestDB(), "192.0.2.1", ""); err == nil {
+				t.Fatal("unsafe underlay evidence accepted")
 			}
 		})
 	}

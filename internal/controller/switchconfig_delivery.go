@@ -4,6 +4,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -43,8 +44,12 @@ import (
 //     applied when both are (adminPending).
 //   - FRRMigration: the write is approved against an observation taken in the
 //     same reconcile.
-//   - an authoritative VLAN, PortBreakout, Management and System: they use their own agent
-//     RPCs, journals and recovery, not EnsureNetworkResource.
+//   - an authoritative VLAN and PortBreakout: they use their own agent RPCs,
+//     journals and recovery, not EnsureNetworkResource.
+//
+// SwitchManagement and SwitchSystem are delivered (stageHost): their entry
+// carries the host request, and the agent applies it only inside its
+// transaction engine. The host reconciler then only observes them.
 func switchConfigDelivers(kind string) bool { return agent.SwitchConfigDeliveredKind(kind) }
 
 // Reasons of the Applied condition and the SwitchConfig conditions written by
@@ -171,6 +176,12 @@ type SwitchConfigDelivery struct {
 	// not sent to again until the manager restarts.
 	Network NetworkReconciler
 
+	// Host carries the manager write gates for SwitchManagement and
+	// SwitchSystem (--observe-only, --allow-host-config). Its Kind is set
+	// per object; an unset APIReader, Client or agent client factory is
+	// taken from Network.
+	Host HostReconciler
+
 	// ConfirmInterval and ConfirmTimeout override
 	// switchConfigConfirmInterval and switchConfigConfirmTimeout.
 	ConfirmInterval time.Duration
@@ -285,9 +296,11 @@ func (d *SwitchConfigDelivery) ownership(ctx context.Context, sc *api.SwitchConf
 	// asks for none of its deletes either: the kind claim keeps them all. The
 	// same holds for MLAG and EVPN, which the agent never deletes: asking
 	// would report every later generation as DeleteBlocked and stop a staged
-	// rollout at this switch.
+	// rollout at this switch. Management and System configuration is never
+	// deleted either: it stays when its object goes, as on the host write
+	// path.
 	for _, kind := range compileOrder {
-		if slices.Contains([]string{"MLAG", "EVPN", "EVPNPeer"}, kind) {
+		if slices.Contains([]string{"MLAG", "EVPN", "EVPNPeer", compileKindManagement, compileKindSystem}, kind) {
 			claims[agent.KindClaim(kind)] = true
 			continue
 		}
@@ -540,9 +553,21 @@ func (d *SwitchConfigDelivery) network(kind string) *NetworkReconciler {
 	return &r
 }
 
+// sendGate returns why a generation must not be sent now, or "": it is
+// asked immediately before the generation is recorded as attempted, after
+// the connection and the agent's answer, which can take long enough for the
+// staged rollout to withdraw or abort a release the compiler read.
+type sendGate func(ctx context.Context, sc *api.SwitchConfig) (string, error)
+
 // deliver runs one delivery round for generation sc.Generation and writes
 // the SwitchConfig status.
 func (d *SwitchConfigDelivery) deliver(ctx context.Context, sc *api.SwitchConfig, sources []compileSource, result compileResult) (*deliveryReport, error) {
+	return d.deliverGated(ctx, sc, sources, result, nil)
+}
+
+// deliverGated is deliver with a gate asked right before the send (see
+// sendGate); nil asks nothing.
+func (d *SwitchConfigDelivery) deliverGated(ctx context.Context, sc *api.SwitchConfig, sources []compileSource, result compileResult, gate sendGate) (*deliveryReport, error) {
 	report := &deliveryReport{sources: map[string]sourceApply{}}
 	if sc.Generation <= 0 || sc.UID == "" {
 		return report, nil
@@ -581,7 +606,7 @@ func (d *SwitchConfigDelivery) deliver(ctx context.Context, sc *api.SwitchConfig
 	if len(staged) > 0 || ownership != nil {
 		// send records the attempt in attemptedGeneration itself,
 		// immediately before its first call that can change the switch.
-		if err := d.send(ctx, sc, staged, ownership, report); err != nil {
+		if err := d.send(ctx, sc, staged, ownership, report, gate); err != nil {
 			return nil, err
 		}
 		if ownership != nil && report.switchReport != nil {
@@ -656,6 +681,9 @@ func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, 
 	if s.Kind == compileKindVLAN {
 		return d.stageVLAN(ctx, sc, s, id)
 	}
+	if agent.HostKind(s.Kind) {
+		return d.stageHost(ctx, sc, s, id)
+	}
 	nr := d.network(s.Kind)
 	var entry *stagedEntry
 	stage := &networkStage{bind: true}
@@ -721,6 +749,9 @@ func (d *SwitchConfigDelivery) recheck(ctx context.Context, staged []*stagedEntr
 func (d *SwitchConfigDelivery) recheckEntry(ctx context.Context, e *stagedEntry) (reason string, err error) {
 	if e.kind == compileKindVLAN {
 		return d.recheckVLAN(ctx, e)
+	}
+	if agent.HostKind(e.kind) {
+		return d.recheckHost(ctx, e)
 	}
 	nr := d.network(e.kind)
 	if err := nr.checkNetworkClaims(ctx, e.obj, e.sw, e.target); err != nil {
@@ -811,13 +842,45 @@ func (d *SwitchConfigDelivery) sendTarget(ctx context.Context, sc *api.SwitchCon
 	return sw
 }
 
+// errNotSendable stops a round that sends nothing, without an error.
+var errNotSendable = errors.New("nothing is sent in this round")
+
+func ignoreNotSendable(err error) error {
+	if errors.Is(err, errNotSendable) {
+		return nil
+	}
+	return err
+}
+
+// sendable repeats the dependency checks of the staged entries (refresh)
+// and then asks gate, if any, whether the generation may be sent now. It
+// returns the entries to send, or errNotSendable when no entry is left of
+// those there were or gate holds the generation: the round then failed as
+// one that sent nothing, and the compiler holds the generation again.
+func sendable(ctx context.Context, gate sendGate, sc *api.SwitchConfig, staged []*stagedEntry, report *deliveryReport) ([]*stagedEntry, error) {
+	staged, ready := refresh(staged, report)
+	if !ready {
+		return nil, errNotSendable
+	}
+	if gate == nil {
+		return staged, nil
+	}
+	held, err := gate(ctx, sc)
+	if err != nil || held == "" {
+		return staged, err
+	}
+	report.nothingSent = true
+	report.failRound(staged, sourceApply{status: metav1.ConditionUnknown, reason: compiledReasonRolloutPending, message: held})
+	return nil, errNotSendable
+}
+
 // send delivers the staged entries as one generation and records each result.
 // Everything that can stop the round without contacting a handler is checked
 // first, and the agent must answer a read-only call on the connection; only
 // then is the generation recorded as attempted (recordSend, persisted), and
 // the first call that can change the switch follows. It returns an error only
 // when that record could not be written; nothing was sent then.
-func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, staged []*stagedEntry, ownership *agent.SwitchConfigOwnership, report *deliveryReport) error {
+func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, staged []*stagedEntry, ownership *agent.SwitchConfigOwnership, report *deliveryReport, gate sendGate) error {
 	// fail fails the round as a whole, whatever entries it carries: a
 	// delivery of the ownership only has none, and is not applied either.
 	fail := func(reason, message string) {
@@ -881,9 +944,9 @@ func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, s
 		unreached(appliedReasonFailed, fmt.Sprintf("the agent did not answer a read-only call, so nothing was sent: %v", err))
 		return nil
 	}
-	staged, ready := refresh(staged, report)
-	if !ready {
-		return nil
+	staged, err := sendable(ctx, gate, sc, staged, report)
+	if err != nil {
+		return ignoreNotSendable(err)
 	}
 	// From here on a call that can change the switch may be issued: record
 	// the attempt first, so that a send whose outcome is lost (a failed
@@ -1057,10 +1120,16 @@ func (d *SwitchConfigDelivery) markNotTransactional(sw *api.Switch) {
 }
 
 // networkRuntimeManaged mirrors the in-sync rule of the per-kind reconciler:
-// traditional BGP also needs runtime evidence.
+// traditional BGP also needs runtime evidence, and so do SwitchManagement
+// and SwitchSystem (their Ready condition requires it).
 func networkRuntimeManaged(obj client.Object) bool {
-	bgp, ok := obj.(*api.SwitchBGP)
-	return ok && bgp.Spec.Mode == "Traditional"
+	switch o := obj.(type) {
+	case *api.SwitchBGP:
+		return o.Spec.Mode == "Traditional"
+	case *api.SwitchManagement, *api.SwitchSystem:
+		return true
+	}
+	return false
 }
 
 // networkApply applies the per-kind in-sync rule to verification evidence.

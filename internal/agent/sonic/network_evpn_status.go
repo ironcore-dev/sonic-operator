@@ -37,13 +37,13 @@ func evpnSessionSummary(raw []byte, s evpnPeerSpec) (bool, error) {
 }
 
 func evpnPeerEstablished(ctx context.Context, s evpnPeerSpec) (bool, json.RawMessage, error) {
-	raw, err := evpnRead(ctx, "docker", "exec", "bgp", "vtysh", "-c", "show bgp l2vpn evpn summary json")
+	raw, err := evpnRead(ctx, "exec", "bgp", "vtysh", "-c", "show bgp l2vpn evpn summary json")
 	if err != nil {
 		return evpnObservation(false, "EVPN session probe failed", nil, err)
 	}
 	ok, err := evpnSessionSummary(raw, s)
 	if err == nil && ok {
-		detail, e := evpnRead(ctx, "docker", "exec", "bgp", "vtysh", "-c", "show bgp neighbors "+s.Address+" json")
+		detail, e := evpnRead(ctx, "exec", "bgp", "vtysh", "-c", "show bgp neighbors "+s.Address+" json")
 		if e != nil {
 			return evpnObservation(false, "EVPN capability probe failed", nil, e)
 		}
@@ -51,7 +51,7 @@ func evpnPeerEstablished(ctx context.Context, s evpnPeerSpec) (bool, json.RawMes
 	}
 	evidence := map[string]any{"peer": s.Address, "established": ok}
 	if err == nil && ok {
-		routes, e := evpnRead(ctx, "docker", "exec", "bgp", "vtysh", "-c", "show bgp l2vpn evpn route json")
+		routes, e := evpnRead(ctx, "exec", "bgp", "vtysh", "-c", "show bgp l2vpn evpn route json")
 		if e != nil {
 			return evpnObservation(false, "EVPN route observation failed", evidence, e)
 		}

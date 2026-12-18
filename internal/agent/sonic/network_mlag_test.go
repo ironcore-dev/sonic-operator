@@ -6,12 +6,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
 
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 const mlagTestSpec = `{"switchRef":{"name":"local"},"peerSwitchRef":{"name":"peer"},"domainID":1,"localAddress":"192.0.2.1","peerAddress":"192.0.2.2","peerLink":"PortChannel100","members":["PortChannel10"]}`
@@ -30,21 +33,38 @@ func mlagTestRequest() *agent.NetworkRequest {
 }
 
 func mlagTestRunner(cmd *exec.Cmd) ([]byte, error) {
-	switch cmd.Args[0] {
-	case "docker":
-		if !reflect.DeepEqual(cmd.Args, []string{"docker", "exec", "iccpd", "timeout", "4", "python3", "-c", mlagSupportScript, "{}"}) {
-			return nil, errors.New("unexpected docker command")
-		}
-		return []byte(`{"supported":true,"iccpd":true,"mclagsyncd":true}`), nil
-	case "ip":
-		if reflect.DeepEqual(cmd.Args, []string{"ip", "-j", "-4", "address", "show", "dev", "PortChannel100"}) {
-			return []byte(`[{"ifname":"PortChannel100","addr_info":[{"family":"inet","local":"192.0.2.1","prefixlen":30}]}]`), nil
-		}
-		if reflect.DeepEqual(cmd.Args, []string{"ip", "-j", "-4", "route", "get", "192.0.2.2", "from", "192.0.2.1"}) {
-			return []byte(`[{"dst":"192.0.2.2","from":"192.0.2.1","dev":"PortChannel100","flags":[],"uid":0,"cache":[]}]`), nil
-		}
+	if !reflect.DeepEqual(cmd.Args, []string{"docker", "exec", "iccpd", "timeout", "4", "python3", "-c", mlagSupportScript, "{}"}) {
+		return nil, errors.New("unexpected native command")
 	}
-	return nil, errors.New("unexpected native command")
+	return []byte(`{"supported":true,"iccpd":true,"mclagsyncd":true}`), nil
+}
+
+// mlagTestKernel is the kernel of mlagTestDB: the peer link carries the
+// source address and the peer resolves through it.
+func mlagTestKernel(t *testing.T, edits ...func(*fakeKernel)) *fakeKernel {
+	k := &fakeKernel{
+		links:  map[string]netlink.Link{"eth0": kernelLinkFixture("eth0", 1), "PortChannel10": kernelLinkFixture("PortChannel10", 10), "PortChannel100": kernelLinkFixture("PortChannel100", 100)},
+		addrs:  map[string][]netlink.Addr{"PortChannel100": {kernelAddr(t, "192.0.2.1/30", 0)}},
+		routes: map[string]netlink.Route{"192.0.2.2 from 192.0.2.1": kernelRouteFixture("192.0.2.2", 100)},
+	}
+	for _, edit := range edits {
+		edit(k)
+	}
+	return k
+}
+
+// mlagContext gives the MLAG checks run as their programs and the kernel of
+// mlagTestDB.
+func mlagContext(t *testing.T, run mlagRunner, edits ...func(*fakeKernel)) context.Context {
+	return withKernel(context.WithValue(t.Context(), mlagRunnerKey{}, run), mlagTestKernel(t, edits...))
+}
+
+func mlagEditRoute(edit func(*netlink.Route)) func(*fakeKernel) {
+	return func(k *fakeKernel) {
+		r := k.routes["192.0.2.2 from 192.0.2.1"]
+		edit(&r)
+		k.routes["192.0.2.2 from 192.0.2.1"] = r
+	}
 }
 
 func TestNetworkMLAGPlan(t *testing.T) {
@@ -179,7 +199,7 @@ func TestNetworkMLAGNativeProbes(t *testing.T) {
 	if err := mlagJSON([]byte(mlagTestSpec), &s, true); err != nil {
 		t.Fatal(err)
 	}
-	ctx := context.WithValue(t.Context(), mlagRunnerKey{}, mlagRunner(mlagTestRunner))
+	ctx := mlagContext(t, mlagRunner(mlagTestRunner))
 	if err := mlagNativeSupport(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -199,33 +219,40 @@ func TestNetworkMLAGNativeProbes(t *testing.T) {
 		{"case alias proof", "docker", `{"Supported":true,"iccpd":true,"mclagsyncd":true}`, false},
 		{"trailing proof", "docker", `{"supported":true,"iccpd":true,"mclagsyncd":true}{}`, false},
 		{"missing container", "docker", "", true},
-		{"no kernel source", "address", `[]`, false},
-		{"unreachable", "route", "", true},
-		{"empty route", "route", `[]`, false},
-		{"mgmt route", "route", `[{"dst":"192.0.2.2","from":"192.0.2.1","dev":"eth0","flags":[]}]`, false},
-		{"blackhole", "route", `[{"dst":"192.0.2.2","from":"192.0.2.1","dev":"PortChannel100","type":"blackhole","flags":[]}]`, false},
-		{"wrong route type", "route", `[{"dst":"192.0.2.2","from":"192.0.2.1","dev":"PortChannel100","type":false,"flags":[]}]`, false},
-		{"wrong source", "route", `[{"dst":"192.0.2.2","from":"192.0.2.3","dev":"PortChannel100","flags":[]}]`, false},
-		{"wrong table", "route", `[{"dst":"192.0.2.2","from":"192.0.2.1","dev":"PortChannel100","table":"default","flags":[]}]`, false},
-		{"link down", "route", `[{"dst":"192.0.2.2","from":"192.0.2.1","dev":"PortChannel100","flags":["linkdown"]}]`, false},
-		{"duplicate route", "route", `[{"dst":"192.0.2.2","from":"192.0.2.1","dev":"eth0","dev":"PortChannel100","flags":[]}]`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.WithValue(t.Context(), mlagRunnerKey{}, mlagRunner(func(cmd *exec.Cmd) ([]byte, error) {
-				if cmd.Args[0] == tc.command || (cmd.Args[0] == "ip" && cmd.Args[3] == tc.command) {
-					if tc.fail {
-						return nil, errors.New("native unavailable")
-					}
-					return []byte(tc.output), nil
+			ctx := mlagContext(t, mlagRunner(func(cmd *exec.Cmd) ([]byte, error) {
+				if tc.fail {
+					return nil, errors.New("native unavailable")
 				}
-				return mlagTestRunner(cmd)
+				return []byte(tc.output), nil
 			}))
-			var err error
-			if tc.command == "docker" {
-				err = mlagNativeSupport(ctx)
-			} else {
-				err = mlagReachability(ctx, mlagTestDB(), s)
+			if err := mlagNativeSupport(ctx); err == nil {
+				t.Fatal("accepted invalid native proof")
 			}
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*fakeKernel)
+	}{
+		{"no kernel source", func(k *fakeKernel) { delete(k.addrs, "PortChannel100") }},
+		{"source on other link", func(k *fakeKernel) {
+			k.addrs["PortChannel10"] = k.addrs["PortChannel100"]
+			delete(k.addrs, "PortChannel100")
+		}},
+		{"unreachable", func(k *fakeKernel) { clear(k.routes) }},
+		{"kernel unreadable", func(k *fakeKernel) { k.err = errors.New("permission denied") }},
+		{"mgmt route", mlagEditRoute(func(r *netlink.Route) { r.LinkIndex = 1 })},
+		{"blackhole", mlagEditRoute(func(r *netlink.Route) { r.Type = unix.RTN_BLACKHOLE })},
+		{"wrong destination", mlagEditRoute(func(r *netlink.Route) { r.Dst.IP = net.IP{192, 0, 2, 3} })},
+		{"wrong table", mlagEditRoute(func(r *netlink.Route) { r.Table = 1001 })},
+		{"link down", mlagEditRoute(func(r *netlink.Route) { r.Flags = unix.RTNH_F_LINKDOWN })},
+		{"dead", mlagEditRoute(func(r *netlink.Route) { r.Flags = unix.RTNH_F_DEAD })},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := mlagContext(t, mlagRunner(mlagTestRunner), tc.edit)
+			err := mlagReachability(ctx, mlagTestDB(), s)
 			if err == nil {
 				t.Fatal("accepted invalid native proof")
 			}

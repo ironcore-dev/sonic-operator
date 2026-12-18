@@ -192,7 +192,12 @@ func ReadHeartbeat(dir string) (Heartbeat, error) {
 }
 
 // Ready implements Watchdog.
-func (w *HeartbeatWatchdog) Ready(context.Context) error {
+func (w *HeartbeatWatchdog) Ready(ctx context.Context) error {
+	return w.covers(ctx, w.Groups)
+}
+
+// covers checks the heartbeat and that it covers groups.
+func (w *HeartbeatWatchdog) covers(_ context.Context, groups []string) error {
 	if err := secureDir(w.Dir); err != nil {
 		return err
 	}
@@ -219,7 +224,7 @@ func (w *HeartbeatWatchdog) Ready(context.Context) error {
 	if age > maxAge || age < -time.Second {
 		return fmt.Errorf("the rollback watchdog last ran %s ago (limit %s); is its systemd timer active?", age.Round(time.Second), maxAge)
 	}
-	for _, g := range w.Groups {
+	for _, g := range groups {
 		if !slices.Contains(hb.Groups, g) {
 			return fmt.Errorf("the rollback watchdog cannot restore table group %q; upgrade it", g)
 		}
@@ -228,8 +233,11 @@ func (w *HeartbeatWatchdog) Ready(context.Context) error {
 }
 
 // Arm implements Watchdog. The journaled entry is what the watchdog reads;
-// arming checks again that it runs.
-func (w *HeartbeatWatchdog) Arm(ctx context.Context, _ Entry) error { return w.Ready(ctx) }
+// arming checks again that it runs and that it can restore every table group
+// of the entry, also one outside Groups that only some generations write.
+func (w *HeartbeatWatchdog) Arm(ctx context.Context, e Entry) error {
+	return w.covers(ctx, append(slices.Clone(w.Groups), e.Groups...))
+}
 
 // Disarm implements Watchdog. The completed journal entry disarms it.
 func (w *HeartbeatWatchdog) Disarm(context.Context, string) error { return nil }

@@ -414,6 +414,83 @@ var _ = Describe("Switch access of revoked identities and objects of others", Or
 		Expect(condition(name)).To(BeNil())
 	})
 
+	// kubermatic-labs/sonic-operator#124: a Switch named like a RoleBinding
+	// (and its Role) in sonic-switches, or a ClusterRoleBinding named
+	// sonic-switch-renewal-<name>, that is not the switch's (no per-switch
+	// labels, no owner reference to the Switch, binds no identity of the
+	// switch): such objects are not the switch's legacy access. The switch is
+	// granted, they are left alone, and nothing is reported.
+	It("grants a switch whose name a binding and role that are not the switch's have under the legacy names", func() {
+		const name = "zzr-legacy-foreign"
+		ns := api.SwitchConfigNamespace
+		renewal := legacyAccessName(name, false)
+		rules := []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{"get"}}}
+		foreign := []client.Object{
+			&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}, Rules: rules},
+			&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
+				RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name}, Subjects: []rbacv1.Subject{alice}},
+			&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: renewal}, Rules: rules},
+			&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: renewal},
+				RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: renewal}, Subjects: []rbacv1.Subject{alice}},
+		}
+		DeferCleanup(cleanup, name)
+		for _, o := range foreign {
+			Expect(k8sClient.Create(ctx, o)).To(Succeed(), "%T", o)
+		}
+		sw := enrolledSwitch(name, "AA:BB:CC:00:7A:F1")
+		Expect(access.Grant(ctx, sw)).To(Succeed())
+		Expect(accessOf(identity(sw), name)).To(HaveLen(5))
+		Expect(reconcile(name)).To(Succeed())
+		Expect(condition(name)).To(BeNil())
+
+		By("revoking the switch leaves them alone and reports nothing")
+		bumpSwitch(name)
+		Expect(access.Revoke(ctx, name, string(sw.UID))).To(Succeed())
+		Expect(accessOf(identity(sw), name)).To(BeEmpty())
+		for _, o := range foreign {
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(o), o)).To(Succeed(), "%T", o)
+			Expect(o.GetDeletionTimestamp()).To(BeNil(), "%T", o)
+		}
+	})
+
+	// kubermatic-labs/sonic-operator#126: the Switch is deleted while the
+	// approver is down, and someone had removed the per-switch labels and the
+	// owner reference from its access objects, so the garbage collector does
+	// not remove them either. No event of the Switch reaches the approver
+	// after its restart; the sweep finds the switch by the names and subjects
+	// of the objects and revokes its access.
+	It("sweeps the access of a switch deleted while the approver was down, also objects stripped of labels and owner", func() {
+		const name = "zzr-orphan-sweep"
+		sw := enrolledSwitch(name, "AA:BB:CC:00:7A:F2")
+		id := identity(sw)
+		DeferCleanup(cleanup, name)
+		Expect(access.Grant(ctx, sw)).To(Succeed())
+		for _, o := range []client.Object{
+			&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: SwitchRoleName(id)}},
+			&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: SwitchRoleName(id)}},
+			&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: SwitchRenewalRoleName(id)}},
+			&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: SwitchRenewalRoleName(id)}},
+		} {
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(o), o)).To(Succeed(), "%T", o)
+			o.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "gitops"})
+			o.SetOwnerReferences(nil)
+			Expect(k8sClient.Update(ctx, o)).To(Succeed(), "%T", o)
+		}
+		Expect(k8sClient.Delete(ctx, sw)).To(Succeed())
+		Eventually(func() error { return k8sClient.Get(ctx, client.ObjectKey{Name: name}, &api.Switch{}) }).Should(Satisfy(apierrors.IsNotFound))
+		Expect(accessOf(id, name)).NotTo(BeEmpty(), "the stripped objects outlive the Switch")
+
+		orphans, err := access.orphanedSwitches(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(orphans).To(ContainElement(name))
+		for _, n := range orphans {
+			if n == name {
+				Expect(reconcile(n)).To(Succeed())
+			}
+		}
+		Expect(accessOf(id, name)).To(BeEmpty(), "the identity of the deleted Switch keeps access")
+	})
+
 	// The legacy names are found by name too, whatever their labels: an
 	// unlabelled legacy Role and RoleBinding the Switch owns are deleted.
 	It("revokes unlabelled objects under the legacy names", func() {
