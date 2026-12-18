@@ -103,8 +103,12 @@ leaf runs its generated ZTP script, fetched from the provisioning server,
 and its agent container is restarted with `--switchlet` and a lab serial
 number. The leaf is not reinstalled and SONiC's own ZTP service is not used.
 `050` leaves the leaf delivered by its switchlet, `060` keeps it so, and
-`070` hands it back to push delivery: run `070` last, or the lab stays with
-a switchlet leaf.
+`070` hands it back to push delivery. `050` and `060` do not hand the leaf
+back, not even when they fail: run `070` after them (`060` and `070` enroll
+the leaf first if needed), or the lab stays with a switchlet leaf, whose
+agent then serves no push delivery. To hand it back, run `070`, or
+`up.sh` again on a new lab. `070` proves the hand-back: it adds and removes
+a VRF by push and checks both in CONFIG_DB.
 
 ## Scenarios
 
@@ -131,7 +135,7 @@ the next.
 | `045-kubectl-sonic` | `kubectl sonic status` lists every lab switch with the state, delivery, SwitchConfig generation and applied generation the objects hold, and `kubectl sonic status SWITCH` shows `Configured` True. `kubectl sonic diff` of a push-delivered switch writes only its `SwitchCommand` (owned by the `Switch`) and reports that the switch did not answer; diff against a switchlet needs `050`. Needs the manager with `--enable-switchconfig-compiler --deliver-switchconfig`; skipped otherwise |
 | `050-enrollment` | A lab leaf with no key and no bootstrap gets a provisioning window, runs its generated ZTP script and starts its agent as switchlet. It redeems the join token, the CSR approver approves the request and writes the switch's RBAC, and the switchlet applies a SwitchConfig generation with a VRF: Applied and Persisted, in CONFIG_DB and `config_db.json`, and `kubectl sonic status` shows the switchlet connected and the generation applied. The switch's certificate reads its own SwitchConfig and not another switch's; the join token gets 401 from kube-apiserver and 409 with `EnrollmentConflict` on a second redemption; neither the token nor a private key shows in the logs or events. Leaves the leaf delivered by its switchlet |
 | `060-revocation` | Bumping `spec.provisioningGeneration` of the switchlet leaf cuts the old identity's access at once (403 for the switch's own SwitchConfig and Lease, no RBAC grant left). The switchlet logs the refused Lease renewal and the manager reports `SwitchletConnected` False. A generation written after the revocation does not reach the switch, and the other switches still apply new generations by push. ZTP in the new window lets the running switchlet re-enroll as the next identity, which applies the generation it missed |
-| `070-certificate-rotation` | With 10-minute certificates the switchlet renews its certificate through its renewal request before the old one expires; the manager reports it connected and the Lease renewed without a gap until a minute after the old certificate expired, and a new generation applies with the new certificate. Hands the leaf back to push delivery and revokes its switchlet identity |
+| `070-certificate-rotation` | With 10-minute certificates the switchlet renews its certificate through its renewal request before the old one expires; the manager reports it connected and the Lease renewed without a gap until a minute after the old certificate expired, and a new generation applies with the new certificate. Hands the leaf back to push delivery, revokes its switchlet identity and adds and removes a VRF by push, checked in CONFIG_DB |
 | `080-upgrade` | Placeholder, switchlet and watchdog artifacts |
 
 A `Switch` is `Ready` as soon as the controller accepts it, also when its

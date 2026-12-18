@@ -35,7 +35,7 @@ VRF="Vrf070"
 
 cleanup() {
   set +e
-  kubectl delete switchvrf "${P}" --ignore-not-found --wait=false >/dev/null 2>&1
+  kubectl delete switchvrf "${P}" "${SL_PUSH_VRF_OBJECT}" --ignore-not-found --wait=false >/dev/null 2>&1
 }
 trap cleanup EXIT
 

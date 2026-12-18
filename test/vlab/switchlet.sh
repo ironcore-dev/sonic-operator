@@ -421,6 +421,14 @@ sl::check_no_secrets() {
   vlab::log "no join token or private key in the manager, approver and agent logs or the events"
 }
 
+# The SwitchVRF and VRF sl::to_push adds and removes by push to prove that
+# push delivery took over again.
+SL_PUSH_VRF_OBJECT="vlab-to-push"
+SL_PUSH_VRF="Vrftopush"
+
+# sl::switch_ready SWITCH succeeds if the Switch's status.state is Ready.
+sl::switch_ready() { [[ "$(sl::switch_field "$1" '{.status.state}')" == "Ready" ]]; }
+
 # sl::to_push hands SL_SW back to push delivery: the agent runs with its push
 # flags again, spec.configDelivery is Push, and spec.provisioningGeneration
 # is bumped, which revokes the switchlet's identity. The scenario's objects
@@ -429,8 +437,9 @@ sl::to_push() {
   [[ -s "${SL_ARGS_FILE}" ]] || vlab::die "${SL_SW}: no record of the agent's push flags (${SL_ARGS_FILE})"
   local -a args
   mapfile -t args <"${SL_ARGS_FILE}"
-  local gen
+  local gen scgen
   gen="$(sl::switch_field "${SL_SW}" '{.spec.provisioningGeneration}')"
+  scgen="$(sl::sc_generation "${SL_SW}")"
   vlab::log "${SL_SW}: back to push delivery; revoking the switchlet's identity with provisioning generation $((gen + 1))"
   kubectl patch switch "${SL_SW}" --type=merge -p "{\"spec\": {\"configDelivery\": \"Push\", \"provisioningGeneration\": $((gen + 1))}}" >/dev/null
   # Keep the switchlet's log: collect.sh only sees the agent that replaces it.
@@ -440,9 +449,26 @@ sl::to_push() {
   vlab::ssh "${SL_IP}" "sudo rm -rf ${SL_CREDENTIALS_DIR} ${SL_BOOTSTRAP}"
   vlab::wait_for 60 2 "the agent on ${SL_SW}" vlab::agent_tls_ok "${SL_IP}" || vlab::die "the agent on ${SL_SW} did not come back"
   rm -f "${SL_ARGS_FILE}"
-  # shellcheck disable=SC2329 # called by vlab::wait_for
-  ready() { [[ "$(sl::switch_field "${SL_SW}" '{.status.state}')" == "Ready" ]] && sl::applied_after "${SL_SW}" ""; }
-  vlab::wait_for "${VLAB_CONVERGE_TIMEOUT}" 5 "${SL_SW} to be Ready under push delivery" ready ||
-    vlab::die "${SL_SW} did not converge under push delivery"
+  # The SwitchConfig still says the switchlet's last generation is applied,
+  # so that proves nothing. Push delivery has taken over once a generation
+  # after the switchlet's is applied to an agent that runs without
+  # -switchlet and holds no credentials, and a VRF added and removed by push
+  # shows up in and leaves CONFIG_DB.
+  if grep -qx -- -switchlet <<<"$(vlab::ssh "${SL_IP}" "docker inspect -f '{{range .Args}}{{println .}}{{end}}' ${VLAB_AGENT_CONTAINER}" | tr -d '\r')"; then
+    vlab::die "${SL_SW}: the agent still runs with -switchlet"
+  fi
+  vlab::wait_for "${VLAB_CONVERGE_TIMEOUT}" 5 "${SL_SW} to be Ready under push delivery" sl::switch_ready "${SL_SW}" ||
+    vlab::die "${SL_SW} did not become Ready under push delivery"
+  ! sl::vrf_exists "${SL_IP}" "${SL_PUSH_VRF}" || vlab::die "${SL_SW}: VRF|${SL_PUSH_VRF} exists before the push check"
+  sl::vrf "${SL_SW}" "${SL_PUSH_VRF_OBJECT}" "${SL_PUSH_VRF}"
+  sl::wait_applied "${SL_SW}" "${scgen}" "${SL_SW}: generation with ${SL_PUSH_VRF} by push"
+  vlab::wait_for 60 2 "VRF|${SL_PUSH_VRF} on ${SL_SW}" sl::vrf_exists "${SL_IP}" "${SL_PUSH_VRF}" ||
+    vlab::die "${SL_SW}: VRF|${SL_PUSH_VRF} is not in CONFIG_DB after push delivery"
+  scgen="$(sl::sc_generation "${SL_SW}")"
+  kubectl delete switchvrf "${SL_PUSH_VRF_OBJECT}" --wait=false >/dev/null
+  sl::wait_applied "${SL_SW}" "${scgen}" "${SL_SW}: generation without ${SL_PUSH_VRF} by push"
+  vlab::wait_for 60 2 "VRF|${SL_PUSH_VRF} to go from ${SL_SW}" sl::vrf_absent "${SL_IP}" "${SL_PUSH_VRF}" ||
+    vlab::die "${SL_SW}: VRF|${SL_PUSH_VRF} is still in CONFIG_DB"
+  sl::switch_ready "${SL_SW}" || vlab::die "${SL_SW}: not Ready after the push check"
   vlab::log "${SL_SW}: delivered by push again"
 }
