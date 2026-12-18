@@ -19,8 +19,9 @@
 # Either way CONFIG_DB keeps every other key exactly as it was, and the agent
 # stays reachable.
 #
-# The lab Switch objects carry no spec.macAddress; the host kinds bind to it,
-# so the scenario sets it from status.macAddress and removes it again.
+# The host kinds bind to the Switch's spec.macAddress and check it against the
+# agent. The lab Switch objects carry a placeholder there, so the scenario sets
+# it from status.macAddress and puts the placeholder back at the end.
 #
 # Needs what 040-brownfield-adoption needs and the manager with
 # --allow-host-config. The scenario restarts the agent with host added to its
@@ -140,6 +141,7 @@ EOF
 mgmt="vlab-046-management"
 system="vlab-046-system"
 mac_set=""
+mac_before=""
 agent_restarted=0
 cleanup() {
   set +e
@@ -149,7 +151,7 @@ cleanup() {
   kubectl delete switchmanagement "${mgmt}" --ignore-not-found --wait=false >/dev/null 2>&1
   kubectl delete switchsystem "${system}" --ignore-not-found --wait=false >/dev/null 2>&1
   if [[ -n "${mac_set}" ]]; then
-    kubectl patch switch "${sw}" --type merge -p '{"spec":{"macAddress":""}}' >/dev/null 2>&1
+    kubectl patch switch "${sw}" --type merge -p "{\"spec\":{\"macAddress\":\"${mac_before}\"}}" >/dev/null 2>&1
   fi
 }
 trap cleanup EXIT
@@ -160,9 +162,11 @@ for kind in switchmanagements switchsystems; do
   [[ -z "${others}" ]] || vlab::skip "${sw} already has ${kind}: ${others}"
 done
 
-if [[ -z "$(kubectl get switch "${sw}" -o jsonpath='{.spec.macAddress}')" ]]; then
-  mac="$(kubectl get switch "${sw}" -o jsonpath='{.status.macAddress}')"
-  [[ -n "${mac}" ]] || vlab::die "${sw}: no status.macAddress"
+mac_before="$(kubectl get switch "${sw}" -o jsonpath='{.spec.macAddress}')"
+mac="$(kubectl get switch "${sw}" -o jsonpath='{.status.macAddress}')"
+[[ -n "${mac}" ]] || vlab::die "${sw}: no status.macAddress"
+if [[ "${mac_before,,}" != "${mac,,}" ]]; then
+  vlab::log "${sw}: spec.macAddress ${mac_before:-<empty>} set to the reported ${mac} for the scenario"
   mac_set="yes"
   kubectl patch switch "${sw}" --type merge -p "{\"spec\":{\"macAddress\":\"${mac}\"}}" >/dev/null
 fi
@@ -233,8 +237,9 @@ generation="$(sc_field '{.metadata.generation}')"
 kubectl delete switchsystem "${system}" >/dev/null
 if [[ -n "${mac_set}" ]]; then
   # The network objects of the switch are bound to its identity without it.
-  kubectl patch switch "${sw}" --type merge -p '{"spec":{"macAddress":""}}' >/dev/null
+  kubectl patch switch "${sw}" --type merge -p "{\"spec\":{\"macAddress\":\"${mac_before}\"}}" >/dev/null
   mac_set=""
+mac_before=""
 fi
 restart_agent "${agent_args[@]}"
 agent_restarted=0
