@@ -200,15 +200,15 @@ func TestHostUnitFailures(t *testing.T) {
 	status, result := 0, ""
 	h, s, ctx := hostUnits(t, func(string, []string, []byte) ([]byte, int, string) { return []byte("partial"), status, result })
 	run := func() error {
-		return h.Run(ctx, []string{"chronyd", "-p", "-f", "/dev/stdin"}, []byte("server x"), &bytes.Buffer{})
+		return h.Run(ctx, []string{"ntpq", "-pn"}, nil, &bytes.Buffer{})
 	}
 	status = 1
 	var unit *nativeprog.HostUnitError
-	if err := run(); !errors.As(err, &unit) || unit.ExitCode() != 1 || !strings.Contains(err.Error(), "/usr/sbin/chronyd exited with status 1") {
+	if err := run(); !errors.As(err, &unit) || unit.ExitCode() != 1 || !strings.Contains(err.Error(), "/usr/bin/ntpq exited with status 1") {
 		t.Errorf("exit status: %v", err)
 	}
 	status = 203
-	if err := run(); !errors.As(err, &unit) || !strings.Contains(err.Error(), "/usr/sbin/chronyd is not on the host") {
+	if err := run(); !errors.As(err, &unit) || !strings.Contains(err.Error(), "/usr/bin/ntpq is not on the host") {
 		t.Errorf("missing program: %v", err)
 	}
 	status, result = 0, "timeout"
@@ -220,7 +220,7 @@ func TestHostUnitFailures(t *testing.T) {
 	short, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	err := h.Run(short, []string{"chronyd", "-p", "-f", "/dev/stdin"}, nil, &bytes.Buffer{})
+	err := h.Run(short, []string{"ntpq", "-pn"}, nil, &bytes.Buffer{})
 	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 3*time.Second {
 		t.Errorf("hang: %v after %v", err, time.Since(start))
 	}
@@ -304,5 +304,24 @@ func TestHostUnitMissingPrograms(t *testing.T) {
 	h, _, ctx = hostUnits(t, func(string, []string, []byte) ([]byte, int, string) { return nil, 203, "" })
 	if _, err := h.Missing(ctx, []string{"ip"}); err == nil {
 		t.Error("no test on the host")
+	}
+}
+
+// chronyd -p reads the candidate configuration through a pipe from python3:
+// chronyd's AppArmor profile would deny it the unit's stdin file.
+func TestHostUnitChronydCheckThroughPipe(t *testing.T) {
+	h, s, ctx := hostUnits(t, func(_ string, argv []string, stdin []byte) ([]byte, int, string) {
+		if len(argv) != 3 || argv[0] != "/usr/bin/python3" || argv[1] != "-c" || argv[2] != nativeprog.ChronydCheckScript || string(stdin) != "server 192.0.2.1" {
+			t.Errorf("argv %q stdin %q", argv, stdin)
+		}
+		return []byte("server 192.0.2.1\n"), 0, ""
+	})
+	var out bytes.Buffer
+	if err := h.Run(ctx, []string{"chronyd", "-p", "-f", "/dev/stdin"}, []byte("server 192.0.2.1"), &out); err != nil || out.String() != "server 192.0.2.1\n" {
+		t.Fatalf("%q %v", out.String(), err)
+	}
+	u := s.Started()[0]
+	if !strings.Contains(u.Name, "-chronyd-") || u.Props["PrivateNetwork"].Value() != true {
+		t.Errorf("unit %s %v", u.Name, u.Props["PrivateNetwork"])
 	}
 }

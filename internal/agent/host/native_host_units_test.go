@@ -70,6 +70,10 @@ func onTheHost(t *testing.T, n *Native, run func(context.Context, []string, []by
 	}}
 	s.Host = func(_ string, props map[string]dbus.Variant, stdin []byte) ([]byte, int, string) {
 		path, argv, _ := nativeprog.ExecStartArgv(props["ExecStart"])
+		if len(argv) == 3 && argv[2] == nativeprog.ChronydCheckScript {
+			// chronyd -p, through python3's pipes.
+			path, argv = "/usr/sbin/chronyd", []string{"/usr/sbin/chronyd", "-p", "-f", "/dev/stdin"}
+		}
 		name := hostProgramName(t, path)
 		if name == "test" {
 			if slices.Contains(missing, hostProgramName(t, argv[2])) {
@@ -125,7 +129,8 @@ func TestSystemChangeRunsTheSwitchProgramsAsHostUnits(t *testing.T) {
 		t.Fatalf("chronyd restarts %d", f.restarts)
 	}
 	started := slices.Compact(slices.Sorted(slices.Values(startedPrograms(s))))
-	want := []string{"/usr/bin/chronyc network", "/usr/bin/python3", "/usr/bin/test", "/usr/local/bin/sonic-cfggen", "/usr/local/bin/sonic-cfggen network", "/usr/sbin/chronyd"}
+	// chronyd -p runs through python3 (its AppArmor profile).
+	want := []string{"/usr/bin/chronyc network", "/usr/bin/python3", "/usr/bin/test", "/usr/local/bin/sonic-cfggen", "/usr/local/bin/sonic-cfggen network"}
 	if !slices.Equal(started, want) {
 		t.Errorf("host units %q, want %q", started, want)
 	}

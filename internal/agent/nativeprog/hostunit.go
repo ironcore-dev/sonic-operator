@@ -117,6 +117,15 @@ type hostCommand struct {
 	writes bool
 }
 
+// ChronydCheckScript runs `chronyd -p -f /dev/stdin` with the unit's stdin,
+// output and error through pipes (see HostDir.command).
+const ChronydCheckScript = `import subprocess,sys
+r=subprocess.run(['/usr/sbin/chronyd','-p','-f','/dev/stdin'],input=sys.stdin.buffer.read(),stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10)
+sys.stdout.buffer.write(r.stdout)
+sys.stderr.buffer.write(r.stderr[-4096:])
+sys.exit(r.returncode)
+`
+
 // Templates the host renders from stdin.
 var hostTemplates = []string{
 	"/usr/share/sonic/templates/interfaces.j2",
@@ -185,7 +194,13 @@ func (d HostDir) command(args []string) (hostCommand, error) {
 			}
 		}
 	case "chronyd":
-		allowed = slices.Equal(a, []string{"-p", "-f", "/dev/stdin"})
+		// chronyd's AppArmor profile lets it read no file outside its
+		// own directories, and on exec an inherited file it may not read
+		// is replaced: the unit's stdin file would be. A pipe is kept, so
+		// python3 hands the configuration (and the output) through pipes.
+		if slices.Equal(a, []string{"-p", "-f", "/dev/stdin"}) {
+			allowed, c.program, c.args = true, hostPrograms["python3"], []string{"-c", ChronydCheckScript}
+		}
 	case "chronyc":
 		// chronyc falls back to chronyd's UDP port on localhost when it
 		// cannot bind its Unix socket in the read-only /run/chrony.
