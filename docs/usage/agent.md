@@ -177,7 +177,8 @@ operator's confirmation.
   DHCPRelay and buffer configuration is never deleted by the agent: the
   dropped claim is reported as blocked and stays. MLAG, EVPN, EVPNPeer and
   FRRMigration configuration is not deleted either; the manager does not ask
-  for it, so the configuration of a deleted object stays without a report. A dropped Port or VLAN claim only removes the agent's record; the
+  for it, so the configuration of a deleted object stays without a report. The
+  same holds for management and system configuration. A dropped Port or VLAN claim only removes the agent's record; the
   port or VLAN stays as it is.
 - **OwnershipUnknown.** A switch that starts without an ownership file and
   holds no network records starts with an empty record. If the file is
@@ -377,9 +378,26 @@ watchdog complete or roll back those writes:
   for it.
 
 What stays on its own write path (FRRMigration, the admin state of a
-`SwitchInterface`, authoritative VLANs, breakout, management and system) and
-every per-kind `Ensure` write keep controller-driven recovery, finalizers and
-their own journals.
+`SwitchInterface`, authoritative VLANs and breakout) and every per-kind
+`Ensure` write keep controller-driven recovery, finalizers and their own
+journals.
+
+### Management and system in a generation
+
+`SwitchManagement` and `SwitchSystem` entries carry the host request and are
+applied only inside the transaction engine; an agent without
+`--switchconfig-transactions` refuses them. They need `host` in the write
+ceiling and `--host-journal-dir`. Each host kind has its own table group
+(`management`, `system`), listed after `network` in the plan, so its restore
+runs before the network group's, which decides whether the saved
+configuration has to be written again. The `management` group's deadline is
+120 seconds and raises the generation's deadline; see
+[Delivery through SwitchConfig](host-resources.md#delivery-through-switchconfig).
+The watchdog must restore every group of the generation: the agent arms a
+transaction only when the watchdog's heartbeat lists all its groups, so a
+watchdog of an older release refuses host entries instead of meeting a
+journal it cannot restore. A pending change of the host write path blocks
+the transaction until its own recovery has finished.
 
 ### Ports, MLAG and EVPN in a generation
 

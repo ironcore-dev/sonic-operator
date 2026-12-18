@@ -314,7 +314,7 @@ func (n *Native) applyManagement(ctx context.Context, before Snapshot, m Managem
 			}
 		}
 	}
-	if n.Save(ctx) != nil {
+	if n.saveOutsideTransaction(ctx) != nil {
 		return ErrNative
 	}
 	return nil

@@ -44,8 +44,12 @@ import (
 //     applied when both are (adminPending).
 //   - FRRMigration: the write is approved against an observation taken in the
 //     same reconcile.
-//   - an authoritative VLAN, PortBreakout, Management and System: they use their own agent
-//     RPCs, journals and recovery, not EnsureNetworkResource.
+//   - an authoritative VLAN and PortBreakout: they use their own agent RPCs,
+//     journals and recovery, not EnsureNetworkResource.
+//
+// SwitchManagement and SwitchSystem are delivered (stageHost): their entry
+// carries the host request, and the agent applies it only inside its
+// transaction engine. The host reconciler then only observes them.
 func switchConfigDelivers(kind string) bool { return agent.SwitchConfigDeliveredKind(kind) }
 
 // Reasons of the Applied condition and the SwitchConfig conditions written by
@@ -172,6 +176,12 @@ type SwitchConfigDelivery struct {
 	// not sent to again until the manager restarts.
 	Network NetworkReconciler
 
+	// Host carries the manager write gates for SwitchManagement and
+	// SwitchSystem (--observe-only, --allow-host-config). Its Kind is set
+	// per object; an unset APIReader, Client or agent client factory is
+	// taken from Network.
+	Host HostReconciler
+
 	// ConfirmInterval and ConfirmTimeout override
 	// switchConfigConfirmInterval and switchConfigConfirmTimeout.
 	ConfirmInterval time.Duration
@@ -286,9 +296,11 @@ func (d *SwitchConfigDelivery) ownership(ctx context.Context, sc *api.SwitchConf
 	// asks for none of its deletes either: the kind claim keeps them all. The
 	// same holds for MLAG and EVPN, which the agent never deletes: asking
 	// would report every later generation as DeleteBlocked and stop a staged
-	// rollout at this switch.
+	// rollout at this switch. Management and System configuration is never
+	// deleted either: it stays when its object goes, as on the host write
+	// path.
 	for _, kind := range compileOrder {
-		if slices.Contains([]string{"MLAG", "EVPN", "EVPNPeer"}, kind) {
+		if slices.Contains([]string{"MLAG", "EVPN", "EVPNPeer", compileKindManagement, compileKindSystem}, kind) {
 			claims[agent.KindClaim(kind)] = true
 			continue
 		}
@@ -669,6 +681,9 @@ func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, 
 	if s.Kind == compileKindVLAN {
 		return d.stageVLAN(ctx, sc, s, id)
 	}
+	if agent.HostKind(s.Kind) {
+		return d.stageHost(ctx, sc, s, id)
+	}
 	nr := d.network(s.Kind)
 	var entry *stagedEntry
 	stage := &networkStage{bind: true}
@@ -734,6 +749,9 @@ func (d *SwitchConfigDelivery) recheck(ctx context.Context, staged []*stagedEntr
 func (d *SwitchConfigDelivery) recheckEntry(ctx context.Context, e *stagedEntry) (reason string, err error) {
 	if e.kind == compileKindVLAN {
 		return d.recheckVLAN(ctx, e)
+	}
+	if agent.HostKind(e.kind) {
+		return d.recheckHost(ctx, e)
 	}
 	nr := d.network(e.kind)
 	if err := nr.checkNetworkClaims(ctx, e.obj, e.sw, e.target); err != nil {
@@ -1102,10 +1120,16 @@ func (d *SwitchConfigDelivery) markNotTransactional(sw *api.Switch) {
 }
 
 // networkRuntimeManaged mirrors the in-sync rule of the per-kind reconciler:
-// traditional BGP also needs runtime evidence.
+// traditional BGP also needs runtime evidence, and so do SwitchManagement
+// and SwitchSystem (their Ready condition requires it).
 func networkRuntimeManaged(obj client.Object) bool {
-	bgp, ok := obj.(*api.SwitchBGP)
-	return ok && bgp.Spec.Mode == "Traditional"
+	switch o := obj.(type) {
+	case *api.SwitchBGP:
+		return o.Spec.Mode == "Traditional"
+	case *api.SwitchManagement, *api.SwitchSystem:
+		return true
+	}
+	return false
 }
 
 // networkApply applies the per-kind in-sync rule to verification evidence.

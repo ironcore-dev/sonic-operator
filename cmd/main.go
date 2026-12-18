@@ -396,7 +396,8 @@ func main() {
 		}
 	}
 	for _, kind := range []string{"Management", "System"} {
-		if err := (&controller.HostReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Kind: kind, ObserveOnly: observeOnly, AllowHostConfig: allowHostConfig}).SetupWithManager(mgr); err != nil {
+		if err := (&controller.HostReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Kind: kind, ObserveOnly: observeOnly, AllowHostConfig: allowHostConfig,
+			DeliverThroughSwitchConfig: deliverSwitchConfig}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create host controller", "controller", "Switch"+kind)
 			os.Exit(1)
 		}
@@ -416,6 +417,9 @@ func main() {
 				AllowTrafficPolicy: allowTrafficPolicy,
 				AllowRedundancy:    allowRedundancy,
 				RecoveryOnSwitch:   switchConfigRecoveryOnSwitch,
+			}, Host: controller.HostReconciler{
+				Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(),
+				ObserveOnly: observeOnly, AllowHostConfig: allowHostConfig,
 			}, Ownership: switchConfigOwnership}
 		}
 		if err := (&controller.SwitchConfigReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Delivery: delivery, StagedRollout: switchConfigStagedRollout,

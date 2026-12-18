@@ -28,7 +28,12 @@ type HostReconciler struct {
 	Kind            string
 	ObserveOnly     bool
 	AllowHostConfig bool
-	NewAgentClient  func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error)
+	// DeliverThroughSwitchConfig: the SwitchConfig delivery writes managed
+	// objects of this kind through the switch's transaction engine (the
+	// manager runs with --deliver-switchconfig). The reconciler then only
+	// reads the switch and reports status; it never writes or confirms.
+	DeliverThroughSwitchConfig bool
+	NewAgentClient             func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error)
 }
 
 // +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchmanagements;switchsystems,verbs=get;list;watch;patch
@@ -108,7 +113,7 @@ func (r *HostReconciler) Reconcile(ctx context.Context, key ctrl.Request) (resul
 	if err != nil {
 		return result, err
 	}
-	write := r.AllowHostConfig && !r.ObserveOnly && common.ManagementPolicy == api.NetworkManagementPolicyManage
+	write := r.AllowHostConfig && !r.ObserveOnly && common.ManagementPolicy == api.NetworkManagementPolicyManage && !r.DeliverThroughSwitchConfig
 	if err = r.checkHostClaims(ctx, obj, common.SwitchRef.Name); err != nil {
 		return result, err
 	}
@@ -164,6 +169,12 @@ func (r *HostReconciler) Reconcile(ctx context.Context, key ctrl.Request) (resul
 	observed, err = nc.GetHost(ctx, q)
 	if err != nil {
 		return result, err
+	}
+	if r.DeliverThroughSwitchConfig && common.ManagementPolicy == api.NetworkManagementPolicyManage {
+		// The delivery wrote it; Ready reports whether the switch holds it
+		// for this object.
+		managed = observed.Owner == q.Owner && observed.Ready()
+		return result, nil
 	}
 	if !write {
 		return result, nil

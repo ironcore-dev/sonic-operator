@@ -53,17 +53,26 @@ type Native struct {
 	BeforePublication func(context.Context) error
 	// BeforeChange, if set, can refuse a host change; Validate calls it
 	// under the writer locks, before anything is recorded or changed.
-	BeforeChange   func(context.Context) error
-	Run            func(context.Context, []string, []byte) ([]byte, error)
-	ReadFile       func(string) ([]byte, error)
-	ReadUnitFile   func(string) ([]byte, os.FileInfo, error)
-	WriteFile      func(string, []byte, os.FileMode) error
-	RemoveFile     func(string) error
-	SNMPExchange   func(context.Context, []byte) ([]byte, error)
-	BeforeRecovery func(context.Context) error
-	stateDir       string
-	journalDir     string
-	bootNow        func() (bootClock, error)
+	BeforeChange func(context.Context) error
+	// Persist saves the running configuration for the transaction engine's
+	// host table groups. Inside a transaction the native writes do not call
+	// Save (saveOutsideTransaction): the engine persists only after
+	// confirmation.
+	Persist func(context.Context) error
+	// WithTransactionLocks holds the cooperating-writer locks without the
+	// admission checks of WithMutation, for the transaction engine's host
+	// table groups. A rollback must finish whatever else is pending.
+	WithTransactionLocks func(context.Context, func(context.Context) error) error
+	Run                  func(context.Context, []string, []byte) ([]byte, error)
+	ReadFile             func(string) ([]byte, error)
+	ReadUnitFile         func(string) ([]byte, os.FileInfo, error)
+	WriteFile            func(string, []byte, os.FileMode) error
+	RemoveFile           func(string) error
+	SNMPExchange         func(context.Context, []byte) ([]byte, error)
+	BeforeRecovery       func(context.Context) error
+	stateDir             string
+	journalDir           string
+	bootNow              func() (bootClock, error)
 }
 
 type nativeExclusiveKey struct{}
@@ -91,6 +100,17 @@ func (n *Native) Exclusive(ctx context.Context, fn func(context.Context) error) 
 		return ErrStorage
 	}
 	return n.WithMutation(ctx, func() error { return fn(context.WithValue(ctx, nativeExclusiveKey{}, n)) })
+}
+
+// transactionLocks runs fn under WithTransactionLocks with the exclusion
+// marker, so that the native writes fn calls do not lock again.
+func (n *Native) transactionLocks(ctx context.Context, fn func(context.Context) error) error {
+	if n.WithTransactionLocks == nil {
+		return ErrStorage
+	}
+	return n.WithTransactionLocks(ctx, func(locked context.Context) error {
+		return fn(context.WithValue(locked, nativeExclusiveKey{}, n))
+	})
 }
 func (n *Native) mutate(ctx context.Context, fn func() error) error {
 	if ctx.Value(nativeExclusiveKey{}) == n {

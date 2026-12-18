@@ -240,6 +240,12 @@ func (s *proxyServer) deleteClaims(ctx context.Context, round *ownershipRound) e
 	backend := s.SwitchAgent.(networkOwnershipBackend)
 	for _, claim := range round.removed {
 		kind, owner, _ := strings.Cut(claim, "/")
+		if agent.HostKind(kind) {
+			// Management and System configuration stays when its object
+			// goes, as on the host write path: the claim is only dropped
+			// from the record.
+			continue
+		}
 		if !s.writes.AllowsNetworkKind(kind) {
 			round.blocked = append(round.blocked, fmt.Sprintf("%s: outside the local write ceiling (%s)", claim, s.writes))
 			continue
@@ -285,7 +291,10 @@ func (s *proxyServer) recordOwnership(ctx context.Context, request *pb.ApplySwit
 // the request. It returns a reason and message when the entry must not be
 // written.
 func (s *proxyServer) ownershipRefusal(ctx context.Context, o *pb.SwitchConfigOwnership, network *pb.NetworkRequest) (string, string) {
-	if len(o.GetObserved()) == 0 && len(o.GetShared()) == 0 {
+	if len(o.GetObserved()) == 0 && len(o.GetShared()) == 0 || agent.HostKind(network.GetKind()) {
+		// A host entry writes only its own host tables, which its claim
+		// holds alone; the compiler observes them only for an Observe
+		// object, which has no entry.
 		return "", ""
 	}
 	backend, ok := s.SwitchAgent.(networkOwnershipBackend)

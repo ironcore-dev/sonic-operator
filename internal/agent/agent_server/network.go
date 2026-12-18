@@ -85,6 +85,9 @@ func (s *proxyServer) generationResources(ctx context.Context, request *pb.Apply
 	var results []*agent.NetworkResult
 	var statuses []*agent.Status
 	return func(i int) (*pb.NetworkResponse, error) {
+		if network := request.GetEntries()[i].GetNetwork(); agent.HostKind(network.GetKind()) {
+			return s.hostResource(ctx, network, operation)
+		}
 		n := slices.Index(vlans, i)
 		if !ok || n < 0 {
 			return s.networkResource(ctx, request.GetEntries()[i].GetNetwork(), operation)

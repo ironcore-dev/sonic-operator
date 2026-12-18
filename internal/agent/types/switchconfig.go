@@ -3,6 +3,7 @@
 package types
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -11,17 +12,25 @@ import (
 // what a switch carries and only stops a malformed request early.
 const MaxSwitchConfigEntries = 4096
 
-// switchConfigDeliveredKinds are the network kinds the manager writes
-// through SwitchConfig delivery when it is enabled. FRRMigration, the only
-// other network kind, stays on its per-kind write path, whose controller also
-// drives recovery of its journaled operations.
+// switchConfigDeliveredKinds are the kinds the manager writes through
+// SwitchConfig delivery when it is enabled. FRRMigration, the only other
+// network kind, stays on its per-kind write path, whose controller also
+// drives recovery of its journaled operations. Management and System are
+// host kinds (HostKind): only the transaction engine applies them.
 var switchConfigDeliveredKinds = map[string]bool{
 	"PortChannel": true, "VRF": true, "L3Interface": true, "StaticRoute": true, "BGP": true, "BGPPeer": true, "DHCPRelay": true,
 	"ACLPolicy": true, "ACLBinding": true, "QoSMap": true, "Scheduler": true, "QoSBinding": true,
 	"BufferPool": true, "BufferProfile": true, "BufferPG": true, "BufferQueue": true,
 	"VXLANTunnel": true, "VLANVNI": true, "VLAN": true,
 	"Port": true, "EVPN": true, "EVPNPeer": true, "MLAG": true,
+	"Management": true, "System": true,
 }
+
+// HostKind reports whether kind is a host kind: SwitchManagement or
+// SwitchSystem. Their entries carry the host request (the JSON of the host
+// protocol's request, credentials included) as spec, and the agent applies
+// them only inside its transaction engine.
+func HostKind(kind string) bool { return kind == "Management" || kind == "System" }
 
 // SwitchConfigDeliveredKind reports whether kind is written through
 // SwitchConfig delivery.
@@ -185,7 +194,7 @@ func ValidateSwitchConfigDelivery(d *SwitchConfigDelivery) error {
 		if e.Network == nil {
 			return fmt.Errorf("entry %d (%s): network request required", i, e.Source)
 		}
-		if err := ValidateNetworkRequest(e.Network, true); err != nil {
+		if err := validateEntryRequest(e.Network); err != nil {
 			return fmt.Errorf("entry %d (%s): %w", i, e.Source, err)
 		}
 		owner := e.Network.Kind + "/" + e.Network.OwnerID
@@ -195,6 +204,22 @@ func ValidateSwitchConfigDelivery(d *SwitchConfigDelivery) error {
 		owners[owner] = true
 	}
 	return validateSwitchConfigOwnership(d)
+}
+
+// validateEntryRequest checks the request of one entry: a network request,
+// or for a host kind an owner and a JSON object, which the agent decodes and
+// validates with the host protocol's rules.
+func validateEntryRequest(r *NetworkRequest) error {
+	if !HostKind(r.Kind) {
+		return ValidateNetworkRequest(r, true)
+	}
+	if r.OwnerID == "" || len(r.OwnerID) > 256 {
+		return fmt.Errorf("owner UID required for writes (maximum 256 bytes)")
+	}
+	if len(r.Spec) == 0 || len(r.Spec) > 1<<20 || !json.Valid(r.Spec) || r.Spec[0] != '{' {
+		return fmt.Errorf("valid host request JSON object required (maximum 1 MiB)")
+	}
+	return nil
 }
 
 // validateSwitchConfigOwnership checks the ownership section: well-formed

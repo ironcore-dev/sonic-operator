@@ -90,7 +90,7 @@ func main() {
 		failed = true
 	}
 	if cfg.TransactionJournalDir != "" {
-		if err := watchTransactions(ctx, cfg.TransactionJournalDir, m); err != nil {
+		if err := watchTransactions(ctx, cfg.TransactionJournalDir, m, e); err != nil {
 			log.Printf("transaction rollback watchdog: %v", err)
 			failed = true
 		}
@@ -103,14 +103,19 @@ func main() {
 // watchTransactions is one pass of the independent rollback watchdog: it
 // restores the snapshot of a generation that passed its deadline without
 // confirmation, with the same journal code and table group drivers as the
-// agent, and then refreshes the heartbeat the agent requires before it
+// agent (network, and the management and system groups of the host engine
+// h), and then refreshes the heartbeat the agent requires before it
 // applies.
-func watchTransactions(ctx context.Context, dir string, m *sonic.SonicAgent) error {
+func watchTransactions(ctx context.Context, dir string, m *sonic.SonicAgent, h *host.Engine) error {
 	group, err := m.NetworkTransactionGroup()
 	if err != nil {
 		return err
 	}
-	engine, err := txn.Open(dir, []txn.Group{group}, txn.Options{})
+	hostGroups, err := h.TransactionGroups()
+	if err != nil {
+		return err
+	}
+	engine, err := txn.Open(dir, append([]txn.Group{group}, hostGroups...), txn.Options{})
 	if err != nil {
 		return err
 	}
