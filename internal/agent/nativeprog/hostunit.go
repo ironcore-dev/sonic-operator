@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/netip"
 	"os"
@@ -331,6 +332,9 @@ func (h *HostUnits) InputFile(data []byte) (string, func(), error) {
 func (h *HostUnits) Run(ctx context.Context, args []string, stdin []byte, stdout io.Writer) error {
 	c, err := h.dir.command(args)
 	if err != nil {
+		if len(args) > 0 {
+			log.Printf("host units: %s refused: %v", args[0], err)
+		}
 		return err
 	}
 	env := envOf(ctx)
@@ -339,10 +343,19 @@ func (h *HostUnits) Run(ctx context.Context, args []string, stdin []byte, stdout
 		h.writes.Lock()
 		defer h.writes.Unlock()
 		if err := h.drain(ctx, env); err != nil {
+			log.Printf("host units: %s not started: %v", c.program.path, err)
 			return err
 		}
 	}
-	return h.run(ctx, env, c, stdin, stdout)
+	err = h.run(ctx, env, c, stdin, stdout)
+	// The failure names the unit, the program and its result, never the
+	// arguments or the output, which can hold configuration. A missing
+	// program (test -x exits 1) is an answer, not a failure.
+	var unit *HostUnitError
+	if err != nil && (c.name != "test" || !errors.As(err, &unit) || unit.ExitCode() != 1) {
+		log.Printf("host units: %v", err)
+	}
+	return err
 }
 
 // Missing returns the names of the allowlisted programs that are not

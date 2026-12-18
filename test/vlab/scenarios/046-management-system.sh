@@ -311,7 +311,14 @@ spec:
     - $1
 EOF
 }
-agent_log() { vlab::ssh "${ip}" "docker logs --tail 60 ${VLAB_AGENT_CONTAINER}" >&2 || true; }
+# agent_log shows the agent's log, its mounts and what systemd logged of the
+# host units (their names and results; the agent logs no arguments).
+agent_log() {
+  vlab::ssh "${ip}" "docker logs --tail 80 ${VLAB_AGENT_CONTAINER} 2>&1 | grep -v 'GetDeviceInfo called'
+docker inspect -f '{{range .Mounts}}{{.Source}}:{{.Destination}}:{{.RW}} {{end}}' ${VLAB_AGENT_CONTAINER}
+sudo journalctl --no-pager --since '-10min' -u 'sonic-operator-host-*' | grep -v ' Started \| Finished \|Deactivated successfully' | tail -40
+sudo ls -la /var/lib/sonic-operator-host-units" >&2 || true
+}
 generation="$(sc_field '{.metadata.generation}')"
 ntp_applied=1
 system_object "${NTP_SERVER}" | kubectl apply -f - >/dev/null
