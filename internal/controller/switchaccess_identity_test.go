@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -486,6 +487,60 @@ var _ = Describe("Switch access of revoked identities and objects of others", Or
 		Expect(access.Revoke(ctx, name, string(sw.UID))).To(Succeed())
 		Expect(reconcile(name)).To(Succeed())
 		Expect(condition(name)).To(BeNil())
+	})
+
+	// kubermatic-labs/sonic-operator#127: the periodic resync lists the four
+	// RBAC kinds and the Switches once per pass, whatever the number of
+	// switches, and reconciles only the switches whose access is not in
+	// place. Before, every switch's resync listed the four kinds itself.
+	It("resyncs all switches from one listing per pass and reconciles only those whose access drifted", func() {
+		const a, b, c = "zzr-resync-a", "zzr-resync-b", "zzr-resync-c"
+		DeferCleanup(cleanup, a)
+		DeferCleanup(cleanup, b)
+		DeferCleanup(cleanup, c)
+		swa, swb := enrolledSwitch(a, "AA:BB:CC:00:7A:E1"), enrolledSwitch(b, "AA:BB:CC:00:7A:E2")
+		Expect(reconcile(a)).To(Succeed())
+		Expect(reconcile(b)).To(Succeed())
+		swc := enrolledSwitch(c, "AA:BB:CC:00:7A:E3")
+		Expect(reconcile(c)).To(Succeed())
+
+		var lists atomic.Int32
+		counting := &SwitchAccessReconciler{Client: approverClient, APIReader: interceptor.NewClient(approverClient, interceptor.Funcs{
+			List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				lists.Add(1)
+				return cl.List(ctx, list, opts...)
+			},
+		})}
+		names, err := counting.resyncCandidates(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(lists.Load()).To(BeEquivalentTo(5), "four RBAC kinds and the Switches, once for the pass")
+		Expect(names).NotTo(ContainElements(a, b, c), "the access of all three is in place")
+
+		By("a drifted Role, an extra binding and a revoked switch with access left are reconciled")
+		role := &rbacv1.Role{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: SwitchRoleName(identity(swa))}, role)).To(Succeed())
+		role.Rules = append(role.Rules, rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{"get"}})
+		Expect(k8sClient.Update(ctx, role)).To(Succeed())
+		extra := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: b + "-debug"},
+			RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "view"}, Subjects: []rbacv1.Subject{user(identity(swb))}}
+		Expect(k8sClient.Create(ctx, extra)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, extra) })
+		cur := getSwitch(c)
+		cur.Status.EnrolledProvisioningGeneration = 0
+		Expect(k8sClient.Status().Update(ctx, cur)).To(Succeed())
+		lists.Store(0)
+		names, err = counting.resyncCandidates(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(lists.Load()).To(BeEquivalentTo(5))
+		Expect(names).To(ContainElements(a, b, c))
+
+		for _, n := range []string{a, b, c} {
+			_ = reconcile(n)
+		}
+		Expect(accessOf(identity(swc), c)).To(BeEmpty())
+		names, err = counting.resyncCandidates(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(names).NotTo(ContainElements(a, b, c), "the drift is repaired, the extra binding removed, and the revoked switch has nothing left")
 	})
 
 	// kubermatic-labs/sonic-operator#126: the Switch is deleted while the

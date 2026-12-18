@@ -1391,11 +1391,11 @@ var _ = Describe("Switch API access", Ordered, func() {
 			Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "switch:" + name + ":1"}},
 		})).To(Succeed())
 
-		// The Switch is not enrolled: both go, and the controller comes back
-		// to check again.
+		// The Switch is not enrolled: both go. The resync pass (orphanSweep),
+		// not a requeue of each switch, checks again later.
 		res, err := access.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(res.RequeueAfter).To(Equal(switchAccessResync))
+		Expect(res.RequeueAfter).To(BeZero())
 		_, err = binding(name)
 		Expect(apierrors.IsNotFound(err)).To(BeTrue())
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: name}, &rbacv1.Role{})).To(Satisfy(apierrors.IsNotFound))

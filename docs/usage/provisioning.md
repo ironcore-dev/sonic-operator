@@ -618,7 +618,15 @@ can stop the hand-over. Every other write of the approver resets the
 metadata the same way, so an annotation (`kubectl annotate`, the
 last-applied-configuration of `kubectl apply`), a label or a finalizer on a
 per-switch object is removed with the next drift repair (every 10 minutes)
-instead of blocking it. On the Lease of the current Switch the one
+instead of blocking it. Drift repair is one pass over all switches: it lists
+the Roles and RoleBindings in `sonic-switches`, the ClusterRoles and
+ClusterRoleBindings and the Switches once, from kube-apiserver, and
+reconciles only the switches whose access differs from what a reconcile
+would leave (an object changed, missing or extra, the Lease's metadata, or
+the condition `AccessRevocationIncomplete` set), and the switches whose
+Switch is gone. A grant or revocation itself, on a change of the Switch or
+of its enrollment, still lists the four kinds when it runs, so that it
+misses no object written just before. On the Lease of the current Switch the one
 annotation the switchlet writes, `sonic.k8c.io/client-certificate-not-after`,
 is kept as it is; every other annotation is drift.
 

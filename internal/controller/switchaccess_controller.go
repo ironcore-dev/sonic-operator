@@ -50,10 +50,11 @@ const (
 	labelManagedBy             = "app.kubernetes.io/managed-by"
 	managedBySonicOperator     = "sonic-operator"
 
-	// switchAccessResync repairs drift of the Role and RoleBinding, which
-	// are not watched, for enrolled switches, and removes for switches that
-	// are not enrolled any Role or RoleBinding a writer racing with
-	// revocation left behind.
+	// switchAccessResync is the interval of the resync pass (orphanSweep):
+	// it repairs drift of the Role and RoleBinding, which are not watched,
+	// for enrolled switches, removes for switches that are not enrolled any
+	// Role or RoleBinding a writer racing with revocation left behind, and
+	// revokes the access of switches whose Switch is gone.
 	switchAccessResync = 10 * time.Minute
 
 	// switchAccessTimeout bounds a Grant or Revoke, which hold the switch's
@@ -194,7 +195,10 @@ func (r *SwitchAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if accessErr != nil {
 		return ctrl.Result{}, accessErr
 	}
-	return ctrl.Result{RequeueAfter: switchAccessResync}, nil
+	// The periodic resync is a pass over all switches (orphanSweep), which
+	// lists the RBAC objects once for the pass and reconciles only the
+	// switches whose access is not in place.
+	return ctrl.Result{}, nil
 }
 
 // reportRevocation sets the condition AccessRevocationIncomplete on the
@@ -1291,30 +1295,18 @@ func (r *SwitchAccessReconciler) accessObjects(ctx context.Context, name string,
 			return nil, nil, transient(err, "listing the %ss of switch %q", k.kind, name)
 		}
 		for _, o := range listed {
-			ref, subjects := bindingOf(o)
-			byName, byRef := accessNameOf(o.GetName(), k.namespaced, name), refersToSwitch(ref, name)
-			legacyName, legacyRef := o.GetName() == legacyAccessName(name, k.namespaced), refersToLegacy(ref, name)
-			switch {
-			case bindsSwitch(subjects, name), byName && !legacyName, byRef && !legacyRef:
-			case !byName && !byRef:
-				continue
-			case ownedBy(o, name, "") || hasSwitchOwner(o, name):
-			default:
-				// Found by a legacy name alone, which is any name in
-				// sonic-switches: it is the switch's only if the role it
-				// binds is (kubermatic-labs/sonic-operator#124).
-				owned, stripped, err := r.switchLegacyRole(ctx, ref, name)
-				if err != nil {
-					return nil, nil, err
-				}
-				if stripped {
-					strays = append(strays, o)
-				}
-				if !owned {
-					continue
-				}
+			of, stray, err := classifyBinding(o, k, name, func(ref rbacv1.RoleRef) (bool, bool, error) {
+				return r.switchLegacyRole(ctx, ref, name)
+			})
+			if err != nil {
+				return nil, nil, err
 			}
-			out = append(out, o)
+			if stray {
+				strays = append(strays, o)
+			}
+			if of {
+				out = append(out, o)
+			}
 		}
 	} else {
 		listed := &metav1.PartialObjectMetadataList{}
@@ -1340,6 +1332,28 @@ func (r *SwitchAccessReconciler) accessObjects(ctx context.Context, name string,
 	slices.SortFunc(out, byName)
 	slices.SortFunc(strays, byName)
 	return out, strays, nil
+}
+
+// classifyBinding tells whether binding o of kind k is of switch name's
+// access (of), or a stray (see accessObjects). legacyRole judges the role a
+// binding found by a legacy name alone refers to (see switchLegacyRole).
+func classifyBinding(o client.Object, k accessKind, name string, legacyRole func(rbacv1.RoleRef) (owned, stripped bool, err error)) (of, stray bool, err error) {
+	ref, subjects := bindingOf(o)
+	byName, byRef := accessNameOf(o.GetName(), k.namespaced, name), refersToSwitch(ref, name)
+	legacyName, legacyRef := o.GetName() == legacyAccessName(name, k.namespaced), refersToLegacy(ref, name)
+	switch {
+	case bindsSwitch(subjects, name), byName && !legacyName, byRef && !legacyRef:
+		return true, false, nil
+	case !byName && !byRef:
+		return false, false, nil
+	case ownedBy(o, name, "") || hasSwitchOwner(o, name):
+		return true, false, nil
+	}
+	// Found by a legacy name alone, which is any name in sonic-switches: it
+	// is the switch's only if the role it binds is
+	// (kubermatic-labs/sonic-operator#124).
+	owned, stripped, err := legacyRole(ref)
+	return owned, stripped, err
 }
 
 // revokeBinding removes a binding of switch name's access (removeBinding).
@@ -1601,8 +1615,62 @@ func subjectNames(subjects []rbacv1.Subject) []string {
 	return out
 }
 
-// orphanedSwitches returns, sorted, the switches that have no Switch but a
-// role or binding under a per-identity name (sonic-switch:<name>:...,
+// accessSnapshot is one listing of the four RBAC kinds, as accessObjects
+// lists them (bindings in full, roles as metadata), read from kube-apiserver
+// once for a whole resync pass (kubermatic-labs/sonic-operator#127).
+type accessSnapshot struct {
+	bindings map[accessKind][]client.Object
+	roles    map[accessKind][]metav1.PartialObjectMetadata
+}
+
+var accessKinds = []accessKind{kindRoleBinding, kindClusterRoleBinding, kindRole, kindClusterRole}
+
+// snapshot lists the four kinds once.
+func (r *SwitchAccessReconciler) snapshot(ctx context.Context) (*accessSnapshot, error) {
+	snap := &accessSnapshot{bindings: map[accessKind][]client.Object{}, roles: map[accessKind][]metav1.PartialObjectMetadata{}}
+	for _, k := range accessKinds {
+		var opts []client.ListOption
+		if k.namespaced {
+			opts = append(opts, client.InNamespace(r.namespace()))
+		}
+		if k.binding {
+			listed, err := k.list(ctx, r.reader(), opts...)
+			if err != nil {
+				return nil, fmt.Errorf("listing %ss: %w", k.kind, err)
+			}
+			snap.bindings[k] = listed
+			continue
+		}
+		listed := &metav1.PartialObjectMetadataList{}
+		listed.SetGroupVersionKind(rbacv1.SchemeGroupVersion.WithKind(k.kind + "List"))
+		if err := r.reader().List(ctx, listed, opts...); err != nil {
+			return nil, fmt.Errorf("listing %ss: %w", k.kind, err)
+		}
+		snap.roles[k] = listed.Items
+	}
+	return snap, nil
+}
+
+// legacyRole is switchLegacyRole on the snapshot's role metadata.
+func (s *accessSnapshot) legacyRole(ref rbacv1.RoleRef, name string) (owned, stripped bool, err error) {
+	if !refersToLegacy(ref, name) {
+		return false, false, nil
+	}
+	k := kindClusterRole
+	if ref.Kind == "Role" {
+		k = kindRole
+	}
+	for i := range s.roles[k] {
+		if m := &s.roles[k][i]; m.Name == ref.Name {
+			owned = ownedBy(m, name, "") || hasSwitchOwner(m, name)
+			return owned, !owned, nil
+		}
+	}
+	return false, false, nil
+}
+
+// orphans returns, sorted, the switches that have no Switch in switches but
+// a role or binding under a per-identity name (sonic-switch:<name>:...,
 // sonic-switch-renewal:<name>:...) or a binding of one of their identities
 // (a user switch:<name>:...), whatever the objects' labels and owner
 // references. A Switch deleted while the approver was down sends it no
@@ -1610,7 +1678,7 @@ func subjectNames(subjects []rbacv1.Subject) []string {
 // object whose owner reference someone removed
 // (kubermatic-labs/sonic-operator#126). Legacy names are not looked at: the
 // legacy name of a RoleBinding is any name in sonic-switches.
-func (r *SwitchAccessReconciler) orphanedSwitches(ctx context.Context) ([]string, error) {
+func (s *accessSnapshot) orphans(switches []api.Switch) []string {
 	candidates := map[string]bool{}
 	nameOf := func(objName string, namespaced bool) {
 		prefix := switchRenewalRolePrefix
@@ -1623,31 +1691,15 @@ func (r *SwitchAccessReconciler) orphanedSwitches(ctx context.Context) ([]string
 			}
 		}
 	}
-	for _, k := range []accessKind{kindRoleBinding, kindClusterRoleBinding, kindRole, kindClusterRole} {
-		var opts []client.ListOption
-		if k.namespaced {
-			opts = append(opts, client.InNamespace(r.namespace()))
+	for _, k := range accessKinds {
+		for _, m := range s.roles[k] {
+			nameOf(m.Name, k.namespaced)
 		}
-		if !k.binding {
-			listed := &metav1.PartialObjectMetadataList{}
-			listed.SetGroupVersionKind(rbacv1.SchemeGroupVersion.WithKind(k.kind + "List"))
-			if err := r.reader().List(ctx, listed, opts...); err != nil {
-				return nil, fmt.Errorf("listing %ss: %w", k.kind, err)
-			}
-			for _, m := range listed.Items {
-				nameOf(m.Name, k.namespaced)
-			}
-			continue
-		}
-		listed, err := k.list(ctx, r.reader(), opts...)
-		if err != nil {
-			return nil, fmt.Errorf("listing %ss: %w", k.kind, err)
-		}
-		for _, o := range listed {
+		for _, o := range s.bindings[k] {
 			nameOf(o.GetName(), k.namespaced)
 			_, subjects := bindingOf(o)
-			for _, s := range subjects {
-				if rest, ok := strings.CutPrefix(s.Name, "switch:"); ok && s.Kind == rbacv1.UserKind {
+			for _, sub := range subjects {
+				if rest, ok := strings.CutPrefix(sub.Name, "switch:"); ok && sub.Kind == rbacv1.UserKind {
 					if sw, _, ok := strings.Cut(rest, ":"); ok && sw != "" {
 						candidates[sw] = true
 					}
@@ -1655,22 +1707,133 @@ func (r *SwitchAccessReconciler) orphanedSwitches(ctx context.Context) ([]string
 			}
 		}
 	}
-	if len(candidates) == 0 {
-		return nil, nil
+	for i := range switches {
+		delete(candidates, switches[i].Name)
+	}
+	return slices.Sorted(maps.Keys(candidates))
+}
+
+// orphanedSwitches returns the switches whose access objects are left
+// after their Switch is gone (see accessSnapshot.orphans).
+func (r *SwitchAccessReconciler) orphanedSwitches(ctx context.Context) ([]string, error) {
+	snap, err := r.snapshot(ctx)
+	if err != nil {
+		return nil, err
 	}
 	switches := &api.SwitchList{}
 	if err := r.reader().List(ctx, switches); err != nil {
 		return nil, fmt.Errorf("listing Switches: %w", err)
 	}
-	for i := range switches.Items {
-		delete(candidates, switches.Items[i].Name)
-	}
-	return slices.Sorted(maps.Keys(candidates)), nil
+	return snap.orphans(switches.Items), nil
 }
 
-// orphanSweep enqueues, at start and every switchAccessResync, the
-// switches orphanedSwitches finds; their reconcile revokes their access
-// (Reconcile with the Switch not found).
+// resyncCandidates returns, for one resync pass, the switches whose access
+// is to be reconciled: those orphanedSwitches finds, and every Switch whose
+// access the snapshot does not show exactly as reconciling would leave it
+// (see inPlace). It lists the four kinds and the Switches once for the
+// pass, instead of four lists per switch (kubermatic-labs/sonic-operator#127).
+func (r *SwitchAccessReconciler) resyncCandidates(ctx context.Context) ([]string, error) {
+	snap, err := r.snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	switches := &api.SwitchList{}
+	if err := r.reader().List(ctx, switches); err != nil {
+		return nil, fmt.Errorf("listing Switches: %w", err)
+	}
+	out := snap.orphans(switches.Items)
+	for i := range switches.Items {
+		sw := &switches.Items[i]
+		if !r.inPlace(ctx, sw, snap) {
+			out = append(out, sw.Name)
+		}
+	}
+	return out, nil
+}
+
+// inPlace reports whether a reconcile of sw would change and report nothing,
+// judged on snap and on reads of the current identity's roles and the
+// Lease: no condition AccessRevocationIncomplete; for an enrolled switch,
+// exactly the bindings and roles of its current identity, each as Grant
+// writes it, and its Lease as ensureLease leaves it; for any other, no
+// object of its access at all. Anything else, or an error, is false: the
+// switch is then reconciled in full, from fresh lists, as on any change of
+// the Switch. inPlace never writes, so a snapshot that is out of date only
+// makes a switch reconciled when it need not be, or not until the next pass,
+// as a drift right after a reconcile was found only at the next resync
+// before.
+func (r *SwitchAccessReconciler) inPlace(ctx context.Context, sw *api.Switch, snap *accessSnapshot) bool {
+	if meta.FindStatusCondition(sw.Status.Conditions, api.SwitchConditionAccessRevocationIncomplete) != nil || !sw.DeletionTimestamp.IsZero() {
+		return false
+	}
+	enrolled := switchEnrolled(sw)
+	pairs := map[string]accessPair{}
+	if enrolled {
+		for _, p := range r.accessPairs(sw) {
+			pairs[p.bindingKind+"/"+p.key.Name] = p
+			pairs[p.roleKind+"/"+p.key.Name] = p
+		}
+	}
+	found := 0
+	for _, k := range accessKinds {
+		for _, o := range snap.bindings[k] {
+			of, stray, err := classifyBinding(o, k, sw.Name, func(ref rbacv1.RoleRef) (bool, bool, error) { return snap.legacyRole(ref, sw.Name) })
+			if err != nil || stray {
+				return false
+			}
+			if !of {
+				continue
+			}
+			p, ok := pairs[k.kind+"/"+o.GetName()]
+			if !ok || o.GetNamespace() != p.key.Namespace || !bindingIsDesired(o, r.desiredBinding(sw, p)) {
+				return false
+			}
+			found++
+		}
+		for i := range snap.roles[k] {
+			m := &snap.roles[k][i]
+			if !accessNameOf(m.Name, k.namespaced, sw.Name) {
+				continue
+			}
+			p, ok := pairs[k.kind+"/"+m.Name]
+			if !ok || m.Namespace != p.key.Namespace {
+				return false
+			}
+			role := p.newRole()
+			if err := r.reader().Get(ctx, p.key, role); err != nil || !roleIsDesired(role, r.desiredRole(sw, p)) {
+				return false
+			}
+			found++
+		}
+	}
+	if found != len(pairs) {
+		return false
+	}
+	if !enrolled {
+		return true
+	}
+	lease := &coordinationv1.Lease{}
+	if err := r.reader().Get(ctx, client.ObjectKey{Namespace: r.namespace(), Name: sw.Name}, lease); err != nil {
+		return false
+	}
+	return leaseInPlace(lease, r.objectMeta(sw))
+}
+
+// leaseInPlace reports whether ensureLease leaves lease as it is: controlled
+// by the current Switch, with exactly the controller's labels and owner, no
+// finalizers, and no annotation but the switchlet's certificate annotation.
+func leaseInPlace(lease *coordinationv1.Lease, want metav1.ObjectMeta) bool {
+	if len(want.OwnerReferences) != 1 {
+		return false
+	}
+	return lease.DeletionTimestamp.IsZero() && ownedBy(lease, want.Labels[switchAccessLabelSwitch], string(want.OwnerReferences[0].UID)) &&
+		len(lease.Finalizers) == 0 && maps.Equal(lease.Labels, want.Labels) && equality.Semantic.DeepEqual(lease.OwnerReferences, want.OwnerReferences) &&
+		maps.Equal(lease.Annotations, leaseAnnotations(lease.Annotations[api.LeaseAnnotationClientCertificateNotAfter]))
+}
+
+// orphanSweep runs a resync pass at start and every switchAccessResync: it
+// enqueues the switches resyncCandidates finds. The reconcile of an orphan
+// revokes its access (Reconcile with the Switch not found).
 type orphanSweep struct {
 	r      *SwitchAccessReconciler
 	events chan event.GenericEvent
@@ -1680,9 +1843,9 @@ func (s *orphanSweep) Start(ctx context.Context) error {
 	ticker := time.NewTicker(switchAccessResync)
 	defer ticker.Stop()
 	for {
-		names, err := s.r.orphanedSwitches(ctx)
+		names, err := s.r.resyncCandidates(ctx)
 		if err != nil {
-			logf.FromContext(ctx).Error(err, "finding the access objects of deleted switches")
+			logf.FromContext(ctx).Error(err, "listing the access objects of the switches for a resync")
 		}
 		for _, n := range names {
 			select {
