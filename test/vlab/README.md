@@ -17,6 +17,7 @@ it on demand.
 | `lib.sh` | Settings (overridable from the environment) and helpers |
 | `up.sh` | Brings up the lab with `deploy.sh`, makes sure the agents use this checkout's lab CA, installs the CRDs and starts the manager |
 | `run.sh` | Runs scenarios and prints a summary |
+| `switchlet.sh` | Helpers of the switchlet scenarios `050` to `070` |
 | `collect.sh` | Collects logs and object state into `$VLAB_WORK_DIR/artifacts` |
 | `down.sh` | Stops the manager and tears the lab down with `destroy.sh` |
 | `scenarios/NNN-name.sh` | One scenario per file, run in name order |
@@ -66,11 +67,44 @@ make vlab-down
 | `VLAB_MANAGER_ARGS` | empty | Extra manager flags, for example `--observe-only=false --allow-network-config` |
 | `VLAB_CONVERGE_TIMEOUT` | `600` | Seconds a scenario waits for a switch to converge |
 | `VLAB_SCENARIO_TIMEOUT` | `1800` | Seconds `run.sh` gives each scenario |
+| `VLAB_ENROLLMENT` | empty | `1` sets up switch enrollment for `050` to `070` (see below) |
+| `VLAB_CERT_LIFETIME` | `10m` | Lifetime of enrolled switch certificates with `VLAB_ENROLLMENT=1` |
+| `VLAB_PROVISIONING_PORT` | `18090` | Port of the provisioning server with `VLAB_ENROLLMENT=1` |
 
 The lab cluster is `clos-lab-kind`; `up.sh` and `down.sh` switch the current
 kubectl context to it, because the lab scripts use the current context.
 `down.sh` deletes the cluster, the local image registry and the lab TLS
 material; the SONiC image cache stays.
+
+### Switch enrollment (`VLAB_ENROLLMENT=1`)
+
+The switchlet scenarios need the cluster side of enrollment, which the
+manager refuses to run with the cluster-admin kubeconfig. With
+`VLAB_ENROLLMENT=1` (the workflow sets it), `up.sh` also:
+
+1. applies the RBAC, namespaces and admission policies of `config/default`,
+   `config/switchconfig`, `config/enrollment` and `config/switch-access`,
+   without their Deployments;
+2. writes kubeconfigs with bound tokens of the ServiceAccounts
+   `sonic-operator-controller-manager` and `sonic-operator-csr-approver` into
+   `VLAB_WORK_DIR` (private files, never collected as artifacts);
+3. starts the CSR approver (`--enable-csr-approver`) on the host under its
+   ServiceAccount, log in `approver.log`;
+4. starts the manager under its ServiceAccount, with `--enable-enrollment`,
+   `--ztp-mode=generated`, the provisioning server on the kind network's
+   gateway address (which the switches reach),
+   `--enrollment-apiserver-url` set to the kind control plane's address on
+   that network, `--enrollment-certificate-lifetime=${VLAB_CERT_LIFETIME}` and
+   `--enable-switchlet-delivery`. Every other scenario then runs against the
+   manager with the RBAC it ships with.
+
+The scenarios themselves (helpers in `switchlet.sh`) emulate first boot: the
+leaf runs its generated ZTP script, fetched from the provisioning server,
+and its agent container is restarted with `--switchlet` and a lab serial
+number. The leaf is not reinstalled and SONiC's own ZTP service is not used.
+`050` leaves the leaf delivered by its switchlet, `060` keeps it so, and
+`070` hands it back to push delivery: run `070` last, or the lab stays with
+a switchlet leaf.
 
 ## Scenarios
 
@@ -95,9 +129,9 @@ the next.
 | `042-vlan-delivery` | A `SwitchVLAN` with `reconcilePolicy: Owned` adopts a VLAN with a foreign member, adds a port, replaces it by another, and the freed port moves to a second VLAN; the foreign member stays. With `vlanmgrd` halted a removal does not take effect, and the generation is rolled back, reported in `status.failedGeneration` and not saved. Deleting the `SwitchVLAN`s keeps the VLANs. The lab addresses of three ports without a link are removed for the scenario and restored. Needs what `040` needs; skipped otherwise |
 | `044-port-adoption` | A `SwitchInterface` with `managementPolicy: Manage` adopts the MTU of a port without a link through a SwitchConfig generation; the port row stays as it is. An MTU that differs from the configured one is refused: the generation is rolled back, reported in `status.failedGeneration` and not saved, and the next correct one is applied. Needs what `040` needs; skipped otherwise |
 | `045-kubectl-sonic` | `kubectl sonic status` lists every lab switch with the state, delivery, SwitchConfig generation and applied generation the objects hold, and `kubectl sonic status SWITCH` shows `Configured` True. `kubectl sonic diff` of a push-delivered switch writes only its `SwitchCommand` (owned by the `Switch`) and reports that the switch did not answer; diff against a switchlet needs `050`. Needs the manager with `--enable-switchconfig-compiler --deliver-switchconfig`; skipped otherwise |
-| `050-enrollment` | Placeholder, migration step 3 |
-| `060-revocation` | Placeholder, migration step 3 |
-| `070-certificate-rotation` | Placeholder, migration step 3 |
+| `050-enrollment` | A lab leaf with no key and no bootstrap gets a provisioning window, runs its generated ZTP script and starts its agent as switchlet. It redeems the join token, the CSR approver approves the request and writes the switch's RBAC, and the switchlet applies a SwitchConfig generation with a VRF: Applied and Persisted, in CONFIG_DB and `config_db.json`, and `kubectl sonic status` shows the switchlet connected and the generation applied. The switch's certificate reads its own SwitchConfig and not another switch's; the join token gets 401 from kube-apiserver and 409 with `EnrollmentConflict` on a second redemption; neither the token nor a private key shows in the logs or events. Leaves the leaf delivered by its switchlet |
+| `060-revocation` | Bumping `spec.provisioningGeneration` of the switchlet leaf cuts the old identity's access at once (403 for the switch's own SwitchConfig and Lease, no RBAC grant left). The switchlet logs the refused Lease renewal and the manager reports `SwitchletConnected` False. A generation written after the revocation does not reach the switch, and the other switches still apply new generations by push. ZTP in the new window lets the running switchlet re-enroll as the next identity, which applies the generation it missed |
+| `070-certificate-rotation` | With 10-minute certificates the switchlet renews its certificate through its renewal request before the old one expires; the manager reports it connected and the Lease renewed without a gap until a minute after the old certificate expired, and a new generation applies with the new certificate. Hands the leaf back to push delivery and revokes its switchlet identity |
 | `080-upgrade` | Placeholder, switchlet and watchdog artifacts |
 
 A `Switch` is `Ready` as soon as the controller accepts it, also when its
@@ -118,4 +152,5 @@ failed ones.
 The workflow sets `AGENT_ARGS` and `VLAB_MANAGER_ARGS` (transaction engine,
 ownership record, SwitchConfig delivery and network writes) and installs the
 rollback watchdog after the lab is up, so `020`, `030`, `040`, `042` and `044` run instead
-of skipping. These flags are off by default in the product.
+of skipping. It also sets `VLAB_ENROLLMENT=1`, so `050`, `060` and `070` run.
+These flags are off by default in the product.

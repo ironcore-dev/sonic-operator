@@ -16,6 +16,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"strconv"
+	"time"
 
 	certificatesv1 "k8s.io/api/certificates/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -191,8 +192,9 @@ func csrName(switchName string, generation int64, window, hash string) string {
 	return fmt.Sprintf("%s%s-g%d-%s", EnrollmentCSRPrefix, name, generation, hex.EncodeToString(sum[:])[:12])
 }
 
-// newCSR builds the CertificateSigningRequest for a redeemed join token.
-func newCSR(sw *api.Switch, name string, der []byte, windowExpires metav1.Time) *certificatesv1.CertificateSigningRequest {
+// newCSR builds the CertificateSigningRequest for a redeemed join token,
+// asking for a certificate of the given lifetime.
+func newCSR(sw *api.Switch, name string, der []byte, windowExpires metav1.Time, lifetime time.Duration) *certificatesv1.CertificateSigningRequest {
 	return &certificatesv1.CertificateSigningRequest{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   name,
@@ -207,7 +209,7 @@ func newCSR(sw *api.Switch, name string, der []byte, windowExpires metav1.Time) 
 		Spec: certificatesv1.CertificateSigningRequestSpec{
 			Request:           pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}),
 			SignerName:        certificatesv1.KubeAPIServerClientSignerName,
-			ExpirationSeconds: ptr.To(int32(CertificateLifetime.Seconds())),
+			ExpirationSeconds: ptr.To(int32(lifetime.Seconds())),
 			Usages:            []certificatesv1.KeyUsage{certificatesv1.UsageClientAuth},
 		},
 	}

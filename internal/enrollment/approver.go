@@ -36,6 +36,16 @@ var (
 // spec.expirationSeconds.
 const MinCertificateLifetime = 10 * time.Minute
 
+// ValidateCertificateLifetime checks a lifetime for enrollment requests: the
+// approver approves only lifetimes from MinCertificateLifetime to
+// CertificateLifetime.
+func ValidateCertificateLifetime(d time.Duration) error {
+	if d < MinCertificateLifetime || d > CertificateLifetime {
+		return fmt.Errorf("certificate lifetime %s is outside %s to %s", d, MinCertificateLifetime, CertificateLifetime)
+	}
+	return nil
+}
+
 // CSRKind says which of the approver's rules applies to a request.
 type CSRKind int
 

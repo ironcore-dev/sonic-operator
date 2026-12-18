@@ -260,7 +260,7 @@ func TestCheckEnrollment(t *testing.T) {
 	setup := func() fixture {
 		sw := newSwitch()
 		name := csrName("a", 2, WindowKey(sw), csrHash(der))
-		csr := newCSR(sw, name, der, *sw.Status.Enrollment.WindowExpiresAt)
+		csr := newCSR(sw, name, der, *sw.Status.Enrollment.WindowExpiresAt, CertificateLifetime)
 		csr.CreationTimestamp = metav1.Time{Time: opened.Add(time.Minute)}
 		secret := newTokenSecret(DefaultNamespace, sw)
 		encodeTokenSecret(secret, &tokenRecord{

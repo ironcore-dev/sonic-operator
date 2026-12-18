@@ -46,8 +46,11 @@ func TestEnrollmentFlags(t *testing.T) {
 	}
 
 	f := parse("--enable-enrollment")
-	if f.window != 30*time.Minute || f.namespace != "sonic-enrollment" {
-		t.Fatalf("defaults: window %v namespace %q", f.window, f.namespace)
+	if f.window != 30*time.Minute || f.namespace != "sonic-enrollment" || f.certLifetime != enrollment.CertificateLifetime {
+		t.Fatalf("defaults: window %v namespace %q certificate lifetime %v", f.window, f.namespace, f.certLifetime)
+	}
+	if f := parse("--enrollment-certificate-lifetime=10m"); f.certLifetime != 10*time.Minute || enrollment.ValidateCertificateLifetime(f.certLifetime) != nil {
+		t.Fatalf("--enrollment-certificate-lifetime=10m: %v", f.certLifetime)
 	}
 	if _, err := f.ztpOptions(nil, ca, ""); err == nil {
 		t.Error("accepted a missing --enrollment-apiserver-url")

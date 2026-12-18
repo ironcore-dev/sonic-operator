@@ -19,6 +19,7 @@ type enrollmentFlags struct {
 	enabled          bool
 	namespace        string
 	window           time.Duration
+	certLifetime     time.Duration
 	apiServer        string
 	apiServerCAFile  string
 	serverURL        string
@@ -43,6 +44,9 @@ func (f *enrollmentFlags) bind(fs *flag.FlagSet) {
 			"which it can create but never approve. Requires --ztp-mode=generated and the namespace from config/enrollment.")
 	fs.StringVar(&f.namespace, "enrollment-namespace", enrollment.DefaultNamespace, "Namespace of the hashed join token Secrets.")
 	fs.DurationVar(&f.window, "provisioning-window", enrollment.DefaultWindow, "How long a provisioning window stays open after spec.provisioningGeneration or spec.enrollment.reopenWindow changes.")
+	fs.DurationVar(&f.certLifetime, "enrollment-certificate-lifetime", enrollment.CertificateLifetime,
+		"Lifetime the provisioning server asks for in enrollment requests, from 10m to 720h. Renewals ask for the lifetime of the certificate they replace, "+
+			"so this sets the lifetime of a switch's certificates from enrollment on. Shorten it only to exercise rotation, for example in a lab.")
 	fs.StringVar(&f.apiServer, "enrollment-apiserver-url", "", "kube-apiserver https URL as switches reach it, written into the enrollment bootstrap. Required with --enable-enrollment.")
 	fs.StringVar(&f.apiServerCAFile, "enrollment-apiserver-ca-file", "", "PEM CA bundle that verifies --enrollment-apiserver-url. Defaults to the CA of the manager's own kube-apiserver connection.")
 	fs.StringVar(&f.serverURL, "enrollment-server-url", "", "Base URL of the provisioning server as switches reach it. Defaults to the scheme and host of each ZTP request.")
