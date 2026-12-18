@@ -963,8 +963,10 @@ func (in *rolloutInput) joinOutOfOrderApplies(st *api.FabricRolloutStatus, names
 // change a second member of the group, so the compiler holds it again (a
 // written generation like a change, see rolloutDecision), and gate releases
 // it after that member. A switch that may be changing whatever the manager
-// sends (rank 0) is never withdrawn. A compile that read the batch before
-// this step may still send it once, as after an abort.
+// sends (rank 0) is never withdrawn. The delivery checks the release again
+// immediately before it records the attempt (see rolloutHoldsSend); only a
+// step between that check and the record can still be followed by one send,
+// as after an abort.
 func (in *rolloutInput) withdrawUnsent(st *api.FabricRolloutStatus, names []string) []string {
 	var withdrawn []string
 	st.Batch = slices.DeleteFunc(st.Batch, func(r api.FabricRolloutRelease) bool {
