@@ -156,12 +156,15 @@ reports `Ready=False`, reason `RequiresSwitchConfigDelivery`.
   operator's and stays.
 - To change a tagging mode, first remove the member, wait for `Ready=True`,
   then add it again. SONiC does not change the mode of an existing member.
-- An untagged port can move between two `Owned` VLANs in one generation: one
-  `SwitchVLAN` drops it, another adds it untagged. The agent writes the removal
-  first and adds the port to its new VLAN only once SONiC took it out of the old
-  one (APPL_DB), and a rollback moves it back in the same order. If SONiC does
-  not take it out within 15 seconds, the generation fails and is rolled back.
-  The port can also still be moved in two steps as before.
+- To move an untagged port to another VLAN, drop it from one `Owned`
+  `SwitchVLAN` and add it untagged to the other. A generation that carries both
+  changes is applied in order: the agent writes the removal first and adds the
+  port to its new VLAN only once SONiC took it out of the old one (APPL_DB), and
+  a rollback moves it back in the same order. If SONiC does not take it out
+  within 15 seconds, the generation fails and is rolled back. While the port is
+  still untagged in its old VLAN on the switch, the observation of the new
+  `SwitchVLAN` reports the conflict and it is not staged; it is then written
+  with the generation after the removal.
 - `deletionPolicy: Delete` is not available; deleting the `SwitchVLAN` leaves the
   VLAN and its members on the switch.
 - A `SwitchVLAN` that is deleted and created again has a new UID, and the agent
