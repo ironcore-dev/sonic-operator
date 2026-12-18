@@ -287,6 +287,11 @@ func (s *Switchlet) runCommands(ctx context.Context) {
 	wg.Add(1)
 	go func() { defer wg.Done(); r.informer.Run(ctx.Done()) }()
 	defer wg.Wait()
+	// The claim on the record (see keepClaim) goes with the command loop,
+	// as it goes with the process when the process ends: a result still
+	// pending is then judged as after a restart by whoever handles the
+	// request next.
+	defer r.dropClaim()
 	backoff := s.cfg.MinBackoff
 	timer := time.NewTimer(time.Hour)
 	timer.Stop()
@@ -1064,6 +1069,17 @@ func (s *Switchlet) claimCommand(cmd *api.SwitchCommand) (release func(), claime
 		return func() {}, true
 	}
 	return release, true
+}
+
+// dropClaim releases a claim keepClaim kept for a pending result.
+func (r *commandRunner) dropClaim() {
+	r.mu.Lock()
+	release := r.release
+	r.release = nil
+	r.mu.Unlock()
+	if release != nil {
+		release()
+	}
 }
 
 // keepClaim releases the claim on the record once the request it was taken
