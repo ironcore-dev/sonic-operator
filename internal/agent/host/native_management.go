@@ -89,10 +89,7 @@ func (n *Native) render(ctx context.Context, after Database, template string, co
 		}
 		args = append([]string{"docker", "exec", "-i", "snmp"}, args...)
 	}
-	f := n.Run
-	if f == nil {
-		f = boundedRun
-	}
+	f := n.runner()
 	out, e := f(ctx, args, b)
 	if e != nil {
 		return nil, ErrNative
@@ -102,6 +99,9 @@ func (n *Native) render(ctx context.Context, after Database, template string, co
 func (n *Native) ApplyManagement(ctx context.Context, before Snapshot, m Management) error {
 	if ValidateManagement(m) != nil {
 		return ErrInvalid
+	}
+	if err := n.missingPrograms("Management", nil); err != nil {
+		return err
 	}
 	return n.mutate(ctx, func() error {
 		current, e := n.Snapshot(ctx)

@@ -103,10 +103,7 @@ func (n *Native) renderStoppedSNMP(ctx context.Context, template string, input [
 	if e = f.Close(); e != nil {
 		return nil, ErrStorage
 	}
-	run := n.Run
-	if run == nil {
-		run = boundedRun
-	}
+	run := n.runner()
 	out, e := run(ctx, []string{"sonic-cfggen", "-j", "/dev/stdin", "-t", f.Name()}, input)
 	if e != nil {
 		return nil, ErrNative

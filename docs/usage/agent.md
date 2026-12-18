@@ -94,7 +94,8 @@ a generation is still confirmed. The agent never waits for container access.
 | Kind | Needs the container for |
 | --- | --- |
 | `StaticRoute` | FRR route state: protocol, distance, tag, active next hop (`bgp`) |
-| `BGP`, `BGPPeer` | FRR configuration, daemons and sessions (`bgp`) |
+| `BGP`, `BGPPeer` | FRR configuration, daemons and sessions (`bgp`); traditional mode also renders and hashes its templates there |
+| `FRRMigration` | FRR configuration, daemons, routes and rendered startup files (`bgp`) |
 | `DHCPRelay` | relay processes and rendered configuration (`dhcp_relay`) |
 | `MLAG` | `iccpd`/`mclagsyncd` release and session state (`iccpd`) |
 | `EVPN`, `EVPNPeer`, `VXLANTunnel`, `VLANVNI` | FRR release and EVPN configuration (`bgp`, `swss`) |
@@ -114,13 +115,26 @@ container access:
   agent did not create is not adopted, because its `min_links` in CONFIG_DB
   may not be what teamd runs.
 
-Restarting the DHCP relay (`DHCPRelay`) goes to systemd over the system D-Bus,
-which the agent already uses to save the configuration.
+Restarting the DHCP relay (`DHCPRelay`) and `bgp` (FRR migration) goes to
+systemd over the system D-Bus, which the agent already uses to save the
+configuration. So does every `systemctl` the agent needed before: unit states,
+unit properties (the recovery units, `interfaces-config.service`), restarts
+and `daemon-reload`. The management interface's addresses, routes and rules
+are read over netlink, and its gateway check is an ICMP echo from a socket
+bound to `eth0`. `ShowBGPSummary` and `ShowIPRoute` run `vtysh` in `bgp`
+through the Docker Engine API when container access is on. With container
+access the SNMP container is inspected, read and started through the API.
 
-The kinds that other parts of the agent handle on their own paths (port
-breakout, traditional BGP, FRR migration, management and system
-configuration) still start programs on the switch and do not work with the
-published image yet.
+What still starts programs on the switch, and so does not work with the
+published image:
+
+- port breakout (`python3`, `config`);
+- traditional BGP's check of the host's activation inputs (`python3` on the
+  host); the agent says that `python3` is missing;
+- management and system configuration: rendering (`sonic-cfggen`), the
+  kernel writes of `eth0` (`ip`), the daemon probe (`python3`) and writing
+  the SNMP container (`docker exec -i`, `docker cp -a`). The agent refuses
+  these changes before anything is written, naming the missing programs.
 
 ## Local write ceiling
 
@@ -220,9 +234,8 @@ Apply and verify must finish within the deadline minus the confirm window
     checked. A restart by the agent itself, to repair traditional BGP, does
     not count. Any other restart between apply and confirm, also a manual
     one, rolls the generation back.
-  - Checks of port channels, loopbacks, static routes and BGP run commands
-    such as `docker` and `ip`. The published agent image does not contain
-    them, so generations with these kinds fail there.
+  - Checks of static routes and BGP look into the `bgp` container and need
+    [container access](#sonic-container-access) with the published image.
 - **Persist after confirm.** Writes inside a transaction do not save the
   configuration. It is saved once, after confirmation, so an unconfirmed
   generation does not reach `config_db.json` and does not come back after a

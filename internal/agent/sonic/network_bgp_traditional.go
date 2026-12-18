@@ -61,7 +61,7 @@ func planTraditionalBGP(db vlanChangeDB, s routingBGPSpec) (*networkPlan, error)
 		Runtime: func(ctx context.Context, m *SonicAgent) (bool, json.RawMessage, error) {
 			return traditionalRuntime(ctx, m, s)
 		},
-		Persisted: func(ctx context.Context, _ *SonicAgent) (bool, error) { return traditionalPersistence(ctx, s) },
+		Persisted: func(ctx context.Context, m *SonicAgent) (bool, error) { return traditionalPersistence(ctx, m, s) },
 		Preflight: func(ctx context.Context, m *SonicAgent) error {
 			if err := traditionalQualified(ctx); err != nil {
 				return err

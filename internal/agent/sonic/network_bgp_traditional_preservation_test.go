@@ -56,7 +56,7 @@ func TestTraditionalBGPActivationPreservesUnmanagedSettings(t *testing.T) {
 					return []byte(traditionalBundleDigest), nil
 				case len(a) == 8 && a[5] == traditionalRenderScript:
 					return render, nil
-				case reflect.DeepEqual(a, []string{"docker", "inspect", "bgp", "--format", "{{json .Mounts}}"}):
+				case reflect.DeepEqual(a, []string{"docker", "inspect", "--format", "{{json .Mounts}}", "bgp"}):
 					return []byte(`[{"Type":"bind","Source":"/etc/sonic/frr","Destination":"/etc/frr","RW":true},{"Type":"bind","Source":"/etc/sonic","Destination":"/etc/sonic","RW":false}]`), nil
 				case reflect.DeepEqual(a, []string{"docker", "exec", "bgp", "vtysh", "-c", "show running-config"}):
 					return []byte(tc.running), nil

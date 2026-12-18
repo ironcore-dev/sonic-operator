@@ -131,8 +131,15 @@ name="$1" image="$2"
 shift 2
 tls=/etc/sonic-operator-agent-lab
 sudo install -d -m 0700 -o root -g root /etc/sonic-operator /etc/sonic-operator/enrollment /var/lib/sonic-operator /var/lib/sonic-operator/switchlet /host/sonic-operator-switchlet-commands
+# The Docker socket only for an agent with SONiC container access, as in
+# redeploy_agent.sh.
+sock=""
+case " $* " in
+*" -sonic-container-socket "* | *" --sonic-container-socket "*) sock="-v /var/run/docker.sock:/var/run/docker.sock" ;;
+esac
 docker rm -f "${name}" >/dev/null
-docker run -d --user 0 --name "${name}" --entrypoint /switch-agent-server --network host --restart unless-stopped \
+# shellcheck disable=SC2086 # sock is empty or one mount flag
+docker run -d --user 0 ${sock} --name "${name}" --entrypoint /switch-agent-server --network host --restart unless-stopped \
   -v /var/run/dbus:/var/run/dbus:rw -v /etc/sonic:/etc/sonic:ro -v "${tls}:${tls}:ro" \
   -v /var/lib/sonic-operator-network:/var/lib/sonic-operator-network:rw \
   -v /var/lib/sonic-operator-txn:/var/lib/sonic-operator-txn:rw \

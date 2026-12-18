@@ -5,6 +5,7 @@ package sonic
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -14,10 +15,14 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path"
 	"slices"
 	"strings"
 	"text/template"
 	"time"
+
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/nativeprog"
 )
 
 // The agent image contains only the agent binaries: no docker CLI, no ip, no
@@ -37,7 +42,7 @@ var ErrContainerAccessOff = errors.New("needs SONiC container access, which is o
 // their runtime is reported as not verifiable, with ErrContainerAccessOff.
 var ContainerKinds = map[string]string{
 	"StaticRoute":   "FRR route state (vtysh in bgp)",
-	"BGP":           "FRR configuration and daemons (vtysh, supervisorctl in bgp)",
+	"BGP":           "FRR configuration and daemons (vtysh, supervisorctl in bgp); the traditional mode also renders and hashes its templates in bgp",
 	"BGPPeer":       "FRR configuration and sessions (vtysh in bgp)",
 	"DHCPRelay":     "relay processes and rendered configuration (dhcp_relay)",
 	"MLAG":          "iccpd/mclagsyncd release and session state (iccpd)",
@@ -50,6 +55,7 @@ var ContainerKinds = map[string]string{
 	"BufferProfile": "buffer consumer check (swss)",
 	"BufferPG":      "buffer consumer check (swss)",
 	"BufferQueue":   "buffer consumer check (swss)",
+	"FRRMigration":  "FRR configuration, daemons, routes and rendered startup files (vtysh, supervisorctl, python3 in bgp)",
 }
 
 type containerAccessKey struct{}
@@ -86,44 +92,106 @@ func containerAccessOn(ctx context.Context) bool {
 // ContainerAccess reports whether the agent has SONiC container access.
 func (m *SonicAgent) ContainerAccess() bool { return m.containers != nil }
 
-// runProgram runs a fixed, allowlisted argv on the real switch. Only
-// `docker exec CONTAINER ARGV...` and `docker inspect --format FORMAT NAME`
-// exist, through the Docker Engine API; every other program is not in the
-// agent image and is refused. stdout receives the program's output; stderr is
-// discarded (it can contain secrets such as FRR passwords).
+// runProgram answers a fixed, allowlisted argv without starting a program;
+// it never starts one. `docker exec CONTAINER ARGV...` (no stdin),
+// `docker inspect --format FORMAT NAME`, `docker cp [-L] ID:PATH -` and
+// `docker start ID` go to the Docker Engine API; systemctl, `ip ... show`
+// and ping go to systemd, netlink and an ICMP socket (nativeprog). Every
+// other program is not in the agent image and is refused. stdout receives
+// the program's output; stderr is discarded (it can contain secrets such as
+// FRR passwords).
 func runProgram(ctx context.Context, args []string, stdout io.Writer) error {
 	if hook, ok := ctx.Value(programHookKey{}).(func([]string) error); ok {
 		if err := hook(args); err != nil {
 			return err
 		}
 	}
-	isDocker := len(args) >= 2 && args[0] == "docker"
-	switch {
-	case isDocker && args[1] == "exec" && len(args) >= 4:
-		c, _ := ctx.Value(containerAccessKey{}).(*dockerClient)
-		if c == nil {
-			return fmt.Errorf("%s in container %s: %w", args[3], args[2], ErrContainerAccessOff)
-		}
-		code, err := c.exec(ctx, args[2], args[3:], stdout)
-		if err != nil {
-			return err
-		}
-		if code != 0 {
-			return &containerExitError{code: code}
-		}
-		return nil
-	case isDocker && args[1] == "inspect" && len(args) == 5 && args[2] == "--format":
-		c, _ := ctx.Value(containerAccessKey{}).(*dockerClient)
-		if c == nil {
-			return fmt.Errorf("inspect of container %s: %w", args[4], ErrContainerAccessOff)
-		}
-		return c.inspectFormat(ctx, args[4], args[3], stdout)
+	if handled, err := runDocker(ctx, args, stdout); handled {
+		return err
+	}
+	if handled, err := nativeprog.Run(ctx, args, stdout); handled {
+		return err
 	}
 	name := "nothing"
 	if len(args) > 0 {
 		name = args[0]
 	}
 	return fmt.Errorf("%s is not in the agent image; this check cannot run", name)
+}
+
+// dockerForm reports whether args is a docker command the Docker Engine API
+// answers in runDocker.
+func dockerForm(args []string) bool {
+	if len(args) < 3 || args[0] != "docker" {
+		return false
+	}
+	switch args[1] {
+	case "exec":
+		return len(args) >= 4 && !strings.HasPrefix(args[2], "-")
+	case "inspect":
+		return len(args) == 5 && args[2] == "--format"
+	case "cp":
+		_, _, ok := copySource(args)
+		return ok
+	case "start":
+		return len(args) == 3 && !strings.HasPrefix(args[2], "-")
+	}
+	return false
+}
+
+// copySource returns the container and path of `docker cp [-L] ID:PATH -`
+// and whether args is that form.
+func copySource(args []string) (string, string, bool) {
+	rest := args[2:]
+	if len(rest) == 3 && rest[0] == "-L" {
+		rest = rest[1:]
+	}
+	if len(rest) != 2 || rest[1] != "-" {
+		return "", "", false
+	}
+	id, p, ok := strings.Cut(rest[0], ":")
+	if !ok || id == "" || strings.HasPrefix(id, "-") || !strings.HasPrefix(p, "/") {
+		return "", "", false
+	}
+	return id, p, true
+}
+
+func runDocker(ctx context.Context, args []string, stdout io.Writer) (bool, error) {
+	if !dockerForm(args) {
+		return false, nil
+	}
+	c, _ := ctx.Value(containerAccessKey{}).(*dockerClient)
+	switch args[1] {
+	case "exec":
+		if c == nil {
+			return true, fmt.Errorf("%s in container %s: %w", args[3], args[2], ErrContainerAccessOff)
+		}
+		code, err := c.exec(ctx, args[2], args[3:], stdout)
+		if err != nil {
+			return true, err
+		}
+		if code != 0 {
+			return true, &containerExitError{code: code}
+		}
+		return true, nil
+	case "inspect":
+		if c == nil {
+			return true, fmt.Errorf("inspect of container %s: %w", args[4], ErrContainerAccessOff)
+		}
+		return true, c.inspectFormat(ctx, args[4], args[3], stdout)
+	case "cp":
+		id, p, _ := copySource(args)
+		if c == nil {
+			return true, fmt.Errorf("copy from container %s: %w", id, ErrContainerAccessOff)
+		}
+		return true, c.archive(ctx, id, p, args[2] == "-L", stdout)
+	case "start":
+		if c == nil {
+			return true, fmt.Errorf("start of container %s: %w", args[2], ErrContainerAccessOff)
+		}
+		return true, c.start(ctx, args[2])
+	}
+	return false, nil
 }
 
 // containerExitError is a nonzero exit status of a program in a container.
@@ -170,7 +238,7 @@ func newDockerClient(socket string) *dockerClient {
 	return &dockerClient{http: &http.Client{Transport: transport}}
 }
 
-func (c *dockerClient) request(ctx context.Context, method, path string, body any) (*http.Response, error) {
+func (c *dockerClient) request(ctx context.Context, method, target string, body any) (*http.Response, error) {
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -179,7 +247,7 @@ func (c *dockerClient) request(ctx context.Context, method, path string, body an
 		}
 		reader = bytes.NewReader(data)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, dockerAPI+path, reader)
+	req, err := http.NewRequestWithContext(ctx, method, dockerAPI+target, reader)
 	if err != nil {
 		return nil, err
 	}
@@ -194,8 +262,8 @@ func (c *dockerClient) request(ctx context.Context, method, path string, body an
 }
 
 // call sends one request and decodes a JSON answer with status want.
-func (c *dockerClient) call(ctx context.Context, method, path string, body any, want int, out any) error {
-	resp, err := c.request(ctx, method, path, body)
+func (c *dockerClient) call(ctx context.Context, method, target string, body any, want int, out any) error {
+	resp, err := c.request(ctx, method, target, body)
 	if err != nil {
 		return err
 	}
@@ -209,7 +277,7 @@ func (c *dockerClient) call(ctx context.Context, method, path string, body any, 
 			Message string `json:"message"`
 		}
 		_ = json.Unmarshal(data, &e)
-		return fmt.Errorf("docker API %s %s: status %d: %s", method, strings.SplitN(path, "?", 2)[0], resp.StatusCode, e.Message)
+		return fmt.Errorf("docker API %s %s: status %d: %s", method, strings.SplitN(target, "?", 2)[0], resp.StatusCode, e.Message)
 	}
 	if out == nil {
 		return nil
@@ -279,6 +347,87 @@ func (c *dockerClient) exec(ctx context.Context, container string, argv []string
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
+}
+
+// archive is `docker cp [-L] ID:PATH -`: the tar archive of PATH in the
+// container, as GET /containers/{id}/archive returns it. With follow, a
+// symbolic link is resolved first, as the docker CLI does for -L: the
+// archive is that of the link's target, under the target's name.
+func (c *dockerClient) archive(ctx context.Context, container, p string, follow bool, out io.Writer) error {
+	base := "/containers/" + url.PathEscape(container) + "/archive?path="
+	if follow {
+		// The CLI ignores a failed stat; the archive request then fails.
+		resp, err := c.request(ctx, http.MethodHead, base+url.QueryEscape(p), nil)
+		if err == nil {
+			_ = resp.Body.Close()
+			var stat struct {
+				Mode       uint32 `json:"mode"`
+				LinkTarget string `json:"linkTarget"`
+			}
+			raw, decodeErr := base64.StdEncoding.DecodeString(resp.Header.Get("X-Docker-Container-Path-Stat"))
+			if resp.StatusCode == http.StatusOK && decodeErr == nil && json.Unmarshal(raw, &stat) == nil && os.FileMode(stat.Mode)&os.ModeSymlink != 0 && stat.LinkTarget != "" {
+				target := stat.LinkTarget
+				if !path.IsAbs(target) {
+					target = path.Join(path.Dir(p), target)
+				}
+				p = target
+			}
+		}
+	}
+	resp, err := c.request(ctx, http.MethodGet, base+url.QueryEscape(p), nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("docker API archive of %s: status %d", container, resp.StatusCode)
+	}
+	n, err := io.Copy(out, io.LimitReader(resp.Body, dockerMaxStream+1))
+	if err != nil {
+		return err
+	}
+	if n > dockerMaxStream {
+		return fmt.Errorf("docker API archive of %s: too large", container)
+	}
+	return nil
+}
+
+// start is `docker start ID`. A running container is not an error.
+func (c *dockerClient) start(ctx context.Context, container string) error {
+	resp, err := c.request(ctx, http.MethodPost, "/containers/"+url.PathEscape(container)+"/start", nil)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified {
+		return fmt.Errorf("docker API start of %s: status %d", container, resp.StatusCode)
+	}
+	return nil
+}
+
+// RunContainerCommand runs `docker exec CONTAINER ARGV...` (args[0] is
+// "docker") through the Docker Engine API. Without container access it
+// fails with ErrContainerAccessOff.
+func (m *SonicAgent) RunContainerCommand(ctx context.Context, args []string, stdout io.Writer) error {
+	if len(args) < 4 || args[0] != "docker" || args[1] != "exec" {
+		return fmt.Errorf("not a container command")
+	}
+	return runProgram(withContainerAccess(ctx, m.containers), args, stdout)
+}
+
+// hostPrograms answers the argv of the host checks without starting a
+// program where it can (host.Native.Programs): the docker commands through
+// the Docker Engine API when container access is on, systemctl, `ip ...
+// show` and ping natively. Anything else, and a docker command without
+// container access, is not handled and stays a program.
+func (m *SonicAgent) hostPrograms(ctx context.Context, args []string, stdout io.Writer) (bool, error) {
+	if dockerForm(args) {
+		if m.containers == nil {
+			return false, nil
+		}
+		return runDocker(withContainerAccess(ctx, m.containers), args, stdout)
+	}
+	return nativeprog.Run(ctx, args, stdout)
 }
 
 // demuxDockerStream splits the multiplexed stream of an exec without a

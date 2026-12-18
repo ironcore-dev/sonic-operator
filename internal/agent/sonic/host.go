@@ -143,6 +143,7 @@ func (m *SonicAgent) NewHostNative() *host.Native {
 		// unconfirmed transaction.
 		BeforeChange:   m.checkTransactionGuard,
 		BeforeRecovery: m.recoverHostDependencies,
+		Programs:       m.hostPrograms,
 	}
 }
 func (m *SonicAgent) withHostMutation(ctx context.Context, fn func() error) error {

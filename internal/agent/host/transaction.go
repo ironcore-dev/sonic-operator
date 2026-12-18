@@ -614,6 +614,9 @@ func (e *Engine) EnsureWithin(ctx context.Context, q Request) (out Result, err e
 			return nil
 		}
 		if er = e.backend.Validate(locked, q); er != nil {
+			if errors.Is(er, ErrProgramsMissing) {
+				return er
+			}
 			return fmt.Errorf("%w: the switch refused the %s configuration (host profile, templates or current state)", ErrNative, strings.ToLower(q.Kind))
 		}
 		if er = claimIt(); er != nil {

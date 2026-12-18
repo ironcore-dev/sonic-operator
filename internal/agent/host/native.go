@@ -16,6 +16,8 @@ import (
 	"reflect"
 	"strings"
 	"syscall"
+
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/nativeprog"
 )
 
 const (
@@ -63,16 +65,28 @@ type Native struct {
 	// admission checks of WithMutation, for the transaction engine's host
 	// table groups. A rollback must finish whatever else is pending.
 	WithTransactionLocks func(context.Context, func(context.Context) error) error
-	Run                  func(context.Context, []string, []byte) ([]byte, error)
-	ReadFile             func(string) ([]byte, error)
-	ReadUnitFile         func(string) ([]byte, os.FileInfo, error)
-	WriteFile            func(string, []byte, os.FileMode) error
-	RemoveFile           func(string) error
-	SNMPExchange         func(context.Context, []byte) ([]byte, error)
-	BeforeRecovery       func(context.Context) error
-	stateDir             string
-	journalDir           string
-	bootNow              func() (bootClock, error)
+	// Run replaces every program start; tests use it. Nil: Programs, then
+	// the program.
+	Run func(context.Context, []string, []byte) ([]byte, error)
+	// Programs answers the argv of a check without starting a program
+	// where it can: systemctl through D-Bus, `ip ... show` through netlink
+	// and ping through an ICMP socket (nativeprog), and in the SONiC adapter
+	// the docker commands through the Docker Engine API. A false handled
+	// leaves it a program. Nil: nativeprog.Run. StartPrograms starts every
+	// program, as cmd/host-recovery does.
+	Programs func(ctx context.Context, args []string, stdout io.Writer) (bool, error)
+	// LookPath finds a program for the refusal of host writes that still
+	// need one (missingPrograms). Nil: exec.LookPath.
+	LookPath       func(string) (string, error)
+	ReadFile       func(string) ([]byte, error)
+	ReadUnitFile   func(string) ([]byte, os.FileInfo, error)
+	WriteFile      func(string, []byte, os.FileMode) error
+	RemoveFile     func(string) error
+	SNMPExchange   func(context.Context, []byte) ([]byte, error)
+	BeforeRecovery func(context.Context) error
+	stateDir       string
+	journalDir     string
+	bootNow        func() (bootClock, error)
 }
 
 type nativeExclusiveKey struct{}
@@ -128,9 +142,22 @@ func (n *Native) RecoverDependencies(ctx context.Context) error {
 	return nil
 }
 
+// StartPrograms is a Programs that handles nothing: every argv is started
+// as a program, as before nativeprog. cmd/host-recovery runs on the host,
+// where the programs are, and keeps doing that.
+func StartPrograms(context.Context, []string, io.Writer) (bool, error) { return false, nil }
+
+// programHookKey lets tests see every program boundedRun would start.
+type programHookKey struct{}
+
 func boundedRun(ctx context.Context, args []string, input []byte) ([]byte, error) {
 	if len(args) == 0 {
 		return nil, ErrNative
+	}
+	if hook, ok := ctx.Value(programHookKey{}).(func([]string) error); ok {
+		if err := hook(args); err != nil {
+			return nil, ErrNative
+		}
 	}
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
@@ -158,12 +185,37 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	}
 	return b.Buffer.Write(p)
 }
-func (n *Native) run(ctx context.Context, args ...string) ([]byte, error) {
-	f := n.Run
-	if f == nil {
-		f = boundedRun
+
+// runner returns what runs an argv: Run, or runDefault.
+func (n *Native) runner() func(context.Context, []string, []byte) ([]byte, error) {
+	if n.Run != nil {
+		return n.Run
 	}
-	b, e := f(ctx, args, nil)
+	return n.runDefault
+}
+
+// runDefault answers args through Programs where it can and starts the
+// program otherwise. A command with stdin is always a program.
+func (n *Native) runDefault(ctx context.Context, args []string, input []byte) ([]byte, error) {
+	if len(input) == 0 {
+		programs := n.Programs
+		if programs == nil {
+			programs = nativeprog.Run
+		}
+		var out limitedBuffer
+		handled, err := programs(ctx, args, &out)
+		if handled {
+			if err != nil || out.exceeded {
+				return nil, ErrNative
+			}
+			return out.Bytes(), nil
+		}
+	}
+	return boundedRun(ctx, args, input)
+}
+
+func (n *Native) run(ctx context.Context, args ...string) ([]byte, error) {
+	b, e := n.runner()(ctx, args, nil)
 	if e != nil {
 		return nil, ErrNative
 	}
@@ -452,6 +504,9 @@ func (n *Native) managementRoutes(ctx context.Context) ([]byte, error) {
 func (n *Native) Validate(ctx context.Context, q Request) error {
 	if ValidateRequest(q) != nil {
 		return ErrInvalid
+	}
+	if err := n.missingPrograms(q.Kind, q.System); err != nil {
+		return err
 	}
 	if n.BeforeChange != nil {
 		if err := n.BeforeChange(ctx); err != nil {
