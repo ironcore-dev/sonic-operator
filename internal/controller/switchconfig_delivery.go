@@ -88,6 +88,21 @@ const (
 	switchConfigDeliveryRetry    = 15 * time.Second
 	switchConfigDeliveryMaxRetry = 5 * time.Minute
 
+	// switchConfigMaxEVPNEntries bounds the EVPN entries (switchConfigEVPNKinds)
+	// that one delivery sends; the entries after the limit wait for the next
+	// round (#142). The switch checks and writes them one at a time, and
+	// each runs about 16 container commands (docker exec into bgp and swss)
+	// besides its CONFIG_DB reads: 200 VLANVNI entries took 38 s to apply
+	// and verify against a local Redis with commands that cost nothing
+	// (TestNetworkVLANVNIManyEntriesBudget). A transaction has 45 s for
+	// apply and verify. At up to 0.25 s per command and a switch CPU four
+	// times slower, 8 entries take about 38 s.
+	switchConfigMaxEVPNEntries = 8
+	// switchConfigContinueRetry is the wait before the round that sends the
+	// entries a round deferred because of switchConfigMaxEVPNEntries, once
+	// that round applied what it sent.
+	switchConfigContinueRetry = 2 * time.Second
+
 	// switchConfigConfirmInterval is the wait before each confirmation of
 	// a transactional generation. The agent refuses a confirmation that
 	// arrives within its settle time after verification
@@ -186,6 +201,9 @@ type SwitchConfigDelivery struct {
 	// switchConfigConfirmInterval and switchConfigConfirmTimeout.
 	ConfirmInterval time.Duration
 	ConfirmTimeout  time.Duration
+
+	// MaxEVPNEntries overrides switchConfigMaxEVPNEntries.
+	MaxEVPNEntries int
 
 	// Ownership sends the generation's ownership with every delivery: the
 	// claims of every existing object of a delivered kind, the observed
@@ -407,11 +425,22 @@ type unappliedRounds struct {
 // kept across rounds: a later round that the agent accepts, or that fails
 // otherwise, retries with the ordinary backoff.
 func (d *SwitchConfigDelivery) retryAfter(switchName string, generation int64, applied, switchletRefused bool) time.Duration {
+	return d.retryAfterRound(switchName, generation, applied, switchletRefused, false)
+}
+
+// retryAfterRound is retryAfter for a round that may continue: a round that
+// applied part of the generation and deferred the rest (deliveryReport.
+// continues) is followed by the next one after switchConfigContinueRetry,
+// and does not count as an unapplied round.
+func (d *SwitchConfigDelivery) retryAfterRound(switchName string, generation int64, applied, switchletRefused, continues bool) time.Duration {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if applied {
 		delete(d.unapplied, switchName)
 		return 0
+	}
+	if continues && !switchletRefused {
+		return switchConfigContinueRetry
 	}
 	if d.unapplied == nil {
 		d.unapplied = map[string]unappliedRounds{}
@@ -522,6 +551,9 @@ type deliveryReport struct {
 	// (answered without a generation error and did not report its ownership
 	// record lost). It is recorded in status.ownershipAcceptedGeneration.
 	ownershipAccepted bool
+	// deferred: entries were left for the next round because one
+	// delivery carries at most switchConfigMaxEVPNEntries EVPN entries.
+	deferred bool
 	// resendFailed is set, instead of round, when a delivery of the
 	// ownership only that resent the claims of a generation already
 	// applied, whose ownership the switch accepted
@@ -537,6 +569,13 @@ type deliveryReport struct {
 // generation: it is applied and no resend of its ownership is outstanding.
 func (r *deliveryReport) settled() bool {
 	return r.applied && r.resendFailed == nil
+}
+
+// continues reports whether the round sent part of the generation, the
+// switch answered it without a failure of the round, and the rest was
+// deferred to the next round (limitEVPNEntries).
+func (r *deliveryReport) continues() bool {
+	return r != nil && r.deferred && r.round == nil
 }
 
 // failRound records the outcome of the round as a whole and the same state
@@ -612,6 +651,7 @@ func (d *SwitchConfigDelivery) deliverGated(ctx context.Context, sc *api.SwitchC
 	}
 	staged = d.recheck(ctx, staged, report)
 	staged = d.restageInFlight(ctx, sc, sources, staged, report)
+	staged = d.limitEVPNEntries(staged, report)
 	report.waitForAdmin(sources)
 	if len(staged) > 0 && sc.Status.FailedGeneration == sc.Generation {
 		// The switch latched this generation; it is not sent again until
@@ -794,6 +834,40 @@ func (d *SwitchConfigDelivery) restageInFlight(ctx context.Context, sc *api.Swit
 		}
 	}
 	return out
+}
+
+// switchConfigEVPNKinds are the kinds whose entries the switch checks with
+// container commands (FRR and swss) one at a time; see
+// switchConfigMaxEVPNEntries.
+var switchConfigEVPNKinds = map[string]bool{"VXLANTunnel": true, "VLANVNI": true, "EVPN": true, "EVPNPeer": true}
+
+// limitEVPNEntries keeps the staged entries up to and including the last
+// EVPN entry within the limit, in their order, and defers the rest to the
+// next round, so that the switch can apply and verify the generation's
+// transaction within its deadline (#142). Everything after the cut is
+// deferred, not only EVPN entries: a later entry may depend on a deferred
+// one. A generation awaiting its confirmation was cut the same way, so its
+// entries stay within the limit.
+func (d *SwitchConfigDelivery) limitEVPNEntries(staged []*stagedEntry, report *deliveryReport) []*stagedEntry {
+	limit := d.MaxEVPNEntries
+	if limit <= 0 {
+		limit = switchConfigMaxEVPNEntries
+	}
+	n := 0
+	for i, e := range staged {
+		if !switchConfigEVPNKinds[e.kind] {
+			continue
+		}
+		if n++; n <= limit {
+			continue
+		}
+		for _, later := range staged[i:] {
+			report.sources[later.id] = pendingApply(fmt.Sprintf("Deferred to the next round: one SwitchConfig transaction carries at most %d EVPN entries, because the switch checks them one at a time within the transaction's deadline", limit))
+		}
+		report.deferred = true
+		return staged[:i]
+	}
+	return staged
 }
 
 // stage runs the full per-kind check sequence for one object. If every check
