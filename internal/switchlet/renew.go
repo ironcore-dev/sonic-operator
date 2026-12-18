@@ -100,19 +100,45 @@ func (r *renewer) renew(ctx context.Context, username string, lifetime time.Dura
 	return current.Status.Certificate, nil
 }
 
-// create creates the renewal request and reports it pending.
+// The policy of Kubernetes' kube-apiserver-client signer
+// (kube-controller-manager, pkg/controller/certificates/authority): it moves
+// notBefore signerBackdate back, and for a requested lifetime shorter than
+// signerShortLifetime leaves notAfter at the request's time plus that
+// lifetime, so the issued certificate is signerBackdate longer than asked
+// for. For longer lifetimes notAfter moves back with notBefore.
+const (
+	signerBackdate      = 5 * time.Minute
+	signerShortLifetime = 8 * time.Hour
+)
+
+// RenewalLifetime is the lifetime a renewal asks for, given the lifetime
+// observed on the current certificate (notAfter minus notBefore). A short
+// certificate carries the signer's backdating on top of the lifetime that
+// was asked for; asking for the observed lifetime would make every renewal
+// signerBackdate longer (kubermatic-labs/sonic-operator#162), so it is taken
+// off. The result is kept within what the approver approves.
+func RenewalLifetime(observed time.Duration) time.Duration {
+	lifetime := observed
+	if lifetime-signerBackdate < signerShortLifetime {
+		lifetime -= signerBackdate
+	}
+	switch {
+	case observed <= 0 || lifetime > enrollment.CertificateLifetime:
+		return enrollment.CertificateLifetime
+	case lifetime < enrollment.MinCertificateLifetime:
+		return enrollment.MinCertificateLifetime
+	}
+	return lifetime.Truncate(time.Second)
+}
+
+// create creates the renewal request and reports it pending. lifetime is the
+// observed lifetime of the current certificate (see RenewalLifetime).
 func (r *renewer) create(ctx context.Context, name string, key crypto.Signer, username string, lifetime time.Duration) error {
 	csrPEM, err := CertificateRequest(key, username)
 	if err != nil {
 		return err
 	}
-	seconds := int32(lifetime / time.Second)
-	if lifetime > enrollment.CertificateLifetime || lifetime <= 0 {
-		seconds = int32(enrollment.CertificateLifetime / time.Second)
-	}
-	if lifetime < enrollment.MinCertificateLifetime {
-		seconds = int32(enrollment.MinCertificateLifetime / time.Second)
-	}
+	seconds := int32(RenewalLifetime(lifetime) / time.Second)
 	req := &certificatesv1.CertificateSigningRequest{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: certificatesv1.CertificateSigningRequestSpec{

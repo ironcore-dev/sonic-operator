@@ -440,7 +440,9 @@ generation's conditions `False` (reason `Failed`) instead of keeping them
      `kubernetes.io/kube-apiserver-client`, usages `digital signature` and
      `client auth`, subject `CN=<identity>, O=sonic-operator:switches`, and
      the lifetime of the current certificate, between 10 minutes and 30
-     days.
+     days. For a certificate shorter than 8 hours 5 minutes, the 5 minutes
+     by which Kubernetes' signer moves `notBefore` back (without moving
+     `notAfter`) are taken off, so that renewals do not make it longer.
    - A request under the name that is not this identity's pending request
      for the renewal key (left by an earlier identity, for another key, or
      denied or failed) is deleted, with its UID as precondition, and the

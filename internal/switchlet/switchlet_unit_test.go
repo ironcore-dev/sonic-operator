@@ -703,3 +703,72 @@ func TestRenewalAfterACrashDuringInstallRenewal(t *testing.T) {
 		t.Fatal("the renewal request is not a new request for the new renewal key")
 	}
 }
+
+// kubeSignerLifetime is the lifetime Kubernetes' kube-apiserver-client
+// signer issues for a requested one: notBefore is backdated 5 minutes, and
+// for a lifetime under 8 hours notAfter is not.
+func kubeSignerLifetime(requested time.Duration) time.Duration {
+	if requested < 8*time.Hour {
+		return requested + 5*time.Minute
+	}
+	return requested
+}
+
+// A renewal asks for the lifetime the switch was enrolled with, not for the
+// one it observes on its certificate, which for a short certificate includes
+// the signer's backdating: renewals do not grow it
+// (kubermatic-labs/sonic-operator#162).
+func TestRenewalLifetimeDoesNotGrow(t *testing.T) {
+	for _, enrolled := range []time.Duration{10 * time.Minute, 15 * time.Minute, time.Hour, 7*time.Hour + 55*time.Minute, 8 * time.Hour, 24 * time.Hour, enrollment.CertificateLifetime} {
+		requested := enrolled
+		for i := range 20 {
+			next := RenewalLifetime(kubeSignerLifetime(requested))
+			if next > requested {
+				t.Fatalf("enrolled with %s: renewal %d asks for %s after %s", enrolled, i+1, next, requested)
+			}
+			requested = next
+		}
+		if enrolled != 8*time.Hour && requested != enrolled {
+			t.Errorf("enrolled with %s: renewals settle at %s", enrolled, requested)
+		}
+		// At the boundary the signer's policy cannot be told apart; the
+		// lifetime shrinks once by the backdating and stays.
+		if enrolled == 8*time.Hour && requested != 8*time.Hour-5*time.Minute {
+			t.Errorf("enrolled with 8h: renewals settle at %s", requested)
+		}
+	}
+	for observed, want := range map[time.Duration]time.Duration{
+		0: enrollment.CertificateLifetime, 5 * time.Minute: enrollment.MinCertificateLifetime,
+		10 * time.Minute: enrollment.MinCertificateLifetime, 15 * time.Minute: 10 * time.Minute,
+		2 * enrollment.CertificateLifetime: enrollment.CertificateLifetime,
+	} {
+		if got := RenewalLifetime(observed); got != want {
+			t.Errorf("RenewalLifetime(%s) = %s, want %s", observed, got, want)
+		}
+	}
+
+	// The request carries it: a 15-minute certificate (10 minutes asked
+	// for, backdated by 5) is renewed with 10 minutes.
+	ca := newTestCA(t)
+	creds, err := OpenCredentials(credentialDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := creds.Key()
+	now := time.Now()
+	if err := creds.Install(ca.signRequest(t, mustCSR(t, key, testUser), now.Add(-5*time.Minute), now.Add(10*time.Minute)), testUser); err != nil {
+		t.Fatal(err)
+	}
+	cs, _ := renewalAPI(testUser)
+	r := &renewer{cs: cs, creds: creds, switchName: "leaf1"}
+	if _, err := r.renew(t.Context(), testUser, 15*time.Minute); !errors.Is(err, errRenewalPending) {
+		t.Fatalf("renewal: %v", err)
+	}
+	created, err := cs.CertificatesV1().CertificateSigningRequests().Get(t.Context(), RenewalCSRName("leaf1"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := *created.Spec.ExpirationSeconds; got != 600 {
+		t.Fatalf("a 15m certificate is renewed asking for %ds, want 600", got)
+	}
+}

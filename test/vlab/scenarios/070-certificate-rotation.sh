@@ -12,8 +12,10 @@
 # before the old one expires. Every 5 seconds until well after the old
 # certificate expired, the manager reports the switchlet connected and the
 # Lease renewal never pauses for a lease duration: no gap. The new
-# certificate is for the same identity with a new key, and the switchlet
-# still applies a new generation after the old certificate expired.
+# certificate is for the same identity with a new key and the same lifetime
+# (the signer's backdating of short certificates is not added on each
+# renewal, kubermatic-labs/sonic-operator#162), and the switchlet still
+# applies a new generation after the old certificate expired.
 #
 # At the end the leaf goes back to push delivery and its switchlet identity
 # is revoked, so the lab ends as it started.
@@ -101,12 +103,15 @@ serial1="$(sl::cert_field -serial)"
 [[ -n "${serial1}" && "${serial1}" != "${serial0}" ]] || vlab::die "${SL_SW}: the switch still holds certificate ${serial0}"
 [[ "$(sl::cert_cn)" == "${identity}" ]] || vlab::die "${SL_SW}: the renewed certificate is for $(sl::cert_cn), want ${identity}"
 [[ "$(epoch "$(cert_date enddate)")" == "${na1}" ]] || vlab::die "${SL_SW}: the certificate on the switch does not match the Lease's notAfter"
+life1=$((na1 - $(epoch "$(cert_date startdate)")))
+((life1 <= life)) ||
+  vlab::die "${SL_SW}: the renewed certificate is valid for ${life1}s, the one it replaced for ${life}s: the renewal grew the lifetime"
 grep -q "client certificate renewed" <<<"$(sl::agent_log "${since}")" ||
   vlab::die "${SL_SW}: the agent log does not show the renewal"
 if kubectl get csr "sonic-switch-renewal-${SL_SW}" >/dev/null 2>&1; then
   vlab::log "${SL_SW}: renewal request: $(kubectl get csr "sonic-switch-renewal-${SL_SW}" --no-headers)"
 fi
-vlab::log "${SL_SW}: renewed to certificate ${serial1} for ${identity}"
+vlab::log "${SL_SW}: renewed to certificate ${serial1} for ${identity}, valid for ${life1}s"
 
 # The switchlet works with the new certificate only now.
 gen="$(sl::sc_generation "${SL_SW}")"
