@@ -28,8 +28,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	"github.com/kubermatic-labs/sonic-operator/internal/enrollment"
@@ -1576,6 +1578,104 @@ func subjectNames(subjects []rbacv1.Subject) []string {
 	return out
 }
 
+// orphanedSwitches returns, sorted, the switches that have no Switch but a
+// role or binding under a per-identity name (sonic-switch:<name>:...,
+// sonic-switch-renewal:<name>:...) or a binding of one of their identities
+// (a user switch:<name>:...), whatever the objects' labels and owner
+// references. A Switch deleted while the approver was down sends it no
+// event after its restart, and the garbage collector does not remove an
+// object whose owner reference someone removed
+// (kubermatic-labs/sonic-operator#126). Legacy names are not looked at: the
+// legacy name of a RoleBinding is any name in sonic-switches.
+func (r *SwitchAccessReconciler) orphanedSwitches(ctx context.Context) ([]string, error) {
+	candidates := map[string]bool{}
+	nameOf := func(objName string, namespaced bool) {
+		prefix := switchRenewalRolePrefix
+		if namespaced {
+			prefix = switchRolePrefix
+		}
+		if rest, ok := strings.CutPrefix(objName, prefix); ok {
+			if sw, _, ok := strings.Cut(rest, ":"); ok && sw != "" {
+				candidates[sw] = true
+			}
+		}
+	}
+	for _, k := range []accessKind{kindRoleBinding, kindClusterRoleBinding, kindRole, kindClusterRole} {
+		var opts []client.ListOption
+		if k.namespaced {
+			opts = append(opts, client.InNamespace(r.namespace()))
+		}
+		if !k.binding {
+			listed := &metav1.PartialObjectMetadataList{}
+			listed.SetGroupVersionKind(rbacv1.SchemeGroupVersion.WithKind(k.kind + "List"))
+			if err := r.reader().List(ctx, listed, opts...); err != nil {
+				return nil, fmt.Errorf("listing %ss: %w", k.kind, err)
+			}
+			for _, m := range listed.Items {
+				nameOf(m.Name, k.namespaced)
+			}
+			continue
+		}
+		listed, err := k.list(ctx, r.reader(), opts...)
+		if err != nil {
+			return nil, fmt.Errorf("listing %ss: %w", k.kind, err)
+		}
+		for _, o := range listed {
+			nameOf(o.GetName(), k.namespaced)
+			_, subjects := bindingOf(o)
+			for _, s := range subjects {
+				if rest, ok := strings.CutPrefix(s.Name, "switch:"); ok && s.Kind == rbacv1.UserKind {
+					if sw, _, ok := strings.Cut(rest, ":"); ok && sw != "" {
+						candidates[sw] = true
+					}
+				}
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	switches := &api.SwitchList{}
+	if err := r.reader().List(ctx, switches); err != nil {
+		return nil, fmt.Errorf("listing Switches: %w", err)
+	}
+	for i := range switches.Items {
+		delete(candidates, switches.Items[i].Name)
+	}
+	return slices.Sorted(maps.Keys(candidates)), nil
+}
+
+// orphanSweep enqueues, at start and every switchAccessResync, the
+// switches orphanedSwitches finds; their reconcile revokes their access
+// (Reconcile with the Switch not found).
+type orphanSweep struct {
+	r      *SwitchAccessReconciler
+	events chan event.GenericEvent
+}
+
+func (s *orphanSweep) Start(ctx context.Context) error {
+	ticker := time.NewTicker(switchAccessResync)
+	defer ticker.Stop()
+	for {
+		names, err := s.r.orphanedSwitches(ctx)
+		if err != nil {
+			logf.FromContext(ctx).Error(err, "finding the access objects of deleted switches")
+		}
+		for _, n := range names {
+			select {
+			case s.events <- event.GenericEvent{Object: &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: n}}}:
+			case <-ctx.Done():
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *SwitchAccessReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	accessChanged := predicate.Funcs{
@@ -1590,8 +1690,13 @@ func (r *SwitchAccessReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				!o.DeletionTimestamp.Equal(n.DeletionTimestamp) || o.UID != n.UID
 		},
 	}
+	sweep := &orphanSweep{r: r, events: make(chan event.GenericEvent)}
+	if err := mgr.Add(sweep); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&api.Switch{}, builder.WithPredicates(accessChanged)).
+		WatchesRawSource(source.Channel(sweep.events, &handler.EnqueueRequestForObject{})).
 		Named("switchaccess").
 		Complete(r)
 }
