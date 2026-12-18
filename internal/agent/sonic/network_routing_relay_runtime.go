@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os/exec"
 	"sort"
@@ -162,9 +161,8 @@ func runRoutingRead(ctx context.Context, command routingReadCommand) ([]byte, er
 		return data, routingSupervisorError(command, data, err)
 	}
 	var stdout routingBoundedOutput
-	cmd.Stdout = &stdout
 	// Stderr and FRR config can contain passwords. Never return either raw.
-	runErr := cmd.Run()
+	runErr := runProgram(ctx, cmd.Args, &stdout)
 	if err := routingSupervisorError(command, stdout.buffer.Bytes(), runErr); err != nil {
 		return nil, fmt.Errorf("routing read %d failed: %w", command, err)
 	}
@@ -172,8 +170,7 @@ func runRoutingRead(ctx context.Context, command routingReadCommand) ([]byte, er
 }
 
 func routingSupervisorError(command routingReadCommand, data []byte, err error) error {
-	var exit *exec.ExitError
-	if command == routingBGPDaemons && errors.As(err, &exit) && exit.ExitCode() == 3 && frrMigrationSupervisorReport(data) {
+	if code, ok := exitCode(err); command == routingBGPDaemons && ok && code == 3 && frrMigrationSupervisorReport(data) {
 		return nil
 	}
 	return err

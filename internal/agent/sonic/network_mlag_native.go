@@ -7,8 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os/exec"
 	"time"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 // Private command seam replaces only native read-only probes in tests. CONFIG,
@@ -34,8 +38,7 @@ func mlagCommand(ctx context.Context, name string, args ...string) ([]byte, erro
 		return run(cmd)
 	}
 	var output mlagOutput
-	cmd.Stdout = &output
-	err := cmd.Run()
+	err := runProgram(ctx, cmd.Args, &output)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -112,81 +115,49 @@ func mlagReachability(ctx context.Context, db vlanChangeDB, s mlagSpec) error {
 	if len(sources) != 1 {
 		return fmt.Errorf("MLAG source unavailable")
 	}
-	data, err := mlagCommand(ctx, "ip", "-j", "-4", "address", "show", "dev", sources[0])
+	local, err := netip.ParseAddr(s.LocalAddress)
+	if err != nil || !local.Is4() {
+		return fmt.Errorf("MLAG localAddress must be IPv4")
+	}
+	peer, err := netip.ParseAddr(s.PeerAddress)
+	if err != nil || !peer.Is4() {
+		return fmt.Errorf("MLAG peerAddress must be IPv4")
+	}
+	_, addresses, err := kernelAddresses(ctx, sources[0], netlink.FAMILY_V4)
 	if err != nil {
 		return fmt.Errorf("MLAG kernel source probe: %w", err)
 	}
-	// iproute2 adds unrelated fields between versions. Decode an open object but
-	// strictly type every field used as evidence and reject duplicate/null JSON.
-	var interfaces []map[string]json.RawMessage
-	if err := mlagJSON(data, &interfaces, false); err != nil {
-		return err
-	}
 	assigned := false
-	for _, iface := range interfaces {
-		var name string
-		if json.Unmarshal(iface["ifname"], &name) != nil || name != sources[0] {
-			continue
-		}
-		var addresses []map[string]json.RawMessage
-		if err := json.Unmarshal(iface["addr_info"], &addresses); err != nil {
-			return err
-		}
-		for _, address := range addresses {
-			var local, family string
-			if json.Unmarshal(address["local"], &local) == nil && json.Unmarshal(address["family"], &family) == nil && family == "inet" && local == s.LocalAddress {
-				assigned = true
-			}
+	for _, address := range addresses {
+		if address.Prefix.Addr() == local {
+			assigned = true
 		}
 	}
 	if !assigned {
 		return fmt.Errorf("MLAG localAddress is not assigned in kernel")
 	}
-	data, err = mlagCommand(ctx, "ip", "-j", "-4", "route", "get", s.PeerAddress, "from", s.LocalAddress)
+	route, err := kernelRouteFrom(ctx, peer, local)
 	if err != nil {
 		return fmt.Errorf("MLAG peer route unavailable: %w", err)
 	}
-	var routes []map[string]json.RawMessage
-	if err := mlagJSON(data, &routes, false); err != nil {
-		return err
-	}
-	if len(routes) != 1 {
-		return fmt.Errorf("MLAG peer route must resolve unambiguously")
-	}
-	route := routes[0]
-	for _, key := range []string{"dst", "from", "dev", "type", "gateway", "prefsrc"} {
-		if raw, exists := route[key]; exists {
-			var value string
-			if err := json.Unmarshal(raw, &value); err != nil {
-				return fmt.Errorf("MLAG peer route %s must be a string", key)
-			}
-		}
-	}
-	text := func(key string) string { var s string; _ = json.Unmarshal(route[key], &s); return s }
-	if text("dst") != s.PeerAddress || text("from") != s.LocalAddress {
+	if route.Destination != peer {
 		return fmt.Errorf("MLAG peer route destination/source mismatch")
 	}
-	if typ := text("type"); typ != "" && typ != "unicast" {
+	if !route.Unicast {
 		return fmt.Errorf("MLAG peer route is not unicast")
 	}
-	if table, exists := route["table"]; exists && string(table) != `"main"` && string(table) != `254` {
+	if route.Table != unix.RT_TABLE_MAIN {
 		return fmt.Errorf("MLAG peer route must use main data-plane table")
 	}
-	dev := text("dev")
+	dev := route.Dev
 	if err := lagL3InterfaceExists(db, dev); err != nil {
 		return fmt.Errorf("MLAG peer route requires existing data-plane interface: %w", err)
 	}
 	if vrf := db[lagL3InterfaceTable(dev)+"|"+dev]["vrf_name"]; vrf != "" && vrf != "default" {
 		return fmt.Errorf("MLAG peer route uses non-default VRF")
 	}
-	var flags []string
-	if err := json.Unmarshal(route["flags"], &flags); err != nil {
-		return fmt.Errorf("MLAG peer route flags unavailable")
-	}
-	for _, flag := range flags {
-		if flag == "linkdown" || flag == "dead" {
-			return fmt.Errorf("MLAG peer route link unavailable")
-		}
+	if route.LinkDown {
+		return fmt.Errorf("MLAG peer route link unavailable")
 	}
 	return nil
 }

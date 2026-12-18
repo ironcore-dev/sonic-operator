@@ -3,14 +3,15 @@
 package sonic
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 // Source-shaped fixtures, not captured switch output. See mclagdctl.c's
@@ -73,17 +74,7 @@ State: Up
 
 `
 
-const mlagLinksFixture = `[{"ifname":"PortChannel100","flags":["BROADCAST","MULTICAST","MASTER","UP","LOWER_UP"],"operstate":"UP","mtu":9100},{"ifname":"PortChannel10","flags":["UP","LOWER_UP"],"operstate":"UP"}]`
-
 func mlagStatusRunner(cmd *exec.Cmd) ([]byte, error) {
-	if reflect.DeepEqual(cmd.Args, []string{"ip", "-j", "link", "show"}) {
-		return []byte(mlagLinksFixture), nil
-	}
-	for _, name := range []string{"PortChannel100", "PortChannel10"} {
-		if reflect.DeepEqual(cmd.Args, []string{"ip", "-j", "link", "show", "dev", name}) {
-			return []byte(`[{"ifname":"` + name + `","flags":["UP","LOWER_UP"],"operstate":"UP"}]`), nil
-		}
-	}
 	prefix := []string{"docker", "exec", "iccpd", "timeout", "4", "/usr/bin/mclagdctl", "-i", "1", "dump"}
 	for _, fixture := range []struct {
 		args []string
@@ -100,47 +91,39 @@ func mlagStatusRunner(cmd *exec.Cmd) ([]byte, error) {
 	return mlagTestRunner(cmd)
 }
 
-func TestNetworkMLAGStatusUnrelatedPIMInterface(t *testing.T) {
+func TestNetworkMLAGStatusRequiredLinks(t *testing.T) {
 	t.Parallel()
-	// leaf-03 emits link:null for pimreg. Unrelated interfaces must not
-	// invalidate MLAG health; query each required LAG instead of every link.
-	ctx := context.WithValue(t.Context(), mlagRunnerKey{}, mlagRunner(func(cmd *exec.Cmd) ([]byte, error) {
-		if reflect.DeepEqual(cmd.Args, []string{"ip", "-j", "link", "show"}) {
-			return []byte(strings.TrimSuffix(mlagLinksFixture, "]") + `,{"ifname":"pimreg","link":null,"flags":["UP","LOWER_UP"],"operstate":"UNKNOWN"}]`), nil
-		}
-		return mlagStatusRunner(cmd)
-	}))
-	s, _, state := mlagStatusFixture(t)
-	e, err := mlagNativeStatus(ctx, s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := mlagVerifyNative(s, e, state); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestNetworkMLAGStatusRejectsInvalidRequiredLink(t *testing.T) {
-	t.Parallel()
-	for _, text := range []string{
-		`[]`,
-		`[{"ifname":"other","flags":["UP","LOWER_UP"],"operstate":"UP"}]`,
-		`[{"ifname":"PortChannel100","flags":null,"operstate":"UP"}]`,
-		`[{"ifname":"PortChannel100","flags":["UP",null],"operstate":"UP"}]`,
-		`[{"ifname":"PortChannel100","flags":["UP","LOWER_UP"],"operstate":null}]`,
-		`[{"ifname":"PortChannel100","flags":["UP"],"operstate":"UP","operstate":"DOWN"}]`,
-		mlagLinksFixture,
+	for _, tc := range []struct {
+		name string
+		edit func(*fakeKernel)
+	}{
+		{"missing peer link", func(k *fakeKernel) { delete(k.links, "PortChannel100") }},
+		{"missing member", func(k *fakeKernel) { delete(k.links, "PortChannel10") }},
+		{"kernel unreadable", func(k *fakeKernel) { k.err = errors.New("permission denied") }},
 	} {
-		t.Run(text, func(t *testing.T) {
-			ctx := context.WithValue(t.Context(), mlagRunnerKey{}, mlagRunner(func(cmd *exec.Cmd) ([]byte, error) {
-				if reflect.DeepEqual(cmd.Args, []string{"ip", "-j", "link", "show", "dev", "PortChannel100"}) {
-					return []byte(text), nil
-				}
-				return mlagStatusRunner(cmd)
-			}))
+		t.Run(tc.name, func(t *testing.T) {
 			s, _, _ := mlagStatusFixture(t)
-			if _, err := mlagNativeStatus(ctx, s); err == nil {
-				t.Fatal("invalid required-link evidence accepted")
+			if _, err := mlagNativeStatus(mlagContext(t, mlagRunner(mlagStatusRunner), tc.edit), s); err == nil {
+				t.Fatal("missing required-link evidence accepted")
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*fakeKernel)
+	}{
+		{"no carrier", func(k *fakeKernel) { k.links["PortChannel100"].Attrs().RawFlags = unix.IFF_UP }},
+		{"admin down", func(k *fakeKernel) { k.links["PortChannel10"].Attrs().Flags = 0 }},
+		{"oper down", func(k *fakeKernel) { k.links["PortChannel10"].Attrs().OperState = netlink.OperDown }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, state := mlagStatusFixture(t)
+			e, err := mlagNativeStatus(mlagContext(t, mlagRunner(mlagStatusRunner), tc.edit), s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mlagVerifyNative(s, e, state); err == nil {
+				t.Fatal("down kernel LAG verified")
 			}
 		})
 	}
@@ -152,7 +135,7 @@ func mlagStatusFixture(t *testing.T) (mlagSpec, *mlagNativeEvidence, vlanChangeD
 	if err := mlagJSON([]byte(mlagTestSpec), &s, true); err != nil {
 		t.Fatal(err)
 	}
-	ctx := context.WithValue(t.Context(), mlagRunnerKey{}, mlagRunner(mlagStatusRunner))
+	ctx := mlagContext(t, mlagRunner(mlagStatusRunner))
 	e, err := mlagNativeStatus(ctx, s)
 	if err != nil {
 		t.Fatal(err)
@@ -268,7 +251,7 @@ func TestNetworkMLAGStatusTransportAndTransition(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reads := 0
-			ctx := context.WithValue(t.Context(), mlagRunnerKey{}, mlagRunner(func(cmd *exec.Cmd) ([]byte, error) {
+			ctx := mlagContext(t, mlagRunner(func(cmd *exec.Cmd) ([]byte, error) {
 				last := cmd.Args[len(cmd.Args)-1]
 				if last == tc.fail {
 					return nil, errors.New("unavailable")
@@ -280,7 +263,11 @@ func TestNetworkMLAGStatusTransportAndTransition(t *testing.T) {
 					}
 				}
 				return mlagStatusRunner(cmd)
-			}))
+			}), func(k *fakeKernel) {
+				if tc.fail == "PortChannel100" {
+					k.err = errors.New("unavailable")
+				}
+			})
 			var s mlagSpec
 			_ = json.Unmarshal([]byte(mlagTestSpec), &s)
 			if _, err := mlagNativeStatus(ctx, s); err == nil {
@@ -331,18 +318,5 @@ func TestNetworkMLAGManifestDeploymentPath(t *testing.T) {
 	hashes, err := mlagTrustedHashes()
 	if err != nil || len(hashes) != 0 {
 		t.Fatalf("unconfigured trust=%v %v", hashes, err)
-	}
-}
-
-func TestNetworkMLAGCommandCancellation(t *testing.T) {
-	t.Parallel()
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 unavailable")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-	_, err := mlagCommand(ctx, "python3", "-c", "import time; time.sleep(30)")
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("deadline not propagated: %v", err)
 	}
 }

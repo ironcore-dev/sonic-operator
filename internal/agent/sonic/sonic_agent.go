@@ -44,6 +44,7 @@ type SonicAgent struct {
 	clientPool       map[string]*redis.Client
 	poolMutex        sync.RWMutex
 	linkByName       func(string) (netlink.Link, error)
+	containers       *dockerClient // SONiC container access; nil when off (SetContainerAccess).
 	saveConfig       func(context.Context) *agent.Status
 	versionInfo      func() (map[string]string, error)
 	configMutex      sync.Mutex

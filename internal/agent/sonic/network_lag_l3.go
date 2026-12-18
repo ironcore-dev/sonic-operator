@@ -488,7 +488,7 @@ func planNetworkPortChannel(db vlanChangeDB, r *agent.NetworkRequest) (*networkP
 		}
 	}
 	return &networkPlan{Identity: "PortChannel|" + spec.Name, Desired: desired, Runtime: func(ctx context.Context, m *SonicAgent) (bool, json.RawMessage, error) {
-		return lagL3PortChannelRuntime(ctx, spec.Name, spec.Members, want, m.lagL3ReadApp, m.getLinkByName, lagL3Run)
+		return lagL3PortChannelRuntime(ctx, spec.Name, spec.Members, want, m.lagL3ReadApp, m.lagL3ReadState, m.getLinkByName)
 	}}, nil
 }
 

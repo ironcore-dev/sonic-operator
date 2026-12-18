@@ -142,8 +142,13 @@ for h in "${SWITCH_IPS[@]}"; do
     echo "Starting new container '${REMOTE_CONTAINER_NAME}' with image '${REMOTE_IMAGE_SPEC}'..."
     # /etc/sonic is mounted read-only so the agent can report the SONiC
     # version from sonic_version.yml and read the saved config_db.json.
+    # The Docker socket only for an agent with SONiC container access.
+    DOCKER_SOCKET_MOUNT=""
+    case " ${AGENT_ARGS} " in
+    *" -sonic-container-socket "* | *" --sonic-container-socket "*) DOCKER_SOCKET_MOUNT="-v /var/run/docker.sock:/var/run/docker.sock" ;;
+    esac
     # shellcheck disable=SC2086 # AGENT_ARGS is a list of flags
-    docker run -d --user 0 \
+    docker run -d --user 0 ${DOCKER_SOCKET_MOUNT} \
       --name "${REMOTE_CONTAINER_NAME}" \
       --entrypoint /switch-agent-server \
       --network host \

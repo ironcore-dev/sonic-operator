@@ -531,6 +531,7 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	if r != nil && r.Kind == networkKindVLAN {
 		return m.networkVLAN(ctx, r, operation)
 	}
+	ctx = withContainerAccess(ctx, m.containers)
 	write := operation != "get"
 	if err := agent.ValidateNetworkRequest(r, write); err != nil {
 		return nil, agenterrors.NewErrorStatus(agenterrors.BAD_REQUEST, err.Error())
@@ -912,7 +913,8 @@ func (m *SonicAgent) networkPreflight(ctx context.Context, p *networkPlan) error
 	}
 	for {
 		err := p.Preflight(ctx, m)
-		if err == nil || !txn.IsWithin(ctx) || m.txnPreflightWait < networkPreflightRetry || ctx.Err() != nil {
+		// Container access does not appear by waiting.
+		if err == nil || errors.Is(err, ErrContainerAccessOff) || !txn.IsWithin(ctx) || m.txnPreflightWait < networkPreflightRetry || ctx.Err() != nil {
 			return err
 		}
 		m.txnPreflightWait -= networkPreflightRetry

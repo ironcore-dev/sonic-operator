@@ -7,10 +7,8 @@ package sonic
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -20,15 +18,6 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/vishvananda/netlink"
 )
-
-// noCommands fails the test when the agent runs a command. The agent image
-// contains none, so port management must not need any.
-func noCommands(t *testing.T) context.Context {
-	return context.WithValue(t.Context(), routingCommandRunnerKey{}, routingCommandRunner(func(cmd *exec.Cmd) ([]byte, error) {
-		t.Errorf("unexpected command %v", cmd.Args)
-		return nil, fmt.Errorf("unexpected command %v", cmd.Args)
-	}))
-}
 
 func TestNetworkPortEngineOwnershipRecovery(t *testing.T) {
 	m, db, _, _ := networkEngineFixture(t)
