@@ -2471,10 +2471,7 @@ func subnetMembers(subnet *api.Subnet, switches []string) (map[string][]api.Swit
 //     only owner, and it has the Subnet's VLAN ID) is the compiler's own
 //     creation whose record failed: its members are held with the Subnet's
 //     own, in one placeholder. Any other (a forged product, or one of a
-//     status that was lost) is reported, and of its members only those the
-//     Subnet records or asks for are held, with its own VLAN ID: a port the
-//     Subnet never had may be another tenant's, and a hold would refuse it
-//     to that tenant's other Subnets (kubermatic-labs/sonic-operator#132).
+//     status that was lost) is reported and held with its own VLAN ID.
 //  5. Only then the finalizer intentVLANFinalizer of its SwitchVLANs that are
 //     being deleted, and last the Subnet's own finalizer, are removed, after
 //     the condition Finalized is recorded in its status.
@@ -2546,19 +2543,12 @@ func (r *SubnetReconciler) finalizeSubnet(ctx context.Context, owner intentOwner
 			if claimsOwner(v, subnet) && controllerutil.ContainsFinalizer(v, intentVLANFinalizer) {
 				if len(v.Spec.Members) > 0 {
 					own := announced(owner.status, v) && onlyOwnedBy(owner, v) && subnet.Status.VLANID != 0 && v.Spec.VLANID == subnet.Status.VLANID
-					members := v.Spec.Members
 					if !own {
-						// Only ports the Subnet records or asks for are held: a
-						// port it never had may be another tenant's, which a
-						// hold would refuse to that tenant's other Subnets.
-						members = recordedOrAsked(subnet, owner.recorded[sw], sw, v.Spec.Members)
-						problems = append(problems, fmt.Sprintf("SwitchVLAN %s (VLAN %d on switch %s) names the Subnet as its controller, but its status does not record it; of its members %s, those the Subnet records or asks for (%s) are held with its VLAN, never recorded",
-							v.Name, v.Spec.VLANID, sw, memberNames(v.Spec.Members), memberNames(members)))
+						problems = append(problems, fmt.Sprintf("SwitchVLAN %s (VLAN %d on switch %s) names the Subnet as its controller, but its status does not record it; its VLAN and members %s are held, never recorded",
+							v.Name, v.Spec.VLANID, sw, memberNames(v.Spec.Members)))
 					}
-					if len(members) > 0 {
-						k := holdKey{sw, v.Spec.VLANID}
-						extra[k] = unionMembers(extra[k], members)
-					}
+					k := holdKey{sw, v.Spec.VLANID}
+					extra[k] = unionMembers(extra[k], v.Spec.Members)
 				}
 				unproven = append(unproven, v)
 			}
@@ -2711,19 +2701,6 @@ func (r *SubnetReconciler) unreleasedProducts(ctx context.Context, owner intentO
 		}
 	}
 	return false, nil
-}
-
-// recordedOrAsked returns the members whose port on switch sw the Subnet
-// records (recorded) or one of its attachments asks for.
-func recordedOrAsked(subnet *api.Subnet, recorded []api.SwitchVLANMember, sw string, members []api.SwitchVLANMember) []api.SwitchVLANMember {
-	var out []api.SwitchVLANMember
-	for _, m := range members {
-		if slices.ContainsFunc(recorded, func(r api.SwitchVLANMember) bool { return r.InterfaceName == m.InterfaceName }) ||
-			slices.ContainsFunc(subnet.Spec.Attachments, func(a api.SubnetAttachment) bool { return a.Switch == sw && a.InterfaceName == m.InterfaceName }) {
-			out = append(out, m)
-		}
-	}
-	return out
 }
 
 // memberNames lists the ports of members.
