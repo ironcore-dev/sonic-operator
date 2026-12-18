@@ -156,6 +156,9 @@ cleanup() {
   if [[ -n "${stripped}" ]]; then
     vlab::log "reloading the configuration of ${sw} from before the scenario"
     vlab::ssh "${ip}" "sudo cp ${BACKUP} /etc/sonic/config_db.json && sudo config reload -y >/dev/null 2>&1; sudo rm -f ${BACKUP}"
+    # The reload applies the saved DEVICE_METADATA hostname to the VM; keep
+    # the VM's own name, as the lab deployed it.
+    vlab::ssh "${ip}" "echo ${vm_hostname} | sudo tee /etc/hostname >/dev/null && sudo hostname ${vm_hostname}"
     vlab::wait_for 300 10 "bgp on ${sw}" bgp_running || { vlab::log "bgp on ${sw} does not run after the reload"; rc=1; }
   fi
   if [[ -n "${restarted}" ]]; then
@@ -169,6 +172,8 @@ trap cleanup EXIT
 # ---- 1. empty routing ------------------------------------------------------
 
 vlab::sync_saved_config "${ip}"
+vm_hostname="$(vlab::ssh "${ip}" hostname | tr -d '\r')"
+[[ "${vm_hostname}" =~ ^[A-Za-z0-9.-]+$ ]] || vlab::die "${sw}: unexpected hostname ${vm_hostname}"
 vlab::ssh "${ip}" "sudo cp /etc/sonic/config_db.json ${BACKUP}"
 stripped=yes
 vlab::log "1. removing the routing configuration of ${sw}"
