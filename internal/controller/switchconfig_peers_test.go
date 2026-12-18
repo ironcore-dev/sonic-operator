@@ -213,34 +213,37 @@ var _ = Describe("SwitchConfig delivery of peer-dependent kinds", func() {
 		Expect(a.txn.saved[string(evpn.UID)]).To(BeTrue())
 	})
 
-	It("delivers port fields and waits for the admin state its own reconciler writes", func() {
+	It("delivers the managed admin state of a port with the generation", func() {
 		const name = "port-send"
 		newSwitch(name, "192.0.2.154")
 		mtu := uint32(9100)
-		port := func(suffix, native string, mtu *uint32) *api.SwitchInterface {
+		port := func(suffix, native string, mtu *uint32, policy api.NetworkManagementPolicy) *api.SwitchInterface {
 			return &api.SwitchInterface{ObjectMeta: metav1.ObjectMeta{Name: name + "-" + suffix, Annotations: map[string]string{interfaceManageAdminAnnotation: "true"}}, Spec: api.SwitchInterfaceSpec{
-				Handle: strings.ToLower(native), NativeName: native, SwitchRef: &corev1.LocalObjectReference{Name: name}, AdminState: api.AdminStateUp, ManagementPolicy: api.NetworkManagementPolicyManage, MTU: mtu}}
+				Handle: strings.ToLower(native), NativeName: native, SwitchRef: &corev1.LocalObjectReference{Name: name}, AdminState: api.AdminStateDown, ManagementPolicy: policy, MTU: mtu}}
 		}
-		fields, admin := port("fields", "Ethernet0", &mtu), port("admin", "Ethernet4", nil)
+		// The admin-only port observes its MTU: only the admin state is
+		// written for it.
+		fields, admin := port("fields", "Ethernet0", &mtu, api.NetworkManagementPolicyManage), port("admin", "Ethernet4", &mtu, api.NetworkManagementPolicyObserve)
 		Expect(k8sClient.Create(ctx, fields)).To(Succeed())
 		Expect(k8sClient.Create(ctx, admin)).To(Succeed())
 		a := newAgent()
 		r := newReconciler(map[string]*peerTestAgent{name: a})
 		settle(r, name, func() bool { return len(a.deliveries) > 0 })
-		reconcile(r, name)
-		Expect(sources(a)).To(HaveEach("Port/" + fields.Name))
-		Expect(a.requests).To(BeEmpty())
-		for _, o := range []*api.SwitchInterface{fields, admin} {
-			c := applied(o)
-			Expect(c.Status).NotTo(Equal(metav1.ConditionTrue))
-			Expect(c.Message).To(ContainSubstring("AdminPersistenceReady"))
+		Expect(sources(a)).To(ContainElements("Port/"+fields.Name, "Port/"+admin.Name), "admin: %+v", applied(admin))
+		Expect(a.requests).To(BeEmpty(), "the admin state was written outside the generation")
+		specs := map[string]map[string]any{}
+		for _, d := range a.deliveries {
+			for _, e := range d.Entries {
+				var spec map[string]any
+				Expect(json.Unmarshal(e.Network.Spec, &spec)).To(Succeed())
+				specs[e.Source] = spec
+			}
 		}
-		Expect(status(name).AppliedGeneration).To(BeZero())
-
-		for _, o := range []*api.SwitchInterface{fields, admin} {
-			meta.SetStatusCondition(&o.Status.Conditions, metav1.Condition{Type: "AdminPersistenceReady", Status: metav1.ConditionTrue, Reason: "Verified", ObservedGeneration: o.Generation})
-			Expect(k8sClient.Status().Update(ctx, o)).To(Succeed())
-		}
+		Expect(specs["Port/"+fields.Name]).To(HaveKeyWithValue("managedAdminState", "down"))
+		Expect(specs["Port/"+fields.Name]).To(HaveKeyWithValue("mtu", BeNumerically("==", 9100)))
+		Expect(specs["Port/"+admin.Name]).To(HaveKeyWithValue("managedAdminState", "down"))
+		Expect(specs["Port/"+admin.Name]).To(HaveKeyWithValue("managementPolicy", "Manage"))
+		Expect(specs["Port/"+admin.Name]).NotTo(HaveKey("mtu"))
 		settle(r, name, func() bool { return status(name).AppliedGeneration > 0 })
 		Expect(applied(fields).Status).To(Equal(metav1.ConditionTrue))
 		Expect(applied(admin).Status).To(Equal(metav1.ConditionTrue))

@@ -35,7 +35,16 @@ type SwitchInterfaceReconciler struct {
 	ObserveOnly bool
 	// NewAgentClient optionally overrides agent construction.
 	NewAgentClient func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error)
+	// DeliverThroughSwitchConfig leaves the write of a managed admin state to
+	// the SwitchConfig delivery, which writes it inside the generation
+	// (manager flag --deliver-switchconfig). The reconciler then only
+	// observes the port.
+	DeliverThroughSwitchConfig bool
 }
+
+// interfaceReasonAdminDelivered: the managed admin state is written with the
+// switch's SwitchConfig generation.
+const interfaceReasonAdminDelivered = "DeliveredThroughSwitchConfig"
 
 // +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchinterfaces,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchinterfaces/status,verbs=get;update;patch
@@ -105,6 +114,9 @@ func (r *SwitchInterfaceReconciler) reconcile(ctx context.Context, log logr.Logg
 			condition.Reason, condition.Message = networkReasonSwitchletRefusesPush, truncateMessage(refused)
 		case !i.Status.AdminStateManaged:
 			condition.Reason, condition.Message = "WritesDisabled", "Admin state is observed only; explicit admin opt-in and manager write gate are required"
+		case r.DeliverThroughSwitchConfig:
+			condition.Status, condition.Reason = metav1.ConditionUnknown, interfaceReasonAdminDelivered
+			condition.Message = "The admin state is written, verified and saved with the switch's SwitchConfig generation; see status.portConfiguration and the Applied condition"
 		}
 		if persistenceVerified && retErr == nil {
 			condition.Status, condition.Reason, condition.Message = metav1.ConditionTrue, "SavedStateVerified", "Desired admin state verified in live and saved PORT configuration"
@@ -191,7 +203,7 @@ func (r *SwitchInterfaceReconciler) reconcile(ctx context.Context, log logr.Logg
 		}
 	}
 
-	if i.Status.AdminStateManaged {
+	if i.Status.AdminStateManaged && !r.DeliverThroughSwitchConfig {
 		desiredState, err := agent.APIAdminStateToAgentDeviceStatus(i.Spec.AdminState)
 		if err != nil {
 			return ctrl.Result{}, err

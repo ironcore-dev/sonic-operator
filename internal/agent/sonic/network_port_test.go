@@ -110,6 +110,8 @@ func TestNetworkPortPlan(t *testing.T) {
 		{"mtu only", `{"nativeName":"Ethernet0","mtu":9100}`, map[string]string{"mtu": "9100"}},
 		{"fec only", `{"nativeName":"Ethernet0","fec":"rs"}`, map[string]string{"fec": "rs"}},
 		{"all with inventory", `{"nativeName":"Ethernet0","handle":"port-0","adminState":"Down","speed":1000,"mtu":9100,"fec":"rs"}`, map[string]string{"speed": "1000", "mtu": "9100", "fec": "rs"}},
+		{"managed admin state only", `{"nativeName":"Ethernet0","adminState":"Up","managedAdminState":"up"}`, map[string]string{"admin_status": "up"}},
+		{"managed admin state with fields", `{"nativeName":"Ethernet0","managedAdminState":"down","mtu":9100}`, map[string]string{"admin_status": "down", "mtu": "9100"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &agent.NetworkRequest{Kind: "Port", OwnerID: "owner", Spec: json.RawMessage(tc.spec)}
@@ -144,6 +146,8 @@ func TestNetworkPortRejects(t *testing.T) {
 		{"case folded", `{"nativeName":"Ethernet0","Speed":1000}`},
 		{"duplicates", `{"nativeName":"Ethernet0","speed":1000,"speed":10000}`},
 		{"unknown field", `{"nativeName":"Ethernet0","speed":1000,"lanes":"2"}`},
+		{"spec admin state alone", `{"nativeName":"Ethernet0","adminState":"Down"}`},
+		{"invalid managed admin state", `{"nativeName":"Ethernet0","managedAdminState":"Down"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := planNetworkResource(vlanChangeDB{"PORT|Ethernet0": {"speed": "1000"}}, &agent.NetworkRequest{Kind: "Port", OwnerID: "owner", Spec: json.RawMessage(tc.spec)}); err == nil {
@@ -193,12 +197,53 @@ func TestNetworkPortJournalValidation(t *testing.T) {
 		{"invalid speed", "PORT|Ethernet0", "speed", "1001"},
 		{"noncanonical MTU", "PORT|Ethernet0", "mtu", "09100"},
 		{"invalid FEC", "PORT|Ethernet0", "fec", "bogus"},
-		{"admin ownership", "PORT|Ethernet0", "admin_status", "up"},
+		{"invalid admin status", "PORT|Ethernet0", "admin_status", "UP"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := validateNetworkFields("Port", vlanChangeDB{tc.key: {tc.field: tc.value}}); err == nil {
 				t.Fatal("accepted untyped port journal field")
 			}
 		})
+	}
+}
+
+// The managed admin state is set, not adopted: ownership does not require it
+// to match the switch, and an earlier value does not pin it.
+func TestNetworkPortOwnershipSetsAdminState(t *testing.T) {
+	t.Parallel()
+	db := vlanChangeDB{"PORT|Ethernet0": {"lanes": "1", "admin_status": "up", "mtu": "9100"}}
+	p := &networkPlan{Identity: "Port|Ethernet0", Desired: vlanChangeDB{"PORT|Ethernet0": {"admin_status": "down", "mtu": "9100"}}}
+	if err := networkPortOwnership(db, p, nil); err != nil {
+		t.Fatalf("adoption: %v", err)
+	}
+	r := &networkRecord{Fields: vlanChangeDB{"PORT|Ethernet0": {"admin_status": "up", "mtu": "9100"}}, PortLayout: networkPortLayout(db, p)}
+	if err := networkPortOwnership(db, p, r); err != nil {
+		t.Fatalf("change of a managed admin state: %v", err)
+	}
+}
+
+func TestNetworkPortRuntimeAdminState(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		asic string
+		want bool
+	}{{"false", true}, {"true", false}, {"", false}} {
+		read := func(_ context.Context, db, key string) (map[string]string, error) {
+			switch db + "/" + key {
+			case "APPL_DB/PORT_TABLE:Ethernet0":
+				return map[string]string{"admin_status": "down"}, nil
+			case "COUNTERS_DB/COUNTERS_PORT_NAME_MAP":
+				return map[string]string{"Ethernet0": "oid:0x1000000000001"}, nil
+			case "ASIC_DB/ASIC_STATE:SAI_OBJECT_TYPE_PORT:oid:0x1000000000001":
+				return map[string]string{"SAI_PORT_ATTR_ADMIN_STATE": tc.asic}, nil
+			case "ASIC_DB/VIDTORID":
+				return map[string]string{"oid:0x1000000000001": "oid:0xabc"}, nil
+			}
+			return nil, nil
+		}
+		got, _, err := networkPortRuntime(t.Context(), "Ethernet0", map[string]string{"admin_status": "down"}, read)
+		if err != nil || got != tc.want {
+			t.Errorf("ASIC admin state %q: runtime=%v want=%v err=%v", tc.asic, got, tc.want, err)
+		}
 	}
 }

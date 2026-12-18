@@ -516,3 +516,31 @@ func TestSafeAdoptionAgentConstructionFailure(t *testing.T) {
 		})
 	}
 }
+
+// With SwitchConfig delivery the managed admin state is written inside the
+// generation, never by the SwitchInterface reconciler (#146).
+func TestSafeAdoptionAdminIsNotWrittenWithDelivery(t *testing.T) {
+	t.Parallel()
+	s, i, a, scheme := adoptionFixture(t)
+	i.Annotations = map[string]string{manageAdminAnnotation: "true"}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(i).WithObjects(s, i).Build()
+	r := &SwitchInterfaceReconciler{Client: c, Scheme: scheme, DeliverThroughSwitchConfig: true, NewAgentClient: func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error) {
+		return a, nil
+	}}
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(i)}
+	for range 3 {
+		if _, err := r.Reconcile(t.Context(), request); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(a.writes) != 0 {
+		t.Fatalf("the admin state was written outside the generation: %d writes", len(a.writes))
+	}
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(i), i); err != nil {
+		t.Fatal(err)
+	}
+	condition := meta.FindStatusCondition(i.Status.Conditions, "AdminPersistenceReady")
+	if condition == nil || condition.Status != metav1.ConditionUnknown || condition.Reason != interfaceReasonAdminDelivered || !i.Status.AdminStateManaged {
+		t.Fatalf("AdminPersistenceReady = %+v, managed %v", condition, i.Status.AdminStateManaged)
+	}
+}

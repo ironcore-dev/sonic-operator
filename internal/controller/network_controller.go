@@ -195,7 +195,7 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 	if err := r.APIReader.Get(ctx, req.NamespacedName, obj); err != nil {
 		return result, client.IgnoreNotFound(err)
 	}
-	if port, ok := obj.(*api.SwitchInterface); ok && port.Spec.Speed == nil && port.Spec.MTU == nil && port.Spec.FEC == "" && !controllerutil.ContainsFinalizer(obj, networkRecoveryFinalizer) {
+	if port, ok := obj.(*api.SwitchInterface); ok && port.Spec.Speed == nil && port.Spec.MTU == nil && port.Spec.FEC == "" && !controllerutil.ContainsFinalizer(obj, networkRecoveryFinalizer) && (stage == nil || !portAdminManaged(obj)) {
 		return result, nil
 	}
 	if !obj.GetDeletionTimestamp().IsZero() {
@@ -300,6 +300,16 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 		}
 	}
 	desired, target, err := networkDesired(r.Kind, obj)
+	if err == nil && r.Kind == "Port" && stage != nil && portAdminManaged(obj) {
+		// With SwitchConfig delivery the admin state is part of the Port
+		// entry, and so of the generation (#146).
+		desired, err = withManagedAdminState(desired, obj.(*api.SwitchInterface))
+		if err == nil {
+			manage := *common
+			manage.ManagementPolicy = api.NetworkManagementPolicyManage
+			common = &manage
+		}
+	}
 	if err != nil {
 		reason = "InvalidConfiguration"
 		return result, err
