@@ -262,7 +262,7 @@ func (n *Native) ApplySystem(ctx context.Context, q Request) error {
 				return e
 			}
 		}
-		if n.Save(ctx) != nil {
+		if n.saveOutsideTransaction(ctx) != nil {
 			return ErrNative
 		}
 		return nil

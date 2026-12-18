@@ -54,8 +54,9 @@ type Native struct {
 	// BeforeChange, if set, can refuse a host change; Validate calls it
 	// under the writer locks, before anything is recorded or changed.
 	BeforeChange func(context.Context) error
-	// Persist saves the running configuration also inside a transaction,
-	// where Save does nothing: the transaction engine persists only after
+	// Persist saves the running configuration for the transaction engine's
+	// host table groups. Inside a transaction the native writes do not call
+	// Save (saveOutsideTransaction): the engine persists only after
 	// confirmation.
 	Persist func(context.Context) error
 	// WithTransactionLocks holds the cooperating-writer locks without the

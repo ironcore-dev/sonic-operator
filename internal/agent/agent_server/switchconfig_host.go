@@ -17,6 +17,8 @@ import (
 	pb "github.com/kubermatic-labs/sonic-operator/pkg/agent/proto"
 )
 
+const kindManagement = "Management"
+
 // errNoHostEngine: the agent keeps no host record (--host-journal-dir), or
 // its host installation is not ready.
 var errNoHostEngine = errors.New("management and system configuration requires the agent's host journal (--host-journal-dir) and a ready host installation")
@@ -47,7 +49,7 @@ func (s *proxyServer) hostResource(ctx context.Context, network *pb.NetworkReque
 		return &pb.NetworkResponse{Status: &pb.Status{Code: agenterrors.SERVER_ERROR, Message: errNoHostEngine.Error()}}, nil
 	}
 	var out host.Result
-	if operation == "ensure" {
+	if operation != "get" {
 		out, err = engine.EnsureWithin(ctx, q)
 	} else {
 		readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -119,10 +121,10 @@ func hostNetworkResult(q host.Request, r host.Result) *pb.NetworkResult {
 func hostTableGroups(request *pb.ApplySwitchConfigRequest) []string {
 	var management, system bool
 	for _, e := range request.GetEntries() {
-		switch e.GetNetwork().GetKind() {
-		case "Management":
+		switch kind := e.GetNetwork().GetKind(); {
+		case kind == kindManagement:
 			management = true
-		case "System":
+		case agent.HostKind(kind):
 			system = true
 		}
 	}
@@ -140,7 +142,7 @@ func hostTableGroups(request *pb.ApplySwitchConfigRequest) []string {
 // request in ctx for the management snapshot.
 func withManagementCandidate(ctx context.Context, request *pb.ApplySwitchConfigRequest) context.Context {
 	for _, e := range request.GetEntries() {
-		if e.GetNetwork().GetKind() != "Management" {
+		if e.GetNetwork().GetKind() != kindManagement {
 			continue
 		}
 		if q, err := hostEntryRequest(e.GetNetwork()); err == nil && q.Management != nil {

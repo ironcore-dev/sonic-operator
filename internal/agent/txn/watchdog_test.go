@@ -260,3 +260,19 @@ func TestHeartbeatIntegrity(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Arming checks that the watchdog restores every group of the entry, also
+// one that only some generations write.
+func TestArmRequiresTheEntryGroups(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.openWatchdog(t).Watch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	hb := &HeartbeatWatchdog{Dir: f.dir, Groups: []string{"network"}, Clock: f.clock}
+	if err := hb.Arm(t.Context(), Entry{Groups: []string{"network"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hb.Arm(t.Context(), Entry{Groups: []string{"network", "management"}}); err == nil || !strings.Contains(err.Error(), "management") {
+		t.Fatalf("armed for a group the watchdog does not restore: %v", err)
+	}
+}

@@ -12,7 +12,6 @@ import (
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
-	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 )
 
 func (m *SonicAgent) ConfigureHostJournal(dir string) error {
@@ -123,17 +122,13 @@ func (m *SonicAgent) NewHostNative() *host.Native {
 			return nil
 		},
 		Save: func(ctx context.Context) error {
-			if txn.IsWithin(ctx) {
-				// Inside a transaction the engine persists after
-				// confirmation; saving here would save an unconfirmed
-				// generation.
-				return nil
-			}
 			if st := m.saveConfigLocked(ctx); st != nil && st.Code != 0 {
 				return host.ErrNative
 			}
 			return nil
 		},
+		// Persist saves also where Save is not called: inside a
+		// transaction (see host.Native.Persist).
 		Persist: func(ctx context.Context) error {
 			if st := m.saveConfigLocked(ctx); st != nil && st.Code != 0 {
 				return host.ErrNative

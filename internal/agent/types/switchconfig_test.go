@@ -45,3 +45,33 @@ func TestValidateSwitchConfigDelivery(t *testing.T) {
 		t.Error("nil accepted")
 	}
 }
+
+// A host entry carries the host request as a JSON object; the agent
+// validates it with the host protocol's rules.
+func TestValidateSwitchConfigDeliveryHostEntries(t *testing.T) {
+	t.Parallel()
+	host := func(kind, spec string) *SwitchConfigDelivery {
+		return &SwitchConfigDelivery{SwitchConfigUID: "uid", Generation: 1, Entries: []SwitchConfigEntry{{Source: kind + "/a", Network: &NetworkRequest{Kind: kind, OwnerID: "o", Spec: json.RawMessage(spec)}}}}
+	}
+	for _, kind := range []string{"Management", "System"} {
+		if !SwitchConfigDeliveredKind(kind) || !HostKind(kind) {
+			t.Fatalf("%s is not a delivered host kind", kind)
+		}
+		if err := ValidateSwitchConfigDelivery(host(kind, `{"kind":"`+kind+`"}`)); err != nil {
+			t.Fatalf("%s: %v", kind, err)
+		}
+		for _, spec := range []string{`[]`, `"x"`, `{`} {
+			if err := ValidateSwitchConfigDelivery(host(kind, spec)); err == nil {
+				t.Fatalf("%s: spec %s accepted", kind, spec)
+			}
+		}
+		d := host(kind, `{}`)
+		d.Entries[0].Network.OwnerID = ""
+		if err := ValidateSwitchConfigDelivery(d); err == nil {
+			t.Fatalf("%s: missing owner accepted", kind)
+		}
+	}
+	if HostKind("VRF") || HostKind("FRRMigration") {
+		t.Fatal("a network kind is a host kind")
+	}
+}

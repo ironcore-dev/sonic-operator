@@ -99,6 +99,7 @@ func TestWriteCeilingGates(t *testing.T) {
 	vrf := &pb.ApplySwitchConfigRequest{SwitchConfigUid: "uid", Generation: 1, Entries: []*pb.SwitchConfigEntry{{Source: "VRF/a", Network: &pb.NetworkRequest{Kind: "VRF", OwnerId: "o", SpecJson: []byte(`{}`)}}}}
 	acl := &pb.ApplySwitchConfigRequest{SwitchConfigUid: "uid", Generation: 1, Entries: []*pb.SwitchConfigEntry{{Source: "ACLPolicy/a", Network: &pb.NetworkRequest{Kind: "ACLPolicy", OwnerId: "o", SpecJson: []byte(`{}`)}}}}
 	vlan := &pb.ApplySwitchConfigRequest{SwitchConfigUid: "uid", Generation: 1, Entries: append(vrf.Entries[:1:1], &pb.SwitchConfigEntry{Source: "VLAN/a", Network: &pb.NetworkRequest{Kind: "VLAN", OwnerId: "o", SpecJson: []byte(`{}`)}})}
+	system := &pb.ApplySwitchConfigRequest{SwitchConfigUid: "uid", Generation: 1, Entries: append(vrf.Entries[:1:1], &pb.SwitchConfigEntry{Source: "System/a", Network: &pb.NetworkRequest{Kind: "System", OwnerId: "o", SpecJson: []byte(`{}`)}})}
 	parse := func(s string) ceiling.Ceiling {
 		c, err := ceiling.Parse(s)
 		if err != nil {
@@ -122,6 +123,8 @@ func TestWriteCeilingGates(t *testing.T) {
 		{"network alone refuses VLAN entries", "network", pb.SwitchAgentService_ApplySwitchConfig_FullMethodName, vlan, false},
 		{"base alone refuses VLAN entries", "base", pb.SwitchAgentService_ApplySwitchConfig_FullMethodName, vlan, false},
 		{"base and network admit them", "base,network", pb.SwitchAgentService_ApplySwitchConfig_FullMethodName, vlan, true},
+		{"network refuses host entries", "base,network", pb.SwitchAgentService_ApplySwitchConfig_FullMethodName, system, false},
+		{"host admits them", "base,network,host", pb.SwitchAgentService_ApplySwitchConfig_FullMethodName, system, true},
 		{"network refuses base writes", "network", pb.SwitchAgentService_SaveConfig_FullMethodName, &pb.SaveConfigRequest{}, false},
 		{"network refuses breakout", "network", pb.SwitchAgentService_ReconcilePortBreakout_FullMethodName, &pb.PortBreakoutRequest{}, false},
 		{"base admits base writes", "base", pb.SwitchAgentService_EnsureVLAN_FullMethodName, &pb.EnsureVLANRequest{}, true},

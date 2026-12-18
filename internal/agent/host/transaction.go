@@ -43,6 +43,21 @@ var ErrTransactionRequired = errors.New("management and system configuration in 
 
 type candidateKey struct{}
 
+// restoringKey marks the context of a table group's Restore.
+type restoringKey struct{}
+
+// saveOutsideTransaction saves the running configuration, except inside a
+// transaction or a table group's Restore: the engine saves a generation only
+// after its confirmation, and a restore of the network group, which runs
+// after the host groups', decides whether the saved configuration has to be
+// written again. Saving earlier would save the unconfirmed generation.
+func (n *Native) saveOutsideTransaction(ctx context.Context) error {
+	if txn.IsWithin(ctx) || ctx.Value(restoringKey{}) != nil {
+		return nil
+	}
+	return n.Save(ctx)
+}
+
 // WithManagementCandidate records in ctx the management configuration that
 // the transaction started with ctx applies. The management snapshot keeps it:
 // a restore may remove only addresses of the snapshot or of the candidate.
@@ -332,6 +347,7 @@ func (g *hostGroup) Restore(ctx context.Context, data []byte) error {
 	if err := d.Decode(&snap); err != nil || snap.Version != hostTxnSnapshotVersion || snap.Files == nil {
 		return fmt.Errorf("invalid %s snapshot", g.Name())
 	}
+	ctx = context.WithValue(ctx, restoringKey{}, true)
 	return g.e.withExclusiveRecord(ctx, g.n.transactionLocks, func(locked context.Context, r *record) error {
 		var err error
 		if g.management {
