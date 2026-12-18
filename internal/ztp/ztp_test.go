@@ -122,6 +122,7 @@ func TestGeneratedHandlerRendersCompleteSwitchScript(t *testing.T) {
 				Volumes: []networkingv1alpha1.Volume{
 					{Name: "dbus", HostPath: &networkingv1alpha1.HostPathVolumeSource{Path: "/var/run/dbus"}},
 					{Name: "sonic-version", HostPath: &networkingv1alpha1.HostPathVolumeSource{Path: "/etc/sonic/sonic_version.yml"}},
+					{Name: "host-units", HostPath: &networkingv1alpha1.HostPathVolumeSource{Path: "/var/lib/sonic-operator-host-units"}},
 				},
 				Containers: []networkingv1alpha1.Container{
 					{
@@ -136,13 +137,14 @@ func TestGeneratedHandlerRendersCompleteSwitchScript(t *testing.T) {
 						Name:    "sonic-agent",
 						Image:   "ghcr.io/giluerre/sonic-agent:latest",
 						Command: []string{"/switch-agent-server"},
-						Args:    []string{"-port", "57400"},
+						Args:    []string{"-port", "57400", "-host-unit-dir", "/var/lib/sonic-operator-host-units"},
 						SecurityContext: &networkingv1alpha1.ContainerSecurityContext{
 							RunAsUser: &agentUID,
 						},
 						VolumeMounts: []networkingv1alpha1.VolumeMount{
 							{Name: "dbus", MountPath: "/var/run/dbus"},
 							{Name: "sonic-version", MountPath: "/etc/sonic/sonic_version.yml", ReadOnly: true},
+							{Name: "host-units", MountPath: "/var/lib/sonic-operator-host-units"},
 						},
 					},
 				},
@@ -183,7 +185,8 @@ func TestGeneratedHandlerRendersCompleteSwitchScript(t *testing.T) {
 		"-e KUBECONFIG=/var/run/sonic-operator/control-kubeconfig",
 		"-v '/etc/sonic-operator/credentials/wirelet/control-kubeconfig:/var/run/sonic-operator/control-kubeconfig:ro'",
 		"'--name=switch-1' '--interface=Ethernet0'",
-		"docker run -d --name 'sonic-agent' --network host --restart unless-stopped --user '0' -v '/var/run/dbus:/var/run/dbus:rw' -v '/etc/sonic/sonic_version.yml:/etc/sonic/sonic_version.yml:ro' --entrypoint '/switch-agent-server' 'ghcr.io/giluerre/sonic-agent:latest' '-port' '57400'",
+		"docker run -d --name 'sonic-agent' --network host --restart unless-stopped --user '0' -v '/var/run/dbus:/var/run/dbus:rw' -v '/etc/sonic/sonic_version.yml:/etc/sonic/sonic_version.yml:ro' -v '/var/lib/sonic-operator-host-units:/var/lib/sonic-operator-host-units:rw' --entrypoint '/switch-agent-server' 'ghcr.io/giluerre/sonic-agent:latest' '-port' '57400' '-host-unit-dir' '/var/lib/sonic-operator-host-units'",
+		"install -d -m 0700 -o root -g root '/var/lib/sonic-operator-host-units' &&",
 		"What=LABEL=ONIE-BOOT",
 		"sonic-operator-onie-install.service",
 		"set next_entry=ONIE",

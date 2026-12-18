@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package nativeprog_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/godbus/dbus/v5"
+
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/nativeprog"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/nativeprog/nativeprogtest"
+)
+
+const testScript = "print('probe')"
+
+func init() {
+	nativeprog.AllowHostScript(testScript, func(a []string) bool { return len(a) == 1 && a[0] == "chrony" }, false)
+}
+
+// hostUnits returns a runner whose directory the host sees at /host-units,
+// and a fake systemd that maps that path back.
+func hostUnits(t *testing.T, run func(unit string, argv []string, stdin []byte) ([]byte, int, string)) (*nativeprog.HostUnits, *nativeprogtest.Systemd, context.Context) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "units")
+	h, err := nativeprog.NewHostUnits(nativeprog.HostDir{Container: dir, Host: "/host-units"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &nativeprogtest.Systemd{HostRoot: func(p string) string {
+		rel, ok := strings.CutPrefix(p, "/host-units/")
+		if !ok {
+			t.Errorf("host path %s outside the host unit directory", p)
+			return "/nonexistent"
+		}
+		return filepath.Join(dir, rel)
+	}}
+	s.Host = func(unit string, props map[string]dbus.Variant, stdin []byte) ([]byte, int, string) {
+		_, argv, ok := nativeprog.ExecStartArgv(props["ExecStart"])
+		if !ok {
+			t.Errorf("%s: ExecStart %v", unit, props["ExecStart"])
+		}
+		return run(unit, argv, stdin)
+	}
+	return h, s, nativeprog.WithEnv(t.Context(), s.Env(nativeprog.Env{}))
+}
+
+func TestHostUnitRunsTheProgramOnTheHost(t *testing.T) {
+	h, s, ctx := hostUnits(t, func(_ string, argv []string, stdin []byte) ([]byte, int, string) {
+		return append([]byte(strings.Join(argv, " ")+"\n"), stdin...), 0, ""
+	})
+	var out bytes.Buffer
+	if err := h.Run(ctx, []string{"sonic-cfggen", "-j", "/dev/stdin", "-t", "/usr/share/sonic/templates/chrony.conf.j2"}, []byte("{}"), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "/usr/local/bin/sonic-cfggen -j /dev/stdin -t /usr/share/sonic/templates/chrony.conf.j2\n{}" {
+		t.Errorf("stdout %q", out.String())
+	}
+	units := s.Started()
+	if len(units) != 1 {
+		t.Fatalf("units %v", units)
+	}
+	u := units[0]
+	if !strings.HasPrefix(u.Name, "sonic-operator-host-soniccfggen-") || !strings.HasSuffix(u.Name, ".service") {
+		t.Errorf("unit name %s", u.Name)
+	}
+	want := map[string]any{
+		"Type": "oneshot", "CollectMode": "inactive-or-failed", "ProtectSystem": "strict", "ProtectHome": "read-only",
+		"NoNewPrivileges": true, "PrivateTmp": true, "PrivateNetwork": true,
+		"StandardInputFile": "/host-units/" + u.Name + "/stdin", "StandardOutputFile": "/host-units/" + u.Name + "/stdout",
+		"StandardErrorFile": "/host-units/" + u.Name + "/stderr", "TimeoutStartUSec": uint64(60e6), "RuntimeMaxUSec": uint64(60e6),
+	}
+	for k, v := range want {
+		if got := u.Props[k].Value(); got != v {
+			t.Errorf("%s = %v, want %v", k, got, v)
+		}
+	}
+	if rw, _ := u.Props["ReadWritePaths"].Value().([]string); !slices.Equal(rw, []string{"/host-units/" + u.Name}) {
+		t.Errorf("ReadWritePaths %v", rw)
+	}
+	// The unit's files are gone.
+	entries, _ := os.ReadDir(h.Dir().Container)
+	if len(entries) != 0 {
+		t.Errorf("left %v", entries)
+	}
+
+	// CONFIG_DB and the ip writes keep the host's network; a write is not
+	// sandboxed from the network but is from the file system.
+	for _, args := range [][]string{{"sonic-cfggen", "-d", "--print-data"}, {"ip", "link", "set", "dev", "eth0", "down"}, {"chronyc", "-c", "-N", "sources"}} {
+		if err := h.Run(ctx, args, nil, &out); err != nil {
+			t.Fatal(err)
+		}
+		u := s.Started()[len(s.Started())-1]
+		if u.Props["PrivateNetwork"].Value() != false || u.Props["ProtectSystem"].Value() != "strict" {
+			t.Errorf("%v: %v", args, u.Props)
+		}
+	}
+	if err := h.Run(ctx, []string{"python3", "-c", testScript, "chrony"}, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	if u := s.Started()[len(s.Started())-1]; u.Props["PrivateNetwork"].Value() != true {
+		t.Errorf("probe has the network")
+	}
+}
+
+// A file the agent writes in its directory is named to the host by its
+// host path.
+func TestHostUnitMapsInputFiles(t *testing.T) {
+	var got []string
+	h, _, ctx := hostUnits(t, func(_ string, argv []string, _ []byte) ([]byte, int, string) {
+		got = argv
+		return nil, 0, ""
+	})
+	p, remove, err := h.InputFile([]byte("template"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remove()
+	if err := h.Run(ctx, []string{"sonic-cfggen", "-j", "/dev/stdin", "-t", p}, nil, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if want := "/host-units/" + filepath.Base(p); got[len(got)-1] != want {
+		t.Errorf("template %s, want %s", got[len(got)-1], want)
+	}
+	d := nativeprog.HostDir{Container: "/c/units", Host: "/var/lib/units"}
+	for p, want := range map[string]string{"/c/units/a/b": "/var/lib/units/a/b", "/c/units": "", "/c/unitsx/a": "", "/c/units/../x": "", "c/units/a": ""} {
+		if got, ok := d.HostPath(p); got != want || ok != (want != "") {
+			t.Errorf("HostPath(%s) = %s %v", p, got, ok)
+		}
+	}
+}
+
+func TestHostUnitAllowlist(t *testing.T) {
+	h, s, ctx := hostUnits(t, func(string, []string, []byte) ([]byte, int, string) { return nil, 0, "" })
+	for _, args := range [][]string{
+		{"docker", "exec", "snmp", "true"},
+		{"/usr/bin/python3", "-c", testScript, "chrony"},
+		{"python3", "-c", "import os; os.system('x')"},
+		{"python3", "-c", testScript, "other"},
+		{"python3", testScript},
+		{"sonic-cfggen", "-j", "/dev/stdin", "-t", "/etc/shadow"},
+		{"sonic-cfggen", "-j", "/dev/stdin", "-t", "/usr/share/sonic/templates/../../../etc/shadow"},
+		{"sonic-cfggen", "-d", "--write-to-db"},
+		{"chronyd", "-q"},
+		{"ip", "link", "set", "dev", "eth1", "down"},
+		{"ip", "link", "set", "dev", "eth0", "address", "not-a-mac"},
+		{"ip", "-4", "address", "replace", "2001:db8::1/64", "dev", "eth0"},
+		{"ip", "-4", "route", "replace", "192.0.2.1/24", "dev", "eth0", "table", "default"},
+		{"ip", "-4", "route", "replace", "192.0.2.0/24", "dev", "eth0", "table", "main"},
+		{"ip", "-4", "rule", "add", "priority", "1", "from", "192.0.2.1", "table", "default"},
+		{"ip", "netns", "exec", "x", "sh"},
+		{"ip", "-4", "route", "del", "default", "dev", "eth0", "table", "default", "via", "192.0.2.0/24", "metric", "201"},
+		{"ip", "-4", "rule", "add", "priority", "32765", "from", "2001:db8::1", "table", "default"},
+		{"ip", "-5", "link", "set", "dev", "eth0", "up"},
+		{"ip", "link", "set", "dev", "eth0", "up", "extra"},
+		{"test", "-x", "/bin/sh"},
+		{"test", "-f", "/usr/bin/python3"},
+		{"sh", "-c", "true"},
+		{},
+	} {
+		if err := h.Run(ctx, args, nil, &bytes.Buffer{}); !errors.Is(err, nativeprog.ErrNotAllowed) {
+			t.Errorf("%q: %v", args, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"ip", "link", "set", "dev", "eth0", "address", "02:00:00:00:00:99"},
+		{"ip", "-6", "address", "replace", "2001:db8::1/64", "dev", "eth0"},
+		{"ip", "-4", "address", "del", "192.0.2.10/24", "dev", "eth0"},
+		{"ip", "-4", "route", "replace", "192.0.2.0/24", "dev", "eth0", "table", "default"},
+		{"ip", "-4", "route", "replace", "default", "via", "192.0.2.1", "dev", "eth0", "table", "default", "metric", "201"},
+		{"ip", "-4", "route", "del", "default", "dev", "eth0", "table", "default", "via", "192.0.2.1", "metric", "201"},
+		{"ip", "-6", "route", "del", "2001:db8::/64", "dev", "eth0", "table", "default"},
+		{"ip", "-4", "route", "del", "default", "dev", "eth0", "table", "default"},
+		{"ip", "-4", "route", "del", "192.0.2.0/24", "dev", "eth0", "table", "default", "via", "192.0.2.1", "metric", "201"},
+		{"ip", "link", "set", "dev", "eth0", "down"},
+		{"ip", "-4", "rule", "add", "priority", "32765", "from", "192.0.2.10", "table", "default"},
+		{"ip", "-6", "rule", "del", "priority", "32765", "from", "2001:db8::1", "table", "default"},
+		{"test", "-x", "/usr/sbin/chronyd"},
+		{"ntpq", "-pn"},
+		{"chronyd", "-p", "-f", "/dev/stdin"},
+	} {
+		if !h.Allowed(args) {
+			t.Errorf("%q refused", args)
+		}
+	}
+	if len(s.Started()) != 0 {
+		t.Errorf("started %v", s.Started())
+	}
+}
+
+func TestHostUnitFailures(t *testing.T) {
+	status, result := 0, ""
+	h, s, ctx := hostUnits(t, func(string, []string, []byte) ([]byte, int, string) { return []byte("partial"), status, result })
+	run := func() error {
+		return h.Run(ctx, []string{"chronyd", "-p", "-f", "/dev/stdin"}, []byte("server x"), &bytes.Buffer{})
+	}
+	status = 1
+	var unit *nativeprog.HostUnitError
+	if err := run(); !errors.As(err, &unit) || unit.ExitCode() != 1 || !strings.Contains(err.Error(), "/usr/sbin/chronyd exited with status 1") {
+		t.Errorf("exit status: %v", err)
+	}
+	status = 203
+	if err := run(); !errors.As(err, &unit) || !strings.Contains(err.Error(), "/usr/sbin/chronyd is not on the host") {
+		t.Errorf("missing program: %v", err)
+	}
+	status, result = 0, "timeout"
+	if err := run(); !errors.As(err, &unit) || unit.ExitCode() != -1 || !strings.Contains(err.Error(), "ended with timeout") {
+		t.Errorf("timeout: %v", err)
+	}
+	// A unit whose result never arrives is stopped when the caller gives up.
+	status, result = 0, "hang"
+	short, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := h.Run(short, []string{"chronyd", "-p", "-f", "/dev/stdin"}, nil, &bytes.Buffer{})
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 3*time.Second {
+		t.Errorf("hang: %v after %v", err, time.Since(start))
+	}
+	last := s.Started()[len(s.Started())-1]
+	if got := last.Props["TimeoutStartUSec"].Value().(uint64); got != uint64(time.Second/time.Microsecond) {
+		t.Errorf("timeout of a unit under a short deadline: %d", got)
+	}
+	if !slices.Contains(s.Recorded(), "StopUnit "+last.Name+" replace") {
+		t.Errorf("not stopped: %v", s.Recorded())
+	}
+}
+
+// A write starts only after every host unit of an earlier agent process
+// has ended; the directories of ended units are removed.
+func TestHostUnitWriteWaitsForEarlierUnits(t *testing.T) {
+	var mu sync.Mutex
+	var started time.Time
+	h, s, ctx := hostUnits(t, func(string, []string, []byte) ([]byte, int, string) {
+		mu.Lock()
+		started = time.Now()
+		mu.Unlock()
+		return nil, 0, ""
+	})
+	stale := filepath.Join(h.Dir().Container, "sonic-operator-host-ip-0000000000000000.service")
+	running := filepath.Join(h.Dir().Container, "sonic-operator-host-ip-1111111111111111.service")
+	for _, d := range []string{stale, running} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.SetRunning(filepath.Base(running))
+	ended := make(chan time.Time, 1)
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		ended <- time.Now()
+		s.SetRunning()
+	}()
+	if err := h.Run(ctx, []string{"ip", "link", "set", "dev", "eth0", "up"}, nil, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	end := <-ended
+	mu.Lock()
+	defer mu.Unlock()
+	if started.Before(end) {
+		t.Errorf("the write started %v before the earlier unit ended", end.Sub(started))
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("stale directory: %v", err)
+	}
+	if _, err := os.Stat(running); err != nil {
+		t.Errorf("running unit's directory removed: %v", err)
+	}
+	// A write that cannot wait for an earlier unit is not started.
+	s.SetRunning(filepath.Base(running))
+	short, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	n := len(s.Started())
+	if err := h.Run(short, []string{"ip", "link", "set", "dev", "eth0", "up"}, nil, &bytes.Buffer{}); err == nil || len(s.Started()) != n {
+		t.Errorf("write next to a running unit: %v", err)
+	}
+}
+
+func TestHostUnitMissingPrograms(t *testing.T) {
+	h, _, ctx := hostUnits(t, func(_ string, argv []string, _ []byte) ([]byte, int, string) {
+		if argv[0] != "/usr/bin/test" {
+			t.Errorf("argv %v", argv)
+		}
+		if argv[2] == "/usr/bin/chronyc" || argv[2] == "/bin/ip" {
+			return nil, 1, ""
+		}
+		return nil, 0, ""
+	})
+	missing, err := h.Missing(ctx, []string{"sonic-cfggen", "chronyc", "python3", "ip"})
+	if err != nil || !slices.Equal(missing, []string{"chronyc", "ip"}) {
+		t.Errorf("missing %v %v", missing, err)
+	}
+	if _, err := h.Missing(ctx, []string{"docker"}); !errors.Is(err, nativeprog.ErrNotAllowed) {
+		t.Errorf("docker: %v", err)
+	}
+	// Without test on the host nothing is known.
+	h, _, ctx = hostUnits(t, func(string, []string, []byte) ([]byte, int, string) { return nil, 203, "" })
+	if _, err := h.Missing(ctx, []string{"ip"}); err == nil {
+		t.Error("no test on the host")
+	}
+}

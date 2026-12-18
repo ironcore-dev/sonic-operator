@@ -437,6 +437,12 @@ func (g *hostGroup) restoreManagement(ctx context.Context, snap *hostTxnSnapshot
 		return err
 	}
 	if !rowsEqual(db, snap.Rows, managementTables) || !managementEqual(current.Management, snap.Runtime.Management) || current.ActiveMAC != snap.Runtime.ActiveMAC {
+		// The restore renders and writes the kernel state with the
+		// switch's programs. Without one it stops here, before the CAS
+		// and every write, and says which.
+		if err := g.n.missingPrograms(ctx, "Management", nil); err != nil {
+			return fmt.Errorf("restore the management interface: %w", err)
+		}
 		candidate := snap.Runtime.Management
 		if snap.Candidate != nil {
 			candidate = *snap.Candidate
@@ -467,12 +473,24 @@ func (g *hostGroup) restoreSystem(ctx context.Context, snap *hostTxnSnapshot) er
 	if err != nil {
 		return err
 	}
-	if !snmpOwed {
+	if snmpOwed {
+		// A restart owed by an earlier attempt: refuse before the rows
+		// and files are written again.
+		if err := g.n.snmpRestartPrograms(ctx); err != nil {
+			return fmt.Errorf("restore SNMP: %w", err)
+		}
+	} else {
 		differs, err := g.snmpDiffers(ctx, snap)
 		if err != nil {
 			return err
 		}
 		if differs {
+			// Also when the transaction changed only NTP: SNMP rows
+			// that changed meanwhile restart snmpd. Every step of that
+			// restart must be available before anything is written.
+			if err := g.n.snmpRestartPrograms(ctx); err != nil {
+				return fmt.Errorf("restore SNMP: %w", err)
+			}
 			if err := g.n.writeRuntime(snmpRestartOwed, struct{}{}); err != nil {
 				return fmt.Errorf("record the owed SNMP restart: %w", err)
 			}

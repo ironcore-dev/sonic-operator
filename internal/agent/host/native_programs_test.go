@@ -259,11 +259,11 @@ func TestMissingProgramsRefuseHostWrites(t *testing.T) {
 		{Owner: "o", Kind: "Management", Management: &Management{Addresses: []Address{{Prefix: "192.0.2.10/24"}}}},
 		{Owner: "o", Kind: "System", System: &System{SNMP: &SNMP{}}},
 	} {
-		if err := n.missingPrograms(q.Kind, q.System); !errors.Is(err, ErrProgramsMissing) || !errors.Is(err, ErrNative) {
+		if err := n.missingPrograms(t.Context(), q.Kind, q.System); !errors.Is(err, ErrProgramsMissing) || !errors.Is(err, ErrNative) {
 			t.Fatalf("%s: %v", q.Kind, err)
 		}
 	}
-	err := n.missingPrograms("System", &System{SNMP: &SNMP{}})
+	err := n.missingPrograms(t.Context(), "System", &System{SNMP: &SNMP{}})
 	for _, p := range []string{"sonic-cfggen", "python3", "docker"} {
 		if !strings.Contains(err.Error(), p) {
 			t.Errorf("%q does not name %s", err, p)
@@ -277,10 +277,10 @@ func TestMissingProgramsRefuseHostWrites(t *testing.T) {
 	}
 	// With the programs, and with Run (tests), nothing is refused.
 	found := &Native{LookPath: func(p string) (string, error) { return "/usr/bin/" + p, nil }}
-	if err := found.missingPrograms("System", &System{SNMP: &SNMP{}}); err != nil {
+	if err := found.missingPrograms(t.Context(), "System", &System{SNMP: &SNMP{}}); err != nil {
 		t.Error(err)
 	}
-	if err := (&Native{LookPath: missing, Run: func(context.Context, []string, []byte) ([]byte, error) { return nil, nil }}).missingPrograms("Management", nil); err != nil {
+	if err := (&Native{LookPath: missing, Run: func(context.Context, []string, []byte) ([]byte, error) { return nil, nil }}).missingPrograms(t.Context(), "Management", nil); err != nil {
 		t.Error(err)
 	}
 }
@@ -298,16 +298,21 @@ func TestStartProgramsStartsTheProgram(t *testing.T) {
 	if !slices.Equal(started, []string{"systemctl", "ip"}) {
 		t.Errorf("started %v", started)
 	}
-	// Programs that answer stay programs only when they decline.
+	// Programs that answer stay programs only when they decline. The
+	// docker commands with stdin are asked too (the Docker Engine API
+	// takes it).
 	var out []string
-	n.Programs = func(_ context.Context, args []string, w io.Writer) (bool, error) {
+	var inputs []string
+	n.Programs = func(_ context.Context, args []string, stdin []byte, w io.Writer) (bool, error) {
 		out = append(out, args[0])
+		inputs = append(inputs, string(stdin))
 		return args[0] == "docker", nil
 	}
 	started = nil
 	_, _ = n.run(ctx, "docker", "start", "abc")
 	_, _ = n.runner()(ctx, []string{"docker", "cp", "-a", "-", "abc:/x"}, []byte("tar"))
-	if !slices.Equal(out, []string{"docker"}) || !slices.Equal(started, []string{"docker"}) {
+	_, _ = n.run(ctx, "chronyc", "-c", "-N", "sources")
+	if !slices.Equal(out, []string{"docker", "docker", "chronyc"}) || !slices.Equal(started, []string{"chronyc"}) || !slices.Equal(inputs, []string{"", "tar", ""}) {
 		t.Errorf("answered %v, started %v", out, started)
 	}
 }
@@ -316,7 +321,7 @@ func TestStartProgramsStartsTheProgram(t *testing.T) {
 // refusal, and applies nothing.
 func TestEngineReportsMissingPrograms(t *testing.T) {
 	e, f, _ := newTestEngine(t)
-	f.validateErr = (&Native{LookPath: func(string) (string, error) { return "", errors.New("no") }}).missingPrograms("Management", nil)
+	f.validateErr = (&Native{LookPath: func(string) (string, error) { return "", errors.New("no") }}).missingPrograms(t.Context(), "Management", nil)
 	q := managementRequest()
 	q.Management.MAC = "02:00:00:00:00:99"
 	_, err := e.Ensure(t.Context(), q, "c")

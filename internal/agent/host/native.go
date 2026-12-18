@@ -66,17 +66,28 @@ type Native struct {
 	// table groups. A rollback must finish whatever else is pending.
 	WithTransactionLocks func(context.Context, func(context.Context) error) error
 	// Run replaces every program start; tests use it. Nil: Programs, then
-	// the program.
+	// Host, then the program.
 	Run func(context.Context, []string, []byte) ([]byte, error)
 	// Programs answers the argv of a check without starting a program
 	// where it can: systemctl through D-Bus, `ip ... show` through netlink
 	// and ping through an ICMP socket (nativeprog), and in the SONiC adapter
-	// the docker commands through the Docker Engine API. A false handled
-	// leaves it a program. Nil: nativeprog.Run. StartPrograms starts every
-	// program, as cmd/host-recovery does.
-	Programs func(ctx context.Context, args []string, stdout io.Writer) (bool, error)
+	// the docker commands through the Docker Engine API (with stdin, for
+	// `docker exec -i` and `docker cp -`). A false handled leaves it a
+	// program. Nil: nativeprog.Run for an argv without stdin.
+	// StartPrograms starts every program, as cmd/host-recovery does.
+	Programs func(ctx context.Context, args []string, stdin []byte, stdout io.Writer) (bool, error)
+	// Host runs the programs Programs did not answer on the host, as
+	// systemd transient units (nativeprog.HostUnits), when the agent runs
+	// in its image, which has none of them. It refuses every argv that is
+	// not an allowlisted host program. Nil: the program is started in this
+	// process, which must then run on the host (cmd/host-recovery).
+	Host HostPrograms
+	// ContainerAccess reports whether Programs answers the docker commands
+	// of the SNMP container through the Docker Engine API. With Host, they
+	// have no other way.
+	ContainerAccess func() bool
 	// LookPath finds a program for the refusal of host writes that still
-	// need one (missingPrograms). Nil: exec.LookPath.
+	// need one, when Host is nil (missingPrograms). Nil: exec.LookPath.
 	LookPath       func(string) (string, error)
 	ReadFile       func(string) ([]byte, error)
 	ReadUnitFile   func(string) ([]byte, os.FileInfo, error)
@@ -142,10 +153,33 @@ func (n *Native) RecoverDependencies(ctx context.Context) error {
 	return nil
 }
 
+// HostPrograms runs allowlisted programs on the host
+// (*nativeprog.HostUnits).
+type HostPrograms interface {
+	// Run runs args with stdin and writes its output to stdout. An argv
+	// that is not allowlisted is refused (nativeprog.ErrNotAllowed).
+	Run(ctx context.Context, args []string, stdin []byte, stdout io.Writer) error
+	// Missing returns the programs, of the allowlisted names, that the
+	// host does not have.
+	Missing(ctx context.Context, names []string) ([]string, error)
+	// InputFile writes data to a file the host programs can read, for an
+	// argv that names a file. It returns its path and its removal.
+	InputFile(data []byte) (string, func(), error)
+}
+
 // StartPrograms is a Programs that handles nothing: every argv is started
 // as a program, as before nativeprog. cmd/host-recovery runs on the host,
 // where the programs are, and keeps doing that.
-func StartPrograms(context.Context, []string, io.Writer) (bool, error) { return false, nil }
+func StartPrograms(context.Context, []string, []byte, io.Writer) (bool, error) { return false, nil }
+
+// answerNatively is the default Programs: nativeprog for an argv without
+// stdin.
+func answerNatively(ctx context.Context, args []string, stdin []byte, stdout io.Writer) (bool, error) {
+	if len(stdin) != 0 {
+		return false, nil
+	}
+	return nativeprog.Run(ctx, args, stdout)
+}
 
 // programHookKey lets tests see every program boundedRun would start.
 type programHookKey struct{}
@@ -194,29 +228,50 @@ func (n *Native) runner() func(context.Context, []string, []byte) ([]byte, error
 	return n.runDefault
 }
 
-// runDefault answers args through Programs where it can and starts the
-// program otherwise. A command with stdin is always a program.
+// runDefault answers args through Programs where it can, runs them on the
+// host through Host otherwise, and starts the program without Host.
 func (n *Native) runDefault(ctx context.Context, args []string, input []byte) ([]byte, error) {
-	if len(input) == 0 {
-		programs := n.Programs
-		if programs == nil {
-			programs = nativeprog.Run
+	programs := n.Programs
+	if programs == nil {
+		programs = answerNatively
+	}
+	var out limitedBuffer
+	handled, err := programs(ctx, args, input, &out)
+	if handled {
+		if err != nil || out.exceeded {
+			return nil, ErrNative
 		}
-		var out limitedBuffer
-		handled, err := programs(ctx, args, &out)
-		if handled {
-			if err != nil || out.exceeded {
-				return nil, ErrNative
-			}
-			return out.Bytes(), nil
+		return out.Bytes(), nil
+	}
+	if n.Host == nil {
+		return boundedRun(ctx, args, input)
+	}
+	if len(args) == 0 {
+		return nil, ErrNative
+	}
+	if hook, ok := ctx.Value(programHookKey{}).(func([]string) error); ok {
+		if err := hook(args); err != nil {
+			return nil, ErrNative
 		}
 	}
-	return boundedRun(ctx, args, input)
+	out.Reset()
+	if err := n.Host.Run(ctx, args, input, &out); err != nil || out.exceeded {
+		// The error names the unit, the program and how it ended; never
+		// the arguments or the output, which can hold secrets.
+		if err == nil {
+			err = errors.New("output too large")
+		}
+		return nil, fmt.Errorf("%w: %w", ErrNative, err)
+	}
+	return out.Bytes(), nil
 }
 
 func (n *Native) run(ctx context.Context, args ...string) ([]byte, error) {
 	b, e := n.runner()(ctx, args, nil)
 	if e != nil {
+		if errors.Is(e, ErrNative) {
+			return nil, e
+		}
 		return nil, ErrNative
 	}
 	return b, nil
@@ -505,7 +560,7 @@ func (n *Native) Validate(ctx context.Context, q Request) error {
 	if ValidateRequest(q) != nil {
 		return ErrInvalid
 	}
-	if err := n.missingPrograms(q.Kind, q.System); err != nil {
+	if err := n.missingPrograms(ctx, q.Kind, q.System); err != nil {
 		return err
 	}
 	if n.BeforeChange != nil {
