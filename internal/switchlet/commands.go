@@ -386,21 +386,11 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 		s.finishStaleRunning(ctx, cmd, now)
 		return 0
 	}
-	if def, ok := switchcommand.Lookup(req.Command); ok && def.Writes != "" && (cmd.Status.RequestID != req.ID || !api.SwitchCommandTerminal(cmd.Status.Phase)) {
-		// Another process that shares the record may be handling it: it
-		// holds the claim until its result is written. This process holds
-		// it likewise (see keepClaim).
-		release, err := s.commands.record.claim()
-		switch {
-		case errors.Is(err, errClaimed):
-			s.cfg.Logf("SwitchCommand %s: not handling it now: %v; trying again", req.ID, err)
-			return retryBackoff
-		case err != nil:
-			s.cfg.Logf("SwitchCommand %s: %v", req.ID, err)
-		default:
-			defer s.commands.keepClaim(release)
-		}
+	unclaim, claimed := s.claimCommand(cmd)
+	if !claimed {
+		return retryBackoff
 	}
+	defer s.commands.keepClaim(unclaim)
 	if cmd.Status.RequestID == req.ID {
 		return s.reportFoundRunning(ctx, cmd, now)
 	}
@@ -1048,6 +1038,32 @@ func (s *Switchlet) flushPendingResult(ctx context.Context) (time.Duration, bool
 		release()
 	}
 	return 0, true
+}
+
+// claimCommand takes the claim on the record (see executedRecord.claim) for
+// the destructive request of cmd that is not finished: another process that
+// shares the record may be handling it, and holds the claim until its result
+// is written; this process holds it likewise (see keepClaim). claimed is
+// false while another process holds it: the request and its status are left
+// alone and tried again. Without a destructive request, or when the claim
+// cannot be taken for another reason (the record's own checks then fail
+// closed), release does nothing.
+func (s *Switchlet) claimCommand(cmd *api.SwitchCommand) (release func(), claimed bool) {
+	req := cmd.Spec.Request
+	def, ok := switchcommand.Lookup(req.Command)
+	if !ok || def.Writes == "" || cmd.Status.RequestID == req.ID && api.SwitchCommandTerminal(cmd.Status.Phase) {
+		return func() {}, true
+	}
+	release, err := s.commands.record.claim()
+	switch {
+	case errors.Is(err, errClaimed):
+		s.cfg.Logf("SwitchCommand %s: not handling it now: %v; trying again", req.ID, err)
+		return nil, false
+	case err != nil:
+		s.cfg.Logf("SwitchCommand %s: %v", req.ID, err)
+		return func() {}, true
+	}
+	return release, true
 }
 
 // keepClaim releases the claim on the record once the request it was taken

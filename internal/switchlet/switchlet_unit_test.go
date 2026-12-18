@@ -759,7 +759,7 @@ func TestRenewalLifetimeDoesNotGrow(t *testing.T) {
 	if err := creds.Install(ca.signRequest(t, mustCSR(t, key, testUser), now.Add(-5*time.Minute), now.Add(10*time.Minute)), testUser); err != nil {
 		t.Fatal(err)
 	}
-	cs, _ := renewalAPI(testUser)
+	cs := fake.NewClientset()
 	r := &renewer{cs: cs, creds: creds, switchName: "leaf1"}
 	if _, err := r.renew(t.Context(), testUser, 15*time.Minute); !errors.Is(err, errRenewalPending) {
 		t.Fatalf("renewal: %v", err)
