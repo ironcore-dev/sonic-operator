@@ -148,7 +148,7 @@ func TestTraditionalBGPEngineAdoptionRepairRecovery(t *testing.T) {
 	if st == nil || got.PersistenceVerified || !got.RuntimeVerified {
 		t.Fatalf("save failure: %+v %+v", got, st)
 	}
-	m = &SonicAgent{networkJournalDir: m.networkJournalDir, clientPool: m.clientPool, saveConfig: m.saveConfig}
+	m = &SonicAgent{networkJournalDir: m.networkJournalDir, clientPool: m.clientPool, saveConfig: m.saveConfig, readSavedPortConfig: m.readSavedPortConfig}
 	failSave = false
 	got, st = m.EnsureNetworkResource(ctx, r)
 	if st != nil || !got.PersistenceVerified || restarts != 2 {
@@ -160,7 +160,7 @@ func TestTraditionalBGPEngineAdoptionRepairRecovery(t *testing.T) {
 	if st == nil || got.PersistenceVerified || restarts != 3 {
 		t.Fatalf("failed restart not pending: %+v %+v", got, st)
 	}
-	m = &SonicAgent{networkJournalDir: m.networkJournalDir, clientPool: m.clientPool, saveConfig: m.saveConfig}
+	m = &SonicAgent{networkJournalDir: m.networkJournalDir, clientPool: m.clientPool, saveConfig: m.saveConfig, readSavedPortConfig: m.readSavedPortConfig}
 	if _, st = m.EnsureNetworkResource(ctx, r); st == nil || restarts != 3 {
 		t.Fatal("replayed uncertain restart")
 	}
