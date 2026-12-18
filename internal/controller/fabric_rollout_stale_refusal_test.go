@@ -3,6 +3,7 @@
 package controller
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -166,5 +167,43 @@ func TestRolloutWithdrawsAnUnsentReleaseNextToARejoinedChangingPeer(t *testing.T
 	st = f.step(st)
 	if !containsRelease(st.Batch, "s", unitRevision("R1")) || heldByCompiler(t, f, "s", st) {
 		t.Fatalf("once p converged, s's held R1 is released and sent: %s/%s batch %v stalled %v: %s", st.Phase, st.Reason, st.Batch, st.Stalled, st.Message)
+	}
+}
+
+// kubermatic-labs/sonic-operator#121: after the deadline and a resume, s
+// (stale refusal, written generation never sent) waits for its silent MLAG
+// peer p, and the rollout reports Paused/Blocked with an empty batch. The
+// message says that s's written generation was never sent and is held, and
+// why: its agent's refusal as switchlet, and p.
+//
+// Before, it named s only as waiting for p, not that a push of s is pending.
+func TestRolloutBlockedMessageNamesTheUnsentPush(t *testing.T) {
+	f := newStepFixture(t, api.FabricRollout{})
+	f.converged("p", nil)
+	f.converged("s", nil)
+	f.mlag("p", "s")
+	f.written("s", "R0", false)
+	f.refused("s")
+	f.written("s", "R1", false)
+	f.in.configs["s"].Status.AttemptedGeneration = 3
+	f.in.members["s"].Status.PendingSwitchConfig = &api.PendingSwitchConfig{Revision: unitRevision("R1"), Fabric: stepFabric, Since: metav1.Time{Time: f.in.now}}
+	f.written("p", "R1", true)
+	prev := &api.FabricRolloutStatus{Phase: api.FabricRolloutProgressing, BatchNumber: 2, BatchStartedAt: &metav1.Time{Time: f.in.now},
+		Batch: []api.FabricRolloutRelease{{Switch: "p", Revision: unitRevision("R1")}}}
+	st := f.step(prev)
+	f.in.spec.Resume = "r1"
+	st = f.step(st)
+	f.in.now = f.in.now.Add(f.in.deadline() + 2*time.Second)
+	st = f.step(st)
+	f.in.spec.Resume = "r2"
+	st = f.step(st)
+	if st.Reason != api.FabricRolloutReasonBlocked || len(st.Batch) != 0 {
+		t.Fatalf("setup: want Blocked with an empty batch: %s/%s batch %v", st.Phase, st.Reason, st.Batch)
+	}
+	gen := f.in.configs["s"].Generation
+	for _, want := range []string{fmt.Sprintf("s's written generation %d was never sent", gen), networkReasonSwitchletRefusesPush, "MLAG peer p"} {
+		if !strings.Contains(st.Message, want) {
+			t.Errorf("the message does not say %q: %s", want, st.Message)
+		}
 	}
 }

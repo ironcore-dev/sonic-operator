@@ -1321,7 +1321,7 @@ func (in *rolloutInput) gate(st *api.FabricRolloutStatus, c string, groups []rel
 		}
 		for _, u := range unsettled {
 			if pendingRevision(in.members[u], in.fabric) == "" || inBatch(st, u) {
-				return false, "", fmt.Sprintf("%s (%s %s %s, and no newer revision is pending for it)", c, g.kind, u, in.unsettled(st, u))
+				return false, "", fmt.Sprintf("%s (%s %s %s, and no newer revision is pending for it%s)", c, g.kind, u, in.unsettled(st, u), in.heldUnsentNote(c))
 			}
 		}
 		if len(unsettled) == 0 {
@@ -1344,6 +1344,22 @@ func (in *rolloutInput) gate(st *api.FabricRolloutStatus, c string, groups []rel
 		}
 	}
 	return true, "", ""
+}
+
+// heldUnsentNote says, for a switch whose written generation the push
+// delivery never sent (see idleUnsent), that this push is what waits, and
+// why the compiler does not send it while the switch is stalled; "" for
+// any other switch.
+func (in *rolloutInput) heldUnsentNote(name string) string {
+	if !in.idleUnsent(name) {
+		return ""
+	}
+	sc := in.configs[name]
+	note := fmt.Sprintf("; %s's written generation %d was never sent, and the compiler holds it until %s is released", name, sc.Generation, name)
+	if refusesPush(sc) {
+		note += fmt.Sprintf(" (its agent refused a push as switchlet, reason %s, so it is not sent while %s is stalled)", networkReasonSwitchletRefusesPush, name)
+	}
+	return note
 }
 
 // selectBatch picks the next batch: at most batchSize switches from stage
