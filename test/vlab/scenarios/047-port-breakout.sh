@@ -2,18 +2,38 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-# Scenario: port breakout is not available from the published agent image.
+# Scenario: port breakout from the published agent image, with no program on
+# the switch.
 #
-# Breakout is not delivered through the SwitchConfig (see "Not delivered
-# through SwitchConfig" in docs/usage/breakout.md): the lab's SONiC-VS
-# platform (x86_64-kvm_x86_64-r0, HwSKU Force10-S6000) has no platform.json
-# and no BREAKOUT_CFG, so no breakout mode exists to change, and the agent
-# breakout path runs python3 and the config CLI, which the distroless agent
-# image does not contain.
+# The agent computes the PORT entries from the platform's platform.json and
+# hwsku.json (mounted read-only from /usr/share/sonic/device) and writes
+# CONFIG_DB itself; it runs neither python3 nor the config CLI. The lab's
+# SONiC-VS platform (x86_64-kvm_x86_64-r0, HwSKU Force10-S6000) ships no
+# platform.json and no BREAKOUT_CFG, so the scenario installs both for one
+# port, in the format of sonic-buildimage's platform/vs/docker-sonic-vs
+# files, and removes them at the end.
 #
-# What runs here: a SwitchPortBreakout in Observe policy on a lab port is
-# reported as not observable, with a message that names what is missing, and
-# neither CONFIG_DB nor the saved configuration changes.
+# 1. Observation reports the current mode and the platform's modes.
+# 2. A split of a routed port (an INTERFACE IP, BGP neighbours on all ports,
+#    a loopback, and a default PORT_QOS_MAP row on every port) is refused,
+#    naming the port's INTERFACE entries only: BGP_NEIGHBOR,
+#    LOOPBACK_INTERFACE and the default QoS rows do not block
+#    (https://github.com/kubermatic-labs/sonic-operator/issues/157). Nothing
+#    changes.
+# 3. With the port's IP removed, the agent is killed after it deleted the old
+#    PORT entry and before it added the new ones (swss is paused meanwhile, so
+#    the agent waits for orchagent). Restarted, the agent restores the
+#    previous layout and reports the rollback; the same request is not
+#    attempted again.
+# 4. A changed request splits the port; the default QoS row is created for
+#    every new port and the saved configuration holds the new layout.
+# 5. A merge restores the parent port.
+# 6. `config interface breakout` writes the same PORT entries (alias, lanes,
+#    speed, index, subport, fec) as the agent did for the same mode.
+#
+# Needs the manager with --allow-breakout and the agent with a write ceiling;
+# the scenario restarts the agent with breakout added to it, a breakout
+# journal, and the platform files mounted, and with its own flags at the end.
 
 # A && B || vlab::die is meant: vlab::die exits.
 # shellcheck disable=SC2015
@@ -22,6 +42,9 @@ set -euo pipefail
 
 # shellcheck source=test/vlab/lib.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/../lib.sh"
+
+grep -q -- '--allow-breakout' <<<"${VLAB_MANAGER_ARGS}" && grep -q -- '--observe-only=false' <<<"${VLAB_MANAGER_ARGS}" ||
+  vlab::skip "needs VLAB_MANAGER_ARGS with --observe-only=false --allow-breakout"
 
 mapfile -t switches < <(kubectl get switches -l "${VLAB_SWITCH_LABEL}" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
 ((${#switches[@]} > 0)) || vlab::die "no lab Switch objects found (label ${VLAB_SWITCH_LABEL})"
@@ -38,34 +61,209 @@ image="$(vlab::ssh "${ip}" "docker inspect -f '{{.Config.Image}}' ${VLAB_AGENT_C
 if vlab::ssh "${ip}" "docker exec ${VLAB_AGENT_CONTAINER} python3 -c 1" >/dev/null 2>&1; then
   vlab::skip "the agent image ${image} on ${sw} contains python3; this scenario covers the published distroless image"
 fi
+# The agent's own flags, without the ones restart_agent always passes.
+mapfile -t container_args < <(vlab::ssh "${ip}" "docker inspect -f '{{range .Args}}{{println .}}{{end}}' ${VLAB_AGENT_CONTAINER}" | tr -d '\r' | sed '/^$/d')
+agent_args=()
+for ((i = 0; i < ${#container_args[@]}; i++)); do
+  case "${container_args[i]}" in
+  -port | -bind-address | -tls-cert-file | -tls-key-file | -tls-client-ca-file) i=$((i + 1)) ;;
+  *) agent_args+=("${container_args[i]}") ;;
+  esac
+done
+journal=/var/lib/sonic-operator-breakout
+breakout_args=()
+for a in "${agent_args[@]}"; do
+  case "${a}" in
+  -write-ceiling=*breakout* | --write-ceiling=*breakout*) breakout_args+=("${a}") ;;
+  -write-ceiling=* | --write-ceiling=*) breakout_args+=("${a},breakout") ;;
+  *) breakout_args+=("${a}") ;;
+  esac
+done
+grep -q -- 'write-ceiling=' <<<"${breakout_args[*]}" || vlab::skip "the agent on ${sw} runs without -write-ceiling"
+breakout_args+=(-breakout-journal-dir "${journal}")
+
+# restart_agent ARGS... restarts the agent on the switch with other flags,
+# with the mounts and fixed flags of redeploy_agent.sh, the platform files
+# and the breakout journal.
+restart_agent() {
+  vlab::ssh "${ip}" "bash -s -- $(printf '%q ' "${VLAB_AGENT_CONTAINER}" "${image}" "${journal}" "$@")" <<'EOF'
+set -eu
+name="$1" image="$2" journal="$3"
+shift 3
+tls=/etc/sonic-operator-agent-lab
+sudo install -d -m 0700 -o root -g root "${journal}"
+docker rm -f "${name}" >/dev/null
+docker run -d --user 0 --name "${name}" --entrypoint /switch-agent-server --network host --restart unless-stopped \
+  -v /var/run/dbus:/var/run/dbus:rw -v /etc/sonic:/etc/sonic:ro -v /usr/share/sonic/device:/usr/share/sonic/device:ro -v "${tls}:${tls}:ro" \
+  -v /var/lib/sonic-operator-network:/var/lib/sonic-operator-network:rw \
+  -v /var/lib/sonic-operator-txn:/var/lib/sonic-operator-txn:rw \
+  -v /var/lib/sonic-operator-host-journal:/var/lib/sonic-operator-host-journal:rw \
+  -v /var/lib/sonic-operator:/var/lib/sonic-operator:rw \
+  -v "${journal}:${journal}:rw" \
+  "${image}" -port 57400 -bind-address 0.0.0.0 \
+  -tls-cert-file "${tls}/server.crt" -tls-key-file "${tls}/server.key" -tls-client-ca-file "${tls}/ca.crt" \
+  "$@" >/dev/null
+sleep 3
+[ "$(docker inspect -f '{{.State.Running}}' "${name}")" = true ] || { docker logs --tail 20 "${name}"; exit 1; }
+EOF
+  vlab::wait_for 60 2 "the agent on ${sw}" vlab::agent_tls_ok "${ip}" || vlab::die "the agent on ${sw} did not come back"
+}
 
 cdb() { vlab::ssh "${ip}" "sonic-db-cli CONFIG_DB $*" | tr -d '\r'; }
-layout() { cdb KEYS "'PORT|*'" | sort -V; cdb KEYS "'BREAKOUT_CFG|*'" | sort -V; }
-message() { kubectl get switchportbreakout "${name}" -o jsonpath='{.status.message}' 2>/dev/null || true; }
-reported() { grep -q 'python3' <<<"$(message)"; }
-
-name=""
-cleanup() {
-  set +e
-  [[ -z "${name}" ]] || kubectl delete switchportbreakout "${name}" --ignore-not-found --wait=false >/dev/null 2>&1
+db() { vlab::ssh "${ip}" "sonic-db-cli $*" | tr -d '\r'; }
+field() { kubectl get switchportbreakout "${name}" -o jsonpath="$1" 2>/dev/null || true; }
+message() { field '{.status.message}'; }
+ready() { [[ "$(field '{.status.conditions[?(@.type=="Ready")].status}')" == True && "$(field '{.status.mode}')" == "$1" ]]; }
+says() { grep -qF -- "$1" <<<"$(message)"; }
+dump() {
+  kubectl get switchportbreakout "${name}" -o yaml >&2 || true
+  vlab::ssh "${ip}" "docker logs --tail 40 ${VLAB_AGENT_CONTAINER}" >&2 || true
 }
-trap cleanup EXIT
+# rows NAME... prints the PORT entries of the names, one field per line.
+rows() {
+  vlab::ssh "${ip}" "sudo python3 - $*" <<'EOF'
+import sys
+from swsscommon.swsscommon import ConfigDBConnector
+c = ConfigDBConnector()
+c.connect()
+for name in sys.argv[1:]:
+    for k, v in sorted(c.get_entry("PORT", name).items()):
+        print(name, k, v)
+EOF
+}
+# native ROWS keeps the fields the platform defines.
+native() { grep -E ' (alias|lanes|speed|index|subport|fec) ' <<<"$1" || true; }
+
+# snapshot FILE PATTERN... keeps the CONFIG_DB entries matching the patterns
+# on the switch; restore FILE PATTERN... deletes what matches them now and
+# writes the kept entries back.
+snapshot() {
+  vlab::ssh "${ip}" "sudo python3 - $*" <<'EOF'
+import json, os, sys
+from swsscommon.swsscommon import SonicV2Connector
+d = SonicV2Connector(use_unix_socket_path=False)
+d.connect(d.CONFIG_DB)
+out = {}
+for pattern in sys.argv[2:]:
+    for key in d.keys(d.CONFIG_DB, pattern) or []:
+        out[key] = d.get_all(d.CONFIG_DB, key)
+with open(os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+    json.dump(out, f)
+EOF
+}
+restore() {
+  vlab::ssh "${ip}" "sudo python3 - $*" <<'EOF'
+import json, sys
+from swsscommon.swsscommon import ConfigDBConnector, SonicV2Connector
+d = SonicV2Connector(use_unix_socket_path=False)
+d.connect(d.CONFIG_DB)
+c = ConfigDBConnector()
+c.connect()
+kept = json.load(open(sys.argv[1]))
+# Entries that remain are updated in place (set_entry removes extra fields),
+# so a kept PORT entry is never deleted and added again.
+for pattern in sys.argv[2:]:
+    for key in d.keys(d.CONFIG_DB, pattern) or []:
+        if key not in kept:
+            table, rest = key.split("|", 1)
+            c.set_entry(table, rest, None)
+for key, fields in kept.items():
+    if d.get_all(d.CONFIG_DB, key) != fields:
+        table, rest = key.split("|", 1)
+        c.set_entry(table, rest, fields)
+EOF
+}
 
 port="$(cdb KEYS "'PORT|Ethernet*'" | sed 's/^PORT|//' | sort -V | tail -1)"
 [[ -n "${port}" ]] || vlab::die "${sw}: no front-panel port"
+n="${port#Ethernet}"
+lanes="$(cdb HGET "'PORT|${port}'" lanes)"
+alias="$(cdb HGET "'PORT|${port}'" alias)"
+index="$(cdb HGET "'PORT|${port}'" index)"
+speed="$(cdb HGET "'PORT|${port}'" speed)"
+IFS=, read -r -a lane <<<"${lanes}"
+((${#lane[@]} == 4)) && [[ "${speed}" =~ ^[0-9]+000$ && -n "${index}" ]] || vlab::skip "${sw}: ${port} has lanes '${lanes}', speed '${speed}', index '${index}': need 4 lanes"
+children=("${port}" "Ethernet$((n + 1))" "Ethernet$((n + 2))" "Ethernet$((n + 3))")
+for c in "${children[@]:1}"; do
+  [[ -z "$(cdb EXISTS "'PORT|${c}'" | grep -x 1)" ]] || vlab::skip "${sw}: ${c} exists; ${port} cannot be split"
+done
 platform="$(cdb HGET "'DEVICE_METADATA|localhost'" platform)"
 hwsku="$(cdb HGET "'DEVICE_METADATA|localhost'" hwsku)"
-if vlab::ssh "${ip}" "test -e /usr/share/sonic/device/${platform}/platform.json"; then
-  vlab::log "${sw}: ${platform} has a platform.json"
+dev="/usr/share/sonic/device/${platform}"
+vlab::ssh "${ip}" "test ! -e ${dev}/platform.json && test ! -e ${dev}/${hwsku}/hwsku.json" ||
+  vlab::skip "${sw}: ${platform} has its own platform files; this scenario installs lab ones"
+[[ -z "$(cdb KEYS "'BREAKOUT_CFG|*'")" ]] || vlab::skip "${sw}: CONFIG_DB already has BREAKOUT_CFG"
+[[ -z "$(cdb KEYS "'PORT_QOS_MAP|*'")$(cdb KEYS "'TC_TO_QUEUE_MAP|*'")" ]] || vlab::skip "${sw}: CONFIG_DB already has QoS maps"
+[[ -n "$(cdb KEYS "'INTERFACE|${port}|*'")" ]] || vlab::skip "${sw}: ${port} is not routed"
+
+g=$((speed / 1000))
+one="1x${g}G[10G]"
+four="4x$((g / 4))G"
+if [[ "${alias}" =~ ^(.*[^0-9])${n}$ ]]; then
+  prefix="${BASH_REMATCH[1]}"
+  aliases=("${prefix}${n}" "${prefix}$((n + 1))" "${prefix}$((n + 2))" "${prefix}$((n + 3))")
 else
-  vlab::log "${sw}: ${platform} (${hwsku}) has no platform.json: SONiC itself offers no breakout mode here"
+  aliases=("${alias}" "${alias}-1" "${alias}-2" "${alias}-3")
 fi
-[[ -z "$(cdb KEYS "'BREAKOUT_CFG|*'")" ]] && vlab::log "${sw}: CONFIG_DB has no BREAKOUT_CFG"
-before="$(layout)"
-saved="$(vlab::keep_saved_config "${ip}")"
-[[ -n "${saved}" ]] || vlab::die "${sw}: cannot read the saved configuration"
 
 name="vlab-breakout-$(tr '[:upper:]' '[:lower:]' <<<"${port}")-${sw}"
+snap=/root/vlab-047-config.json
+patterns=("PORT|${children[0]}" "PORT|${children[1]}" "PORT|${children[2]}" "PORT|${children[3]}" "BREAKOUT_CFG|*" "INTERFACE|${port}" "INTERFACE|${port}|*" "PORT_QOS_MAP|*" "TC_TO_QUEUE_MAP|*")
+installed=""
+restarted=""
+swss_paused=""
+cleanup() {
+  set +e
+  [[ -z "${swss_paused}" ]] || vlab::ssh "${ip}" "docker unpause swss" >/dev/null 2>&1
+  kubectl delete switchportbreakout "${name}" --ignore-not-found --wait=false >/dev/null 2>&1
+  if [[ -n "${installed}" ]]; then
+    # Children first, so orchagent removes them before the parent returns.
+    for c in "${children[@]:1}"; do cdb DEL "'PORT|${c}'" >/dev/null; done
+    sleep 5
+    restore "${snap}" "${patterns[@]}"
+    vlab::ssh "${ip}" "sudo rm -f ${dev}/platform.json ${dev}/${hwsku}/hwsku.json ${snap}"
+  fi
+  [[ -z "${restarted}" ]] || restart_agent "${agent_args[@]}"
+  [[ -z "${installed}" ]] || vlab::ssh "${ip}" "sudo config save -y" >/dev/null 2>&1
+}
+trap cleanup EXIT
+
+vlab::sync_saved_config "${ip}"
+saved="$(vlab::keep_saved_config "${ip}")"
+[[ -n "${saved}" ]] || vlab::die "${sw}: cannot read the saved configuration"
+snapshot "${snap}" "${patterns[@]}"
+installed=yes
+
+# The platform files, in the format of sonic-buildimage's
+# platform/vs/docker-sonic-vs/{platform,hwsku}.json, for this port.
+vlab::ssh "${ip}" "sudo python3 - $(printf '%q ' "${dev}" "${hwsku}" "${port}" "${lanes}" "${index}" "${one}" "${four}" "${aliases[@]}")" <<'EOF'
+import json, os, sys
+dev, hwsku, port, lanes, index, one, four = sys.argv[1:8]
+aliases = sys.argv[8:]
+os.makedirs(os.path.join(dev, hwsku), exist_ok=True)
+platform = {"interfaces": {port: {"index": ",".join([index] * 4), "lanes": lanes, "breakout_modes": {
+    one: aliases[:1], four: aliases}}}}
+with open(os.path.join(dev, "platform.json"), "w") as f:
+    json.dump(platform, f, indent=4)
+with open(os.path.join(dev, hwsku, "hwsku.json"), "w") as f:
+    json.dump({"interfaces": {port: {"default_brkout_mode": one}}}, f, indent=4)
+EOF
+# The current mode, as SONiC records it on a platform with platform.json,
+# and a default QoS row on every port as qos_config.j2 renders it.
+cdb HSET "'BREAKOUT_CFG|${port}'" brkout_mode "'${one}'" >/dev/null
+cdb HSET "'PORT|${port}'" subport 0 >/dev/null
+cdb HSET "'TC_TO_QUEUE_MAP|VLAB047'" 0 0 >/dev/null
+for p in $(cdb KEYS "'PORT|Ethernet*'" | sed 's/^PORT|//'); do
+  cdb HSET "'PORT_QOS_MAP|${p}'" tc_to_queue_map VLAB047 >/dev/null
+done
+vlab::log "${sw}: ${port} (lanes ${lanes}) offers ${one} and ${four}; default PORT_QOS_MAP on every port"
+
+restarted=yes
+restart_agent "${breakout_args[@]}"
+vlab::log "${sw}: agent restarted with ${breakout_args[*]}"
+before="$(rows "${children[@]}")"
+
+# 1. Observation.
 kubectl apply -f - >/dev/null <<EOF
 apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchPortBreakout
@@ -75,14 +273,102 @@ spec:
   switchRef:
     name: ${sw}
   port: ${port}
-  mode: 1x40G
+  mode: ${one}
   managementPolicy: Observe
 EOF
-vlab::wait_for 180 5 "the breakout of ${port} to report what is missing" reported || {
-  kubectl get switchportbreakout "${name}" -o yaml >&2 || true
-  vlab::die "${name}: no report that python3 is missing: $(message)"
+observed() { [[ "$(field '{.status.mode}')" == "${one}" ]] && field '{.status.supportedModes}' | grep -qF "${four}"; }
+vlab::wait_for 180 5 "${name} to observe ${one}" observed || {
+  dump
+  vlab::die "${name}: not observed: $(message)"
+}
+vlab::log "${name}: observed ${one}, supported $(field '{.status.supportedModes}')"
+
+# 2. The routed port refuses; BGP neighbours, loopback and default QoS do not.
+kubectl patch switchportbreakout "${name}" --type merge -p "{\"spec\":{\"mode\":\"${four}\",\"managementPolicy\":\"Manage\"}}" >/dev/null
+vlab::wait_for 240 5 "${name} to be refused for INTERFACE|${port}" says "INTERFACE|${port}" || {
+  dump
+  vlab::die "${name}: no refusal naming INTERFACE|${port}: $(message)"
+}
+msg="$(message)"
+vlab::log "${name}: ${msg}"
+for unwanted in BGP_NEIGHBOR LOOPBACK_INTERFACE PORT_QOS_MAP; do
+  grep -qF "${unwanted}" <<<"${msg}" && vlab::die "${name}: ${unwanted} blocks the breakout (#157): ${msg}"
+done
+[[ "$(rows "${children[@]}")" == "${before}" ]] || vlab::die "the refused breakout changed PORT entries"
+
+# 3. Killed between deletion and addition: rolled back.
+swss_paused=yes
+vlab::ssh "${ip}" "docker pause swss" >/dev/null
+for key in $(cdb KEYS "'INTERFACE|${port}*'"); do cdb DEL "'${key}'" >/dev/null; done
+deleted() { [[ "$(cdb EXISTS "'PORT|${port}'")" == 0 ]]; }
+vlab::wait_for 300 1 "the agent to delete PORT|${port}" deleted || {
+  dump
+  vlab::die "${name}: the agent did not delete PORT|${port}: $(message)"
+}
+phase="$(vlab::ssh "${ip}" "docker kill ${VLAB_AGENT_CONTAINER} >/dev/null && sudo python3 -c 'import json; print(json.load(open(\"${journal}/breakout.json\"))[\"phase\"])'" | tr -d '\r')"
+vlab::log "${sw}: agent killed after deleting PORT|${port}; journal phase ${phase}"
+[[ "${phase}" == applying || "${phase}" == rolling-back ]] || vlab::die "journal phase ${phase}, want applying"
+[[ -z "$(cdb EXISTS "'PORT|${children[1]}'" | grep -x 1)" ]] || vlab::die "new ports were added before the old ones were removed"
+vlab::ssh "${ip}" "docker unpause swss" >/dev/null
+swss_paused=""
+sleep 10
+vlab::ssh "${ip}" "docker start ${VLAB_AGENT_CONTAINER}" >/dev/null
+vlab::wait_for 60 2 "the agent on ${sw}" vlab::agent_tls_ok "${ip}" || vlab::die "the agent on ${sw} did not come back"
+vlab::wait_for 300 5 "${name} to report the rollback" says "rolled back" || {
+  dump
+  vlab::die "${name}: no rollback reported: $(message)"
 }
 vlab::log "${name}: $(message)"
-[[ "$(layout)" == "${before}" ]] || vlab::die "observing the breakout of ${port} changed the port layout"
-vlab::check_saved_config "${ip}" "${saved}" || vlab::die "observing the breakout of ${port} changed the saved configuration"
-vlab::log "${sw}: breakout of ${port} reported as unavailable from ${image}; nothing changed"
+[[ "$(rows "${children[@]}")" == "${before}" ]] || {
+  diff <(echo "${before}") <(rows "${children[@]}") >&2 || true
+  vlab::die "the rollback did not restore the PORT entries"
+}
+[[ "$(cdb HGET "'BREAKOUT_CFG|${port}'" brkout_mode)" == "${one}" && "$(cdb HGET "'PORT_QOS_MAP|${port}'" tc_to_queue_map)" == VLAB047 ]] ||
+  vlab::die "the rollback did not restore BREAKOUT_CFG|${port} or PORT_QOS_MAP|${port}"
+vlab::check_saved_config "${ip}" "${saved}" || vlab::die "the rolled-back breakout changed the saved configuration"
+appl_back() { [[ "$(db APPL_DB EXISTS "'PORT_TABLE:${port}'")" == 1 && "$(db STATE_DB EXISTS "'PORT_TABLE|${port}'")" == 1 ]]; }
+vlab::wait_for 60 2 "${port} back in APPL_DB and STATE_DB" appl_back || vlab::die "${port} is not back in APPL_DB/STATE_DB"
+sleep 30
+says "not attempted again" && [[ "$(rows "${children[@]}")" == "${before}" ]] ||
+  vlab::die "${name}: the rolled-back request was attempted again: $(message)"
+
+# 4. Split.
+kubectl patch switchportbreakout "${name}" --type merge -p '{"spec":{"childAdminState":"Up"}}' >/dev/null
+vlab::wait_for 300 5 "${name} to split ${port} to ${four}" ready "${four}" || {
+  dump
+  vlab::die "${name}: split not confirmed: $(message)"
+}
+agent_rows="$(native "$(rows "${children[@]}")")"
+vlab::log "${name}: split; the agent wrote:"$'\n'"${agent_rows}"
+for c in "${children[@]}"; do
+  [[ "$(cdb HGET "'PORT_QOS_MAP|${c}'" tc_to_queue_map)" == VLAB047 ]] || vlab::die "no default PORT_QOS_MAP for ${c}"
+done
+vlab::ssh "${ip}" "sudo python3 -c 'import json, sys; d = json.load(open(\"/etc/sonic/config_db.json\")); sys.exit(0 if d.get(\"BREAKOUT_CFG\", {}).get(\"${port}\", {}).get(\"brkout_mode\") == \"${four}\" and \"${children[3]}\" in d.get(\"PORT\", {}) else 1)'" ||
+  vlab::die "the saved configuration does not hold the split"
+
+# 5. Merge.
+kubectl patch switchportbreakout "${name}" --type merge -p "{\"spec\":{\"mode\":\"${one}\"}}" >/dev/null
+vlab::wait_for 300 5 "${name} to merge ${port} to ${one}" ready "${one}" || {
+  dump
+  vlab::die "${name}: merge not confirmed: $(message)"
+}
+[[ "$(native "$(rows "${children[@]}")")" == "$(native "${before}")" ]] || vlab::die "the merge did not restore ${port}"
+vlab::log "${name}: merged back"
+
+# 6. The same split with the config CLI. The claim goes first, so the
+# controller does not merge the port back meanwhile. The CLI refuses ports
+# with dependencies, so the port's default QoS row goes too.
+kubectl delete switchportbreakout "${name}" --wait=true >/dev/null
+cdb DEL "'PORT_QOS_MAP|${port}'" >/dev/null
+out="$(vlab::ssh "${ip}" "sudo config interface breakout ${port} '${four}' -y" 2>&1)" || {
+  printf '%s\n' "${out}" | tail -20 >&2
+  vlab::die "config interface breakout ${port} ${four} failed"
+}
+cli_rows="$(native "$(rows "${children[@]}")")"
+vlab::log "config interface breakout wrote:"$'\n'"${cli_rows}"
+vlab::ssh "${ip}" "sudo config interface breakout ${port} '${one}' -y" >/dev/null 2>&1 || vlab::log "config interface breakout ${port} ${one} failed; the cleanup restores ${port}"
+[[ "${agent_rows}" == "${cli_rows}" ]] || {
+  diff <(echo "${agent_rows}") <(echo "${cli_rows}") >&2 || true
+  vlab::die "the agent's PORT entries differ from those of config interface breakout"
+}
+vlab::log "${sw}: the agent's PORT entries for ${four} equal those of config interface breakout"

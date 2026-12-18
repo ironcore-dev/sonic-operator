@@ -140,12 +140,12 @@ func TestNetworkLAGBreakoutDependency(t *testing.T) {
 	db["PORTCHANNEL|PortChannel10"] = map[string]string{"admin_status": "up"}
 	db["PORTCHANNEL_MEMBER|PortChannel10|Ethernet4"] = map[string]string{"NULL": "NULL"}
 	db["VLAN_MEMBER|Vlan100|PortChannel10"] = map[string]string{"tagging_mode": "tagged"}
-	p := &breakoutPlatform{Modes: map[string]vlanChangeDB{"mode": {"Ethernet0": {}}}}
-	if err := breakoutDependencies(db, p); err != nil {
+	p := &breakoutPlatform{Port: "Ethernet0", Modes: map[string]vlanChangeDB{"mode": {"Ethernet0": {}}}}
+	if _, err := breakoutDependencies(db, p, "mode", "mode", nil); err != nil {
 		t.Fatalf("unrelated LAG blocks breakout: %v", err)
 	}
 	db["PORTCHANNEL_MEMBER|PortChannel10|Ethernet0"] = map[string]string{"NULL": "NULL"}
-	if err := breakoutDependencies(db, p); err == nil {
+	if _, err := breakoutDependencies(db, p, "mode", "mode", nil); err == nil {
 		t.Fatal("affected LAG must block breakout")
 	}
 }

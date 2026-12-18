@@ -74,6 +74,8 @@ jobs:
           # with host in its write ceiling itself: the agent refuses host
           # writes before the watchdog is installed). Every flag here is off
           # by default in the product; this is lab-only.
+          # 047 needs --allow-breakout in the manager; it restarts the agent
+          # with breakout in its write ceiling and a breakout journal itself.
           # VLAB_ENROLLMENT=1 runs the switchlet scenarios (050, 060, 070):
           # up.sh applies the manager's and the CSR approver's RBAC, runs
           # the approver as a second process, and runs the manager under its
@@ -82,7 +84,7 @@ jobs:
           {
             echo "VLAB_ENROLLMENT=1"
             echo "AGENT_ARGS=-write-ceiling=base,network -network-journal-dir /var/lib/sonic-operator-network -switchconfig-transactions -transaction-journal-dir /var/lib/sonic-operator-txn -host-journal-dir /var/lib/sonic-operator-host-journal -switchconfig-ownership-file /var/lib/sonic-operator-txn/ownership.json"
-            echo "VLAB_MANAGER_ARGS=--observe-only=false --allow-network-config --enable-switchconfig-compiler --deliver-switchconfig --switchconfig-ownership --switchconfig-recovery-on-switch --allow-host-config"
+            echo "VLAB_MANAGER_ARGS=--observe-only=false --allow-network-config --enable-switchconfig-compiler --deliver-switchconfig --switchconfig-ownership --switchconfig-recovery-on-switch --allow-host-config --allow-breakout"
           } >> "${GITHUB_ENV}"
 
       # The SONiC image download, its build and every switch's copy of it need

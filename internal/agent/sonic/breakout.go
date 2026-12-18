@@ -6,6 +6,8 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strconv"
+	"strings"
 	"time"
 
 	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
@@ -36,7 +38,7 @@ func (m *SonicAgent) GetPortBreakout(ctx context.Context, port string) (*agent.P
 	if _, valid := ethernetNumber(port); !valid {
 		return nil, agenterrors.NewErrorStatus(agenterrors.BAD_REQUEST, "canonical Ethernet parent required")
 	}
-	if err := m.breakoutHostPrograms(false); err != nil {
+	if err := m.breakoutHostPrograms(); err != nil {
 		return nil, agenterrors.NewErrorStatus(agenterrors.BAD_REQUEST, err.Error())
 	}
 	m.configMutex.Lock()
@@ -100,16 +102,31 @@ func (m *SonicAgent) GetPortBreakout(ctx context.Context, port string) (*agent.P
 	}
 	if out.Pending {
 		out.Message = "pending breakout blocks configuration writes; reconcile the recorded request or inspect manually"
+	} else if r != nil && r.Failure != nil && r.Request.Port == port {
+		out.Message = fmt.Sprintf("the breakout of %s to %s was rolled back: %s", port, r.Request.Mode, r.Failure.Reason)
 	}
 	return out, nil
 }
 
+// ReconcilePortBreakout brings the parent port of request to its mode. A
+// transition runs the transaction sequence of the agent: freeze (the config
+// mutex, the VLAN, breakout and network journal locks, the transaction
+// engine's write guard), snapshot (the PORT and BREAKOUT_CFG entries and the
+// per-port defaults of every name the parent can produce, and a fingerprint
+// of everything else), journal (fsynced, before any write), apply (the
+// upstream order, breakout_apply.go), verify (CONFIG_DB, APPL_DB, STATE_DB,
+// kernel), confirm (journaled; from here on the transition is finished, not
+// rolled back), persist (config save) and report. A failure before
+// confirmation, within the request or after an agent restart, rolls the
+// previous layout back in the same safe order; the request is then latched
+// as failed until it changes.
+//
 //nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.
 func (m *SonicAgent) ReconcilePortBreakout(ctx context.Context, request *agent.PortBreakoutRequest) (*agent.PortBreakout, *agent.Status) {
 	if err := validateBreakoutRequest(request); err != nil {
 		return nil, agenterrors.NewErrorStatus(agenterrors.BAD_REQUEST, err.Error())
 	}
-	if err := m.breakoutHostPrograms(false); err != nil {
+	if err := m.breakoutHostPrograms(); err != nil {
 		return nil, agenterrors.NewErrorStatus(agenterrors.BAD_REQUEST, err.Error())
 	}
 	r := *request
@@ -117,6 +134,7 @@ func (m *SonicAgent) ReconcilePortBreakout(ctx context.Context, request *agent.P
 	defer m.configMutex.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
+	var vlanRecords map[uint32]*vlanAuthorityRecord
 	if m.journalDir != "" {
 		j, err := m.lockVLANAuthorityJournal(ctx)
 		if err != nil {
@@ -125,6 +143,9 @@ func (m *SonicAgent) ReconcilePortBreakout(ctx context.Context, request *agent.P
 		defer j.close()
 		if err := j.checkPending(0); err != nil {
 			return nil, agenterrors.NewErrorStatus(agenterrors.ALREADY_EXISTS, err.Error())
+		}
+		if vlanRecords, err = loadVLANAuthorityRecords(j); err != nil {
+			return nil, agenterrors.NewErrorStatus(agenterrors.SERVER_ERROR, err.Error())
 		}
 	}
 	j, err := m.lockBreakoutJournal(ctx)
@@ -144,6 +165,16 @@ func (m *SonicAgent) ReconcilePortBreakout(ctx context.Context, request *agent.P
 		return nil, agenterrors.NewErrorStatus(agenterrors.ALREADY_EXISTS, err.Error())
 	}
 	defer networkUnlock()
+	owners := breakoutOwners(networkState, vlanRecords)
+	if record != nil && record.Pending && record.Version >= breakoutRecordVersion && record.Phase != breakoutPhaseConfirmed {
+		// Interrupted before confirmation (agent restart, lost request):
+		// roll the previous layout back, whatever is requested now.
+		reason := "the agent stopped before the transition was confirmed"
+		if record.Failure != nil {
+			reason = record.Failure.Reason
+		}
+		return m.reportRollback(ctx, j, record, reason)
+	}
 	db, raw, err := m.readBreakoutDB(ctx)
 	if err != nil {
 		return nil, agenterrors.NewErrorStatus(agenterrors.SERVER_ERROR, err.Error())
@@ -161,7 +192,7 @@ func (m *SonicAgent) ReconcilePortBreakout(ctx context.Context, request *agent.P
 		if record.Request != r || !reflect.DeepEqual(record.Platform, *p) {
 			return fail("another request/platform has pending breakout; recover the exact recorded request first")
 		}
-		return m.finishBreakout(ctx, j, record, networkState, db, raw)
+		return m.finishBreakout(ctx, j, record, networkState, owners, db, raw)
 	}
 	if p.Modes[r.Mode] == nil {
 		return fail("requested mode is not an exact platform capability")
@@ -176,11 +207,15 @@ func (m *SonicAgent) ReconcilePortBreakout(ctx context.Context, request *agent.P
 	if r.AdoptOnly && transition {
 		return fail("adoption requires the existing exact requested layout; native transition forbidden")
 	}
+	if transition && record != nil && record.Failure != nil && record.Failure.Request == (breakoutFailedRequest{Port: r.Port, Mode: r.Mode, ChildAdminState: r.ChildAdminState}) {
+		return fail(fmt.Sprintf("the breakout of %s to %s was rolled back (%s); it is not attempted again until the request changes", r.Port, r.Mode, record.Failure.Reason))
+	}
+	var defaults *breakoutDefaults
 	if transition {
 		if err := breakoutNetworkDependencies(p, networkState); err != nil {
 			return fail(err.Error())
 		}
-		if err := breakoutDependencies(db, p); err != nil {
+		if defaults, err = breakoutDependencies(db, p, currentMode, r.Mode, owners); err != nil {
 			return fail(err.Error())
 		}
 		native, after, err = breakoutTargets(db, p, r)
@@ -192,9 +227,6 @@ func (m *SonicAgent) ReconcilePortBreakout(ctx context.Context, request *agent.P
 	// journals and saves, without resetting existing interface admin state.
 	if err := m.checkBreakoutRuntime(ctx, p, before); err != nil {
 		return fail("current runtime is not verified: " + err.Error())
-	}
-	if err := m.checkNativeBreakoutConfig(ctx); err != nil {
-		return fail(err.Error())
 	}
 	if !transition && record != nil && !record.Pending && record.NativeSucceeded &&
 		record.Request == r && reflect.DeepEqual(record.Platform, *p) &&
@@ -214,50 +246,101 @@ func (m *SonicAgent) ReconcilePortBreakout(ctx context.Context, request *agent.P
 		out.ConfigurationVerified, out.RuntimeVerified, out.PersistenceVerified = true, true, true
 		return out, nil
 	}
+	phase := breakoutPhaseConfirmed
 	if transition {
-		// The CLI does the change: refuse before anything is recorded when
-		// the agent cannot run it.
-		if err := m.breakoutHostPrograms(true); err != nil {
-			return fail(err.Error())
-		}
+		phase = breakoutPhaseApplying
 	}
-	record = &breakoutRecord{Version: 1, Request: r, Platform: *p, Before: before, Native: native, After: after, UnrelatedHash: breakoutUnrelatedHash(db, p), Pending: true, NativeSucceeded: !transition}
+	defaultsBefore := breakoutDefaultScope(db, p)
+	record = &breakoutRecord{Version: breakoutRecordVersion, Request: r, Platform: *p, Before: before, Native: native, After: after, UnrelatedHash: breakoutUnrelatedHash(db, p), Pending: true, NativeSucceeded: !transition, Phase: phase, Defaults: defaults, DefaultsBefore: defaultsBefore}
 	if err := storeBreakoutRecord(j, record); err != nil {
 		return fail("breakout intent durability uncertain; inspect/recover before retry: " + err.Error())
 	}
-	// Recheck the complete pre-state and platform immediately before dispatch.
+	// Recheck the complete pre-state and platform immediately before the apply.
 	latest, _, err := m.readBreakoutDB(ctx)
 	if err != nil || vlanAuthorityHash(latest) != vlanAuthorityHash(db) {
-		return fail("CONFIG_DB changed before native dispatch; pending record requires manual inspection")
+		return m.reportRollback(ctx, j, record, "CONFIG_DB changed before the apply")
 	}
 	latestPlatform, err := m.breakoutCapability(ctx, r.Port, latest)
 	if err != nil || !reflect.DeepEqual(latestPlatform, p) {
-		return fail("platform changed before native dispatch; pending record requires manual inspection")
+		return m.reportRollback(ctx, j, record, "the platform changed before the apply")
 	}
 	if transition {
 		m.configDirty = true
-		if err := m.nativeBreakout(ctx, r.Port, r.Mode); err != nil {
-			return fail("native breakout outcome unknown; never automatically repeated; inspect runtime and journal: " + err.Error())
+		if err := m.applyBreakout(ctx, record); err != nil {
+			return m.reportRollback(ctx, j, record, "apply failed: "+err.Error())
 		}
-		// A durable successful return permits only attribute restoration, not a
-		// second native invocation. A lost return can recover only exact After.
+		if err := m.verifyBreakoutApplied(ctx, record, record.After, r.Mode, breakoutDefaultsAfter(defaultsBefore, defaults)); err != nil {
+			return m.reportRollback(ctx, j, record, "verification failed: "+err.Error())
+		}
+		// Confirm: from here on a failure is finished (persisted), never
+		// rolled back.
+		record.Phase = breakoutPhaseConfirmed
 		record.NativeSucceeded = true
 		if err := storeBreakoutRecord(j, record); err != nil {
-			return fail("native completion durability uncertain; recovery requires exact desired runtime")
+			return m.reportRollback(ctx, j, record, "the confirmation was not stored: "+err.Error())
 		}
 	}
 	db, raw, err = m.readBreakoutDB(ctx)
 	if err != nil {
-		return fail("post-command observation failed; breakout pending")
+		return fail("post-apply observation failed; breakout pending")
 	}
-	return m.finishBreakout(ctx, j, record, networkState, db, raw)
+	return m.finishBreakout(ctx, j, record, networkState, owners, db, raw)
+}
+
+// reportRollback rolls record back and reports the outcome.
+func (m *SonicAgent) reportRollback(ctx context.Context, j *vlanAuthorityJournal, record *breakoutRecord, reason string) (*agent.PortBreakout, *agent.Status) {
+	p := &record.Platform
+	err := m.rollbackBreakout(ctx, j, record, reason)
+	db, _, readErr := m.readBreakoutDB(context.WithoutCancel(ctx))
+	if readErr != nil {
+		db = vlanChangeDB{}
+	}
+	out := breakoutResult(db, p, record)
+	if err != nil {
+		out.Message = fmt.Sprintf("the breakout of %s to %s failed (%s) and its rollback is incomplete: %v; the previous layout is restored on the next breakout request; other writes stay frozen until then", p.Port, record.Request.Mode, reason, err)
+	} else {
+		out.Message = fmt.Sprintf("the breakout of %s to %s was rolled back: %s; the previous layout %s is restored and verified; nothing was saved; the request is not attempted again until it changes", p.Port, record.Request.Mode, reason, breakoutMode(record.Before, p))
+	}
+	return out, agenterrors.NewErrorStatus(agenterrors.SERVER_ERROR, out.Message)
+}
+
+// loadVLANAuthorityRecords returns every record of the VLAN authority journal.
+func loadVLANAuthorityRecords(j *vlanAuthorityJournal) (map[uint32]*vlanAuthorityRecord, error) {
+	d, err := j.root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = d.Close() }()
+	files, err := d.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	out := map[uint32]*vlanAuthorityRecord{}
+	for _, f := range files {
+		name, ok := strings.CutPrefix(f.Name(), "vlan-")
+		if !ok || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		n, err := strconv.ParseUint(strings.TrimSuffix(name, ".json"), 10, 32)
+		if err != nil || vlanAuthorityFile(uint32(n)) != f.Name() {
+			continue
+		}
+		r, err := j.load(uint32(n))
+		if err != nil {
+			return nil, err
+		}
+		if r != nil {
+			out[uint32(n)] = r
+		}
+	}
+	return out, nil
 }
 
 // Every caller retains the validated network state under its existing flock.
 // Recovery must apply typed ownership checks even after native CLI completion.
 //
 //nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.
-func (m *SonicAgent) finishBreakout(ctx context.Context, j *vlanAuthorityJournal, r *breakoutRecord, networkState *networkJournalState, db vlanChangeDB, raw string) (*agent.PortBreakout, *agent.Status) {
+func (m *SonicAgent) finishBreakout(ctx context.Context, j *vlanAuthorityJournal, r *breakoutRecord, networkState *networkJournalState, owners map[string]string, db vlanChangeDB, raw string) (*agent.PortBreakout, *agent.Status) {
 	p := &r.Platform
 	runtimeVerified := false
 	configurationVerified := false
@@ -277,12 +360,15 @@ func (m *SonicAgent) finishBreakout(ctx context.Context, j *vlanAuthorityJournal
 		if err := breakoutNetworkDependencies(p, networkState); err != nil {
 			return fail("pending breakout unsafe: " + err.Error())
 		}
-		if err := breakoutDependencies(db, p); err != nil {
+		if _, err := breakoutDependencies(db, p, r.Request.Mode, r.Request.Mode, owners); err != nil {
 			return fail("pending breakout unsafe: " + err.Error())
 		}
 	}
 	target := breakoutTarget(db, p)
 	if !reflect.DeepEqual(target, r.After) {
+		if r.Version >= breakoutRecordVersion {
+			return fail("pending breakout configuration differs from its confirmed target; manual inspection required")
+		}
 		if !r.NativeSucceeded || !reflect.DeepEqual(target, r.Native) {
 			return fail("pending breakout is before, partial or foreign state; native command will not be repeated; manual inspection required")
 		}
