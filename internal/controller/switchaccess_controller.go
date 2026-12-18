@@ -434,10 +434,13 @@ func refersToLegacy(ref rbacv1.RoleRef, name string) bool {
 // owner reference to a Switch of that name. A legacy name of the switch's
 // Role and RoleBinding is the switch's name itself, which anything in
 // sonic-switches may have; only such evidence makes an object under it, or a
-// binding of it, part of the switch's access.
-func (r *SwitchAccessReconciler) switchLegacyRole(ctx context.Context, ref rbacv1.RoleRef, name string) (bool, error) {
+// binding of it, part of the switch's access. stripped reports a role that
+// exists under the legacy name without either: the switch's legacy role
+// whose labels and owner reference someone removed, or a role of someone
+// else's that happens to have that name; the two cannot be told apart.
+func (r *SwitchAccessReconciler) switchLegacyRole(ctx context.Context, ref rbacv1.RoleRef, name string) (owned, stripped bool, err error) {
 	if !refersToLegacy(ref, name) {
-		return false, nil
+		return false, false, nil
 	}
 	var role client.Object = &rbacv1.ClusterRole{}
 	key := client.ObjectKey{Name: ref.Name}
@@ -446,11 +449,12 @@ func (r *SwitchAccessReconciler) switchLegacyRole(ctx context.Context, ref rbacv
 	}
 	if err := r.reader().Get(ctx, key, role); err != nil {
 		if apierrors.IsNotFound(err) {
-			return false, nil
+			return false, false, nil
 		}
-		return false, transient(err, "reading %s %s of switch %q", ref.Kind, ref.Name, name)
+		return false, false, transient(err, "reading %s %s of switch %q", ref.Kind, ref.Name, name)
 	}
-	return ownedBy(role, name, "") || hasSwitchOwner(role, name), nil
+	owned = ownedBy(role, name, "") || hasSwitchOwner(role, name)
+	return owned, !owned, nil
 }
 
 // renewalRules let a switch read back and delete its own renewal request,
@@ -1210,10 +1214,19 @@ func (r *SwitchAccessReconciler) revokeSwitch(ctx context.Context, sw *api.Switc
 func (r *SwitchAccessReconciler) revoke(ctx context.Context, name string, cur map[string]bool, granting bool) *accessErrors {
 	errs := &accessErrors{name: name}
 	for _, k := range []accessKind{kindRoleBinding, kindClusterRoleBinding, kindRole, kindClusterRole} {
-		objs, err := r.accessObjects(ctx, name, k)
+		objs, strays, err := r.accessObjects(ctx, name, k)
 		if err != nil {
 			errs.add(err)
 			continue
+		}
+		for _, o := range strays {
+			// Reported, never changed, and never blocking the grant: it
+			// binds no identity of the switch and refers to none of the
+			// current identity's roles (kubermatic-labs/sonic-operator#155).
+			ref, subjects := bindingOf(o)
+			errs.add(leftBehind(k.kind, o,
+				"it binds %s %s, the name an earlier release gave the switch's role, to %v, and neither carries the per-switch labels or an owner reference to Switch %s: it may be the switch's old access whose labels someone removed, which still grants what that role grants, or objects of the same name that are not the switch's. The approver changes neither; check them, and delete them if they are left over",
+				ref.Kind, ref.Name, subjectNames(subjects), name))
 		}
 		for _, o := range objs {
 			key := k.kind + "/" + o.GetName()
@@ -1261,16 +1274,21 @@ func (r *SwitchAccessReconciler) revoke(ctx context.Context, name string, cur ma
 // objects, and revocation must not miss an object written just before it.
 // Roles are listed as metadata only, their names are all that is needed,
 // and only those of the switch are read in full.
-func (r *SwitchAccessReconciler) accessObjects(ctx context.Context, name string, k accessKind) ([]client.Object, error) {
+//
+// strays are the bindings found by a legacy name alone whose legacy role
+// exists without the per-switch labels and an owner reference (see
+// switchLegacyRole): they are not the switch's by any evidence, so they are
+// neither changed nor in the way of a grant, but they are reported
+// (kubermatic-labs/sonic-operator#155).
+func (r *SwitchAccessReconciler) accessObjects(ctx context.Context, name string, k accessKind) (out, strays []client.Object, err error) {
 	var opts []client.ListOption
 	if k.namespaced {
 		opts = append(opts, client.InNamespace(r.namespace()))
 	}
-	var out []client.Object
 	if k.binding {
 		listed, err := k.list(ctx, r.reader(), opts...)
 		if err != nil {
-			return nil, transient(err, "listing the %ss of switch %q", k.kind, name)
+			return nil, nil, transient(err, "listing the %ss of switch %q", k.kind, name)
 		}
 		for _, o := range listed {
 			ref, subjects := bindingOf(o)
@@ -1285,11 +1303,14 @@ func (r *SwitchAccessReconciler) accessObjects(ctx context.Context, name string,
 				// Found by a legacy name alone, which is any name in
 				// sonic-switches: it is the switch's only if the role it
 				// binds is (kubermatic-labs/sonic-operator#124).
-				ok, err := r.switchLegacyRole(ctx, ref, name)
+				owned, stripped, err := r.switchLegacyRole(ctx, ref, name)
 				if err != nil {
-					return nil, err
+					return nil, nil, err
 				}
-				if !ok {
+				if stripped {
+					strays = append(strays, o)
+				}
+				if !owned {
 					continue
 				}
 			}
@@ -1299,7 +1320,7 @@ func (r *SwitchAccessReconciler) accessObjects(ctx context.Context, name string,
 		listed := &metav1.PartialObjectMetadataList{}
 		listed.SetGroupVersionKind(rbacv1.SchemeGroupVersion.WithKind(k.kind + "List"))
 		if err := r.reader().List(ctx, listed, opts...); err != nil {
-			return nil, transient(err, "listing the %ss of switch %q", k.kind, name)
+			return nil, nil, transient(err, "listing the %ss of switch %q", k.kind, name)
 		}
 		for _, m := range listed.Items {
 			if !accessNameOf(m.Name, k.namespaced, name) {
@@ -1310,13 +1331,15 @@ func (r *SwitchAccessReconciler) accessObjects(ctx context.Context, name string,
 				if apierrors.IsNotFound(err) {
 					continue
 				}
-				return nil, transient(err, "reading %s %s of switch %q", k.kind, m.Name, name)
+				return nil, nil, transient(err, "reading %s %s of switch %q", k.kind, m.Name, name)
 			}
 			out = append(out, o)
 		}
 	}
-	slices.SortFunc(out, func(a, b client.Object) int { return strings.Compare(a.GetName(), b.GetName()) })
-	return out, nil
+	byName := func(a, b client.Object) int { return strings.Compare(a.GetName(), b.GetName()) }
+	slices.SortFunc(out, byName)
+	slices.SortFunc(strays, byName)
+	return out, strays, nil
 }
 
 // revokeBinding removes a binding of switch name's access (removeBinding).

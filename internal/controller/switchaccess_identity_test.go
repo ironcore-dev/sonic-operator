@@ -419,12 +419,20 @@ var _ = Describe("Switch access of revoked identities and objects of others", Or
 	// sonic-switch-renewal-<name>, that is not the switch's (no per-switch
 	// labels, no owner reference to the Switch, binds no identity of the
 	// switch): such objects are not the switch's legacy access. The switch is
-	// granted, they are left alone, and nothing is reported.
-	It("grants a switch whose name a binding and role that are not the switch's have under the legacy names", func() {
+	// granted and they are left alone.
+	//
+	// kubermatic-labs/sonic-operator#155: they may also be the switch's
+	// legacy access whose labels and owner reference someone removed, which
+	// still grants alice what the old role grants, so they are reported
+	// (AccessRevocationIncomplete), without blocking the grant; so is a
+	// binding of another name to such a role. Before, nothing was reported.
+	It("grants a switch whose name a binding and role that are not the switch's have under the legacy names, and reports them", func() {
 		const name = "zzr-legacy-foreign"
 		ns := api.SwitchConfigNamespace
 		renewal := legacyAccessName(name, false)
 		rules := []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{"get"}}}
+		other := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name + "-audit"},
+			RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name}, Subjects: []rbacv1.Subject{alice}}
 		foreign := []client.Object{
 			&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}, Rules: rules},
 			&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
@@ -432,25 +440,52 @@ var _ = Describe("Switch access of revoked identities and objects of others", Or
 			&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: renewal}, Rules: rules},
 			&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: renewal},
 				RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: renewal}, Subjects: []rbacv1.Subject{alice}},
+			other,
 		}
-		DeferCleanup(cleanup, name)
+		DeferCleanup(cleanup, name, other)
 		for _, o := range foreign {
 			Expect(k8sClient.Create(ctx, o)).To(Succeed(), "%T", o)
 		}
+		reported := func(err error) []string {
+			GinkgoHelper()
+			var incomplete *RevocationIncompleteError
+			Expect(errors.As(err, &incomplete)).To(BeTrue(), "%v", err)
+			Expect(incomplete.blocksGrant()).To(BeFalse())
+			var out []string
+			for _, o := range incomplete.Objects {
+				out = append(out, o.Kind+" "+o.Object.GetName())
+			}
+			return out
+		}
+		want := []string{"RoleBinding " + name, "RoleBinding " + name + "-audit", "ClusterRoleBinding " + renewal}
 		sw := enrolledSwitch(name, "AA:BB:CC:00:7A:F1")
-		Expect(access.Grant(ctx, sw)).To(Succeed())
+		err := access.Grant(ctx, sw)
+		Expect(reported(err)).To(ConsistOf(want))
+		var incomplete *RevocationIncompleteError
+		Expect(errors.As(err, &incomplete) && incomplete.Granted).To(BeTrue(), "the access is written all the same")
 		Expect(accessOf(identity(sw), name)).To(HaveLen(5))
-		Expect(reconcile(name)).To(Succeed())
-		Expect(condition(name)).To(BeNil())
+		Expect(reconcile(name)).NotTo(Succeed())
+		Expect(accessOf(identity(sw), name)).To(HaveLen(5))
+		Expect(condition(name)).NotTo(BeNil())
+		Expect(condition(name).Reason).To(Equal(ReasonAccessRevocationIncomplete))
+		Expect(condition(name).Message).To(ContainSubstring(name + "-audit"))
 
-		By("revoking the switch leaves them alone and reports nothing")
+		By("revoking the switch leaves them alone and reports them")
 		bumpSwitch(name)
-		Expect(access.Revoke(ctx, name, string(sw.UID))).To(Succeed())
+		err = access.Revoke(ctx, name, string(sw.UID))
+		Expect(reported(err)).To(ConsistOf(want))
 		Expect(accessOf(identity(sw), name)).To(BeEmpty())
 		for _, o := range foreign {
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(o), o)).To(Succeed(), "%T", o)
 			Expect(o.GetDeletionTimestamp()).To(BeNil(), "%T", o)
 		}
+
+		By("once the role is gone, the bindings grant nothing and are not reported")
+		Expect(k8sClient.Delete(ctx, foreign[0])).To(Succeed())
+		Expect(k8sClient.Delete(ctx, foreign[2])).To(Succeed())
+		Expect(access.Revoke(ctx, name, string(sw.UID))).To(Succeed())
+		Expect(reconcile(name)).To(Succeed())
+		Expect(condition(name)).To(BeNil())
 	})
 
 	// kubermatic-labs/sonic-operator#126: the Switch is deleted while the

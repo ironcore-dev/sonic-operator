@@ -737,6 +737,20 @@ it binds exactly the renewing identity. A binding of another name that refers to
 old Role grants nothing once that Role is removed, because it is never
 written again.
 
+The old names are not unique to the switch: `<name>` is any name in
+`sonic-switches`. An object under them counts as the switch's only if it, or
+the role a binding there refers to, carries the per-switch labels or an
+owner reference to a Switch of that name, or if it binds an identity of the
+switch. A binding that binds no identity of the switch, under `<name>` or
+any other name, whose role `<name>` (or `sonic-switch-renewal-<name>`)
+carries neither is left alone and does not hold up the grant, but it is
+reported (condition `AccessRevocationIncomplete`, reason
+`AccessRevocationIncomplete`, naming the binding) for as long as that role
+exists: it may be the switch's old access whose labels and owner reference
+someone removed, which still gives its subjects what the old role grants,
+or objects of someone else's that happen to have the switch's name. Check
+them, and delete them if they are left over.
+
 The switch's own writes are confined by two more ValidatingAdmissionPolicies
 in `config/switch-access/switch_policy.yaml`, for the group
 `sonic-operator:switches`, failing closed:
