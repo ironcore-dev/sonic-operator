@@ -510,16 +510,24 @@ func runIntentProperty(seed uint64, steps int, policy, deliver bool) {
 				continue
 			}
 			vpc, what := "", ""
+			var neverAsked map[string]bool
 			if by := v.Annotations[IntentReleasedByAnnotation]; by != "" {
 				parts := strings.Split(by, "/")
 				uid := types.UID(parts[len(parts)-1])
-				if slices.ContainsFunc(v.Spec.Members, func(m api.SwitchVLANMember) bool { return !asked[uid][v.Spec.SwitchRef.Name+"/"+m.InterfaceName] }) {
-					// A hold of a forged SwitchVLAN that named the Subnet as
-					// its controller (its members are none the Subnet ever
-					// asked for: a released product carries only asked ones,
-					// see above). It keeps the VLAN and ports from everybody
-					// and belongs to no VPC.
-					continue
+				// A port of a hold that the Subnet never asked for comes from
+				// a forged SwitchVLAN that named the Subnet as its controller
+				// (a released product carries only asked ones, see above, and
+				// finalizeSubnet holds only recorded or asked ports of a forged
+				// one). It belongs to no VPC and is skipped; the hold's VLAN ID
+				// and its other ports are the Subnet's VPC's like any other
+				// hold (kubermatic-labs/sonic-operator#130).
+				for _, m := range v.Spec.Members {
+					if !asked[uid][v.Spec.SwitchRef.Name+"/"+m.InterfaceName] {
+						if neverAsked == nil {
+							neverAsked = map[string]bool{}
+						}
+						neverAsked[m.InterfaceName] = true
+					}
 				}
 				vpc, what = vpcOf[uid], "released "+v.Name
 			} else if _, uid := intentControllerOf(v); uid != "" && !forgedUIDs[v.UID] {
@@ -532,7 +540,9 @@ func runIntentProperty(seed uint64, steps int, policy, deliver bool) {
 			}
 			claimVLAN(v.Spec.SwitchRef.Name, v.Spec.VLANID, vpc, what)
 			for _, m := range v.Spec.Members {
-				claimPort(v.Spec.SwitchRef.Name, m.InterfaceName, vpc, what)
+				if !neverAsked[m.InterfaceName] {
+					claimPort(v.Spec.SwitchRef.Name, m.InterfaceName, vpc, what)
+				}
 			}
 		}
 		for sw, vlans := range device {
