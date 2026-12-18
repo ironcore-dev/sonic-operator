@@ -1218,10 +1218,13 @@ func (c *IntentCompiler) writeProducts(ctx context.Context, owner intentOwner, k
 			// owner as its controller, no status records it, and it carries
 			// nothing the compiler would not write for this product (the
 			// same VLAN ID, and only members that the owner records or asks
-			// for, which stay held by the owner's member record).
+			// for, which stay held by the owner's member record). One that
+			// only the admission policy's evidence accepts (policyCreated) is
+			// the compiler's too, and is deleted the same way; left, it would
+			// freeze the switch (kubermatic-labs/sonic-operator#131).
 			for _, obj := range existing[p.kind] {
 				if _, other := index.owner(obj); other || used[obj.GetUID()] || removed[obj.GetUID()] || compileSourceSwitch(obj) != p.sw || !claimsOwner(obj, owner.obj) ||
-					(!ownCreation(owner, obj, p.object) && !takeable(owner, p, obj)) {
+					(!ownCreation(owner, obj, p.object) && !takeable(owner, p, obj) && !c.policyCreated(owner, obj, p)) {
 					continue
 				}
 				if err := c.deleteExtra(ctx, obj); err != nil {

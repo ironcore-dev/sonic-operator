@@ -383,6 +383,49 @@ var _ = Describe("Intent records", func() {
 		Expect(e.Status.Creating).To(BeEmpty())
 	})
 
+	// kubermatic-labs/sonic-operator#131: two objects for the same product
+	// that only the policy's evidence (policyCreated) accepts. One is taken;
+	// the other must be deleted like any second object of the compiler, not
+	// left to freeze the switch on the next reconcile.
+	It("deletes a second object of a product that only the policy's evidence accepts, instead of freezing the switch", func() {
+		const sw, name = "rec9-leaf", "rec9-e"
+		c := compilerOn(k8sClient, 3990, NewProductPolicyState(""))
+		fabric(c, sw, "10.250.9.1", "rec9-a")
+		Expect(k8sClient.Create(ctx, external(name, "rec9-a", sw))).To(Succeed())
+		Expect(reconcileExternal(c, name)).To(Succeed())
+		e := getExternal(name)
+		Expect(uids(&e.Status)).To(HaveLen(3))
+		peer := &api.SwitchBGPPeer{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: externalProductName(name)}, peer)).To(Succeed())
+
+		By("a second peer for the same product under its generated name, and a status that records and announces neither")
+		second := &api.SwitchBGPPeer{ObjectMeta: metav1.ObjectMeta{Name: productGenerateName(peer.Name) + "abcde", Labels: peer.Labels, OwnerReferences: peer.OwnerReferences},
+			Spec: peer.Spec}
+		Expect(k8sClient.Create(ctx, second)).To(Succeed())
+		e.Status.DeviceObjects, e.Status.Creating = nil, nil
+		Expect(k8sClient.Status().Update(ctx, e)).To(Succeed())
+		e = getExternal(name)
+		e.Spec.ImportPrefixes = []api.NetworkPrefix{"0.0.0.0/0"} // neither is takeable as it is
+		Expect(k8sClient.Update(ctx, e)).To(Succeed())
+
+		for range 2 {
+			Expect(reconcileExternal(c, name)).To(Succeed())
+		}
+		e = getExternal(name)
+		Expect(compiledOf(e.Status.Conditions).Reason).NotTo(Equal(intentReasonConflict), "the switch is frozen: %s", compiledOf(e.Status.Conditions).Message)
+		Expect(e.Status.DeviceObjects).To(HaveLen(3))
+		peers := &api.SwitchBGPPeerList{}
+		Expect(k8sClient.List(ctx, peers)).To(Succeed())
+		var left []types.UID
+		for _, p := range peers.Items {
+			if claimsOwner(&p, e) && p.DeletionTimestamp.IsZero() {
+				left = append(left, p.UID)
+			}
+		}
+		Expect(left).To(HaveLen(1), "one peer per product")
+		Expect(uids(&e.Status)).To(ContainElement(left[0]))
+	})
+
 	It("requeues the sweep of a product whose intent object is being deleted", func() {
 		const sw = "rec8-leaf"
 		c := compilerOn(k8sClient, 3990, nil)
