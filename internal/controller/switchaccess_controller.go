@@ -412,6 +412,45 @@ func refersToSwitch(ref rbacv1.RoleRef, name string) bool {
 	return false
 }
 
+// refersToLegacy reports whether a binding's roleRef names the role an
+// earlier release gave switch name (legacyAccessName).
+func refersToLegacy(ref rbacv1.RoleRef, name string) bool {
+	if ref.APIGroup != rbacv1.GroupName {
+		return false
+	}
+	switch ref.Kind {
+	case "Role":
+		return ref.Name == legacyAccessName(name, true)
+	case "ClusterRole":
+		return ref.Name == legacyAccessName(name, false)
+	}
+	return false
+}
+
+// switchLegacyRole reports whether ref names a role under a legacy name of
+// switch name that is the switch's: it carries the per-switch labels or an
+// owner reference to a Switch of that name. A legacy name of the switch's
+// Role and RoleBinding is the switch's name itself, which anything in
+// sonic-switches may have; only such evidence makes an object under it, or a
+// binding of it, part of the switch's access.
+func (r *SwitchAccessReconciler) switchLegacyRole(ctx context.Context, ref rbacv1.RoleRef, name string) (bool, error) {
+	if !refersToLegacy(ref, name) {
+		return false, nil
+	}
+	var role client.Object = &rbacv1.ClusterRole{}
+	key := client.ObjectKey{Name: ref.Name}
+	if ref.Kind == "Role" {
+		role, key.Namespace = &rbacv1.Role{}, r.namespace()
+	}
+	if err := r.reader().Get(ctx, key, role); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, transient(err, "reading %s %s of switch %q", ref.Kind, ref.Name, name)
+	}
+	return ownedBy(role, name, "") || hasSwitchOwner(role, name), nil
+}
+
 // renewalRules let a switch read back and delete its own renewal request,
 // under its fixed name, and no other request
 // (docs/design/target-architecture-revised.md, "The switchlet";
@@ -1205,6 +1244,14 @@ func (r *SwitchAccessReconciler) revoke(ctx context.Context, name string, cur ma
 //   - every binding, of any name, whose roleRef names such a role or that
 //     binds a user switch:<name>:... (bindsSwitch).
 //
+// A binding found only by a legacy name (its own or its roleRef's) and that
+// binds no identity of the switch is the switch's only if it, or the legacy
+// role it binds, carries the per-switch labels or an owner reference to a
+// Switch of that name: the legacy name of a RoleBinding is the switch's name
+// itself, and a binding of someone else's under it (such as
+// sonic-operator-switch-access) would otherwise block the switch's grant
+// for good.
+//
 // Roles and RoleBindings are listed in the switch namespace, ClusterRoles and
 // ClusterRoleBindings cluster-wide, without a label selector: an object
 // whose labels someone removed is found all the same. The lists are read
@@ -1225,9 +1272,26 @@ func (r *SwitchAccessReconciler) accessObjects(ctx context.Context, name string,
 		}
 		for _, o := range listed {
 			ref, subjects := bindingOf(o)
-			if accessNameOf(o.GetName(), k.namespaced, name) || refersToSwitch(ref, name) || bindsSwitch(subjects, name) {
-				out = append(out, o)
+			byName, byRef := accessNameOf(o.GetName(), k.namespaced, name), refersToSwitch(ref, name)
+			legacyName, legacyRef := o.GetName() == legacyAccessName(name, k.namespaced), refersToLegacy(ref, name)
+			switch {
+			case bindsSwitch(subjects, name), byName && !legacyName, byRef && !legacyRef:
+			case !byName && !byRef:
+				continue
+			case ownedBy(o, name, "") || hasSwitchOwner(o, name):
+			default:
+				// Found by a legacy name alone, which is any name in
+				// sonic-switches: it is the switch's only if the role it
+				// binds is (kubermatic-labs/sonic-operator#124).
+				ok, err := r.switchLegacyRole(ctx, ref, name)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					continue
+				}
 			}
+			out = append(out, o)
 		}
 	} else {
 		listed := &metav1.PartialObjectMetadataList{}
