@@ -114,7 +114,9 @@ for program in sh ip docker python3 systemctl; do
 done
 ! grep -q -- '-sonic-container-socket' <<<"${agent_args}" ||
   vlab::skip "the agent on ${sw} runs with SONiC container access; this scenario proves the kinds without it"
-vlab::ssh "${ip}" "docker logs ${VLAB_AGENT_CONTAINER} 2>&1" | grep -q 'SONiC container access off' ||
+# grep runs on the switch: a local `| grep -q` stops reading at the first
+# match, and under pipefail the SIGPIPE ssh then gets fails a long agent log.
+vlab::ssh "${ip}" "docker logs ${VLAB_AGENT_CONTAINER} 2>&1 | grep -q 'SONiC container access off'" ||
   vlab::die "${sw}: the agent does not report which kinds need container access"
 vlab::log "${sw} (${ip}): agent ${image} has no sh, ip, docker, python3 or systemctl, and no container access"
 
