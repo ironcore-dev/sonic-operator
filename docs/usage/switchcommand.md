@@ -235,15 +235,17 @@ object's UID.
   An agent replaced with the directory mounted keeps working with the same
   record. Earlier releases used `/var/lib/sonic-operator/switchlet-commands`:
   nothing is migrated. A switch that starts with the new default creates a
-  new record there (see below); keep the old flag value instead if you
-  must not lose the reporting of a `Reboot` that is running during the
-  upgrade.
+  new record there (see below), so it refuses every `Reboot` for about an
+  hour after the upgrade (see [Upgrading](#upgrading)); keep the old flag
+  value instead if that hour matters or if you must not lose the
+  reporting of a `Reboot` that is running during the upgrade.
 - Reading the record never changes it, and no entry expires. The switch's
   wall clock is not trusted for anything that keeps an id in the record:
   it is often hours off after a boot until NTP corrects it, and it may
   step back as well.
 - The record holds at most 256 entries. Only to make room for a new one,
-  the switch drops the oldest entry that cannot make a request run twice:
+  the switch drops one entry that cannot make a request run twice, in this
+  order:
   - an entry of a request found `Running` that this switch never started
     (see [A request that is never reported](#a-request-that-is-never-reported));
     its `issuedAt` and `notAfter` are whatever status showed, so such an
@@ -480,6 +482,26 @@ The switch itself holds `get`, `list` and `watch` on its own
 `SwitchCommand` and `get`, `update` and `patch` on its status, restricted by
 name (the per-switch Role, see [Switchlet mode](switchlet.md)). It cannot
 issue a request, create a `SwitchCommand` or touch another switch's.
+
+## Upgrading
+
+- **The record of executed Reboots moved.** Earlier releases kept it in
+  `/var/lib/sonic-operator/switchlet-commands`; the default of
+  `--switchlet-command-record-dir` is now
+  `/host/sonic-operator-switchlet-commands`, and nothing is migrated. A
+  switch whose agent is upgraded across this change starts with a new,
+  empty record, and a new record refuses every `Reboot` issued before it
+  was created plus 1h2m (see
+  [The switch's record of executed Reboots](#the-switchs-record-of-executed-reboots)):
+  for about an hour after the upgrade every `Reboot` of that switch is
+  refused with reason `RecordUnavailable` ("it is trusted from ..."), and
+  the agent logs a warning that the old directory holds a record. Other
+  commands are not affected. Either plan for that hour (issue the `Reboot`
+  again afterwards; `kubectl sonic` gives it a new id), or keep the old
+  location for now with `--switchlet-command-record-dir=/var/lib/sonic-operator/switchlet-commands`
+  and move to `/host` at a time when no `Reboot` is needed for an hour.
+  The old location is in the overlay of one SONiC image, so it does not
+  survive a change of the image; the new one does.
 
 ## Audit
 

@@ -171,7 +171,7 @@ func recordLocationWarning(dir, legacy string) string {
 	var why []string
 	if legacy != "" && filepath.Clean(legacy) != filepath.Clean(dir) {
 		if _, err := os.Lstat(filepath.Join(legacy, executedRecordFile)); err == nil {
-			why = append(why, fmt.Sprintf("a record exists at %s, the default of earlier releases; it is not migrated (to keep using it, set --switchlet-command-record-dir=%s)", legacy, legacy))
+			why = append(why, fmt.Sprintf("a record exists at %s, the default of earlier releases; it is not migrated, and the new record created here refuses every Reboot issued before its creation plus %s (to keep using the old record, set --switchlet-command-record-dir=%s)", legacy, freshRecordMargin, legacy))
 		}
 	}
 	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {

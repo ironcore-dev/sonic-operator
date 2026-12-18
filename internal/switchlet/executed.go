@@ -685,8 +685,9 @@ var errAlreadyRecorded = errors.New("already recorded as executed")
 
 // Add records e durably before the request runs. It refuses an id that is
 // already recorded (errAlreadyRecorded). When the record is full, it drops
-// the oldest entry that cannot be replayed at verified (see evictable), or
-// refuses with errRecordFull. verified is a time on kube-apiserver's clock
+// one entry that cannot be replayed at verified, the oldest entry of a
+// request the switch never started first (see evictable), or refuses with
+// errRecordFull. verified is a time on kube-apiserver's clock
 // that this process read, or zero.
 func (r *executedRecord) Add(e executedEntry, verified time.Time) error {
 	if r == nil {
