@@ -12,9 +12,10 @@
 #
 # 1. The switch's routing configuration is removed (SwitchFRRMigration only
 #    migrates empty routing, and the lab's switches carry the image's preset
-#    and the lab's port addresses), DEVICE_METADATA's hostname is set to the
-#    VM's, and bgp.service is restarted, so FRR runs the empty traditional
-#    baseline.
+#    and the lab's port addresses), its ports are taken down (their IPv6
+#    link-local routes count as routing state), DEVICE_METADATA's hostname is
+#    set to the VM's, and bgp.service is restarted, so FRR runs the empty
+#    traditional baseline.
 # 2. The agent is restarted with frr-migration added to its write ceiling and
 #    with -sonic-container-socket /var/run/docker.sock.
 # 3. Traditional -> Unified: the preview is eligible, the approved digest
@@ -133,7 +134,7 @@ daemons() { vlab::ssh "${ip}" "docker exec bgp supervisorctl status" 2>/dev/null
 invocation() { vlab::ssh "${ip}" "systemctl show -p InvocationID --value $1" | tr -d '\r'; }
 diagnose() {
   kubectl get switchfrrmigration "${NAME}" -o yaml >&2 || true
-  vlab::ssh "${ip}" "docker exec bgp vtysh -c 'show running-config'; docker exec bgp supervisorctl status; sonic-db-cli CONFIG_DB KEYS '*' | sort | cut -d'|' -f1 | uniq -c; sonic-db-cli CONFIG_DB HGETALL 'DEVICE_METADATA|localhost'; docker logs --tail 40 ${VLAB_AGENT_CONTAINER}" >&2 || true
+  vlab::ssh "${ip}" "docker exec bgp vtysh -c 'show running-config'; docker exec bgp vtysh -c 'show ip route'; docker exec bgp vtysh -c 'show ipv6 route'; ip -6 route show table all | head -40; docker exec bgp supervisorctl status; sonic-db-cli CONFIG_DB KEYS '*' | sort | cut -d'|' -f1 | uniq -c; sonic-db-cli CONFIG_DB HGETALL 'DEVICE_METADATA|localhost'; docker logs --tail 40 ${VLAB_AGENT_CONTAINER}" >&2 || true
   grep -i 'frr' "${VLAB_MANAGER_LOG}" | tail -n 30 >&2 || true
 }
 
@@ -207,11 +208,22 @@ if meta.get("default_bgp_status") not in (None, "up", "down"):
 # VM is named after the switch.
 meta["hostname"] = socket.gethostname()
 db.set_entry("DEVICE_METADATA", "localhost", meta)
+# Up ports carry IPv6 link-local addresses, and their connected routes are
+# routing state the preflight refuses: take every port down.
+for port in db.get_keys("PORT"):
+    db.mod_entry("PORT", port, {"admin_status": "down"})
 if db.get_entry("SYSTEM_DEFAULTS", "software_bfd"):
     db.mod_entry("SYSTEM_DEFAULTS", "software_bfd", {"status": "disabled"})
 print("removed tables:", " ".join(removed))
 EOF
 vlab::ssh "${ip}" "sudo systemctl restart bgp.service"
+# no_port_routes succeeds once no front-panel port has an IPv6 route left.
+no_port_routes() {
+  local n
+  n="$(vlab::ssh "${ip}" "ip -6 route show table all | grep -c ' dev Ethernet' || true" | tr -d '\r')"
+  [[ "${n}" == 0 ]]
+}
+vlab::wait_for 120 5 "no IPv6 routes on the ports of ${sw}" no_port_routes || vlab::die "the ports of ${sw} keep IPv6 routes"
 bgp_traditional() {
   local d
   d="$(daemons)"
