@@ -35,7 +35,10 @@ type txBackend struct {
 	saved   map[string]bool
 	ensured []string
 	failOwn string
-	guard   func(context.Context) error
+	// failCode is the status code of failOwn's failure; zero is
+	// ALREADY_EXISTS.
+	failCode uint32
+	guard    func(context.Context) error
 	// runtime overrides the runtime state of an owner's resource; it is in
 	// effect as soon as it is applied otherwise.
 	runtime map[string]func() (bool, *agent.Status)
@@ -71,6 +74,9 @@ func (b *txBackend) EnsureNetworkResource(ctx context.Context, r *agent.NetworkR
 	b.ensured = append(b.ensured, r.OwnerID)
 	if r.OwnerID == b.failOwn {
 		b.mu.Unlock()
+		if b.failCode != 0 {
+			return nil, agenterrors.NewErrorStatus(b.failCode, "not ready")
+		}
 		return &agent.NetworkResult{Message: "conflict"}, agenterrors.NewErrorStatus(agenterrors.ALREADY_EXISTS, "conflict")
 	}
 	b.applied[r.OwnerID] = true
@@ -668,5 +674,43 @@ func TestSwitchConfigRequireTransactionLatchedGenerationCompletesNothing(t *test
 	replacement.Generation++
 	if out, _ := s.ApplySwitchConfig(onConnection(t.Context(), "c2"), replacement); out.GetStatus().GetCode() != agenterrors.CONFIRMATION_REQUIRED || len(b.recovered) != 1 {
 		t.Fatalf("next generation: %+v recovered %v", out.GetStatus(), b.recovered)
+	}
+}
+
+// An entry that the switch was not ready for (a lock wait, an artifact
+// operation, an EVPN underlay that is down; #135, #145) rolls the
+// generation back without latching it: the same generation applies once
+// the switch is ready, and is confirmed as usual.
+func TestSwitchConfigTransactionNotReadyEntryDoesNotLatch(t *testing.T) {
+	s, b, _ := txServer(t)
+	b.failOwn, b.failCode = "b", agenterrors.NOT_READY
+	request := switchConfigRequest([2]string{"VRF", "a"}, [2]string{"VRF", "b"})
+	out, _ := s.ApplySwitchConfig(onConnection(t.Context(), "c1"), request)
+	if code := out.GetStatus().GetCode(); code == 0 || code == agenterrors.ROLLED_BACK || code == agenterrors.CONFIRMATION_REQUIRED {
+		t.Fatalf("not-ready generation: %+v", out.GetStatus())
+	}
+	if !strings.Contains(out.GetStatus().GetMessage(), "rolled back") || !strings.Contains(out.GetStatus().GetMessage(), "attempt 1 of") {
+		t.Fatalf("the rollback is not reported: %+v", out.GetStatus())
+	}
+	if b.applied["a"] || b.saved["a"] {
+		t.Fatal("entry a not rolled back, or saved")
+	}
+	if st, err := s.transactions.Status(t.Context()); err != nil || st.Failed != nil || st.Entry != nil {
+		t.Fatalf("latched: %+v %v", st, err)
+	}
+	b.failOwn = ""
+	out, _ = s.ApplySwitchConfig(onConnection(t.Context(), "c1"), request)
+	if out.GetStatus().GetCode() != agenterrors.CONFIRMATION_REQUIRED {
+		t.Fatalf("ready again: %+v", out.GetStatus())
+	}
+	if out, _ = s.ApplySwitchConfig(onConnection(t.Context(), "c2"), request); out.GetStatus().GetCode() != 0 {
+		t.Fatalf("confirm: %+v", out.GetStatus())
+	}
+	// Any other failed entry still latches.
+	b.failOwn, b.failCode = "c", 0
+	request = switchConfigRequest([2]string{"VRF", "a"}, [2]string{"VRF", "c"})
+	request.Generation = 9
+	if out, _ = s.ApplySwitchConfig(onConnection(t.Context(), "c3"), request); out.GetStatus().GetCode() != agenterrors.ROLLED_BACK {
+		t.Fatalf("a failed entry did not latch: %+v", out.GetStatus())
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
 	"io"
 	"maps"
 	"net/netip"
@@ -553,16 +554,28 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	m.configMutex.Lock()
-	defer m.configMutex.Unlock()
 	failure := func(err error) (*agent.NetworkResult, *agent.Status) {
 		return nil, agenterrors.NewErrorStatus(agenterrors.SERVER_ERROR, err.Error())
 	}
+	// waited answers a wait for a lock or for an artifact operation that did
+	// not end in time; nothing has been written then.
+	waited := func(err error) (*agent.NetworkResult, *agent.Status) {
+		if networkNotReady(err) {
+			return nil, agenterrors.NewErrorStatus(agenterrors.NOT_READY, "not written, the switch is busy: "+err.Error())
+		}
+		return failure(err)
+	}
+	// The wait for other calls ends with the request's (or the
+	// transaction's apply) time, like the waits for the journal locks.
+	if err := m.lockConfigMutex(ctx); err != nil {
+		return waited(fmt.Errorf("waiting for other configuration writes: %w", err))
+	}
+	defer m.configMutex.Unlock()
 	// Every cooperating writer acquires exactly this order, including recovery.
 	if m.journalDir != "" {
 		j, err := m.lockVLANAuthorityJournal(ctx)
 		if err != nil {
-			return failure(err)
+			return waited(err)
 		}
 		defer j.close()
 		if write {
@@ -574,7 +587,7 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	if m.breakoutJournalDir != "" {
 		j, err := m.lockBreakoutJournal(ctx)
 		if err != nil {
-			return failure(err)
+			return waited(err)
 		}
 		defer j.close()
 		record, err := loadBreakoutRecord(j)
@@ -591,7 +604,7 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 		var err error
 		journal, err = m.lockNetworkJournal(ctx)
 		if err != nil {
-			return failure(err)
+			return waited(err)
 		}
 		defer journal.close()
 		state, err = loadNetworkJournal(journal)
@@ -608,7 +621,7 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 			ctx = context.WithValue(ctx, artifactRecoveryKey{}, true)
 		}
 		if err := m.artifactAdmission(ctx); err != nil {
-			return failure(err)
+			return waited(err)
 		}
 	}
 	if r.Kind == "EVPN" && record != nil && len(record.EVPNMappings) > 0 && operation != "recover" {
@@ -860,6 +873,12 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	}
 	record.Pending = &networkPending{Request: *r, Activation: activation, Before: before, After: p.Desired, Owned: owned, PreHash: vlanAuthorityHash(db), PostHash: vlanAuthorityHash(post), BufferProof: p.BufferProof, BufferReapply: reapply}
 	if err := storeNetworkJournal(journal, state); err != nil {
+		if errors.Is(err, artifactstate.ErrReserved) {
+			// Refused before anything was written: an artifact operation
+			// started after the admission check above.
+			out, _ := fail(err.Error())
+			return out, agenterrors.NewErrorStatus(agenterrors.NOT_READY, "not written, an artifact operation started: "+err.Error())
+		}
 		return fail("pending network journal durability uncertain: " + err.Error())
 	}
 	return m.finishNetwork(ctx, journal, state, record, p, db, raw)
@@ -931,6 +950,31 @@ func (m *SonicAgent) networkPreflight(ctx context.Context, p *networkPlan) error
 		case <-time.After(networkPreflightRetry):
 		}
 	}
+}
+
+// errNetworkNotReady marks a failed preflight check of a runtime state
+// that is expected to recover by itself, such as a data-plane route or link
+// of the EVPN underlay. Inside a transaction it fails the entry as
+// NOT_READY instead of as a property of the generation.
+var errNetworkNotReady = errors.New("not ready")
+
+// networkNotReady reports whether a wait or admission check failed only
+// because another writer was busy: the wait ran out of time, or an artifact
+// operation holds its reservation.
+func networkNotReady(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, artifactstate.ErrReserved) || errors.Is(err, errNetworkNotReady)
+}
+
+// lockConfigMutex takes configMutex, or gives up when ctx ends.
+func (m *SonicAgent) lockConfigMutex(ctx context.Context) error {
+	for !m.configMutex.TryLock() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	return nil
 }
 
 type runtimeDeferredKey struct{}

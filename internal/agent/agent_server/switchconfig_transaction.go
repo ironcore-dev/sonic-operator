@@ -151,6 +151,12 @@ func (s *proxyServer) switchConfigPlan(request *pb.ApplySwitchConfigRequest, dig
 			}
 			*applied = s.dispatchSwitchConfig(ctx, request)
 			if (*applied).GetStatus().GetCode() != 0 {
+				if switchConfigNotReady(*applied) {
+					// Rolled back like any failed apply, but not latched
+					// (up to a bound): the generation is applied again
+					// once the switch is ready.
+					return fmt.Errorf("%w: %s", txn.ErrNotReady, (*applied).GetStatus().GetMessage())
+				}
 				return errors.New((*applied).GetStatus().GetMessage())
 			}
 			return nil
@@ -161,6 +167,25 @@ func (s *proxyServer) switchConfigPlan(request *pb.ApplySwitchConfigRequest, dig
 			return err
 		},
 	}
+}
+
+// switchConfigNotReady reports whether a generation failed only because the
+// switch was not ready for some of its entries: every entry that was
+// attempted and failed was answered NOT_READY, which means that nothing of
+// it was written. Entries that were not attempted (the apply time ran out
+// while an entry waited) do not count.
+func switchConfigNotReady(out *pb.ApplySwitchConfigResponse) bool {
+	failed := 0
+	for _, r := range out.GetResults() {
+		if !r.GetAttempted() || r.GetStatus().GetCode() == 0 {
+			continue
+		}
+		if r.GetStatus().GetCode() != agenterrors.NOT_READY {
+			return false
+		}
+		failed++
+	}
+	return failed > 0
 }
 
 // applySwitchConfigTransaction applies a validated generation through the
