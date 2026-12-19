@@ -70,6 +70,11 @@ type compileOutcome struct {
 	Observed bool   `json:"observed,omitempty"`
 	Reason   string `json:"reason"`
 	Message  string `json:"message"`
+	// Mappings are the SwitchVLANVNIs that the mappingSelector of a compiled
+	// SwitchEVPN or SwitchEVPNPeer selected into this generation, beyond its
+	// mappingRefs, in the compiler's order. SwitchConfig delivery sends them
+	// with the object (#147).
+	Mappings []string `json:"mappings,omitempty"`
 }
 
 // compileResult is the deterministic output of compileSwitchConfig.
@@ -136,7 +141,10 @@ type compiler struct {
 	evpnPeers    map[string]*api.SwitchConfigEVPNPeer
 	// dropped holds selected mappings left out of the generation, with the
 	// reason.
-	dropped     map[string]string
+	dropped map[string]string
+	// selected holds the mappings the mappingSelector of the EVPN object
+	// being compiled selected into the generation (compileOutcome.Mappings).
+	selected    []string
 	mlag        *api.SwitchConfigMLAG
 	acls        map[string]*api.SwitchConfigACLTable
 	qosMaps     map[string]*api.SwitchConfigQoSMap
@@ -253,6 +261,18 @@ func (c *compiler) run(schemaVersion int32) {
 		}
 		c.result.Outcomes[sourceID("VLANVNI", name)] = compileOutcome{Reason: compiledReasonNotRepresentable, Message: "left out: " + reason}
 	}
+	// A mapping that an EVPN object selected and a later one left out of the
+	// generation is not part of it.
+	for id, o := range c.result.Outcomes {
+		if len(o.Mappings) == 0 {
+			continue
+		}
+		o.Mappings = slices.DeleteFunc(o.Mappings, func(name string) bool { return c.dropped[name] != "" })
+		if len(o.Mappings) == 0 {
+			o.Mappings = nil
+		}
+		c.result.Outcomes[id] = o
+	}
 	c.result.Spec = c.assemble(schemaVersion)
 }
 
@@ -277,7 +297,11 @@ func (c *compiler) compileOne(s compileSource) {
 	case compileKindSystem:
 		outcome, err = c.compileSystem(s.Obj.(*api.SwitchSystem))
 	default:
+		c.selected = nil
 		outcome, err = c.compileNetwork(s.Kind, s.Obj)
+		if err == nil && outcome.Compiled && (s.Kind == "EVPN" || s.Kind == "EVPNPeer") && len(c.selected) > 0 {
+			outcome.Mappings = slices.Clone(c.selected)
+		}
 	}
 	if err != nil {
 		reason := compiledReasonInvalid
@@ -1103,6 +1127,7 @@ func (c *compiler) addEVPN(s *api.SwitchEVPNSpec) error {
 	for _, name := range selected {
 		mapped = append(mapped, c.vniObjects[name])
 	}
+	c.selected = selected
 	for _, m := range mapped {
 		c.vlans[m.VLANID].L2VNI.Advertise = true
 	}
@@ -1163,6 +1188,7 @@ func (c *compiler) addEVPNPeer(s *api.SwitchEVPNPeerSpec) error {
 				continue
 			}
 			imports, exports = i, e
+			c.selected = append(c.selected, name)
 		}
 	}
 	if s.Role != "Transit" && len(imports) == 0 && len(exports) == 0 {

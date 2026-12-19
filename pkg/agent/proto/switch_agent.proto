@@ -19,6 +19,11 @@ message GetDeviceInfoResponse {
   string sonic_os_version = 4;
   string asic_type = 5;
   uint32 readiness = 6;
+  // push_delivery is set by an agent that serves push delivery: it runs
+  // without --switchlet and applies nothing on its own. An agent that runs
+  // as switchlet, or one that predates the field, leaves it unset, so the
+  // manager never takes an unset field as evidence of a push agent.
+  bool push_delivery = 7;
 }
 
 

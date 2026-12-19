@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 
 	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
@@ -381,10 +382,8 @@ func (j *vlanAuthorityJournal) checkPendingMode(id uint32, allowRecovery bool) e
 // but allow confirmed ownership on unrelated configuration.
 func (m *SonicAgent) lockOrdinaryConfig(ctx context.Context, id uint32) (func(), *agent.Status) {
 	for !m.configMutex.TryLock() {
-		select {
-		case <-ctx.Done():
-			return nil, agenterrors.NewErrorStatus(agenterrors.SERVER_ERROR, ctx.Err().Error())
-		case <-time.After(5 * time.Millisecond):
+		if err := txn.Backoff(ctx, 5*time.Millisecond); err != nil {
+			return nil, agenterrors.NewErrorStatus(agenterrors.SERVER_ERROR, err.Error())
 		}
 	}
 	if err := ctx.Err(); err != nil {
