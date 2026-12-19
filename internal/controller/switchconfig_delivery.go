@@ -126,6 +126,16 @@ const (
 // repeated after an interval, over a new connection each time. A non-empty
 // problem means the confirmation could not be sent; results and err are
 // always those of the last send.
+//
+// Confirm-only (#194): once the agent reported that it honours confirm-only
+// requests, every re-send is confirm-only, so that a re-send that reaches an
+// agent which lost the transaction (it restarted and rolled back) never
+// starts a new one: it is answered NOT_IN_FLIGHT, and the next round checks
+// the entries again before it sends them. A confirm-only send that the agent
+// answers CONFIRMATION_REQUIRED without reporting confirm-only support was
+// applied as a new transaction by an agent that ignores the flag (for
+// example an older build after a downgrade): it is never confirmed, and the
+// switch rolls it back at its deadline.
 func (d *SwitchConfigDelivery) confirm(ctx context.Context, connect func() (agentclient.SwitchConfigClient, string), delivery *agent.SwitchConfigDelivery, results []agent.SwitchConfigEntryResult, report *agent.SwitchConfigReport, err error) ([]agent.SwitchConfigEntryResult, *agent.SwitchConfigReport, string, error) {
 	interval, timeout := d.ConfirmInterval, d.ConfirmTimeout
 	if interval <= 0 {
@@ -133,6 +143,15 @@ func (d *SwitchConfigDelivery) confirm(ctx context.Context, connect func() (agen
 	}
 	if timeout <= 0 {
 		timeout = switchConfigConfirmTimeout
+	}
+	if confirmOnlyIgnored(delivery, results, report, err) {
+		return results, report, confirmOnlyIgnoredProblem, err
+	}
+	resend := delivery
+	if report != nil && report.ConfirmOnlySupported && !delivery.ConfirmOnly {
+		only := *delivery
+		only.ConfirmOnly = true
+		resend = &only
 	}
 	for stop := time.Now().Add(timeout); results != nil && agentclient.SwitchConfigStatusCode(err) == agenterrors.CONFIRMATION_REQUIRED && time.Now().Before(stop); {
 		select {
@@ -145,7 +164,7 @@ func (d *SwitchConfigDelivery) confirm(ctx context.Context, connect func() (agen
 			return results, report, fmt.Sprintf("a new connection failed (%s)", problem), err
 		}
 		var confirmed *agent.SwitchConfigReport
-		results, confirmed, err = applySwitchConfig(ctx, deliverer, delivery)
+		results, confirmed, err = applySwitchConfig(ctx, deliverer, resend)
 		if confirmed != nil {
 			// The confirmation does not apply again; keep what the apply
 			// deleted, and take the ownership state of the confirmation.
@@ -153,8 +172,23 @@ func (d *SwitchConfigDelivery) confirm(ctx context.Context, connect func() (agen
 			confirmed.DeleteBlocked = append(confirmed.DeleteBlocked, report.GetDeleteBlocked()...)
 			report = confirmed
 		}
+		if confirmOnlyIgnored(resend, results, confirmed, err) {
+			return results, report, confirmOnlyIgnoredProblem, err
+		}
 	}
 	return results, report, "", err
+}
+
+// confirmOnlyIgnoredProblem is the problem confirm reports when the agent
+// ignored a confirm-only send.
+const confirmOnlyIgnoredProblem = "the agent does not honour confirm-only requests (it answered one without confirm_only_supported, so it may have applied it as a new transaction); it is not confirmed"
+
+// confirmOnlyIgnored reports whether the agent answered a confirm-only send
+// with CONFIRMATION_REQUIRED without reporting confirm-only support: an agent
+// that does not know the flag applied it as a new transaction, which must not
+// be confirmed (#194).
+func confirmOnlyIgnored(sent *agent.SwitchConfigDelivery, results []agent.SwitchConfigEntryResult, report *agent.SwitchConfigReport, err error) bool {
+	return sent.ConfirmOnly && results != nil && agentclient.SwitchConfigStatusCode(err) == agenterrors.CONFIRMATION_REQUIRED && (report == nil || !report.ConfirmOnlySupported)
 }
 
 // applySwitchConfig sends one delivery and returns the agent's
