@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
 
@@ -325,10 +326,8 @@ func (m *SonicAgent) DeleteNetworkClaim(ctx context.Context, kind, ownerID strin
 // is pending, and returns the locked network journal.
 func (m *SonicAgent) lockNetworkWriters(ctx context.Context) (*vlanAuthorityJournal, func(), error) {
 	for !m.configMutex.TryLock() {
-		select {
-		case <-ctx.Done():
-			return nil, nil, ctx.Err()
-		case <-time.After(5 * time.Millisecond):
+		if err := txn.Backoff(ctx, 5*time.Millisecond); err != nil {
+			return nil, nil, err
 		}
 	}
 	var closers []func()

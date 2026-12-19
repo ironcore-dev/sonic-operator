@@ -724,13 +724,28 @@ func TestSwitchConfigTransactionNotReadyEntryDoesNotLatch(t *testing.T) {
 }
 
 // A generation whose own entries take most of the apply time, so that a
-// later entry's wait for a lock runs out the time, does not fit into the
-// transaction: it is latched at once like any other failure. A wait for
-// another writer that takes most of the apply time is NOT_READY and is not
-// latched (#180).
+// later entry runs out the time, does not fit into the transaction: once
+// that happened twice in a row it is latched like any other failure. Time
+// spent waiting for other writers' locks is the switch being busy, whichever
+// entry waited and whether it succeeded: such a generation is NOT_READY and
+// is not latched (#180).
 func TestSwitchConfigTransactionTooSlowGenerationLatches(t *testing.T) {
 	const deadline = 800 * time.Millisecond // apply time: 600 ms
-	run := func(t *testing.T, work time.Duration) (*pb.ApplySwitchConfigResponse, txn.Status) {
+	// lockWait waits for a lock another writer holds, for d or until ctx
+	// ends, as the backends do (txn.Backoff).
+	lockWait := func(ctx context.Context, d time.Duration) {
+		for end := time.Now().Add(d); time.Now().Before(end); {
+			if txn.Backoff(ctx, 5*time.Millisecond) != nil {
+				return
+			}
+		}
+	}
+	notReady := func(ctx context.Context) *agent.Status {
+		return agenterrors.NewErrorStatus(agenterrors.NOT_READY, "not written, the switch is busy: "+ctx.Err().Error())
+	}
+	// a writes successfully after its own work and a lock wait; b runs
+	// out the apply time, with its own work or waiting for a lock.
+	run := func(t *testing.T, aWork, aLock time.Duration, bLock bool) []*pb.ApplySwitchConfigResponse {
 		t.Helper()
 		b := &txBackend{applied: map[string]bool{}, saved: map[string]bool{}}
 		dir := filepath.Join(t.TempDir(), "txn")
@@ -747,35 +762,54 @@ func TestSwitchConfigTransactionTooSlowGenerationLatches(t *testing.T) {
 		b.guard = e.Guard
 		s := &proxyServer{SwitchAgent: b, transactions: e}
 		b.wait = map[string]func(context.Context) *agent.Status{
-			// a: the generation's own work.
-			"a": func(context.Context) *agent.Status { time.Sleep(work); return nil }, //nolint:unparam // the hook type returns a status; a writes successfully
-			// b: a lock wait that runs out the apply time.
+			"a": func(ctx context.Context) *agent.Status { //nolint:unparam // the hook type returns a status; a writes successfully
+				time.Sleep(aWork)
+				lockWait(ctx, aLock)
+				return nil
+			},
 			"b": func(ctx context.Context) *agent.Status {
-				<-ctx.Done()
-				return agenterrors.NewErrorStatus(agenterrors.NOT_READY, "not written, the switch is busy: "+ctx.Err().Error())
+				if bLock {
+					lockWait(ctx, time.Hour)
+				} else {
+					<-ctx.Done()
+				}
+				return notReady(ctx)
 			},
 		}
-		out, _ := s.ApplySwitchConfig(onConnection(t.Context(), "c1"), switchConfigRequest([2]string{"VRF", "a"}, [2]string{"VRF", "b"}))
-		st, err := e.Status(t.Context())
-		if err != nil {
-			t.Fatal(err)
+		var outs []*pb.ApplySwitchConfigResponse
+		for _, conn := range []string{"c1", "c2"} {
+			out, _ := s.ApplySwitchConfig(onConnection(t.Context(), conn), switchConfigRequest([2]string{"VRF", "a"}, [2]string{"VRF", "b"}))
+			if b.applied["a"] || b.saved["a"] {
+				t.Fatal("entry a not rolled back, or saved")
+			}
+			outs = append(outs, out)
 		}
-		if b.applied["a"] || b.saved["a"] {
-			t.Fatal("entry a not rolled back, or saved")
+		return outs
+	}
+	retried := func(t *testing.T, out *pb.ApplySwitchConfigResponse, attempt int) {
+		t.Helper()
+		if out.GetStatus().GetCode() == agenterrors.ROLLED_BACK || !strings.Contains(out.GetStatus().GetMessage(), fmt.Sprintf("attempt %d of", attempt)) {
+			t.Fatalf("apply %d latched the generation: %+v", attempt, out.GetStatus())
 		}
-		return out, st
 	}
 	t.Run("slow", func(t *testing.T) {
-		out, st := run(t, 400*time.Millisecond)
-		if out.GetStatus().GetCode() != agenterrors.ROLLED_BACK || st.Failed == nil {
-			t.Fatalf("a too slow generation was not latched: %+v %+v", out.GetStatus(), st)
+		outs := run(t, 400*time.Millisecond, 0, false)
+		retried(t, outs[0], 1)
+		if outs[1].GetStatus().GetCode() != agenterrors.ROLLED_BACK || !strings.Contains(outs[1].GetStatus().GetMessage(), "does not fit") {
+			t.Fatalf("a generation too slow twice in a row was not latched: %+v", outs[1].GetStatus())
 		}
 	})
 	t.Run("busy", func(t *testing.T) {
-		out, st := run(t, 0)
-		if code := out.GetStatus().GetCode(); code == agenterrors.ROLLED_BACK || st.Failed != nil || !strings.Contains(out.GetStatus().GetMessage(), "attempt 1 of") {
-			t.Fatalf("a busy switch latched the generation: %+v %+v", out.GetStatus(), st)
-		}
+		outs := run(t, 0, 0, true)
+		retried(t, outs[0], 1)
+		retried(t, outs[1], 2)
+	})
+	// a succeeds, but waited most of the apply time for a lock; b then
+	// runs out the rest by its own work.
+	t.Run("contended", func(t *testing.T) {
+		outs := run(t, 0, 400*time.Millisecond, false)
+		retried(t, outs[0], 1)
+		retried(t, outs[1], 2)
 	})
 }
 

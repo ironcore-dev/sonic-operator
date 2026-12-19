@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"time"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
 	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
@@ -93,15 +92,6 @@ func (s *proxyServer) ApplySwitchConfig(ctx context.Context, request *pb.ApplySw
 
 // dispatchSwitchConfig dispatches every entry of a validated request.
 func (s *proxyServer) dispatchSwitchConfig(ctx context.Context, request *pb.ApplySwitchConfigRequest) *pb.ApplySwitchConfigResponse {
-	out, _ := s.dispatchSwitchConfigTimed(ctx, request)
-	return out
-}
-
-// dispatchSwitchConfigTimed is dispatchSwitchConfig that also returns how
-// long the backend took for each entry, in request order (zero for an entry
-// it was not called for).
-func (s *proxyServer) dispatchSwitchConfigTimed(ctx context.Context, request *pb.ApplySwitchConfigRequest) (*pb.ApplySwitchConfigResponse, []time.Duration) {
-	took := make([]time.Duration, len(request.GetEntries()))
 	out := &pb.ApplySwitchConfigResponse{Status: &pb.Status{}, Generation: request.GetGeneration()}
 	var failure, interrupted *pb.Status
 	failures := 0
@@ -140,9 +130,7 @@ func (s *proxyServer) dispatchSwitchConfigTimed(ctx context.Context, request *pb
 			continue
 		}
 		result.Attempted = true
-		began := time.Now()
 		response, err := resource(i)
-		took[i] = time.Since(began)
 		switch {
 		case err != nil:
 			result.Status = &pb.Status{Code: agenterrors.SERVER_ERROR, Message: err.Error()}
@@ -172,5 +160,5 @@ func (s *proxyServer) dispatchSwitchConfigTimed(ctx context.Context, request *pb
 	case interrupted != nil:
 		out.Status = interrupted
 	}
-	return out, took
+	return out
 }
