@@ -411,9 +411,13 @@ func (e *Engine) notReady(st *state, ent *Entry) (string, bool) {
 }
 
 // retried counts one more attempt of ent's generation that ended without a
-// verdict on the generation, and returns the count.
+// verdict on the generation, and returns the count. The count is kept per
+// generation number, whatever the entry set (#180): the manager sends a
+// different set of the same generation when an object becomes stageable or
+// not (an EVPN underlay that flaps) or its limit per transaction cuts the set
+// differently, and the bound must hold across those sets, as the latch does.
 func (e *Engine) retried(st *state, ent *Entry) int {
-	if st.Crashes == nil || !st.Crashes.Generation.Same(ent.Generation) {
+	if st.Crashes == nil || !st.Crashes.Generation.SameNumber(ent.Generation) {
 		st.Crashes = &Crashes{Generation: ent.Generation}
 	}
 	st.Crashes.Count++
@@ -840,7 +844,7 @@ func (e *Engine) persist(ctx context.Context, st *state) (Report, error) {
 	}
 	g := ent.Generation
 	st.Applied = &g
-	if st.Crashes != nil && st.Crashes.Generation.Same(g) {
+	if st.Crashes != nil && st.Crashes.Generation.SameNumber(g) {
 		st.Crashes = nil
 	}
 	st.Entry = nil

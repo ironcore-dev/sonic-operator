@@ -136,12 +136,9 @@ func (e *Engine) Watch(ctx context.Context) (bool, error) {
 // countCrash records that a restart or reboot interrupted ent and sets its
 // rollback reason. The generation is latched once MaxCrashes is reached.
 func (e *Engine) countCrash(st *state, ent *Entry, cause string) {
-	if st.Crashes == nil || !st.Crashes.Generation.Same(ent.Generation) {
-		st.Crashes = &Crashes{Generation: ent.Generation}
-	}
-	st.Crashes.Count++
-	ent.Latch = st.Crashes.Count >= e.opts.MaxCrashes
-	ent.Reason = fmt.Sprintf("%s during phase %s (attempt %d of %d)", cause, ent.Phase, st.Crashes.Count, e.opts.MaxCrashes)
+	n := e.retried(st, ent)
+	ent.Latch = n >= e.opts.MaxCrashes
+	ent.Reason = fmt.Sprintf("%s during phase %s (attempt %d of %d)", cause, ent.Phase, n, e.opts.MaxCrashes)
 }
 
 // HeartbeatWatchdog is the agent's view of the independent watchdog. It is
