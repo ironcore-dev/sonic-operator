@@ -63,6 +63,15 @@ enrolled switch, a SwitchConfig generation may be applied but not confirmed,
 and saving the whole running configuration would make it survive its rollback
 after a reboot.
 
+When a container runs the agent with `--host-unit-dir`, the hostname save holds
+the agent's save lock (`.config-save.lock` in that directory, as the host sees
+it) around its read and rewrite of `config_db.json`. The agent saves the running
+configuration only while it holds the same lock, so a save by an agent that is
+still running cannot be overwritten with the content from before it. The
+script waits up to 120 seconds for the lock. A missing `config_db.json`, or one
+that is not a JSON object, stops the script with a message that says so; the
+file is not created or changed, and enrollment does not start.
+
 ```yaml
 apiVersion: sonic.k8c.io/v1alpha1
 kind: Switch

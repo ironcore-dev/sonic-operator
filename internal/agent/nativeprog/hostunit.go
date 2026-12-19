@@ -105,6 +105,12 @@ func (d HostDir) inputFile(p string) (string, bool) {
 	return d.HostPath(p)
 }
 
+// ConfigSaveLock is the file in the host unit directory whose flock the
+// agent holds while it saves the running configuration, and the generated
+// ZTP script while it rewrites the saved configuration's hostname. It is
+// neither a unit's directory nor an input file, so removeEnded keeps it.
+const ConfigSaveLock = ".config-save.lock"
+
 // inputPrefix names the files InputFile writes.
 const inputPrefix = ".input-"
 

@@ -156,6 +156,10 @@ docker run ... -v /var/lib/sonic-operator-host-units:/var/lib/sonic-operator-hos
   not mode 0700 and holds files or has a sticky bit; it never changes the mode
   of such a directory. A missing or empty directory is created or made 0700.
   The generated ZTP script refuses a shared system directory as well.
+- The agent saves the running configuration (`config save` over D-Bus) only
+  while it holds an flock on `.config-save.lock` in `--host-unit-dir`. The
+  generated ZTP script holds the same lock while it writes the hostname into
+  `config_db.json` (see [Provisioning](provisioning.md#generated-ztp-mode)).
 - `sonic-cfggen` renders only the switch's own templates and the agent's
   template input files (`.input-*` directly in `--host-unit-dir`), never
   another file in that directory.

@@ -31,6 +31,10 @@ type generatedModeTemplateData struct {
 	// EnrollmentSkipped says why a switch that enrolls gets no bootstrap.
 	EnrollmentSkipped string
 	Containers        []generatedModeContainerData
+	// ConfigSaveLock is the host path of the agent's config save lock (in
+	// its host unit directory), which the hostname save holds; empty when
+	// no container has a host unit directory.
+	ConfigSaveLock string
 }
 
 type generatedModeEnrollmentData struct {
@@ -166,6 +170,9 @@ func buildGeneratedModeTemplateData(
 			containerData.ControlKubeconfigPath = "/etc/sonic-operator/credentials/" + container.Name + "/control-kubeconfig"
 		}
 		data.Containers = append(data.Containers, containerData)
+		if data.ConfigSaveLock == "" && unitDir != "" {
+			data.ConfigSaveLock = path.Join(unitDir, nativeprog.ConfigSaveLock)
+		}
 	}
 
 	return data, nil
