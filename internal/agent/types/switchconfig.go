@@ -49,6 +49,12 @@ type SwitchConfigDelivery struct {
 	// RequireTransaction makes the agent refuse the delivery unless it
 	// applies it through its transaction engine.
 	RequireTransaction bool
+	// ConfirmOnly makes the agent only confirm the transaction of this
+	// generation in flight whose entries the delivery carries unchanged; it
+	// starts no transaction and writes nothing else, and answers
+	// NOT_IN_FLIGHT when there is no such transaction. Only an agent that
+	// reported SwitchConfigReport.ConfirmOnlySupported honours it.
+	ConfirmOnly bool
 }
 
 // SwitchConfigOwnership is the ownership section of a delivery.
@@ -115,6 +121,9 @@ type SwitchConfigReport struct {
 	// Transactional is set when the agent applied the delivery through its
 	// transaction engine.
 	Transactional bool
+	// ConfirmOnlySupported is set by an agent that honours
+	// SwitchConfigDelivery.ConfirmOnly.
+	ConfirmOnlySupported bool
 }
 
 // GetDeleted returns Deleted; nil-safe.

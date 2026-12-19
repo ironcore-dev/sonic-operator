@@ -47,6 +47,13 @@ const (
 	// a transaction the generation is rolled back without being latched,
 	// up to a bound, so that a later delivery applies it again.
 	NOT_READY = 306
+	// NOT_IN_FLIGHT: the request was confirm-only (confirm_only) and no
+	// transaction of its generation whose entries it carries unchanged is in
+	// flight, for example because an agent restart rolled it back. Nothing
+	// was written; the request is not applied as a new transaction. When
+	// the request carried more entries than the transaction it confirmed,
+	// the others were not applied either.
+	NOT_IN_FLIGHT = 307
 )
 
 func NewErrorStatus(code uint32, message string) *agent.Status {

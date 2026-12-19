@@ -32,6 +32,7 @@ func TestSwitchConfigDeliveryRestagesTheGenerationInFlight(t *testing.T) {
 	entry := &stagedEntry{id: id, kind: "VRF", obj: obj.DeepCopyObject().(client.Object), sw: sw.DeepCopy(), target: target, request: request, fresh: func() error { return peerChanged }}
 	awaiting := &agentclient.SwitchConfigStatusError{Code: agenterrors.CONFIRMATION_REQUIRED, Message: "confirm over a new connection"}
 	answered := []agent.SwitchConfigEntryResult{{Source: id, Attempted: true}}
+	confirmOnly := &agent.SwitchConfigReport{Transactional: true, ConfirmOnlySupported: true}
 
 	// failedRound is a round in which staging the object failed, as for an
 	// MLAG peer whose agent does not answer.
@@ -52,13 +53,27 @@ func TestSwitchConfigDeliveryRestagesTheGenerationInFlight(t *testing.T) {
 	if restaged(d, sc, failedRound(true)) {
 		t.Fatal("restaged without a generation in flight")
 	}
-	d.rememberInFlight(sc, []*stagedEntry{entry}, answered, awaiting)
+	// An agent that does not honour confirm-only requests would apply the
+	// entry as a new transaction if it rolled the generation back (#179).
+	d.rememberInFlight(sc, []*stagedEntry{entry}, answered, &agent.SwitchConfigReport{Transactional: true}, awaiting)
+	if restaged(d, sc, failedRound(true)) {
+		t.Fatal("restaged for an agent that does not honour confirm-only requests")
+	}
+	d.rememberInFlight(sc, []*stagedEntry{entry}, answered, confirmOnly, awaiting)
 	report := failedRound(true)
+	if report.confirmOnly([]*stagedEntry{entry}) {
+		t.Fatal("a round without a restaged entry is confirm-only")
+	}
 	if !restaged(d, sc, report) {
 		t.Fatal("the entry of the generation in flight was not sent again")
 	}
 	if s := report.sources[id]; s.status != metav1.ConditionUnknown {
 		t.Fatalf("restaged source reported as %+v", s)
+	}
+	// The round that carries it is sent confirm-only, so that it never
+	// starts a new transaction without the checks it skipped (#179).
+	if !report.confirmOnly([]*stagedEntry{entry}) {
+		t.Fatal("a round with a restaged entry is not confirm-only")
 	}
 	if restaged(d, sc, failedRound(false)) {
 		t.Fatal("restaged although the switch does not hold its configuration (the transaction may be gone)")
@@ -86,12 +101,18 @@ func TestSwitchConfigDeliveryRestagesTheGenerationInFlight(t *testing.T) {
 	if restaged(d, sc, failedRound(true)) {
 		t.Fatal("restaged although the object changed")
 	}
-	// Any other answer forgets the generation in flight.
-	d.rememberInFlight(sc, []*stagedEntry{entry}, answered, nil)
+	// Any other answer forgets the generation in flight, also a
+	// confirm-only send that found nothing in flight.
+	d.rememberInFlight(sc, []*stagedEntry{entry}, answered, confirmOnly, nil)
 	if _, ok := d.inflight[sc.Name]; ok {
 		t.Fatal("an applied generation is still kept")
 	}
-	d.rememberInFlight(sc, []*stagedEntry{entry}, answered, awaiting)
+	d.rememberInFlight(sc, []*stagedEntry{entry}, answered, confirmOnly, awaiting)
+	d.rememberInFlight(sc, []*stagedEntry{entry}, answered, confirmOnly, &agentclient.SwitchConfigStatusError{Code: agenterrors.NOT_IN_FLIGHT, Message: "not in flight"})
+	if _, ok := d.inflight[sc.Name]; ok {
+		t.Fatal("a generation the switch no longer holds in flight is still kept")
+	}
+	d.rememberInFlight(sc, []*stagedEntry{entry}, answered, confirmOnly, awaiting)
 	d.forget(sc.Name)
 	if _, ok := d.inflight[sc.Name]; ok {
 		t.Fatal("a deleted switch is still kept")

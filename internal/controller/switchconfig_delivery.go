@@ -554,6 +554,10 @@ type deliveryReport struct {
 	// deferred: entries were left for the next round because one
 	// delivery carries at most switchConfigMaxEVPNEntries EVPN entries.
 	deferred bool
+	// restaged holds the IDs of the entries restageInFlight sent again
+	// without this round's checks; a delivery that carries one is
+	// confirm-only (confirmOnly).
+	restaged map[string]bool
 	// resendFailed is set, instead of round, when a delivery of the
 	// ownership only that resent the claims of a generation already
 	// applied, whose ownership the switch accepted
@@ -576,6 +580,18 @@ func (r *deliveryReport) settled() bool {
 // deferred to the next round (limitEVPNEntries).
 func (r *deliveryReport) continues() bool {
 	return r != nil && r.deferred && r.round == nil
+}
+
+// confirmOnly reports whether a delivery of staged must be confirm-only: it
+// carries an entry that restageInFlight sent again without this round's
+// checks.
+func (r *deliveryReport) confirmOnly(staged []*stagedEntry) bool {
+	for _, e := range staged {
+		if r.restaged[e.id] {
+			return true
+		}
+	}
+	return false
 }
 
 // failRound records the outcome of the round as a whole and the same state
@@ -739,12 +755,14 @@ func recordSend(st *api.SwitchConfigStatus, generation int64) {
 
 // rememberInFlight keeps the entries of a send that the switch applied and
 // verified and that still awaits its confirmation, or forgets them once
-// the switch answered anything else for the switch.
-func (d *SwitchConfigDelivery) rememberInFlight(sc *api.SwitchConfig, staged []*stagedEntry, results []agent.SwitchConfigEntryResult, err error) {
+// the switch answered anything else for the switch. They are kept only when
+// the agent honours confirm-only requests (report.ConfirmOnlySupported):
+// restageInFlight sends them again only in such a request.
+func (d *SwitchConfigDelivery) rememberInFlight(sc *api.SwitchConfig, staged []*stagedEntry, results []agent.SwitchConfigEntryResult, report *agent.SwitchConfigReport, err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	switch {
-	case results != nil && agentclient.SwitchConfigStatusCode(err) == agenterrors.CONFIRMATION_REQUIRED && len(staged) > 0:
+	case results != nil && agentclient.SwitchConfigStatusCode(err) == agenterrors.CONFIRMATION_REQUIRED && len(staged) > 0 && report != nil && report.ConfirmOnlySupported:
 		if d.inflight == nil {
 			d.inflight = map[string]inflightDelivery{}
 		}
@@ -780,6 +798,13 @@ func (d *SwitchConfigDelivery) rememberInFlight(sc *api.SwitchConfig, staged []*
 //   - the checks that guard any write pass again: claims, target, and the
 //     objects it depends on (for MLAG, the peer's objects) are unchanged
 //     since the send. A peer whose objects changed still prevents it.
+//
+// The local and peer checks that this round's staging failed are not
+// repeated, and the observation may be stale: the switch can have rolled
+// the transaction back since, for example after an agent restart. So a
+// round that carries such an entry is sent confirm-only (#179): the switch
+// confirms the transaction still in flight and never starts a new one from
+// it; it answers NOT_IN_FLIGHT, with nothing written, when there is none.
 func (d *SwitchConfigDelivery) restageInFlight(ctx context.Context, sc *api.SwitchConfig, sources []compileSource, staged []*stagedEntry, report *deliveryReport) []*stagedEntry {
 	d.mu.Lock()
 	prior, ok := d.inflight[sc.Name]
@@ -822,6 +847,10 @@ func (d *SwitchConfigDelivery) restageInFlight(ctx context.Context, sc *api.Swit
 		report.sources[id] = pendingApply(fmt.Sprintf("Sent again unchanged to confirm generation %d, which the switch applied and verified; staging it again failed: %s", sc.Generation, state.message))
 		out = append(out, e)
 		restaged = true
+		if report.restaged == nil {
+			report.restaged = map[string]bool{}
+		}
+		report.restaged[id] = true
 	}
 	if !restaged {
 		return staged
@@ -1151,7 +1180,7 @@ func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, s
 	if err := d.writeStatus(ctx, sc, func(st *api.SwitchConfigStatus) { recordSend(st, sc.Generation) }); err != nil {
 		return err
 	}
-	delivery := &agent.SwitchConfigDelivery{SwitchConfigUID: string(sc.UID), Generation: sc.Generation, Ownership: ownership, RequireTransaction: d.recoveryOnSwitch()}
+	delivery := &agent.SwitchConfigDelivery{SwitchConfigUID: string(sc.UID), Generation: sc.Generation, Ownership: ownership, RequireTransaction: d.recoveryOnSwitch(), ConfirmOnly: report.confirmOnly(staged)}
 	for _, e := range staged {
 		delivery.Entries = append(delivery.Entries, agent.SwitchConfigEntry{Source: e.id, Network: e.request})
 	}
@@ -1171,7 +1200,7 @@ func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, s
 		return nil
 	}
 	results, switchReport, problem, err = d.confirm(ctx, connect, delivery, results, switchReport, err)
-	d.rememberInFlight(sc, staged, results, err)
+	d.rememberInFlight(sc, staged, results, switchReport, err)
 	if refused, ok := switchletRefused(sw.Name, err); ok {
 		// Refused before any handler ran: the outcome is known, nothing
 		// was written. The round fails as a whole, also a delivery of the
@@ -1229,6 +1258,13 @@ func recordAnswer(staged []*stagedEntry, results []agent.SwitchConfigEntryResult
 		return
 	case agenterrors.CONFIRMATION_REQUIRED:
 		report.failRound(staged, pendingApply(fmt.Sprintf("Applied by the switch, not confirmed: %v", err)))
+		return
+	case agenterrors.NOT_IN_FLIGHT:
+		// A confirm-only send found no transaction to confirm, or carried
+		// entries beyond it: nothing more was written. The generation in
+		// flight is forgotten (rememberInFlight), so the next round sends
+		// only what it can check again.
+		report.failRound(staged, pendingApply(fmt.Sprintf("Sent only to confirm the transaction in flight: %v", err)))
 		return
 	case agenterrors.ROLLED_BACK:
 		report.rolledBack = true

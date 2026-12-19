@@ -82,7 +82,7 @@ func (c *defaultSwitchAgentClient) ApplySwitchConfigReport(ctx context.Context, 
 	if err := agent.ValidateSwitchConfigDelivery(d); err != nil {
 		return nil, nil, err
 	}
-	wire := &pb.ApplySwitchConfigRequest{SwitchConfigUid: d.SwitchConfigUID, Generation: d.Generation, Ownership: SwitchConfigOwnershipToProto(d.Ownership), RequireTransaction: d.RequireTransaction}
+	wire := &pb.ApplySwitchConfigRequest{SwitchConfigUid: d.SwitchConfigUID, Generation: d.Generation, Ownership: SwitchConfigOwnershipToProto(d.Ownership), RequireTransaction: d.RequireTransaction, ConfirmOnly: d.ConfirmOnly}
 	for _, e := range d.Entries {
 		wire.Entries = append(wire.Entries, &pb.SwitchConfigEntry{Source: e.Source, Network: &pb.NetworkRequest{Kind: e.Network.Kind, OwnerId: e.Network.OwnerID, SpecJson: e.Network.Spec}})
 	}
@@ -96,7 +96,7 @@ func (c *defaultSwitchAgentClient) ApplySwitchConfigReport(ctx context.Context, 
 	if results == nil {
 		return nil, nil, err
 	}
-	report := &agent.SwitchConfigReport{Ownership: resp.GetOwnership(), Deleted: resp.GetDeleted(), DeleteBlocked: resp.GetDeleteBlocked(), Transactional: resp.GetTransactional()}
+	report := &agent.SwitchConfigReport{Ownership: resp.GetOwnership(), Deleted: resp.GetDeleted(), DeleteBlocked: resp.GetDeleteBlocked(), Transactional: resp.GetTransactional(), ConfirmOnlySupported: resp.GetConfirmOnlySupported()}
 	return results, report, err
 }
 
