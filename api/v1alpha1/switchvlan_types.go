@@ -60,7 +60,6 @@ type SwitchVLANMember struct {
 }
 
 // SwitchVLANSpec declares a VLAN and the members that must exist.
-// +kubebuilder:validation:XValidation:rule="!has(self.reconcilePolicy) || self.reconcilePolicy != 'Owned' || !has(self.deletionPolicy) || self.deletionPolicy != 'Delete'",message="deletionPolicy Delete requires reconcilePolicy Authoritative"
 type SwitchVLANSpec struct {
 	// SwitchRef is immutable. Only one CR may claim a switch/VLAN pair.
 	// +required
@@ -86,8 +85,14 @@ type SwitchVLANSpec struct {
 	// +optional
 	// +kubebuilder:default=Additive
 	ReconcilePolicy VLANReconcilePolicy `json:"reconcilePolicy,omitempty"`
-	// DeletionPolicy defaults to Orphan. Delete applies only to agent-confirmed
-	// ownership by this CR UID, with all authoritative write gates enabled.
+	// DeletionPolicy defaults to Orphan, which leaves the VLAN and its members
+	// on the switch. Delete under Authoritative deletes the VLAN, and applies
+	// only to agent-confirmed ownership by this CR UID, with all authoritative
+	// write gates enabled. Delete under Owned removes the members and the VLAN
+	// that the operator added, once the SwitchVLAN is gone, and keeps a VLAN
+	// that still has other members or is still used; it needs the manager
+	// flags --deliver-switchconfig and --switchconfig-ownership. Under
+	// Additive it has no effect.
 	// +optional
 	// +kubebuilder:default=Orphan
 	DeletionPolicy VLANDeletionPolicy `json:"deletionPolicy,omitempty"`
