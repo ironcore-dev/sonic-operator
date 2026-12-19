@@ -543,8 +543,14 @@ vlab::wait_for 180 5 "${name} to wait for the OID of ${port}" says "has no OID f
 }
 vlab::log "${name}: $(message)"
 [[ "$(rows "${children[@]}")" == "${before}" ]] || vlab::die "the breakout without an OID changed PORT entries"
+# Observe while the OID goes back: the controller retries failed requests
+# with a growing backoff, and a successful observation resets it, so the
+# split below starts at once (as in step 3).
+kubectl patch switchportbreakout "${name}" --type merge -p '{"spec":{"managementPolicy":"Observe"}}' >/dev/null
 db COUNTERS_DB HSET COUNTERS_PORT_NAME_MAP "'${port}'" "'${removed_oid}'" >/dev/null
 removed_oid=""
+sleep 10
+kubectl patch switchportbreakout "${name}" --type merge -p '{"spec":{"managementPolicy":"Manage"}}' >/dev/null
 
 # 4. Split (the request of 3b, now with the OID back).
 split_done() {
