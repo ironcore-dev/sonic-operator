@@ -2536,19 +2536,38 @@ func (r *SubnetReconciler) finalizeSubnet(ctx context.Context, owner intentOwner
 	var deleting []*api.SwitchVLAN
 	extra := map[holdKey][]api.SwitchVLANMember{}
 	var unproven []*api.SwitchVLAN
+	var usedElsewhere func(sw string) (map[string]bool, error)
 	for i := range vlans.Items {
 		v := &vlans.Items[i]
 		sw := v.Spec.SwitchRef.Name
 		if !provenBy(owner.status, v) {
 			if claimsOwner(v, subnet) && controllerutil.ContainsFinalizer(v, intentVLANFinalizer) {
-				if len(v.Spec.Members) > 0 {
+				members := v.Spec.Members
+				if len(members) > 0 {
 					own := announced(owner.status, v) && onlyOwnedBy(owner, v) && subnet.Status.VLANID != 0 && v.Spec.VLANID == subnet.Status.VLANID
 					if !own {
-						problems = append(problems, fmt.Sprintf("SwitchVLAN %s (VLAN %d on switch %s) names the Subnet as its controller, but its status does not record it; its VLAN and members %s are held, never recorded",
-							v.Name, v.Spec.VLANID, sw, memberNames(v.Spec.Members)))
+						if usedElsewhere == nil {
+							usedElsewhere = r.portsRecordedByOthers(ctx, subnet)
+						}
+						others, err := usedElsewhere(sw)
+						if err != nil {
+							return err
+						}
+						var left []api.SwitchVLANMember
+						members, left = unclaimedForeignMembers(subnet, owner.recorded[sw], sw, members, others)
+						msg := fmt.Sprintf("SwitchVLAN %s (VLAN %d on switch %s) names the Subnet as its controller, but its status does not record it; its VLAN and members %s are held, never recorded",
+							v.Name, v.Spec.VLANID, sw, memberNames(members))
+						if len(left) > 0 {
+							msg += fmt.Sprintf("; its members %s are not held: the Subnet never recorded or asked for them, and another Subnet records them",
+								memberNames(left))
+						}
+						problems = append(problems, msg)
 					}
+					// The VLAN ID is held even when no member is: the VLAN
+					// may be on the switch with the members left out, and
+					// must not be handed to another tenant.
 					k := holdKey{sw, v.Spec.VLANID}
-					extra[k] = unionMembers(extra[k], v.Spec.Members)
+					extra[k] = unionMembers(extra[k], members)
 				}
 				unproven = append(unproven, v)
 			}
@@ -2641,6 +2660,67 @@ func (r *SubnetReconciler) finalizeSubnet(ctx context.Context, owner intentOwner
 		return client.IgnoreNotFound(err)
 	}
 	return nil
+}
+
+// portsRecordedByOthers returns a lookup of the ports that Subnets other
+// than subnet record on a switch (their status.vlanMembers). It lists the
+// Subnets once, on its first call.
+func (r *SubnetReconciler) portsRecordedByOthers(ctx context.Context, subnet *api.Subnet) func(sw string) (map[string]bool, error) {
+	var bySwitch map[string]map[string]bool
+	return func(sw string) (map[string]bool, error) {
+		if bySwitch == nil {
+			subnets, err := r.allSubnets(ctx)
+			if err != nil {
+				return nil, err
+			}
+			bySwitch = map[string]map[string]bool{}
+			for i := range subnets {
+				o := &subnets[i]
+				if o.UID == subnet.UID {
+					continue
+				}
+				for _, e := range o.Status.VLANMembers {
+					if bySwitch[e.Switch] == nil {
+						bySwitch[e.Switch] = map[string]bool{}
+					}
+					for _, m := range e.Members {
+						bySwitch[e.Switch][m.InterfaceName] = true
+					}
+				}
+			}
+		}
+		return bySwitch[sw], nil
+	}
+}
+
+// unclaimedForeignMembers splits the members of a SwitchVLAN that names a
+// deleted Subnet as its controller, but that the Subnet's status does not
+// record (a forged product, or one of a status that was lost), into those
+// finalizeSubnet holds and those it leaves out. A member is left out only if
+// the Subnet never recorded (recorded) or asked for (an attachment on switch
+// sw) its port, and another Subnet records the port on the switch (others):
+// that record keeps the port from other tenants already, and a hold would
+// only refuse it to the other Subnet's own VPC until the hold is released
+// (kubermatic-labs/sonic-operator#132). Every other member is held: its VLAN
+// may be on the switch with it, and no record keeps it.
+func unclaimedForeignMembers(subnet *api.Subnet, recorded []api.SwitchVLANMember, sw string, members []api.SwitchVLANMember, others map[string]bool) (held, left []api.SwitchVLANMember) {
+	claimed := map[string]bool{}
+	for _, m := range recorded {
+		claimed[m.InterfaceName] = true
+	}
+	for _, a := range subnet.Spec.Attachments {
+		if a.Switch == sw {
+			claimed[a.InterfaceName] = true
+		}
+	}
+	for _, m := range members {
+		if !claimed[m.InterfaceName] && others[m.InterfaceName] {
+			left = append(left, m)
+			continue
+		}
+		held = append(held, m)
+	}
+	return held, left
 }
 
 // subnetFinalized reports whether the Subnet's status records that

@@ -258,6 +258,69 @@ var _ = Describe("Intent port ownership", func() {
 		Expect(holds[0].Annotations[IntentReleasedByAnnotation]).To(Equal(releasedBy(intentKindSubnet, a1)))
 	})
 
+	// kubermatic-labs/sonic-operator#132: a forged dependent of a Subnet that
+	// carries a port another VPC's Subnet records. The other Subnet's record
+	// keeps that port from every other tenant already; a hold of it would
+	// only refuse it to the other VPC's further Subnets until the hold is
+	// released. A port the deleted Subnet never recorded or asked for, and
+	// that another Subnet records, is therefore not held. The forged VLAN ID,
+	// and its port that nothing records, are held as before.
+	It("does not hold a forged dependent's port that another VPC's Subnet records, and still holds its VLAN ID and other ports", func() {
+		const sw = "own6-leaf"
+		fabric(sw, "10.255.115.1", "own6-a", "own6-b")
+		tagged := func(port string) api.SubnetAttachment {
+			return api.SubnetAttachment{Switch: sw, InterfaceName: port, Tagged: true}
+		}
+		Expect(k8sClient.Create(ctx, subnet("own6-b1", "own6-b", "10.115.2.0/24", tagged("Ethernet5")))).To(Succeed())
+		Expect(k8sClient.Create(ctx, subnet("own6-a1", "own6-a", "10.115.1.0/24", api.SubnetAttachment{Switch: sw, InterfaceName: "Ethernet1"}))).To(Succeed())
+		c := compiler(3850)
+		reconcileVPC(c, "own6-a")
+		reconcileVPC(c, "own6-b")
+		for range 2 {
+			reconcileSubnet(c, "own6-b1")
+			reconcileSubnet(c, "own6-a1")
+		}
+		Expect(recordedVLANMembers(getSubnet("own6-b1"))[sw]).To(ConsistOf(HaveField("InterfaceName", "Ethernet5")))
+		a1 := getSubnet("own6-a1")
+
+		By("someone who may write device objects forges a dependent of own6-a1 with own6-b1's port and a free one")
+		forged := &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: "zz-own6-forged", Finalizers: []string{intentVLANFinalizer},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: intentKindSubnet, Name: a1.Name, UID: a1.UID, Controller: ptrTo(true)}}},
+			Spec: api.SwitchVLANSpec{SwitchRef: api.SwitchVLANReference{Name: sw}, VLANID: 4003, ManagementPolicy: api.VLANManagementPolicyManage,
+				ReconcilePolicy: api.VLANReconcilePolicyAdditive, DeletionPolicy: api.VLANDeletionPolicyOrphan,
+				Members: []api.SwitchVLANMember{{InterfaceName: "Ethernet5", TaggingMode: "tagged"}, {InterfaceName: "Ethernet9", TaggingMode: "untagged"}}}}
+		Expect(k8sClient.Create(ctx, forged)).To(Succeed())
+
+		By("own6-a1 is deleted; the garbage collector deletes its dependents")
+		Expect(k8sClient.Delete(ctx, forged)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, getSubnet("own6-a1"))).To(Succeed())
+		for range 3 {
+			_, err := (&SubnetReconciler{c}).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: "own6-a1"}})
+			Expect(err).NotTo(HaveOccurred())
+		}
+		Eventually(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: forged.Name}, &api.SwitchVLAN{}))
+		}).Should(BeTrue(), "the forged SwitchVLAN stays Terminating")
+
+		var holds []api.SwitchVLAN
+		for _, v := range vlansOn(sw) {
+			if v.Spec.VLANID == 4003 {
+				holds = append(holds, v)
+			}
+		}
+		Expect(holds).To(HaveLen(1), "exactly one placeholder holds the forged VLAN ID")
+		Expect(holds[0].Spec.ManagementPolicy).To(Equal(api.VLANManagementPolicyObserve))
+		Expect(holds[0].Spec.Members).To(Equal([]api.SwitchVLANMember{{InterfaceName: "Ethernet9", TaggingMode: "untagged"}}),
+			"own6-b1's port is held for a Subnet that never recorded or asked for it")
+
+		By("another Subnet of own6-b gets the port")
+		Expect(k8sClient.Create(ctx, subnet("own6-b2", "own6-b", "10.115.3.0/24", tagged("Ethernet5")))).To(Succeed())
+		reconcileSubnet(c, "own6-b2")
+		reconcileSubnet(c, "own6-b2")
+		Expect(recordedVLANMembers(getSubnet("own6-b2"))[sw]).To(ConsistOf(HaveField("InterfaceName", "Ethernet5")), "%v", compiled("own6-b2"))
+		Expect(recordedVLANMembers(getSubnet("own6-b1"))[sw]).To(ConsistOf(HaveField("InterfaceName", "Ethernet5")))
+	})
+
 	It("leaves out and reports an attachment beyond the bound of the member record, and keeps the recorded ones", func() {
 		const sw = "own4-leaf"
 		fabric(sw, "10.255.113.1", "own4-a")
