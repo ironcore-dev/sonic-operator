@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -19,6 +20,7 @@ import (
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/ceiling"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/sonic"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"github.com/kubermatic-labs/sonic-operator/internal/switchcommand"
@@ -46,14 +48,48 @@ type switchletCommander struct {
 	writes ceiling.Ceiling
 	// exec runs a fixed argv without a shell.
 	exec func(ctx context.Context, argv []string, out io.Writer) error
+	// containers runs `docker exec` through the Docker Engine API when the
+	// agent has SONiC container access (-sonic-container-socket); nil
+	// without it.
+	containers containerRunner
 	// reboot asks the switch for a cold reboot.
 	reboot func(ctx context.Context, message string) error
 	// clock reads the kernel's boot ID.
 	clock txn.Clock
 }
 
+// containerRunner is the agent's SONiC container access.
+type containerRunner interface {
+	ContainerAccess() bool
+	RunContainerCommand(ctx context.Context, args []string, stdout io.Writer) error
+}
+
 func newSwitchletCommander(server *proxyServer, writes ceiling.Ceiling) *switchletCommander {
-	return &switchletCommander{server: server, writes: writes, exec: runArgv, reboot: rebootViaHostService, clock: txn.SystemClock{}}
+	c := &switchletCommander{server: server, writes: writes, exec: runArgv, reboot: rebootViaHostService, clock: txn.SystemClock{}}
+	if server == nil {
+		return c
+	}
+	if r, ok := server.SwitchAgent.(containerRunner); ok {
+		c.containers = r
+	}
+	return c
+}
+
+// runExec runs the argv of an exec command. A command in a SONiC container
+// goes to the Docker Engine API when the agent has container access, so it
+// needs no docker CLI (the agent image has none). Without container access
+// it runs the docker CLI where there is one, and fails with the reason
+// where there is none.
+func (c *switchletCommander) runExec(ctx context.Context, argv []string, out io.Writer) error {
+	if len(argv) >= 4 && argv[0] == switchcommand.Docker && argv[1] == "exec" && c.containers != nil {
+		if c.containers.ContainerAccess() {
+			return c.containers.RunContainerCommand(ctx, append([]string{"docker"}, argv[1:]...), out)
+		}
+		if _, err := exec.LookPath(argv[0]); err != nil {
+			return fmt.Errorf("%s needs %s, which is not here: %w", strings.Join(argv[3:], " "), argv[0], sonic.ErrContainerAccessOff)
+		}
+	}
+	return c.exec(ctx, argv, out)
 }
 
 // BootID returns the kernel's boot ID, /proc/sys/kernel/random/boot_id: it
@@ -91,7 +127,7 @@ func (c *switchletCommander) Run(ctx context.Context, req api.SwitchCommandReque
 		if err != nil {
 			return err
 		}
-		return c.exec(ctx, argv, out)
+		return c.runExec(ctx, argv, out)
 	}
 	switch d.Name {
 	case api.SwitchCommandShowVersion:

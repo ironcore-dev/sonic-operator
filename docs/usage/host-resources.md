@@ -299,10 +299,15 @@ Behavior:
 - **Pending host write path change.** While a management change of the host write
   path awaits its confirmation or recovery, nothing is delivered for the object
   (`HostOperationPending`) and the agent refuses the transaction.
-- **External programs.** The host kinds still need the switch's programs (`ip`,
-  `systemctl`, `sonic-cfggen`, `ping`, `docker` for the SNMP container, `chronyc`,
-  `python3` for the daemon check) and the qualified host profile. An agent that
-  runs in the distroless container image without them refuses the entry, and the
+- **External programs.** The host kinds need the switch's programs
+  (`sonic-cfggen`, `python3` for the daemon check, `chronyd`, `chronyc` or
+  `ntpq`, and `ip` for the `eth0` writes) and the qualified host profile. The
+  published agent image has none of them; with `--host-unit-dir` the agent
+  runs them on the host as systemd transient units (see
+  [Host units](agent.md#host-units)). SNMP also needs
+  [SONiC container access](agent.md#sonic-container-access). When one is
+  missing, the change, and a rollback that needs it, is refused before
+  anything is written, naming what is missing, and the
   generation is rolled back.
 
 ## Switch-local management recovery

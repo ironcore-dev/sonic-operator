@@ -541,7 +541,7 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	if r != nil && r.Kind == networkKindVLAN {
 		return m.networkVLAN(ctx, r, operation)
 	}
-	ctx = withContainerAccess(ctx, m.containers)
+	ctx = withHostUnits(withContainerAccess(ctx, m.containers), m.hostUnits)
 	write := operation != "get"
 	if err := agent.ValidateNetworkRequest(r, write); err != nil {
 		return nil, agenterrors.NewErrorStatus(agenterrors.BAD_REQUEST, err.Error())

@@ -255,7 +255,7 @@ func (e *Engine) Ensure(ctx context.Context, q Request, conn string) (out Result
 			return nil
 		}
 		if er = e.backend.Validate(ctx, q); er != nil {
-			if errors.Is(er, ErrFrozen) {
+			if errors.Is(er, ErrFrozen) || errors.Is(er, ErrProgramsMissing) {
 				return er
 			}
 			return ErrNative

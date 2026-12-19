@@ -130,10 +130,33 @@ set -eu
 name="$1" image="$2"
 shift 2
 tls=/etc/sonic-operator-agent-lab
-sudo install -d -m 0700 -o root -g root /etc/sonic-operator /etc/sonic-operator/enrollment /var/lib/sonic-operator /var/lib/sonic-operator/switchlet /host/sonic-operator-switchlet-commands
+sudo install -d -m 0700 -o root -g root /etc/sonic-operator /etc/sonic-operator/enrollment /var/lib/sonic-operator /var/lib/sonic-operator/switchlet /host/sonic-operator-switchlet-commands /var/lib/sonic-operator-host-units
+# The Docker socket only for an agent with SONiC container access, as in
+# redeploy_agent.sh.
+sock=""
+case " $* " in
+*" -sonic-container-socket "* | *" --sonic-container-socket "*) sock="-v /var/run/docker.sock:/var/run/docker.sock" ;;
+esac
+# Host units: their directory and the host files of the host write path,
+# as in redeploy_agent.sh.
+units=""
+case " $* " in
+*" -host-unit-dir "* | *" --host-unit-dir "*)
+  for m in /var/lib/sonic-operator-host-units:rw /etc/chrony:rw /etc/network:rw /etc/systemd/system/interfaces-config.service.d:rw \
+    /usr/share/sonic/templates:ro /usr/bin/chrony-config.sh:ro /usr/local/sbin/chronyd-starter.sh:ro /usr/sbin/chronyd:ro /usr/bin/interfaces-config.sh:ro; do
+    if [ -e "${m%:*}" ]; then units="${units} -v ${m%:*}:${m}"; fi
+  done
+  ;;
+esac
+# /etc/sonic stays read-only: the lab sends only NTP to the host write path,
+# which writes /etc/chrony. A management or SNMP change writes into
+# /etc/sonic itself (a new file renamed over the old one, so a mount of the
+# single file does not do), and the agent refuses it, naming /etc/sonic,
+# before anything is written.
 docker rm -f "${name}" >/dev/null
-docker run -d --user 0 --name "${name}" --entrypoint /switch-agent-server --network host --restart unless-stopped \
-  -v /var/run/dbus:/var/run/dbus:rw -v /etc/sonic:/etc/sonic:ro -v "${tls}:${tls}:ro" \
+# shellcheck disable=SC2086 # sock and units are lists of mount flags
+docker run -d --user 0 ${sock} ${units} --name "${name}" --entrypoint /switch-agent-server --network host --restart unless-stopped \
+  -v /var/run/dbus:/var/run/dbus:rw -v /etc/sonic:/etc/sonic:ro -v /usr/share/sonic/device:/usr/share/sonic/device:ro -v "${tls}:${tls}:ro" \
   -v /var/lib/sonic-operator-network:/var/lib/sonic-operator-network:rw \
   -v /var/lib/sonic-operator-txn:/var/lib/sonic-operator-txn:rw \
   -v /var/lib/sonic-operator-host-journal:/var/lib/sonic-operator-host-journal:rw \

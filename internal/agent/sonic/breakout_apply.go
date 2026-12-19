@@ -1,0 +1,715 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package sonic
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+	"github.com/vishvananda/netlink"
+)
+
+// The native apply follows ConfigMgmtDPB.breakOutPort of sonic-utilities
+// 202511 (config/config_mgmt.py) and the breakout command around it
+// (config/main.py):
+//
+//  1. read the port OIDs (port_util.get_interface_oid_map, COUNTERS_DB
+//     COUNTERS_PORT_NAME_MAP) of the ports to delete;
+//  2. _shutdownIntf: admin_status down on every port to delete;
+//  3. writeConfigDB(delConfigToLoad): delete the PORT entries (with -f, also
+//     their dependencies; the agent deletes only per-port defaults, see
+//     breakout_deps.go);
+//  4. _verifyAsicDB: wait, up to MAX_WAIT = 60 s, until orchagent has removed
+//     every deleted port from ASIC_DB (ASIC_STATE:SAI_OBJECT_TYPE_PORT:oid:0x<oid>);
+//  5. writeConfigDB(addConfigtoLoad): add the new PORT entries; then the CLI
+//     sets BREAKOUT_CFG|<parent> brkout_mode.
+//
+// Differs: the agent writes the new PORT entries together with the
+// attributes it carries over (admin state, MTU, description; see
+// breakoutTargets) and BREAKOUT_CFG in one atomic CONFIG_DB write, PORT rows
+// first. The CLI leaves the new ports at the SONiC defaults and the agent's
+// former CLI path restored the attributes in a second write. Where the OID of
+// a deleted port is unknown, the agent waits for APPL_DB PORT_TABLE instead.
+// The agent also waits for APPL_DB, STATE_DB and the kernel netdevs of the new
+// ports (verify) before it confirms.
+//
+// Rollback restores the previous layout in the same order: shut down and
+// delete the ports that are not in the previous layout, wait for their
+// removal, then add the previous PORT entries, defaults and BREAKOUT_CFG,
+// and verify. It runs when the apply or the verification fails, and, after
+// an agent restart, on the next breakout request while a record is pending
+// and not confirmed. Nothing is saved before confirmation.
+
+// breakoutRemovalTimeout is ConfigMgmtDPB.breakOutPort MAX_WAIT.
+const breakoutRemovalTimeout = 60 * time.Second
+
+// breakoutRollbackTimeout bounds a rollback, which also runs after the
+// request was cancelled.
+const breakoutRollbackTimeout = 2 * time.Minute
+
+const (
+	breakoutPhaseApplying    = "applying"
+	breakoutPhaseConfirmed   = "confirmed"
+	breakoutPhaseRollingBack = "rolling-back"
+	breakoutPhaseRolledBack  = "rolled-back"
+)
+
+// breakoutFailure latches a request whose transition was rolled back: the
+// same request is not attempted again until it changes.
+type breakoutFailure struct {
+	Request breakoutFailedRequest `json:"request"`
+	Reason  string                `json:"reason"`
+}
+
+type breakoutFailedRequest struct {
+	Port            string `json:"port"`
+	Mode            string `json:"mode"`
+	ChildAdminState string `json:"child_admin_state"`
+}
+
+func breakoutPortKeys(children vlanChangeDB) []string {
+	keys := make([]string, 0, len(children))
+	for name := range children {
+		keys = append(keys, "PORT|"+name)
+	}
+	slices.SortFunc(keys, breakoutKeyOrder)
+	return keys
+}
+
+func breakoutKeyOrder(a, b string) int {
+	x, _ := ethernetNumber(strings.TrimPrefix(a, "PORT|"))
+	y, _ := ethernetNumber(strings.TrimPrefix(b, "PORT|"))
+	if x != y {
+		return x - y
+	}
+	return strings.Compare(a, b)
+}
+
+// breakoutRows returns the rows of keys in db.
+func breakoutRows(db vlanChangeDB, keys []string) vlanChangeDB {
+	out := vlanChangeDB{}
+	for _, k := range keys {
+		if f, ok := db[k]; ok {
+			out[k] = maps.Clone(f)
+		}
+	}
+	return out
+}
+
+// breakoutReplace replaces the rows of the keys of before and after in one
+// atomic CONFIG_DB write, if CONFIG_DB is still the snapshot raw: a key
+// missing from after is deleted. order lists the keys in write order.
+func (m *SonicAgent) breakoutReplace(ctx context.Context, raw string, before, after vlanChangeDB, order []string) (bool, error) {
+	if err := m.artifactAdmission(ctx); err != nil {
+		return false, err
+	}
+	if m.breakoutCAS != nil {
+		return m.breakoutCAS(ctx, raw, before, after)
+	}
+	type delta struct {
+		Key    string            `json:"key"`
+		Remove []string          `json:"remove"`
+		Set    map[string]string `json:"set"`
+	}
+	changes := []delta{}
+	for _, key := range order {
+		d := delta{Key: key, Remove: []string{}, Set: map[string]string{}}
+		for field := range before[key] {
+			if _, ok := after[key][field]; !ok {
+				d.Remove = append(d.Remove, field)
+			}
+		}
+		for field, value := range after[key] {
+			if old, ok := before[key][field]; !ok || old != value {
+				d.Set[field] = value
+			}
+		}
+		slices.Sort(d.Remove)
+		if len(d.Remove) > 0 || len(d.Set) > 0 {
+			changes = append(changes, d)
+		}
+	}
+	data, err := json.Marshal(changes)
+	if err != nil {
+		return false, err
+	}
+	cmd := &vlanCommand{redis.NewCmd(ctx, "eval", vlanChangeCASScript, 0, raw, string(data))}
+	if err := m.breakoutDB("CONFIG_DB").Process(ctx, cmd); err != nil {
+		return false, err
+	}
+	n, err := cmd.Int64()
+	return n == 1, err
+}
+
+// breakoutStep writes, in order, the rows plan returns for the current rows
+// of order (a key missing from the result is deleted). plan may refuse. It
+// retries when another writer changed CONFIG_DB between read and write.
+func (m *SonicAgent) breakoutStep(ctx context.Context, order []string, plan func(current vlanChangeDB) (vlanChangeDB, error)) error {
+	for range 5 {
+		db, raw, err := m.readBreakoutDB(ctx)
+		if err != nil {
+			return err
+		}
+		current := breakoutRows(db, order)
+		want, err := plan(current)
+		if err != nil {
+			return err
+		}
+		want = breakoutRows(want, order)
+		if reflect.DeepEqual(current, want) {
+			return nil
+		}
+		applied, err := m.breakoutReplace(ctx, raw, current, want, order)
+		if err != nil {
+			return fmt.Errorf("CONFIG_DB write outcome unknown: %w", err)
+		}
+		if applied {
+			return nil
+		}
+	}
+	return fmt.Errorf("CONFIG_DB kept changing during the breakout write")
+}
+
+// breakoutFixed is a plan that writes want whatever the current rows are.
+func breakoutFixed(want vlanChangeDB) func(vlanChangeDB) (vlanChangeDB, error) {
+	return func(vlanChangeDB) (vlanChangeDB, error) { return want, nil }
+}
+
+// breakoutPortOIDs reads the SAI OIDs of ports from COUNTERS_DB
+// COUNTERS_PORT_NAME_MAP, as port_util.get_interface_oid_map does. A port
+// without an entry is left out.
+func (m *SonicAgent) breakoutPortOIDs(ctx context.Context, names []string) map[string]string {
+	if m.breakoutOIDs != nil {
+		return m.breakoutOIDs(ctx, names)
+	}
+	out := map[string]string{}
+	if len(names) == 0 {
+		return out
+	}
+	values, err := m.breakoutDB("COUNTERS_DB").HMGet(ctx, "COUNTERS_PORT_NAME_MAP", names...).Result()
+	if err != nil {
+		return out
+	}
+	for i, v := range values {
+		if s, ok := v.(string); ok && strings.HasPrefix(s, "oid:0x") {
+			out[names[i]] = s
+		}
+	}
+	return out
+}
+
+// breakoutPortsRemoved reports whether orchagent has removed the ports:
+// ASIC_DB has no port object for a known OID (ConfigMgmtDPB._checkNoPortsInAsicDb),
+// APPL_DB and STATE_DB have no PORT_TABLE entry, and the kernel has no
+// netdev of the name. While a port remains, the error names
+// where.
+func (m *SonicAgent) breakoutPortsRemoved(ctx context.Context, names []string, oids map[string]string) (bool, error) {
+	if m.breakoutRemoved != nil {
+		return m.breakoutRemoved(ctx, names, oids)
+	}
+	for _, name := range names {
+		if oid := oids[name]; oid != "" {
+			n, err := m.breakoutDB("ASIC_DB").Exists(ctx, "ASIC_STATE:SAI_OBJECT_TYPE_PORT:"+oid).Result()
+			if err != nil {
+				return false, err
+			}
+			if n != 0 {
+				return false, fmt.Errorf("ASIC_DB still has port %s (%s)", name, oid)
+			}
+		}
+		n, err := m.breakoutDB("APPL_DB").Exists(ctx, "PORT_TABLE:"+name).Result()
+		if err != nil {
+			return false, err
+		}
+		if n != 0 {
+			return false, fmt.Errorf("APPL_DB still has PORT_TABLE:%s", name)
+		}
+		// The host interface goes after the port object. A port added again
+		// under the same name must not meet the old netdev: orchagent cannot
+		// create its host interface then, and aborts when it later removes a
+		// port without one ("Remove hostif for the port failed").
+		n, err = m.breakoutDB("STATE_DB").Exists(ctx, "PORT_TABLE|"+name).Result()
+		if err != nil {
+			return false, err
+		}
+		if n != 0 {
+			return false, fmt.Errorf("STATE_DB still has PORT_TABLE|%s", name)
+		}
+		if _, err := m.getLinkByName(name); err == nil {
+			return false, fmt.Errorf("the kernel still has %s", name)
+		} else if notFound := (netlink.LinkNotFoundError{}); !errors.As(err, &notFound) {
+			return false, fmt.Errorf("kernel link %s: %w", name, err)
+		}
+	}
+	return true, nil
+}
+
+// breakoutRuntimeUsers lists what orchagent still holds on the ports before
+// a transition starts: router interfaces and neighbours in APPL_DB, and
+// router interfaces, bridge ports and LAG members on the port OIDs in
+// ASIC_DB. orchagent does not remove a port that is still referenced, so a
+// breakout started meanwhile would wait for the removal, time out and roll
+// back. The CLI does not check this; ConfigMgmtDPB checks CONFIG_DB only.
+func (m *SonicAgent) breakoutRuntimeUsers(ctx context.Context, names []string, oids map[string]string) ([]string, error) {
+	if m.breakoutBusy != nil {
+		return m.breakoutBusy(ctx, names, oids)
+	}
+	var users []string
+	appl := m.breakoutDB("APPL_DB")
+	for _, name := range names {
+		for _, pattern := range []string{"INTF_TABLE:" + name, "INTF_TABLE:" + name + ":*", "NEIGH_TABLE:" + name + ":*"} {
+			keys, err := appl.Keys(ctx, pattern).Result()
+			if err != nil {
+				return nil, err
+			}
+			for _, k := range keys {
+				users = append(users, "APPL_DB "+k)
+			}
+		}
+	}
+	byOID := map[string]string{}
+	for name, oid := range oids {
+		byOID[oid] = name
+	}
+	if len(byOID) == 0 {
+		slices.Sort(users)
+		return users, nil
+	}
+	asic := m.breakoutDB("ASIC_DB")
+	for _, ref := range []struct{ kind, attr string }{
+		{"ROUTER_INTERFACE", "SAI_ROUTER_INTERFACE_ATTR_PORT_ID"},
+		{"BRIDGE_PORT", "SAI_BRIDGE_PORT_ATTR_PORT_ID"},
+		{"LAG_MEMBER", "SAI_LAG_MEMBER_ATTR_PORT_ID"},
+	} {
+		keys, err := asic.Keys(ctx, "ASIC_STATE:SAI_OBJECT_TYPE_"+ref.kind+":*").Result()
+		if err != nil {
+			return nil, err
+		}
+		for _, k := range keys {
+			v, err := asic.HGet(ctx, k, ref.attr).Result()
+			if err != nil && !errors.Is(err, redis.Nil) {
+				return nil, err
+			}
+			if name := byOID[v]; name != "" {
+				users = append(users, fmt.Sprintf("ASIC_DB %s on %s", strings.ToLower(strings.ReplaceAll(ref.kind, "_", " ")), name))
+			}
+		}
+	}
+	slices.Sort(users)
+	return users, nil
+}
+
+func (m *SonicAgent) waitBreakoutRemoval(ctx context.Context, names []string, oids map[string]string) error {
+	ctx, cancel := context.WithTimeout(ctx, breakoutRemovalTimeout)
+	defer cancel()
+	for {
+		removed, err := m.breakoutPortsRemoved(ctx, names, oids)
+		if err == nil && removed {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			if err == nil {
+				err = fmt.Errorf("still present")
+			}
+			return fmt.Errorf("ports %s were not removed from ASIC_DB/APPL_DB within %s: %v", strings.Join(names, ","), breakoutRemovalTimeout, err)
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+// breakoutCableRow returns the CABLE_LENGTH row key with fields removed and
+// added.
+func breakoutCableRow(current map[string]string, remove, add map[string]string) map[string]string {
+	out := maps.Clone(current)
+	if out == nil {
+		out = map[string]string{}
+	}
+	for f := range remove {
+		delete(out, f)
+	}
+	maps.Copy(out, add)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// breakoutDefaultKeys returns the default keys of rows, CABLE_LENGTH last.
+func breakoutDefaultKeys(rows vlanChangeDB) []string {
+	keys := slices.Sorted(maps.Keys(rows))
+	slices.SortStableFunc(keys, func(a, b string) int {
+		ca, cb := strings.HasPrefix(a, "CABLE_LENGTH|"), strings.HasPrefix(b, "CABLE_LENGTH|")
+		switch {
+		case ca && !cb:
+			return 1
+		case cb && !ca:
+			return -1
+		}
+		return 0
+	})
+	return keys
+}
+
+// breakoutRemoveDefaults returns want for removing defaults from current.
+func breakoutRemoveDefaults(current vlanChangeDB, defaults vlanChangeDB, want vlanChangeDB) {
+	for key, fields := range defaults {
+		if strings.HasPrefix(key, "CABLE_LENGTH|") {
+			if row := breakoutCableRow(current[key], fields, nil); row != nil {
+				want[key] = row
+			}
+			continue
+		}
+		delete(want, key)
+	}
+}
+
+// breakoutAddDefaults returns want for adding defaults to current.
+func breakoutAddDefaults(current vlanChangeDB, defaults vlanChangeDB, want vlanChangeDB) {
+	for key, fields := range defaults {
+		if strings.HasPrefix(key, "CABLE_LENGTH|") {
+			want[key] = breakoutCableRow(current[key], nil, fields)
+			continue
+		}
+		want[key] = maps.Clone(fields)
+	}
+}
+
+func breakoutMode(target vlanChangeDB, p *breakoutPlatform) string {
+	return target["BREAKOUT_CFG|"+p.Port]["brkout_mode"]
+}
+
+// applyBreakout runs the transition of r in the upstream order. It does not
+// verify, confirm or save.
+//
+//nolint:gocyclo // The upstream sequence, one step after the other.
+func (m *SonicAgent) applyBreakout(ctx context.Context, r *breakoutRecord) error {
+	p := &r.Platform
+	oldChildren := p.Modes[breakoutMode(r.Before, p)]
+	oldKeys := breakoutPortKeys(oldChildren)
+	oldNames := slices.Sorted(maps.Keys(oldChildren))
+	defaults := r.Defaults
+	if defaults == nil {
+		defaults = &breakoutDefaults{}
+	}
+	// r.OIDs were journalled with the record, before the first write.
+	// 2. shutdown.
+	before := breakoutRows(r.Before, oldKeys)
+	down := cloneVLANChangeDB(before)
+	for _, f := range down {
+		f["admin_status"] = "down"
+	}
+	if err := m.breakoutStep(ctx, oldKeys, func(current vlanChangeDB) (vlanChangeDB, error) {
+		if !reflect.DeepEqual(current, before) && !reflect.DeepEqual(current, down) {
+			return nil, fmt.Errorf("ports to delete changed before shutdown")
+		}
+		return down, nil
+	}); err != nil {
+		return fmt.Errorf("shut down %s: %w", strings.Join(oldNames, ","), err)
+	}
+	// 3. delete the per-port defaults, then the PORT entries.
+	removeOrder := append(breakoutDefaultKeys(defaults.Remove), oldKeys...)
+	if err := m.breakoutStep(ctx, removeOrder, func(current vlanChangeDB) (vlanChangeDB, error) {
+		gone := true
+		for _, key := range oldKeys {
+			if current[key] != nil {
+				gone = false
+				if !reflect.DeepEqual(current[key], down[key]) {
+					return nil, fmt.Errorf("%s changed after shutdown", key)
+				}
+			}
+		}
+		if !gone {
+			for key, fields := range defaults.Remove {
+				if strings.HasPrefix(key, "CABLE_LENGTH|") {
+					for f, v := range fields {
+						if current[key][f] != v {
+							return nil, fmt.Errorf("%s field %s changed", key, f)
+						}
+					}
+				} else if !reflect.DeepEqual(current[key], fields) {
+					return nil, fmt.Errorf("%s changed", key)
+				}
+			}
+		}
+		want := cloneVLANChangeDB(current)
+		for _, key := range oldKeys {
+			delete(want, key)
+		}
+		breakoutRemoveDefaults(current, defaults.Remove, want)
+		return want, nil
+	}); err != nil {
+		return fmt.Errorf("delete %s: %w", strings.Join(oldNames, ","), err)
+	}
+	// 4. wait for orchagent.
+	if err := m.waitBreakoutRemoval(ctx, oldNames, r.OIDs); err != nil {
+		return err
+	}
+	// 5. add the new PORT entries, defaults and BREAKOUT_CFG.
+	newKeys := breakoutPortKeys(p.Modes[r.Request.Mode])
+	cfg := "BREAKOUT_CFG|" + p.Port
+	addOrder := append(append(slices.Clone(newKeys), breakoutDefaultKeys(defaults.Create)...), cfg)
+	if err := m.breakoutStep(ctx, addOrder, func(current vlanChangeDB) (vlanChangeDB, error) {
+		for _, key := range newKeys {
+			if current[key] != nil && !reflect.DeepEqual(current[key], r.After[key]) {
+				return nil, fmt.Errorf("%s appeared while the old ports were removed", key)
+			}
+		}
+		if !reflect.DeepEqual(current[cfg], r.Before[cfg]) && !reflect.DeepEqual(current[cfg], r.After[cfg]) {
+			return nil, fmt.Errorf("%s changed", cfg)
+		}
+		want := cloneVLANChangeDB(current)
+		for _, key := range newKeys {
+			want[key] = maps.Clone(r.After[key])
+		}
+		breakoutAddDefaults(current, defaults.Create, want)
+		want[cfg] = maps.Clone(r.After[cfg])
+		return want, nil
+	}); err != nil {
+		return fmt.Errorf("add the new ports: %w", err)
+	}
+	return nil
+}
+
+// verifyBreakoutApplied checks CONFIG_DB (layout, recorded target, defaults)
+// and waits for the runtime (APPL_DB, STATE_DB, kernel) of the target.
+func (m *SonicAgent) verifyBreakoutApplied(ctx context.Context, r *breakoutRecord, target vlanChangeDB, mode string, defaults vlanChangeDB) error {
+	p := &r.Platform
+	db, _, err := m.readBreakoutDB(ctx)
+	if err != nil {
+		return err
+	}
+	if err := breakoutConfigMatches(db, p, mode); err != nil {
+		return fmt.Errorf("CONFIG_DB layout not verified: %w", err)
+	}
+	if !reflect.DeepEqual(breakoutTarget(db, p), target) {
+		return fmt.Errorf("CONFIG_DB port entries differ from the recorded target")
+	}
+	if !breakoutDefaultsMatch(breakoutDefaultScope(db, p), defaults) {
+		return fmt.Errorf("CONFIG_DB per-port defaults differ from the recorded target")
+	}
+	ctx, cancel := context.WithTimeout(ctx, breakoutConvergenceTimeout)
+	defer cancel()
+	for {
+		err := m.checkBreakoutRuntime(ctx, p, target)
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("runtime not converged within %s: %v", breakoutConvergenceTimeout, err)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// breakoutDefaultScope returns the per-port default rows of every name the
+// platform can produce (CABLE_LENGTH restricted to those fields).
+func breakoutDefaultScope(db vlanChangeDB, p *breakoutPlatform) vlanChangeDB {
+	names := breakoutNames(p)
+	out := vlanChangeDB{}
+	for key, fields := range db {
+		table, identity, _ := strings.Cut(key, "|")
+		switch {
+		case breakoutDefaultTables[table]:
+			port, _, _ := strings.Cut(identity, "|")
+			if names[port] {
+				out[key] = maps.Clone(fields)
+			}
+		case table == "CABLE_LENGTH":
+			for f, v := range fields {
+				if names[f] {
+					if out[key] == nil {
+						out[key] = map[string]string{}
+					}
+					out[key][f] = v
+				}
+			}
+		}
+	}
+	return out
+}
+
+// breakoutDefaultsMatch compares default scopes, ignoring the lossless
+// priority groups buffermgrd writes.
+func breakoutDefaultsMatch(a, b vlanChangeDB) bool {
+	strip := func(db vlanChangeDB) vlanChangeDB {
+		out := vlanChangeDB{}
+		for key, fields := range db {
+			lossless := false
+			for _, v := range fields {
+				if breakoutLossless.MatchString(v) {
+					lossless = true
+				}
+			}
+			if !lossless {
+				out[key] = fields
+			}
+		}
+		return out
+	}
+	return reflect.DeepEqual(strip(a), strip(b))
+}
+
+// breakoutDefaultsAfter returns the default scope after the transition.
+func breakoutDefaultsAfter(before vlanChangeDB, d *breakoutDefaults) vlanChangeDB {
+	out := cloneVLANChangeDB(before)
+	if d == nil {
+		return out
+	}
+	for key, fields := range d.Remove {
+		if strings.HasPrefix(key, "CABLE_LENGTH|") {
+			for f := range fields {
+				delete(out[key], f)
+			}
+			if len(out[key]) == 0 {
+				delete(out, key)
+			}
+			continue
+		}
+		delete(out, key)
+	}
+	for key, fields := range d.Create {
+		if out[key] == nil {
+			out[key] = map[string]string{}
+		}
+		maps.Copy(out[key], fields)
+	}
+	return out
+}
+
+// rollbackBreakout restores r.Before and r.DefaultsBefore in the upstream
+// order and records the outcome. It returns nil when the previous layout is
+// restored and verified.
+//
+//nolint:gocyclo // The upstream sequence in reverse, one step after the other.
+func (m *SonicAgent) rollbackBreakout(ctx context.Context, j *vlanAuthorityJournal, r *breakoutRecord, reason string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), breakoutRollbackTimeout)
+	defer cancel()
+	p := &r.Platform
+	if r.Phase != breakoutPhaseRollingBack {
+		r.Phase = breakoutPhaseRollingBack
+		r.Failure = &breakoutFailure{Request: breakoutFailedRequest{Port: r.Request.Port, Mode: r.Request.Mode, ChildAdminState: r.Request.ChildAdminState}, Reason: reason}
+		if err := storeBreakoutRecord(j, r); err != nil {
+			return fmt.Errorf("record the rollback: %w", err)
+		}
+	}
+	m.configDirty = true
+	db, _, err := m.readBreakoutDB(ctx)
+	if err != nil {
+		return err
+	}
+	names := breakoutNames(p)
+	var stale []string
+	for name := range names {
+		key := "PORT|" + name
+		current, ok := db[key]
+		if !ok {
+			continue
+		}
+		before, existed := r.Before[key]
+		if existed && before["lanes"] == current["lanes"] {
+			continue // Same port: only its attributes are restored below.
+		}
+		stale = append(stale, name)
+	}
+	slices.SortFunc(stale, func(a, b string) int { return breakoutKeyOrder("PORT|"+a, "PORT|"+b) })
+	created := breakoutDefaultScope(db, p)
+	// Shut down and delete the ports that are not in the previous layout,
+	// with the defaults created for them.
+	if len(stale) > 0 {
+		staleKeys := make([]string, 0, len(stale))
+		down := vlanChangeDB{}
+		for _, name := range stale {
+			staleKeys = append(staleKeys, "PORT|"+name)
+			down["PORT|"+name] = maps.Clone(db["PORT|"+name])
+			down["PORT|"+name]["admin_status"] = "down"
+		}
+		oids := m.breakoutPortOIDs(ctx, stale)
+		if err := m.breakoutStep(ctx, staleKeys, breakoutFixed(down)); err != nil {
+			return fmt.Errorf("rollback: shut down %s: %w", strings.Join(stale, ","), err)
+		}
+		staleDefaults := vlanChangeDB{}
+		for key, fields := range created {
+			table, identity, _ := strings.Cut(key, "|")
+			port, _, _ := strings.Cut(identity, "|")
+			if table == "CABLE_LENGTH" {
+				for f, v := range fields {
+					if slices.Contains(stale, f) {
+						if staleDefaults[key] == nil {
+							staleDefaults[key] = map[string]string{}
+						}
+						staleDefaults[key][f] = v
+					}
+				}
+			} else if slices.Contains(stale, port) {
+				staleDefaults[key] = fields
+			}
+		}
+		order := append(breakoutDefaultKeys(staleDefaults), staleKeys...)
+		order = append(order, "BREAKOUT_CFG|"+p.Port)
+		if err := m.breakoutStep(ctx, order, func(current vlanChangeDB) (vlanChangeDB, error) {
+			want := cloneVLANChangeDB(current)
+			for _, key := range staleKeys {
+				delete(want, key)
+			}
+			breakoutRemoveDefaults(current, staleDefaults, want)
+			want["BREAKOUT_CFG|"+p.Port] = maps.Clone(r.Before["BREAKOUT_CFG|"+p.Port])
+			return want, nil
+		}); err != nil {
+			return fmt.Errorf("rollback: delete %s: %w", strings.Join(stale, ","), err)
+		}
+		if err := m.waitBreakoutRemoval(ctx, stale, oids); err != nil {
+			return fmt.Errorf("rollback: %w", err)
+		}
+	}
+	// Ports of the previous layout that are missing were deleted by the
+	// apply: wait until orchagent has removed them before adding them back.
+	var missing []string
+	for _, key := range breakoutPortKeys(p.Modes[breakoutMode(r.Before, p)]) {
+		if _, ok := db[key]; !ok {
+			missing = append(missing, strings.TrimPrefix(key, "PORT|"))
+		}
+	}
+	if len(missing) > 0 {
+		if err := m.waitBreakoutRemoval(ctx, missing, r.OIDs); err != nil {
+			return fmt.Errorf("rollback: %w", err)
+		}
+	}
+	// Add the previous PORT entries, defaults and BREAKOUT_CFG.
+	oldKeys := breakoutPortKeys(p.Modes[breakoutMode(r.Before, p)])
+	restoreDefaults := vlanChangeDB{}
+	if r.Defaults != nil {
+		restoreDefaults = r.Defaults.Remove
+	}
+	order := append(append(slices.Clone(oldKeys), breakoutDefaultKeys(restoreDefaults)...), "BREAKOUT_CFG|"+p.Port)
+	if err := m.breakoutStep(ctx, order, func(current vlanChangeDB) (vlanChangeDB, error) {
+		want := cloneVLANChangeDB(current)
+		for _, key := range oldKeys {
+			want[key] = maps.Clone(r.Before[key])
+		}
+		breakoutAddDefaults(current, restoreDefaults, want)
+		want["BREAKOUT_CFG|"+p.Port] = maps.Clone(r.Before["BREAKOUT_CFG|"+p.Port])
+		return want, nil
+	}); err != nil {
+		return fmt.Errorf("rollback: restore the previous ports: %w", err)
+	}
+	if err := m.verifyBreakoutApplied(ctx, r, r.Before, breakoutMode(r.Before, p), r.DefaultsBefore); err != nil {
+		return fmt.Errorf("rollback not verified: %w", err)
+	}
+	r.Pending = false
+	r.Phase = breakoutPhaseRolledBack
+	if err := storeBreakoutRecord(j, r); err != nil {
+		return fmt.Errorf("rollback verified, but its record was not stored: %w", err)
+	}
+	m.configDirty = false
+	return nil
+}

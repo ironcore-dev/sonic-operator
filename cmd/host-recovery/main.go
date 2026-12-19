@@ -37,7 +37,7 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	if *boot {
-		if (&host.Native{}).ApplyBootMAC(ctx) != nil {
+		if (&host.Native{Programs: host.StartPrograms}).ApplyBootMAC(ctx) != nil {
 			log.Fatal("management boot MAC could not be verified")
 		}
 		return
@@ -59,6 +59,9 @@ func main() {
 	if err != nil {
 		log.Fatal("host recovery journal unavailable")
 	}
+	// The recovery runs on the host, where its programs are: it starts
+	// them as before instead of the agent's D-Bus, netlink and Docker API.
+	n.Programs = host.StartPrograms
 	if *check {
 		if cfg != host.FleetRecoveryConfig() {
 			log.Fatal("unqualified recovery layout")
