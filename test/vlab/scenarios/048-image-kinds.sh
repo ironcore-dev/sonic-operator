@@ -18,8 +18,9 @@
 #
 # A SwitchStaticRoute, whose checks need the bgp container (FRR's route
 # state) but whose preflight does not, is refused before anything is written:
-# its generation is rolled back and reported failed, and STATIC_ROUTE never
-# gets the route (kubermatic-labs/sonic-operator#159).
+# its generation fails (the manager's observation already needs the
+# container; the agent refuses the write itself as well), and STATIC_ROUTE
+# never gets the route (kubermatic-labs/sonic-operator#159).
 #
 # MLAG needs two leaves and EVPN needs FRR in unified mode (frrcfgd) and
 # container access; the small topology has one leaf and the lab runs FRR in
@@ -245,10 +246,14 @@ route_generation=""
 route_failed() {
   local g
   g="$(sc_field '{.metadata.generation}')"
-  [[ -n "${g}" && "${g}" != "${generation}" && "$(sc_field '{.status.failedGeneration}')" == "${g}" ]] || return 1
+  [[ -n "${g}" && "${g}" != "${generation}" ]] || return 1
+  # Refused before the transaction (Configured False), or rolled back.
+  [[ "$(sc_field '{.status.failedGeneration}')" == "${g}" ]] ||
+    [[ "$(sc_field '{.status.attemptedGeneration}')" == "${g}" && "$(sc_field '{.status.conditions[?(@.type=="Configured")].status}')" == "False" ]] || return 1
   route_generation="${g}"
 }
 vlab::wait_for 300 5 "the static route's generation to fail" route_failed || { dump; vlab::die "${sw}: the generation with ${P}-route was not refused"; }
+vlab::log "${sw}: generation ${route_generation}: $(sc_field '{.status.conditions[?(@.type=="Configured")].message}')"
 [[ "$(sc_field '{.status.appliedGeneration}')" != "${route_generation}" ]] ||
   vlab::die "${sw}: the generation with the static route is reported applied"
 ! key_exists "${route_key}" || vlab::die "${sw}: ${route_key} was written without container access"
