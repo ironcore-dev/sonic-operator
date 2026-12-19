@@ -224,7 +224,13 @@ func (n *Native) activateDaemon(ctx context.Context, q Request, p NativeProfile,
 // prepareSNMPActivation returns the qualified container and its (re)start
 // command. A plain restart would let the stopping daemon re-persist its USM
 // users, so a container with persisted users is stopped, scrubbed and started.
+//
+// Every step it needs is checked first: a step that is missing must not
+// leave snmpd stopped.
 func (n *Native) prepareSNMPActivation(ctx context.Context, service string) (snmpContainer, []string, error) {
+	if err := n.snmpRestartPrograms(ctx); err != nil {
+		return snmpContainer{}, nil, err
+	}
 	container, err := n.snmpContainer(ctx)
 	if err != nil {
 		return container, nil, err

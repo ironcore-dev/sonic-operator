@@ -19,6 +19,7 @@ import (
 	"github.com/godbus/dbus/v5"
 	errors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/nativeprog"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 
 	"github.com/redis/go-redis/v9"
@@ -45,12 +46,15 @@ type SonicAgent struct {
 	poolMutex        sync.RWMutex
 	linkByName       func(string) (netlink.Link, error)
 	containers       *dockerClient // SONiC container access; nil when off (SetContainerAccess).
-	saveConfig       func(context.Context) *agent.Status
-	versionInfo      func() (map[string]string, error)
-	configMutex      sync.Mutex
-	configDirty      bool                 // A failed write/save may leave Redis and persisted config inconsistent.
-	journalDir       string               // Explicit persistent root-only VLAN authority journal.
-	journalSync      func(*os.File) error // Optional directory fsync implementation.
+	// hostUnits runs the switch's programs on the host as systemd
+	// transient units; nil when off (SetHostUnits).
+	hostUnits   *nativeprog.HostUnits
+	saveConfig  func(context.Context) *agent.Status
+	versionInfo func() (map[string]string, error)
+	configMutex sync.Mutex
+	configDirty bool                 // A failed write/save may leave Redis and persisted config inconsistent.
+	journalDir  string               // Explicit persistent root-only VLAN authority journal.
+	journalSync func(*os.File) error // Optional directory fsync implementation.
 
 	readSavedPortConfig func() ([]byte, error) // Optional local saved-file reader for tests.
 

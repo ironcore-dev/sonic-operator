@@ -55,6 +55,8 @@ access](#sonic-container-access).
 | `--allow-transactions-without-watchdog` | `false` | Apply SwitchConfig generations although the independent rollback watchdog is not running. Lab use only: a crashed or hung agent then cannot roll back. |
 | `--transaction-confirm-settle` | `5s` | How long after verification a confirmation is refused as too early. Capped at half the confirm window (a quarter of the deadline). |
 | `--sonic-container-socket` | unset | Docker Engine API socket of the switch, for example `/var/run/docker.sock`, mounted into the agent container. Turns on [SONiC container access](#sonic-container-access). Unset: kinds that need it are refused or not verified. |
+| `--host-unit-dir` | unset | Directory of the [host units](#host-units)' files, mounted into the agent container, for example `/var/lib/sonic-operator-host-units`. Set: the switch's programs the image lacks run on the host as systemd transient units. Unset: management and system changes are refused in the published image. |
+| `--host-unit-host-dir` | `--host-unit-dir` | The host unit directory as the host sees it, when the agent container mounts it at another path. |
 | `--switchconfig-ownership-file` | | Private, absolute path of the local ownership record (see [Ownership and deletes](#ownership-and-deletes)). Requires `--switchconfig-transactions`. Unset: the agent never deletes. |
 
 The agent requires mTLS. The controller connects using the
@@ -125,16 +127,62 @@ bound to `eth0`. `ShowBGPSummary` and `ShowIPRoute` run `vtysh` in `bgp`
 through the Docker Engine API when container access is on. With container
 access the SNMP container is inspected, read and started through the API.
 
-What still starts programs on the switch, and so does not work with the
-published image:
+## Host units
 
-- port breakout (`python3`, `config`);
-- traditional BGP's check of the host's activation inputs (`python3` on the
-  host); the agent says that `python3` is missing;
-- management and system configuration: rendering (`sonic-cfggen`), the
-  kernel writes of `eth0` (`ip`), the daemon probe (`python3`) and writing
-  the SNMP container (`docker exec -i`, `docker cp -a`). The agent refuses
-  these changes before anything is written, naming the missing programs.
+Management and system configuration, and traditional BGP's check of the
+host's activation inputs, need the switch's own programs, which the
+published image does not have: `sonic-cfggen` (CONFIG_DB and template
+rendering), `python3` (the daemon probe, the traditional BGP check),
+`chronyd -p`, `chronyc` or `ntpq`, and the `ip` writes of `eth0`. Started
+with `--host-unit-dir`, the agent runs them on the host as systemd transient
+units over the system D-Bus it already uses:
+
+```bash
+docker run ... -v /var/lib/sonic-operator-host-units:/var/lib/sonic-operator-host-units:rw \
+  <agent image> ... -host-unit-dir /var/lib/sonic-operator-host-units
+```
+
+- Only fixed programs at fixed absolute paths run, each with argv built in
+  the agent; nothing from a request reaches a command. Any other argv is
+  refused before a unit starts.
+- Each unit is a `oneshot` service named `sonic-operator-host-<program>-<random>`,
+  collected when it ends (`CollectMode=inactive-or-failed`). Its stdin,
+  stdout and stderr are files in a private directory under `--host-unit-dir`
+  (0700), removed afterwards. `--host-unit-host-dir` names that directory as
+  the host sees it, when the agent mounts it elsewhere.
+- Units that only read or render run sandboxed: `ProtectSystem=strict` (the
+  only writable path is their own directory), `NoNewPrivileges`,
+  `PrivateTmp`, `ProtectHome`, `ProtectKernelModules`,
+  `ProtectControlGroups`, and `PrivateNetwork` unless they read over the
+  network (`sonic-cfggen -d`, `chronyc`, `ntpq`, the traditional BGP check).
+  Only the `ip` writes of `eth0` change the host, and they also run under
+  `ProtectSystem=strict`.
+- Each unit has a timeout (`TimeoutStartSec` and `RuntimeMaxSec`, at most
+  60s, less when the request has less time left). When the request ends
+  first, the unit is stopped.
+- A unit that changes the host starts only after every earlier host unit,
+  also one of an earlier agent process, has ended. A restarted agent never
+  attaches to a unit; the transaction engine reruns the step, and every
+  write is idempotent.
+
+Before a management or system change the agent checks that each program it
+needs exists on the host (`test -x` as a host unit) and, for SNMP, that
+container access is on. Otherwise the change, and a rollback that would need
+them, is refused before anything is written, naming what is missing. The
+SNMP container is read, rendered (`docker exec -i`) and written
+(`docker cp -a`) through the Docker Engine API, so SNMP needs container
+access.
+
+The files the host write path reads and writes directly must be mounted at
+the same paths: `/etc/sonic`, the NTP configuration (`/etc/chrony`), the
+templates (`/usr/share/sonic/templates`) and the consumers the host profile
+pins (for example `/usr/bin/chrony-config.sh`,
+`/usr/local/sbin/chronyd-starter.sh`, `/usr/sbin/chronyd`), and for
+management `/etc/network` and
+`/etc/systemd/system/interfaces-config.service.d`.
+
+Port breakout still starts `python3` and `config` in the agent, and does not
+work with the published image.
 
 ## Local write ceiling
 

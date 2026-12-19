@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"text/template"
@@ -38,12 +39,15 @@ type generatedModeEnrollmentData struct {
 }
 
 type generatedModeContainerData struct {
-	Name                     string
-	Image                    string
-	HostPID                  bool
-	Privileged               bool
-	DockerUser               string
-	VolumeMounts             []string
+	Name         string
+	Image        string
+	HostPID      bool
+	Privileged   bool
+	DockerUser   string
+	VolumeMounts []string
+	// HostUnitDir is the host directory of the agent's host units
+	// (-host-unit-dir), created private before the container starts.
+	HostUnitDir              string
 	InjectControlKubeconfig  bool
 	EncodedControlKubeconfig string
 	ControlKubeconfigPath    string
@@ -137,6 +141,7 @@ func buildGeneratedModeTemplateData(
 			HostPID:                  container.HostPID,
 			DockerUser:               dockerUser,
 			VolumeMounts:             volumeMounts,
+			HostUnitDir:              hostUnitDir(container, volumes),
 			InjectControlKubeconfig:  container.InjectControlKubeconfig,
 			EncodedControlKubeconfig: encodedControlKubeconfig,
 			Args:                     container.Args,
@@ -223,6 +228,39 @@ func containerVolumeMounts(container networkingv1alpha1.Container, volumes map[s
 		result = append(result, hostPath+":"+mount.MountPath+":"+mode)
 	}
 	return result, nil
+}
+
+// hostUnitDir returns the host directory of the container's -host-unit-dir:
+// -host-unit-host-dir when given, else the host path of the volume mounted
+// at -host-unit-dir, else -host-unit-dir itself. Empty without the flag or
+// with a path that is not absolute.
+func hostUnitDir(container networkingv1alpha1.Container, volumes map[string]string) string {
+	flag := func(name string) string {
+		value := ""
+		for i, a := range container.Args {
+			for _, prefix := range []string{"-" + name, "--" + name} {
+				if a == prefix && i+1 < len(container.Args) {
+					value = container.Args[i+1]
+				} else if v, ok := strings.CutPrefix(a, prefix+"="); ok {
+					value = v
+				}
+			}
+		}
+		return value
+	}
+	dir, hostDir := flag("host-unit-dir"), flag("host-unit-host-dir")
+	if hostDir == "" {
+		hostDir = dir
+		for _, mount := range container.VolumeMounts {
+			if path.Clean(mount.MountPath) == path.Clean(dir) && volumes[mount.Name] != "" {
+				hostDir = volumes[mount.Name]
+			}
+		}
+	}
+	if dir == "" || !path.IsAbs(hostDir) || path.Clean(hostDir) == "/" {
+		return ""
+	}
+	return path.Clean(hostDir)
 }
 
 func shellQuote(value string) string {

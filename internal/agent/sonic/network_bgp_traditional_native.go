@@ -47,8 +47,9 @@ result['setsrc.conf']=TemplateFabric().from_file('zebra/zebra.set_src.conf.j2').
 print(json.dumps(result,sort_keys=True))`
 
 // traditionalCommand runs one evidence command. The bgp container commands
-// go to the Docker Engine API and start no program; the host script is
-// still a program, which the agent image does not have.
+// go to the Docker Engine API and start no program; the host script runs on
+// the host as a host unit, or, without host units, as a program, which the
+// agent image does not have.
 func traditionalCommand(ctx context.Context, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
@@ -65,6 +66,10 @@ func traditionalCommand(ctx context.Context, args ...string) ([]byte, error) {
 		if errors.Is(err, ErrContainerAccessOff) {
 			return nil, fmt.Errorf("traditional BGP evidence: %w", ErrContainerAccessOff)
 		}
+	} else if h := hostUnitsOf(ctx); h != nil {
+		var out routingBoundedOutput
+		err = h.Run(ctx, args, nil, &out)
+		data = out.buffer.Bytes()
 	} else {
 		if errors.Is(cmd.Err, exec.ErrNotFound) {
 			return nil, fmt.Errorf("traditional BGP needs %s on the switch, which the agent image does not have", args[0])

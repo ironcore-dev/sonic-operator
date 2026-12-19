@@ -25,9 +25,10 @@ import (
 // command seam of the package and runProgram. runProgram itself never starts
 // a program (it answers through the Docker Engine API, systemd's D-Bus API,
 // netlink or an ICMP socket, or refuses); the hook sees every argv it is
-// asked for. Programs are still started directly by the traditional BGP host
-// check (python3 on the switch) and the breakout checks (python3,
-// config), which TestNativePathsStartNoProgram does not cover.
+// asked for. The traditional BGP host check runs python3 on the host as a
+// systemd transient unit (host units); without them it is refused. The
+// breakout checks (python3, config) still start programs directly, which
+// TestNativePathsStartNoProgram does not cover.
 func noCommands(t *testing.T) context.Context {
 	t.Helper()
 	fail := func(cmd *exec.Cmd) ([]byte, error) {
@@ -132,10 +133,34 @@ func TestNativePathsStartNoProgram(t *testing.T) {
 	if len(execs) != 11 {
 		t.Errorf("container commands %q", execs)
 	}
-	// The host check of traditional BGP still needs python3 on the switch,
-	// and says so.
-	if _, err := traditionalCommand(ctx, "python3", "-c", "pass"); err == nil || !strings.Contains(err.Error(), "agent image does not have") {
+	// Without host units the host check of traditional BGP needs python3
+	// in the agent, and says so.
+	if _, err := traditionalCommand(ctx, "python3", "-c", traditionalHostScript); err == nil || !strings.Contains(err.Error(), "agent image does not have") {
 		t.Errorf("host python3: %v", err)
+	}
+	// With host units it runs on the host, as a transient unit with the
+	// network (CONFIG_DB may be read over TCP); any other script is refused.
+	units, err := nativeprog.NewHostUnits(nativeprog.HostDir{Container: t.TempDir() + "/units", Host: "/var/lib/sonic-operator-host-units"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Host = func(_ string, props map[string]dbus.Variant, _ []byte) ([]byte, int, string) {
+		path, argv, _ := nativeprog.ExecStartArgv(props["ExecStart"])
+		if path != "/usr/bin/python3" || len(argv) != 3 || argv[2] != traditionalHostScript || props["PrivateNetwork"].Value() != false {
+			t.Errorf("host unit %s %q %v", path, argv, props["PrivateNetwork"])
+		}
+		return []byte(traditionalHostDigest + "\n"), 0, ""
+	}
+	s.HostRoot = func(p string) string { return units.Dir().Container + strings.TrimPrefix(p, units.Dir().Host) }
+	onHost := withHostUnits(ctx, units)
+	if out, err := traditionalCommand(onHost, "python3", "-c", traditionalHostScript); err != nil || strings.TrimSpace(string(out)) != traditionalHostDigest {
+		t.Errorf("host python3 as a unit: %q %v", out, err)
+	}
+	if _, err := traditionalCommand(onHost, "python3", "-c", "pass"); err == nil {
+		t.Error("an unregistered script ran on the host")
+	}
+	if len(s.Started()) != 1 {
+		t.Errorf("host units %d", len(s.Started()))
 	}
 	m := &SonicAgent{readSavedPortConfig: func() ([]byte, error) { return []byte(`{}`), nil }}
 	if persisted, err := traditionalPersistence(ctx, m, routingBGPSpec{}); err != nil || persisted {
@@ -149,7 +174,7 @@ func TestNativePathsStartNoProgram(t *testing.T) {
 	// Without container access the reason stays the fixed diagnostic and
 	// names the missing access.
 	off := nativeprog.WithEnv(t.Context(), s.Env(nativeprog.Env{Kernel: nativeprogtest.ManagementKernel()}))
-	_, err := runFRRMigration(off, frrMigrationConfig)
+	_, err = runFRRMigration(off, frrMigrationConfig)
 	if !errors.Is(err, ErrContainerAccessOff) || frrMigrationReason(err) != "RunningConfigReadFailed" {
 		t.Errorf("without container access: %v (%s)", err, frrMigrationReason(err))
 	}

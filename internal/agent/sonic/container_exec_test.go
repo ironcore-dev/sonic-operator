@@ -369,12 +369,12 @@ func TestHostPrograms(t *testing.T) {
 	var asked []string
 	on := &SonicAgent{containers: fakeDocker(t, dockerArchiveAPI(&asked))}
 	var out bytes.Buffer
-	handled, err := on.hostPrograms(t.Context(), []string{"docker", "start", "snmpid"}, &out)
+	handled, err := on.hostPrograms(t.Context(), []string{"docker", "start", "snmpid"}, nil, &out)
 	if !handled || err != nil {
 		t.Errorf("start: %v %v", handled, err)
 	}
 	out.Reset()
-	handled, err = on.hostPrograms(t.Context(), []string{"docker", "inspect", "--format", "{{json .}}", "snmp"}, &out)
+	handled, err = on.hostPrograms(t.Context(), []string{"docker", "inspect", "--format", "{{json .}}", "snmp"}, nil, &out)
 	var c struct {
 		ID     string `json:"Id"`
 		Config struct{ Entrypoint []string }
@@ -382,18 +382,18 @@ func TestHostPrograms(t *testing.T) {
 	if !handled || err != nil || json.Unmarshal(out.Bytes(), &c) != nil || c.ID != "snmpid" || len(c.Config.Entrypoint) != 1 {
 		t.Errorf("inspect: %v %v %q", handled, err, out.String())
 	}
-	if handled, _ := on.hostPrograms(t.Context(), []string{"docker", "exec", "-i", "snmp", "sonic-cfggen"}, &out); handled {
-		t.Error("a command with stdin handled")
+	if handled, _ := on.hostPrograms(t.Context(), []string{"docker", "start", "snmpid"}, []byte("x"), &out); handled {
+		t.Error("stdin for a command that does not read it")
 	}
 	off := &SonicAgent{}
-	if handled, _ := off.hostPrograms(t.Context(), []string{"docker", "start", "snmpid"}, &out); handled {
+	if handled, _ := off.hostPrograms(t.Context(), []string{"docker", "start", "snmpid"}, nil, &out); handled {
 		t.Error("handled without container access")
 	}
 	ctx := nativeprog.WithEnv(t.Context(), nativeprog.Env{Kernel: nativeprogtest.ManagementKernel()})
-	if handled, err := off.hostPrograms(ctx, []string{"ip", "-j", "address", "show", "dev", "eth0"}, &out); !handled || err != nil {
+	if handled, err := off.hostPrograms(ctx, []string{"ip", "-j", "address", "show", "dev", "eth0"}, nil, &out); !handled || err != nil {
 		t.Errorf("ip read: %v %v", handled, err)
 	}
-	if handled, _ := off.hostPrograms(ctx, []string{"ip", "link", "set", "dev", "eth0", "up"}, &out); handled {
+	if handled, _ := off.hostPrograms(ctx, []string{"ip", "link", "set", "dev", "eth0", "up"}, nil, &out); handled {
 		t.Error("ip write handled")
 	}
 }
@@ -411,5 +411,116 @@ func TestRunContainerCommand(t *testing.T) {
 	}
 	if err := (&SonicAgent{}).RunContainerCommand(t.Context(), append([]string{"docker", "exec", "bgp"}, argv...), &out); !errors.Is(err, ErrContainerAccessOff) {
 		t.Errorf("without access: %v", err)
+	}
+}
+
+// dockerInputAPI answers `docker exec -i snmp ...` and `docker cp -a -
+// ID:/var/lib/snmp` the way dockerd does: the exec start takes over its
+// connection after an upgrade, reads stdin until the client closes its
+// side and then sends the output; the archive is extracted with its owners.
+func dockerInputAPI(t *testing.T, archives *[]*tar.Header, contents *[]string) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /containers/snmp/exec", func(w http.ResponseWriter, r *http.Request) {
+		var spec struct {
+			Cmd                                    []string
+			AttachStdin, AttachStdout, Tty, Detach bool
+		}
+		if err := json.NewDecoder(r.Body).Decode(&spec); err != nil || !reflect.DeepEqual(spec.Cmd, []string{"sonic-cfggen", "-j", "/dev/stdin", "-t", "/usr/share/sonic/templates/snmpd.conf.j2"}) || !spec.AttachStdin || !spec.AttachStdout || spec.Tty {
+			t.Errorf("exec spec %+v: %v", spec, err)
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"Id":"in1"}`))
+	})
+	mux.HandleFunc("POST /exec/in1/start", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Upgrade") != "tcp" || r.Header.Get("Connection") != "Upgrade" {
+			t.Errorf("exec start without upgrade: %v", r.Header)
+		}
+		if _, err := io.ReadAll(r.Body); err != nil {
+			t.Error(err)
+		}
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = buf.WriteString("HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+		_ = buf.Flush()
+		stdin, err := io.ReadAll(buf)
+		if err != nil {
+			t.Error(err)
+		}
+		_, _ = buf.Write(dockerFrame(2, "warning: secret"))
+		_, _ = buf.Write(dockerFrame(1, "rendered:"+string(stdin)))
+		_ = buf.Flush()
+	})
+	mux.HandleFunc("GET /exec/in1/json", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"Running":false,"ExitCode":0}`))
+	})
+	mux.HandleFunc("PUT /containers/{id}/archive", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.PathValue("id") != "snmpid" || q.Get("path") != "/var/lib/snmp" || q.Get("copyUIDGID") != "true" || q.Get("noOverwriteDirNonDir") != "true" || r.Header.Get("Content-Type") != "application/x-tar" {
+			t.Errorf("archive PUT %s %v %v", r.PathValue("id"), q, r.Header)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		tr := tar.NewReader(r.Body)
+		for {
+			h, err := tr.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			data, _ := io.ReadAll(tr)
+			*archives = append(*archives, h)
+			*contents = append(*contents, string(data))
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	return mux
+}
+
+// The SNMP scrub's archive upload and the SNMP render with stdin go
+// through the Docker Engine API: no docker CLI is needed with container
+// access (kubermatic-labs/sonic-operator#165).
+func TestHostDockerCommandsWithStdin(t *testing.T) {
+	t.Parallel()
+	var headers []*tar.Header
+	var contents []string
+	m := &SonicAgent{containers: fakeDocker(t, dockerInputAPI(t, &headers, &contents))}
+	var out bytes.Buffer
+	handled, err := m.hostPrograms(t.Context(), []string{"docker", "exec", "-i", "snmp", "sonic-cfggen", "-j", "/dev/stdin", "-t", "/usr/share/sonic/templates/snmpd.conf.j2"}, []byte(`{"SNMP":{}}`), &out)
+	if !handled || err != nil || out.String() != `rendered:{"SNMP":{}}` {
+		t.Errorf("exec with stdin: %v %v %q", handled, err, out.String())
+	}
+
+	var archive bytes.Buffer
+	w := tar.NewWriter(&archive)
+	_ = w.WriteHeader(&tar.Header{Name: "snmpd.conf", Typeflag: tar.TypeReg, Mode: 0o600, Uid: 110, Gid: 120, Size: 14})
+	_, _ = w.Write([]byte("engineBoots 1\n"))
+	_ = w.Close()
+	out.Reset()
+	handled, err = m.hostPrograms(t.Context(), []string{"docker", "cp", "-a", "-", "snmpid:/var/lib/snmp"}, archive.Bytes(), &out)
+	if !handled || err != nil || len(headers) != 1 || headers[0].Uid != 110 || headers[0].Gid != 120 || contents[0] != "engineBoots 1\n" {
+		t.Errorf("archive upload: %v %v %+v %q", handled, err, headers, contents)
+	}
+
+	// Without container access they are not answered; the host write
+	// path's gate refuses an SNMP change before it gets here.
+	off := &SonicAgent{}
+	if handled, _ := off.hostPrograms(t.Context(), []string{"docker", "cp", "-a", "-", "snmpid:/var/lib/snmp"}, archive.Bytes(), &out); handled {
+		t.Error("answered without container access")
+	}
+	// A command that reads stdin is not answered without it, and the
+	// container checks (runProgram) never send any.
+	if handled, _ := m.hostPrograms(t.Context(), []string{"docker", "cp", "-a", "-", "snmpid:/var/lib/snmp"}, nil, &out); handled {
+		t.Error("archive upload without an archive")
+	}
+	if err := runProgram(withContainerAccess(t.Context(), m.containers), []string{"docker", "exec", "-i", "snmp", "sonic-cfggen"}, &out); err == nil {
+		t.Error("runProgram ran a command that reads stdin")
 	}
 }

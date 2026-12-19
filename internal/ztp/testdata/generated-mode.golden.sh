@@ -55,9 +55,10 @@ docker run -d --name 'wirelet' --network host --pid host --privileged --restart 
   echo 'sonic-operator: container wirelet failed; continuing' >&2
 fi
 if ! (
+install -d -m 0700 -o root -g root '/var/lib/sonic-operator-host-units' &&
 docker pull 'ghcr.io/giluerre/sonic-agent:latest' &&
 (docker rm -f 'sonic-agent' >/dev/null 2>&1 || true) &&
-docker run -d --name 'sonic-agent' --network host --restart unless-stopped --user '0' -v '/var/run/dbus:/var/run/dbus:rw' -v '/etc/sonic/sonic_version.yml:/etc/sonic/sonic_version.yml:ro' --entrypoint '/switch-agent-server' 'ghcr.io/giluerre/sonic-agent:latest' '-port' '57400'
+docker run -d --name 'sonic-agent' --network host --restart unless-stopped --user '0' -v '/var/run/dbus:/var/run/dbus:rw' -v '/etc/sonic/sonic_version.yml:/etc/sonic/sonic_version.yml:ro' -v '/var/lib/sonic-operator-host-units:/var/lib/sonic-operator-host-units:rw' --entrypoint '/switch-agent-server' 'ghcr.io/giluerre/sonic-agent:latest' '-port' '57400' '-host-unit-dir' '/var/lib/sonic-operator-host-units'
 ); then
   echo 'sonic-operator: container sonic-agent failed; continuing' >&2
 fi

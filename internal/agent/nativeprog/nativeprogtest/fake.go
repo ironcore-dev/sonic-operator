@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"os"
+	pathpkg "path"
 	"slices"
 	"strings"
 	"sync"
@@ -31,10 +33,46 @@ type Systemd struct {
 	JobResult string
 	// Fail makes a method fail.
 	Fail map[string]error
-	// Calls records "Method arg..." of every call but Subscribe.
-	Calls   []string
+	// Calls records "Method arg..." of every call but Subscribe and
+	// StartTransientUnit.
+	Calls []string
+	// Host runs the program of a transient unit (StartTransientUnit). It
+	// gets the unit's properties and its stdin, and returns its stdout, its
+	// exit status and the service result ("" is success, or exit-code
+	// when status is not 0; "hang" never ends the unit). Nil: every
+	// transient unit fails to start.
+	Host func(unit string, props map[string]dbus.Variant, stdin []byte) (stdout []byte, status int, result string)
+	// HostRoot maps a host path of a transient unit's files to this
+	// process's path. Nil: the same path.
+	HostRoot func(string) string
+	// Transient records the units StartTransientUnit started, with their
+	// properties.
+	Transient []TransientUnit
+	// Running are host units systemd still runs (ListUnitsByPatterns); a
+	// test removes them to end them.
+	Running []string
 	signals chan<- *dbus.Signal
 	jobs    uint32
+}
+
+// TransientUnit is a unit StartTransientUnit started.
+type TransientUnit struct {
+	Name  string
+	Props map[string]dbus.Variant
+}
+
+// Started returns the transient units started so far.
+func (s *Systemd) Started() []TransientUnit {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.Transient)
+}
+
+// SetRunning replaces the host units systemd still runs.
+func (s *Systemd) SetRunning(units ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Running = units
 }
 
 // Env returns an Env whose bus is s.
@@ -77,7 +115,7 @@ func (o *object) CallWithContext(_ context.Context, method string, _ dbus.Flags,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	short := method[strings.LastIndex(method, ".")+1:]
-	if short != "Subscribe" {
+	if short != "Subscribe" && short != "StartTransientUnit" {
 		s.Calls = append(s.Calls, strings.TrimSpace(strings.TrimSuffix(fmt.Sprintln(append([]any{short}, args...)...), "\n")))
 	}
 	if err := s.Fail[short]; err != nil {
@@ -106,9 +144,18 @@ func (o *object) CallWithContext(_ context.Context, method string, _ dbus.Flags,
 			return &dbus.Call{Err: dbus.Error{Name: "org.freedesktop.systemd1.NoSuchUnit"}}
 		}
 		return &dbus.Call{Body: []any{state}}
+	case "StartTransientUnit":
+		return s.startTransient(args)
 	case "ListUnitsByPatterns":
 		patterns := args[1].([]string)
 		var units [][]any
+		for _, name := range s.Running {
+			for _, p := range patterns {
+				if ok, _ := pathpkg.Match(p, name); ok && strings.Contains(p, "*") && !strings.HasPrefix(p, "*") {
+					units = append(units, []any{name, "", "loaded", "active", "running", "", nativeprog.UnitPath(name), uint32(0), "", dbus.ObjectPath("/")})
+				}
+			}
+		}
 		for _, name := range slices.Sorted(maps.Keys(s.Units)) {
 			for _, p := range patterns {
 				if p == "*.service" && strings.HasSuffix(name, ".service") || p == name {
@@ -138,6 +185,59 @@ func (o *object) CallWithContext(_ context.Context, method string, _ dbus.Flags,
 		return &dbus.Call{Body: []any{v}}
 	}
 	return &dbus.Call{Err: fmt.Errorf("unexpected method %s", method)}
+}
+
+func (s *Systemd) hostPath(p string) string {
+	if s.HostRoot != nil {
+		return s.HostRoot(p)
+	}
+	return p
+}
+
+// startTransient runs the unit's program through Host, writes its stdout
+// to the unit's StandardOutputFile and sends the signals systemd sends: the
+// service's PropertiesChanged and then JobRemoved.
+func (s *Systemd) startTransient(args []any) *dbus.Call {
+	name, _ := args[0].(string)
+	props, ok := nativeprog.UnitProperties(args[2])
+	if !ok || s.Host == nil {
+		return &dbus.Call{Err: dbus.Error{Name: "org.freedesktop.systemd1.UnitExists"}}
+	}
+	s.Transient = append(s.Transient, TransientUnit{Name: name, Props: props})
+	str := func(key string) string { v, _ := props[key].Value().(string); return v }
+	stdin, err := os.ReadFile(s.hostPath(str("StandardInputFile")))
+	if err != nil {
+		return &dbus.Call{Err: err}
+	}
+	s.mu.Unlock()
+	stdout, status, result := s.Host(name, props, stdin)
+	s.mu.Lock()
+	if err := os.WriteFile(s.hostPath(str("StandardOutputFile")), stdout, 0o600); err != nil {
+		return &dbus.Call{Err: err}
+	}
+	s.jobs++
+	job := dbus.ObjectPath(fmt.Sprintf("/org/freedesktop/systemd1/job/%d", s.jobs))
+	if result == "hang" {
+		// The unit never ends.
+		return &dbus.Call{Body: []any{job}}
+	}
+	if result == "" {
+		result = "success"
+		if status != 0 {
+			result = "exit-code"
+		}
+	}
+	jobResult := "done"
+	if result != "success" {
+		jobResult = "failed"
+	}
+	if s.signals != nil {
+		s.signals <- &dbus.Signal{Name: "org.freedesktop.DBus.Properties.PropertiesChanged", Path: nativeprog.UnitPath(name), Body: []any{"org.freedesktop.systemd1.Service", map[string]dbus.Variant{
+			"Result": dbus.MakeVariant(result), "ExecMainStatus": dbus.MakeVariant(int32(status)), "ExecMainCode": dbus.MakeVariant(int32(1)),
+		}, []string{}}}
+		s.signals <- &dbus.Signal{Name: "org.freedesktop.systemd1.Manager.JobRemoved", Body: []any{s.jobs, job, name, jobResult}}
+	}
+	return &dbus.Call{Body: []any{job}}
 }
 
 // Exec is one entry of an Exec* property.
