@@ -492,6 +492,12 @@ func (g *hostGroup) restoreManagement(ctx context.Context, snap *hostTxnSnapshot
 }
 
 func (g *hostGroup) restoreSystem(ctx context.Context, snap *hostTxnSnapshot) error {
+	// A file it would put back in a directory the agent cannot write stops
+	// the restore here, before the owed-restart marker, the rows and every
+	// file are written.
+	if err := g.n.requireRestoreDestinations(snap.Files, g.files()); err != nil {
+		return fmt.Errorf("restore the system settings: %w", err)
+	}
 	// The SNMP daemon restart is owed from the moment the SNMP rows or files
 	// are put back until it has run: a retried restore finds them restored
 	// already and would skip it. A durable marker records it first.
@@ -522,11 +528,6 @@ func (g *hostGroup) restoreSystem(ctx context.Context, snap *hostTxnSnapshot) er
 			}
 			snmpOwed = true
 		}
-	}
-	// A file it would put back in a directory the agent cannot write stops
-	// the restore here, before the rows and every file are written.
-	if err := g.n.requireRestoreDestinations(snap.Files, g.files()); err != nil {
-		return fmt.Errorf("restore the system settings: %w", err)
 	}
 	ntpRows, err := g.restoreRows(ctx, snap.Rows, ntpTables)
 	if err != nil {
