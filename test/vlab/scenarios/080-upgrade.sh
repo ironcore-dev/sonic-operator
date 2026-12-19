@@ -37,15 +37,19 @@
 #    confirmed.
 # 5. Fleet rollout pauses on a bad artifact: the SwitchArtifact is handed over
 #    (labelled) to a SwitchArtifactRollout that selects the spine (stage
-#    "canary") and a second switch (no stage, so after it), batch size 1, with
-#    the bad TLS pair in its template. The spine is released alone, rolls the
-#    candidate back, and the rollout pauses with reason Failed, naming the
-#    spine and the artifact identity. The second switch never gets a
-#    SwitchArtifact, also not after waiting.
-# 6. Resume: the second switch leaves the selection (its docker agent does not
-#    take artifacts), the template declares the good TLS pair again and the
-#    rollout is resumed: the spine is released and confirmed, and the rollout
-#    is Complete.
+#    "canary") and a second switch (no stage, so after it), batch size 1. The
+#    second switch gets an Observe SwitchArtifact handed over too, so that it
+#    is releasable and only the pause can keep it back (its docker agent takes
+#    no artifacts in any case). The agent's TLS pair is per switch and retained
+#    (retainSlots); the bad artifact in the template is a client CA from
+#    another CA: the restarted agent refuses the manager, the candidate is
+#    never confirmed and the supervisor rolls it back, as in step 3. The spine
+#    is released alone, rolls the candidate back, and the rollout pauses with
+#    reason Failed, naming the spine and the artifact identity. The second
+#    switch's SwitchArtifact is never written, also not after waiting.
+# 6. Resume: the second switch leaves the selection, the template declares the
+#    lab CA again and the rollout is resumed: the spine is released and
+#    confirmed, and the rollout is Complete.
 #
 # Not tested, because the feature does not exist yet (each part logs a SKIP
 # line with its issue):
@@ -393,24 +397,41 @@ for s in "${switches[@]}"; do
 done
 [[ -n "${other}" ]] || vlab::die "the fleet rollout needs a second lab switch"
 ro() { kubectl get switchartifactrollout -n "${NS}" "${ROLLOUT}" -o jsonpath="$1" 2>/dev/null || true; }
+other_sa() { kubectl get switchartifact -n "${NS}" "${NAME}-other" -o jsonpath="$1" 2>/dev/null || true; }
 # artifacts_of SWITCH prints the SwitchArtifacts that declare SWITCH.
 artifacts_of() {
   kubectl get switchartifacts -A -o json | jq -r --arg s "$1" '.items[] | select(.spec.switchName == $s) | "\(.metadata.namespace)/\(.metadata.name)"'
 }
 [[ -z "$(artifacts_of "${other}")" ]] || vlab::die "${other} already has a SwitchArtifact: $(artifacts_of "${other}")"
+good_ca="$(jq -c '.[] | select(.slot == "AgentCA")' <<<"${good_tls}")"
+bad_ca="$(jq -c '.[] | select(.slot == "AgentCA")' <<<"${bad_tls}")"
+lab_ca_sha="$(sha "${VLAB_TLS_DIR}/ca.crt")"
+bad_ca_sha="$(sha "${work}/bad-ca.crt")"
+
+# The second switch's SwitchArtifact: Observe, so nothing reaches its docker
+# agent, with the lab TLS pair to retain.
+kubectl get switchartifact -n "${NS}" "${NAME}" -o json |
+  jq --arg name "${NAME}-other" --arg ro "${ROLLOUT}" --arg sw "${other}" \
+    '{apiVersion, kind, metadata: {name: $name, namespace: .metadata.namespace, labels: {"sonic.k8c.io/artifact-rollout": $ro}},
+      spec: (.spec | .switchName = $sw | .managementPolicy = "Observe")}' |
+  kubectl create -f - >/dev/null
+other_gen="$(other_sa '{.metadata.generation}')"
 
 kubectl label switch "${sw}" --overwrite "${ROLLOUT_LABEL}=canary" >/dev/null
 kubectl label switch "${other}" --overwrite "${ROLLOUT_LABEL}=rest" >/dev/null
 kubectl label switchartifact -n "${NS}" "${NAME}" --overwrite "sonic.k8c.io/artifact-rollout=${ROLLOUT}" >/dev/null
 gen_before="$(sa '{.metadata.generation}')"
-vlab::log "5. rolling the bad TLS pair out to ${sw} (canary) and ${other} in batches of one"
+vlab::log "5. rolling a client CA the manager is not signed by out to ${sw} (canary) and ${other}, in batches of one"
 kubectl get switchartifact -n "${NS}" "${NAME}" -o json |
-  jq --arg name "${ROLLOUT}" --arg ns "${NS}" --arg label "${ROLLOUT_LABEL}" --argjson files "$(files_json "${agent_b}" "${bad_tls}")" \
+  jq --arg name "${ROLLOUT}" --arg ns "${NS}" --arg label "${ROLLOUT_LABEL}" --argjson files "$(jq -cn --argjson b "${agent_b}" --argjson c "${bad_ca}" '[$b, $c]')" \
     '{apiVersion: "sonic.k8c.io/v1alpha1", kind: "SwitchArtifactRollout", metadata: {name: $name, namespace: $ns},
       spec: {selector: {matchExpressions: [{key: $label, operator: "Exists"}]},
         stages: [{name: "canary", selector: {matchLabels: {($label): "canary"}}}],
-        batchSize: 1, template: (.spec | del(.switchName) | .files = $files)}}' |
+        batchSize: 1, retainSlots: ["AgentCertificate", "AgentKey"],
+        template: (.spec | del(.switchName) | .files = $files)}}' |
   kubectl create -f - >/dev/null
+bad_ca_installed() { [[ "$(switch_sha /etc/sonic-operator-agent/ca.crt)" == "${bad_ca_sha}" ]]; }
+vlab::wait_for 300 5 "the bad CA installed on ${sw}" bad_ca_installed || vlab::die "the rollout did not install the bad candidate on ${sw}"
 rollout_failed() {
   [[ "$(ro '{.status.phase}')" == Paused && "$(ro '{.status.reason}')" == Failed ]]
 }
@@ -426,11 +447,15 @@ msg="$(ro '{.status.message}')"
   vlab::die "the pause does not name ${sw} and the artifact identity ${identity}: ${msg}"
 [[ "$(ro '{.status.failed[0].switch}')" == "${sw}" && "$(ro '{.status.failed[0].identity}')" == "${identity}" ]] ||
   vlab::die "status.failed does not record ${sw}: $(ro '{.status.failed}')"
-[[ "$(switch_sha /etc/sonic-operator-agent/tls.crt)" == "${lab_crt_sha}" ]] || vlab::die "${sw} does not serve the lab certificate after the rollback"
+[[ "$(switch_sha /etc/sonic-operator-agent/ca.crt)" == "${lab_ca_sha}" && "$(switch_sha /etc/sonic-operator-agent/tls.crt)" == "${lab_crt_sha}" ]] ||
+  vlab::die "${sw} does not carry the lab CA and certificate after the rollback"
+vlab::wait_for 120 3 "agent B on ${sw} after the rollback" vlab::agent_tls_ok "${ip}" || vlab::die "agent B does not answer after the rollback"
 vlab::log "5. the rollout paused: ${msg}"
-# No further batch: the second switch is not touched, also after waiting.
+# No further batch: the second switch's SwitchArtifact is not written, also
+# after waiting.
 sleep 45
-[[ -z "$(artifacts_of "${other}")" ]] || vlab::die "the paused rollout released ${other}: $(artifacts_of "${other}")"
+[[ "$(other_sa '{.metadata.generation}')" == "${other_gen}" && -z "$(other_sa '{.metadata.annotations.sonic\.k8c\.io/artifact-rollout-revision}')" ]] ||
+  vlab::die "the paused rollout released ${other}: generation $(other_sa '{.metadata.generation}')"
 [[ "$(ro '{.status.batchNumber}')" == 1 ]] && rollout_failed ||
   vlab::die "the rollout moved on: batch $(ro '{.status.batchNumber}'), $(ro '{.status.phase}')/$(ro '{.status.reason}')"
 vlab::log "5. the bad artifact stopped at the canary; ${other} was not released"
@@ -438,9 +463,9 @@ vlab::log "5. the bad artifact stopped at the canary; ${other} was not released"
 # ---- 6. resume ------------------------------------------------------------
 
 kubectl label switch "${other}" "${ROLLOUT_LABEL}-" >/dev/null
-vlab::log "6. ${other} left the selection; declaring the good TLS pair and resuming"
+vlab::log "6. ${other} left the selection; declaring the lab CA and resuming"
 kubectl patch switchartifactrollout -n "${NS}" "${ROLLOUT}" --type=merge \
-  -p "$(jq -cn --argjson f "$(files_json "${agent_b}" "${good_tls}")" '{spec: {resume: "080", template: {files: $f}}}')" >/dev/null
+  -p "$(jq -cn --argjson b "${agent_b}" --argjson c "${good_ca}" '{spec: {resume: "080", template: {files: [$b, $c]}}}')" >/dev/null
 rollout_complete() {
   [[ "$(ro '{.status.phase}')" == Complete && "$(ro '{.status.updatedSwitches}')" == 1 ]]
 }
@@ -449,8 +474,8 @@ vlab::wait_for 900 10 "the resumed rollout complete" rollout_complete ||
 gen_resumed="$(sa '{.metadata.generation}')"
 ((gen_resumed > gen_bad_ro)) || vlab::die "the resumed rollout did not release ${sw}"
 confirmed "${gen_resumed}" || vlab::die "generation ${gen_resumed} is not confirmed"
-[[ "$(ro '{.status.batchNumber}')" == 2 && -z "$(artifacts_of "${other}")" ]] ||
-  vlab::die "unexpected release: batch $(ro '{.status.batchNumber}'), ${other}: $(artifacts_of "${other}")"
+[[ "$(ro '{.status.batchNumber}')" == 2 && "$(other_sa '{.metadata.generation}')" == "${other_gen}" ]] ||
+  vlab::die "unexpected release: batch $(ro '{.status.batchNumber}'), ${other} generation $(other_sa '{.metadata.generation}')"
 vlab::log "6. the resumed rollout confirmed generation ${gen_resumed} on ${sw}"
 
 # ---- not testable yet ------------------------------------------------------

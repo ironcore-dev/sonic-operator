@@ -19,7 +19,8 @@ type SwitchArtifactRolloutReleaseApplyConfiguration struct {
 	Identity *string `json:"identity,omitempty"`
 	// Reason is, for a failure, RolledBack or Rejected.
 	Reason *string `json:"reason,omitempty"`
-	// Message is, for a failure, what the API server or the switch reported.
+	// Message is, for a failure, what the API server reported; for a release
+	// in the batch that is not written yet, the last write error.
 	Message *string `json:"message,omitempty"`
 }
 

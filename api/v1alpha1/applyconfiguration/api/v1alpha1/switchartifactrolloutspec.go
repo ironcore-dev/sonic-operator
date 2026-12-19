@@ -21,19 +21,23 @@ type SwitchArtifactRolloutSpecApplyConfiguration struct {
 	// Template is the SwitchArtifact spec released to each switch.
 	Template *SwitchArtifactTemplateSpecApplyConfiguration `json:"template,omitempty"`
 	// RetainSlots are taken from each switch's existing SwitchArtifact
-	// instead of the template, for per-switch content such as the agent's
-	// TLS pair. A switch without a SwitchArtifact that declares every
-	// retained slot is held back.
+	// instead of the template, for per-switch content. The agent's TLS pair
+	// (AgentCertificate, AgentKey) can never be declared in the template, so
+	// a bundle that carries it must retain it. A switch without a
+	// SwitchArtifact that declares every retained slot is held back.
 	RetainSlots []string `json:"retainSlots,omitempty"`
-	// BatchSize is the largest number of switches released together.
+	// BatchSize is the largest number of switches released together. Above 1
+	// it requires spineSelector.
 	BatchSize *int32 `json:"batchSize,omitempty"`
 	// Stages orders the rollout. Every switch of a stage is updated before
 	// any switch of a later stage; switches no stage selects come last.
 	// Within a stage, switches are released in name order.
 	Stages []SwitchArtifactRolloutStageApplyConfiguration `json:"stages,omitempty"`
-	// SpineSelector selects the spines. At most one spine is released per
-	// batch, and none while another spine has not settled. The two members
-	// of an MLAG pair (from SwitchMLAG objects) are handled the same way.
+	// SpineSelector selects the spines among all Switches, selected by this
+	// rollout or not. At most one spine is released per batch, and none
+	// while a SwitchArtifact of another spine, of any owner, has not been
+	// confirmed or rolled back. The two members of an MLAG pair (from
+	// SwitchMLAG objects) are handled the same way.
 	SpineSelector *v1.LabelSelectorApplyConfiguration `json:"spineSelector,omitempty"`
 	// PauseOnFailure pauses the rollout when a switch rolls back the
 	// declaration it was released with, or its SwitchArtifact cannot be

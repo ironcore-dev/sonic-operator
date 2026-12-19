@@ -130,11 +130,18 @@ type artifactRolloutInput struct {
 	rollout  *api.SwitchArtifactRollout
 	revision string
 	// members are the selected switches, in name order.
-	members  []string
-	stage    map[string]int
-	spine    map[string]bool
-	peers    map[string][]string
+	members []string
+	stage   map[string]int
+	// spine and peers cover every Switch, selected or not: a spine or an
+	// MLAG peer outside this rollout is changed by another SwitchArtifact
+	// just the same.
+	spine map[string]bool
+	peers map[string][]string
+	// children are this rollout's SwitchArtifacts by switch, also of
+	// switches that left the selection.
 	children map[string]*api.SwitchArtifact
+	// artifacts are all SwitchArtifacts by switch, of any namespace and owner.
+	artifacts map[string][]*api.SwitchArtifact
 	// desired is the rendered spec of each member that can be released.
 	desired map[string]*api.SwitchArtifactSpec
 	// held says why a member cannot be released.
@@ -160,11 +167,36 @@ func (in *artifactRolloutInput) atRevision(sw string) bool {
 	return c != nil && d != nil && artifactSpecKey(&c.Spec) == artifactSpecKey(d)
 }
 
-// unsettled is true when a member's SwitchArtifact is neither confirmed nor
-// rolled back: the switch may be changing.
-func (in *artifactRolloutInput) unsettled(sw string) bool {
-	c := in.children[sw]
-	return c != nil && !artifactConfirmed(c) && !artifactRolledBack(c)
+// changing is true when any SwitchArtifact of the switch, of any owner, has
+// not been observed at its generation or is neither confirmed nor rolled
+// back: the switch may be changing.
+func (in *artifactRolloutInput) changing(sw string) string {
+	for _, a := range in.artifacts[sw] {
+		if a.Status.ObservedGeneration != a.Generation || !artifactConfirmed(a) && !artifactRolledBack(a) {
+			return a.Namespace + "/" + a.Name
+		}
+	}
+	return ""
+}
+
+// describe lists releases by switch, marking those that left the selection.
+func (in *artifactRolloutInput) describe(list []api.SwitchArtifactRolloutRelease) string {
+	parts := []string{}
+	for i, r := range list {
+		if i == artifactRolloutMaxNames {
+			parts = append(parts, fmt.Sprintf("and %d more", len(list)-i))
+			break
+		}
+		p := r.Switch
+		if !in.isMember(r.Switch) {
+			p += " (left the selection; waited for until it settles)"
+		}
+		if r.Message != "" && r.Reason == "" {
+			p += " (last write error: " + r.Message + ")"
+		}
+		parts = append(parts, p)
+	}
+	return strings.Join(parts, ", ")
 }
 
 func (in *artifactRolloutInput) pauseOnFailure() bool {
@@ -204,18 +236,6 @@ func appendBounded(list []api.SwitchArtifactRolloutRelease, r api.SwitchArtifact
 		list = list[len(list)-artifactRolloutMaxList:]
 	}
 	return list
-}
-
-func describeReleases(list []api.SwitchArtifactRolloutRelease) string {
-	parts := []string{}
-	for i, r := range list {
-		if i == artifactRolloutMaxNames {
-			parts = append(parts, fmt.Sprintf("and %d more", len(list)-i))
-			break
-		}
-		parts = append(parts, r.Switch)
-	}
-	return strings.Join(parts, ", ")
 }
 
 func describeFailure(r api.SwitchArtifactRolloutRelease) string {
@@ -299,9 +319,11 @@ func stepArtifactRollout(in *artifactRolloutInput, prev api.SwitchArtifactRollou
 		return in.children[r.Switch] != nil && in.childRevision(r.Switch) == r.Revision
 	}
 
+	// A released switch that left the selection (or whose Switch was deleted)
+	// is kept until its SwitchArtifact settles: it may still be changing.
 	stalled := st.Stalled[:0:0]
 	for _, r := range st.Stalled {
-		if !in.isMember(r.Switch) || !written(r) || artifactConfirmed(in.children[r.Switch]) {
+		if !written(r) || artifactConfirmed(in.children[r.Switch]) {
 			continue
 		}
 		if artifactRolledBack(in.children[r.Switch]) {
@@ -313,23 +335,27 @@ func stepArtifactRollout(in *artifactRolloutInput, prev api.SwitchArtifactRollou
 	st.Stalled = stalled
 
 	var writes []api.SwitchArtifactRolloutRelease
-	var expired []api.SwitchArtifactRolloutRelease
+	var expired, unwritten []api.SwitchArtifactRolloutRelease
 	batch := st.Batch[:0:0]
 	pastDeadline := st.BatchStartedAt != nil && !in.now.Before(st.BatchStartedAt.Add(in.deadline()))
 	for _, r := range st.Batch {
-		if !in.isMember(r.Switch) {
-			continue
-		}
 		if !written(r) {
-			// Released, not written yet (the manager stopped in between):
-			// write it now, unless the template moved on or it is held.
-			if r.Revision != in.revision || in.held[r.Switch] != "" {
+			// Released, not written yet (the manager stopped in between, or
+			// the write failed): write it now, unless the switch left, the
+			// template moved on or it is held. Nothing of it reached the
+			// switch, so dropping it is safe.
+			if !in.isMember(r.Switch) || r.Revision != in.revision || in.held[r.Switch] != "" {
+				continue
+			}
+			if pastDeadline {
+				unwritten = append(unwritten, r)
 				continue
 			}
 			writes = append(writes, r)
 			batch = append(batch, r)
 			continue
 		}
+		r.Message = ""
 		c := in.children[r.Switch]
 		if artifactConfirmed(c) {
 			continue
@@ -359,7 +385,11 @@ func stepArtifactRollout(in *artifactRolloutInput, prev api.SwitchArtifactRollou
 		sticky = true
 	}
 	if len(expired) > 0 {
-		pauseArtifactRollout(&st, sticky, api.ArtifactRolloutReasonDeadlineExceeded, fmt.Sprintf("not confirmed within %s: %s. Set spec.resume to continue without them", in.deadline(), describeReleases(expired)))
+		pauseArtifactRollout(&st, sticky, api.ArtifactRolloutReasonDeadlineExceeded, fmt.Sprintf("not confirmed within %s: %s. Set spec.resume to continue without them", in.deadline(), in.describe(expired)))
+		sticky = true
+	}
+	if len(unwritten) > 0 {
+		pauseArtifactRollout(&st, sticky, api.ArtifactRolloutReasonDeadlineExceeded, fmt.Sprintf("SwitchArtifact not written within %s: %s. Set spec.resume to continue", in.deadline(), in.describe(unwritten)))
 		sticky = true
 	}
 
@@ -412,14 +442,14 @@ func stepArtifactRollout(in *artifactRolloutInput, prev api.SwitchArtifactRollou
 		return st, writes, requeue
 	case len(st.Batch) > 0:
 		st.Phase, st.Reason = api.ArtifactRolloutProgressing, api.ArtifactRolloutReasonBatchReleased
-		st.Message = fmt.Sprintf("batch %d waits for confirmation: %s", st.BatchNumber, describeReleases(st.Batch))
+		st.Message = fmt.Sprintf("batch %d waits for confirmation: %s", st.BatchNumber, in.describe(st.Batch))
 		return st, writes, requeue
 	}
 
 	if len(open) == 0 {
 		if len(st.Stalled) > 0 || findFailedAt(st.Failed, in.revision) {
 			st.Phase, st.Reason = api.ArtifactRolloutDegraded, api.ArtifactRolloutReasonUnconverged
-			st.Message = fmt.Sprintf("not confirmed: %s", describeReleases(append(append([]api.SwitchArtifactRolloutRelease(nil), st.Stalled...), st.Failed...)))
+			st.Message = fmt.Sprintf("not confirmed: %s", in.describe(append(append([]api.SwitchArtifactRolloutRelease(nil), st.Stalled...), st.Failed...)))
 			return st, writes, requeue
 		}
 		st.Phase, st.Reason, st.Message = api.ArtifactRolloutComplete, api.ArtifactRolloutReasonComplete, fmt.Sprintf("%d switches declare revision %s", len(in.members), in.revision)
@@ -478,7 +508,7 @@ func stepArtifactRollout(in *artifactRolloutInput, prev api.SwitchArtifactRollou
 	t := metav1.NewTime(in.now)
 	st.BatchStartedAt = &t
 	st.Phase, st.Reason = api.ArtifactRolloutProgressing, api.ArtifactRolloutReasonBatchReleased
-	st.Message = fmt.Sprintf("batch %d released: %s", st.BatchNumber, describeReleases(release))
+	st.Message = fmt.Sprintf("batch %d released: %s", st.BatchNumber, in.describe(release))
 	return st, append(writes, release...), artifactRolloutPoll
 }
 
@@ -492,28 +522,36 @@ func findFailedAt(list []api.SwitchArtifactRolloutRelease, revision string) bool
 }
 
 // gate applies the rule of MLAG pairs and spines: no two members of a group
-// in one batch, and none while another member has not settled. A member that
-// is itself unsettled may go: its new declaration changes nothing else.
+// in one batch, and none while any SwitchArtifact of another member, of any
+// rollout or owner and selected or not, may still be changing. The switch's
+// own SwitchArtifact may be changing: its new declaration changes nothing
+// else.
+//
+// Two rollouts that each select one member of a group do not race: the
+// controller runs with one worker, and a SwitchArtifact written by one
+// rollout's step has an unobserved generation when the next step reads it
+// without the cache.
 func (in *artifactRolloutInput) gate(sw string, picked map[string]bool) string {
 	var group []string
 	for _, p := range in.peers[sw] {
-		if p != sw && in.isMember(p) {
+		if p != sw {
 			group = append(group, p)
 		}
 	}
 	if in.spine[sw] {
-		for _, m := range in.members {
-			if m != sw && in.spine[m] {
+		for m, isSpine := range in.spine {
+			if m != sw && isSpine {
 				group = append(group, m)
 			}
 		}
 	}
+	sort.Strings(group)
 	for _, m := range group {
 		if picked[m] {
 			return "waits for the next batch: " + m + " is released in this one"
 		}
-		if in.unsettled(m) {
-			return "waits for " + m + " to be confirmed or rolled back"
+		if a := in.changing(m); a != "" {
+			return "waits for " + m + " (SwitchArtifact " + a + ") to be confirmed or rolled back"
 		}
 	}
 	return ""
@@ -557,6 +595,16 @@ func (r *ArtifactRolloutReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				}
 				refused = append(refused, w)
 				continue
+			}
+			// Keep the last error with the release; the progress deadline
+			// reports it if the write never succeeds.
+			if i := findRelease(ro.Status.Batch, w.Switch, w.Revision); i >= 0 {
+				msg := err.Error()
+				if len(msg) > 1024 {
+					msg = msg[:1021] + "..."
+				}
+				ro.Status.Batch[i].Message = msg
+				_ = r.Status().Update(ctx, ro)
 			}
 			return ctrl.Result{}, err
 		}
@@ -625,7 +673,8 @@ func (r *ArtifactRolloutReconciler) input(ctx context.Context, ro *api.SwitchArt
 	in := &artifactRolloutInput{
 		now: r.now(), rollout: ro, revision: artifactRolloutRevision(&ro.Spec.Template),
 		stage: map[string]int{}, spine: map[string]bool{}, peers: map[string][]string{},
-		children: map[string]*api.SwitchArtifact{}, desired: map[string]*api.SwitchArtifactSpec{}, held: map[string]string{},
+		children: map[string]*api.SwitchArtifact{}, artifacts: map[string][]*api.SwitchArtifact{},
+		desired: map[string]*api.SwitchArtifactSpec{}, held: map[string]string{},
 	}
 	selector, err := metav1.LabelSelectorAsSelector(&ro.Spec.Selector)
 	if err != nil {
@@ -643,13 +692,16 @@ func (r *ArtifactRolloutReconciler) input(ctx context.Context, ro *api.SwitchArt
 			return nil, reconcile.TerminalError(fmt.Errorf("spec.spineSelector: %w", err))
 		}
 	}
+	// Everything is read without the cache: the decisions below gate
+	// changes on other switches.
 	switches := &api.SwitchList{}
-	if err := r.List(ctx, switches); err != nil {
+	if err := r.reader().List(ctx, switches); err != nil {
 		return nil, err
 	}
 	for i := range switches.Items {
 		sw := &switches.Items[i]
 		set := labels.Set(sw.Labels)
+		in.spine[sw.Name] = spines != nil && spines.Matches(set)
 		if !sw.DeletionTimestamp.IsZero() || selector.Empty() || !selector.Matches(set) {
 			continue
 		}
@@ -661,7 +713,6 @@ func (r *ArtifactRolloutReconciler) input(ctx context.Context, ro *api.SwitchArt
 				break
 			}
 		}
-		in.spine[sw.Name] = spines != nil && spines.Matches(set)
 	}
 	sort.Strings(in.members)
 
@@ -676,9 +727,7 @@ func (r *ArtifactRolloutReconciler) input(ctx context.Context, ro *api.SwitchArt
 	for i := range artifacts.Items {
 		a := &artifacts.Items[i]
 		sw := a.Spec.SwitchName
-		if !in.isMember(sw) {
-			continue
-		}
+		in.artifacts[sw] = append(in.artifacts[sw], a)
 		if a.Namespace == ro.Namespace && a.Labels[api.SwitchArtifactRolloutLabel] == ro.Name {
 			if in.children[sw] != nil {
 				foreign[sw] = append(foreign[sw], a.Namespace+"/"+a.Name)
@@ -710,7 +759,7 @@ func (r *ArtifactRolloutReconciler) input(ctx context.Context, ro *api.SwitchArt
 	}
 
 	mlags := &api.SwitchMLAGList{}
-	if err := r.List(ctx, mlags); err != nil {
+	if err := r.reader().List(ctx, mlags); err != nil {
 		return nil, err
 	}
 	for _, m := range mlags.Items {

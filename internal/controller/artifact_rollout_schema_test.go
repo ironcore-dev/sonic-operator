@@ -64,8 +64,15 @@ func TestArtifactRolloutSchemaAndAPIServer(t *testing.T) {
 			ro.Spec.Template.Files = append(ro.Spec.Template.Files, api.ArtifactFile{Slot: "AgentCA", SHA256: strings.Repeat("c", 64), Chunks: []api.ArtifactContentRef{{Kind: "Secret", Name: "ca", UID: "u", Key: "k"}}})
 		},
 		"manage without bootstrap": func(ro *api.SwitchArtifactRollout) { ro.Spec.Template.Bootstrap = nil },
-		"zero batch":               func(ro *api.SwitchArtifactRollout) { ro.Spec.BatchSize = -1 },
-		"short deadline":           func(ro *api.SwitchArtifactRollout) { ro.Spec.ProgressDeadlineSeconds = 10 },
+		"TLS certificate in template": func(ro *api.SwitchArtifactRollout) {
+			ro.Spec.Template.Files = append(ro.Spec.Template.Files, api.ArtifactFile{Slot: "AgentCertificate", SHA256: strings.Repeat("c", 64), Chunks: []api.ArtifactContentRef{{Kind: "Secret", Name: "crt", UID: "u", Key: "k"}}})
+		},
+		"TLS key in template": func(ro *api.SwitchArtifactRollout) {
+			ro.Spec.Template.Files = append(ro.Spec.Template.Files, api.ArtifactFile{Slot: "AgentKey", SHA256: strings.Repeat("c", 64), Chunks: []api.ArtifactContentRef{{Kind: "Secret", Name: "key", UID: "u", Key: "k"}}})
+		},
+		"batch without spine selector": func(ro *api.SwitchArtifactRollout) { ro.Spec.BatchSize = 2 },
+		"zero batch":                   func(ro *api.SwitchArtifactRollout) { ro.Spec.BatchSize = -1 },
+		"short deadline":               func(ro *api.SwitchArtifactRollout) { ro.Spec.ProgressDeadlineSeconds = 10 },
 	}
 	for name, change := range invalid {
 		ro := rollout("invalid", template(binA, strings.Repeat("2", 64)))
@@ -74,6 +81,16 @@ func TestArtifactRolloutSchemaAndAPIServer(t *testing.T) {
 			t.Fatalf("%s accepted: %v", name, err)
 		}
 	}
+
+	allowed := rollout("allowed", template(binA, strings.Repeat("2", 64)))
+	allowed.Spec.BatchSize = 2
+	allowed.Spec.SpineSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"role": "spine"}}
+	allowed.Spec.RetainSlots = []string{"AgentCertificate", "AgentKey"}
+	allowed.Spec.Template.Files = append(allowed.Spec.Template.Files, api.ArtifactFile{Slot: "AgentCA", SHA256: strings.Repeat("c", 64), Chunks: []api.ArtifactContentRef{{Kind: "Secret", Name: "ca", UID: "u", Key: "k"}}})
+	if err := c.Create(ctx, allowed); err != nil {
+		t.Fatal("shared CA with retained TLS pair rejected", err)
+	}
+	_ = c.Delete(ctx, allowed)
 
 	ro := rollout("agents", template(binA, strings.Repeat("2", 64)))
 	if err := c.Create(ctx, ro); err != nil {

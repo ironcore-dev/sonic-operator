@@ -96,21 +96,25 @@ type SwitchArtifactRolloutStage struct {
 // switches a label selector selects, in batches, and pauses when a switch
 // rolls the declaration back.
 // +kubebuilder:validation:XValidation:rule="!has(self.retainSlots) || self.template.files.all(f, !(f.slot in self.retainSlots))",message="a retained slot cannot be declared in the template"
+// +kubebuilder:validation:XValidation:rule="self.template.files.all(f, f.slot != 'AgentCertificate' && f.slot != 'AgentKey')",message="the agent's TLS pair is per switch: retain AgentCertificate and AgentKey (retainSlots) instead of declaring them in the template"
+// +kubebuilder:validation:XValidation:rule="!has(self.batchSize) || self.batchSize <= 1 || has(self.spineSelector)",message="batchSize above 1 requires spineSelector, so that spines are released one at a time"
 type SwitchArtifactRolloutSpec struct {
 	// Selector selects the Switches the rollout manages by label.
 	Selector metav1.LabelSelector `json:"selector"`
 	// Template is the SwitchArtifact spec released to each switch.
 	Template SwitchArtifactTemplateSpec `json:"template"`
 	// RetainSlots are taken from each switch's existing SwitchArtifact
-	// instead of the template, for per-switch content such as the agent's
-	// TLS pair. A switch without a SwitchArtifact that declares every
-	// retained slot is held back.
+	// instead of the template, for per-switch content. The agent's TLS pair
+	// (AgentCertificate, AgentKey) can never be declared in the template, so
+	// a bundle that carries it must retain it. A switch without a
+	// SwitchArtifact that declares every retained slot is held back.
 	// +kubebuilder:validation:MaxItems=3
 	// +kubebuilder:validation:items:Enum=AgentCertificate;AgentKey;AgentCA
 	// +listType=set
 	// +optional
 	RetainSlots []string `json:"retainSlots,omitempty"`
-	// BatchSize is the largest number of switches released together.
+	// BatchSize is the largest number of switches released together. Above 1
+	// it requires spineSelector.
 	// +kubebuilder:default=1
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=500
@@ -123,9 +127,11 @@ type SwitchArtifactRolloutSpec struct {
 	// +listType=atomic
 	// +optional
 	Stages []SwitchArtifactRolloutStage `json:"stages,omitempty"`
-	// SpineSelector selects the spines. At most one spine is released per
-	// batch, and none while another spine has not settled. The two members
-	// of an MLAG pair (from SwitchMLAG objects) are handled the same way.
+	// SpineSelector selects the spines among all Switches, selected by this
+	// rollout or not. At most one spine is released per batch, and none
+	// while a SwitchArtifact of another spine, of any owner, has not been
+	// confirmed or rolled back. The two members of an MLAG pair (from
+	// SwitchMLAG objects) are handled the same way.
 	// +optional
 	SpineSelector *metav1.LabelSelector `json:"spineSelector,omitempty"`
 	// PauseOnFailure pauses the rollout when a switch rolls back the
@@ -177,7 +183,8 @@ type SwitchArtifactRolloutRelease struct {
 	// +kubebuilder:validation:MaxLength=64
 	// +optional
 	Reason string `json:"reason,omitempty"`
-	// Message is, for a failure, what the API server or the switch reported.
+	// Message is, for a failure, what the API server reported; for a release
+	// in the batch that is not written yet, the last write error.
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Message string `json:"message,omitempty"`

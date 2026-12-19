@@ -30,7 +30,8 @@ type rolloutLab struct {
 	c      client.Client
 	r      *ArtifactRolloutReconciler
 	now    time.Time
-	reject map[string]bool // SwitchArtifact names whose writes are refused
+	reject map[string]bool  // SwitchArtifact names whose writes are refused
+	broken map[string]error // SwitchArtifact names whose writes fail
 	uid    int
 }
 
@@ -38,8 +39,11 @@ func newRolloutLab(t *testing.T, objs ...client.Object) *rolloutLab {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	_ = api.AddToScheme(scheme)
-	l := &rolloutLab{t: t, now: time.Date(2026, 12, 19, 3, 0, 0, 0, time.UTC), reject: map[string]bool{}}
+	l := &rolloutLab{t: t, now: time.Date(2026, 12, 19, 3, 0, 0, 0, time.UTC), reject: map[string]bool{}, broken: map[string]error{}}
 	refuse := func(obj client.Object) error {
+		if err := l.broken[obj.GetName()]; err != nil {
+			return err
+		}
 		if l.reject[obj.GetName()] {
 			return apierrors.NewInvalid(schema.GroupKind{Group: api.GroupVersion.Group, Kind: "SwitchArtifact"}, obj.GetName(), nil)
 		}
@@ -112,6 +116,9 @@ func (l *rolloutLab) step() *api.SwitchArtifactRollout {
 	for range 3 {
 		res, err := l.r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: rolloutNS, Name: "agents"}})
 		if err != nil {
+			if len(l.broken) > 0 {
+				break
+			}
 			l.t.Fatal(err)
 		}
 		if !res.Requeue { //nolint:staticcheck // Requeue is what the reconciler sets on a conflict.
@@ -550,10 +557,37 @@ func TestArtifactRolloutSwitchLeavingSelectionLeavesBatch(t *testing.T) {
 	if err := l.c.Update(context.Background(), sw); err != nil {
 		t.Fatal(err)
 	}
+	// Released and possibly changing: kept until it settles, and reported.
+	got := l.step()
+	if b := batchSwitches(got); !reflect.DeepEqual(b, []string{"sw-1"}) || !strings.Contains(got.Status.Message, "sw-1 (left the selection") {
+		t.Fatalf("batch %v message %q", b, got.Status.Message)
+	}
+	if l.children()["sw-1"] == nil || l.children()["sw-2"] != nil {
+		t.Fatal("the departed switch's SwitchArtifact was deleted, or the next batch released")
+	}
+	l.play("sw-1", "Confirmed")
 	if b := batchSwitches(l.step()); !reflect.DeepEqual(b, []string{"sw-2"}) {
 		t.Fatalf("batch %v", b)
 	}
-	if l.children()["sw-1"] == nil {
-		t.Fatal("the SwitchArtifact of a departed switch was deleted")
+}
+
+// A release whose SwitchArtifact cannot be written is retried until the
+// progress deadline, which then pauses and reports the last error.
+func TestArtifactRolloutDeadlineReportsUnwrittenRelease(t *testing.T) {
+	ro := newRollout(rolloutTemplate(binA))
+	l := newRolloutLab(t, ro, rolloutSwitch("sw-1", nil), rolloutSwitch("sw-2", nil))
+	l.broken["agents-sw-1"] = apierrors.NewInternalError(fmt.Errorf("etcd is sad"))
+	got := l.step()
+	if len(got.Status.Batch) != 1 || !strings.Contains(got.Status.Batch[0].Message, "etcd is sad") {
+		t.Fatalf("batch %+v", got.Status.Batch)
+	}
+	l.now = l.now.Add(901 * time.Second)
+	got = l.step()
+	expectPhase(t, got, api.ArtifactRolloutPaused, api.ArtifactRolloutReasonDeadlineExceeded)
+	if !strings.Contains(got.Status.Message, "not written") || !strings.Contains(got.Status.Message, "etcd is sad") || len(got.Status.Batch) != 0 {
+		t.Fatalf("message %q batch %+v", got.Status.Message, got.Status.Batch)
+	}
+	if len(l.children()) != 0 {
+		t.Fatal("released past the deadline")
 	}
 }

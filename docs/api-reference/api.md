@@ -1641,7 +1641,7 @@ _Appears in:_
 | `revision` _string_ |  |  | MaxLength: 64 <br /> |
 | `identity` _string_ | Identity is, for a failure, the artifact identity the switch rolled<br />back (SwitchArtifact status.identity). |  | MaxLength: 64 <br /> |
 | `reason` _string_ | Reason is, for a failure, RolledBack or Rejected. |  | MaxLength: 64 <br /> |
-| `message` _string_ | Message is, for a failure, what the API server or the switch reported. |  | MaxLength: 1024 <br /> |
+| `message` _string_ | Message is, for a failure, what the API server reported; for a release<br />in the batch that is not written yet, the last write error. |  | MaxLength: 1024 <br /> |
 
 
 #### SwitchArtifactRolloutSpec
@@ -1661,10 +1661,10 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `selector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#labelselector-v1-meta)_ | Selector selects the Switches the rollout manages by label. |  |  |
 | `template` _[SwitchArtifactTemplateSpec](#switchartifacttemplatespec)_ | Template is the SwitchArtifact spec released to each switch. |  |  |
-| `retainSlots` _string array_ | RetainSlots are taken from each switch's existing SwitchArtifact<br />instead of the template, for per-switch content such as the agent's<br />TLS pair. A switch without a SwitchArtifact that declares every<br />retained slot is held back. |  | MaxItems: 3 <br />items:Enum: [AgentCertificate AgentKey AgentCA] <br /> |
-| `batchSize` _integer_ | BatchSize is the largest number of switches released together. | 1 | Maximum: 500 <br />Minimum: 1 <br /> |
+| `retainSlots` _string array_ | RetainSlots are taken from each switch's existing SwitchArtifact<br />instead of the template, for per-switch content. The agent's TLS pair<br />(AgentCertificate, AgentKey) can never be declared in the template, so<br />a bundle that carries it must retain it. A switch without a<br />SwitchArtifact that declares every retained slot is held back. |  | MaxItems: 3 <br />items:Enum: [AgentCertificate AgentKey AgentCA] <br /> |
+| `batchSize` _integer_ | BatchSize is the largest number of switches released together. Above 1<br />it requires spineSelector. | 1 | Maximum: 500 <br />Minimum: 1 <br /> |
 | `stages` _[SwitchArtifactRolloutStage](#switchartifactrolloutstage) array_ | Stages orders the rollout. Every switch of a stage is updated before<br />any switch of a later stage; switches no stage selects come last.<br />Within a stage, switches are released in name order. |  | MaxItems: 16 <br /> |
-| `spineSelector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#labelselector-v1-meta)_ | SpineSelector selects the spines. At most one spine is released per<br />batch, and none while another spine has not settled. The two members<br />of an MLAG pair (from SwitchMLAG objects) are handled the same way. |  |  |
+| `spineSelector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#labelselector-v1-meta)_ | SpineSelector selects the spines among all Switches, selected by this<br />rollout or not. At most one spine is released per batch, and none<br />while a SwitchArtifact of another spine, of any owner, has not been<br />confirmed or rolled back. The two members of an MLAG pair (from<br />SwitchMLAG objects) are handled the same way. |  |  |
 | `pauseOnFailure` _boolean_ | PauseOnFailure pauses the rollout when a switch rolls back the<br />declaration it was released with, or its SwitchArtifact cannot be<br />written. Without it the failure is recorded and the rollout continues. | true |  |
 | `progressDeadlineSeconds` _integer_ | ProgressDeadlineSeconds is how long a batch may take to be confirmed.<br />The switch-local supervisor rolls an unconfirmed candidate back five<br />minutes after it was staged, so the default leaves room for that. | 900 | Maximum: 86400 <br />Minimum: 60 <br /> |
 | `paused` _boolean_ | Paused stops the release of further batches while it is true. A batch<br />that is already released still converges. |  |  |

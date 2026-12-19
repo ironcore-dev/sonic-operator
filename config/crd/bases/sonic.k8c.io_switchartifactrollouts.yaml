@@ -81,8 +81,9 @@ spec:
                 type: string
               batchSize:
                 default: 1
-                description: BatchSize is the largest number of switches released
-                  together.
+                description: |-
+                  BatchSize is the largest number of switches released together. Above 1
+                  it requires spineSelector.
                 format: int32
                 maximum: 500
                 minimum: 1
@@ -118,9 +119,10 @@ spec:
               retainSlots:
                 description: |-
                   RetainSlots are taken from each switch's existing SwitchArtifact
-                  instead of the template, for per-switch content such as the agent's
-                  TLS pair. A switch without a SwitchArtifact that declares every
-                  retained slot is held back.
+                  instead of the template, for per-switch content. The agent's TLS pair
+                  (AgentCertificate, AgentKey) can never be declared in the template, so
+                  a bundle that carries it must retain it. A switch without a
+                  SwitchArtifact that declares every retained slot is held back.
                 items:
                   enum:
                   - AgentCertificate
@@ -179,9 +181,11 @@ spec:
                 x-kubernetes-map-type: atomic
               spineSelector:
                 description: |-
-                  SpineSelector selects the spines. At most one spine is released per
-                  batch, and none while another spine has not settled. The two members
-                  of an MLAG pair (from SwitchMLAG objects) are handled the same way.
+                  SpineSelector selects the spines among all Switches, selected by this
+                  rollout or not. At most one spine is released per batch, and none
+                  while a SwitchArtifact of another spine, of any owner, has not been
+                  confirmed or rolled back. The two members of an MLAG pair (from
+                  SwitchMLAG objects) are handled the same way.
                 properties:
                   matchExpressions:
                     description: matchExpressions is a list of label selector requirements.
@@ -720,6 +724,13 @@ spec:
             - message: a retained slot cannot be declared in the template
               rule: '!has(self.retainSlots) || self.template.files.all(f, !(f.slot
                 in self.retainSlots))'
+            - message: 'the agent''s TLS pair is per switch: retain AgentCertificate
+                and AgentKey (retainSlots) instead of declaring them in the template'
+              rule: self.template.files.all(f, f.slot != 'AgentCertificate' && f.slot
+                != 'AgentKey')
+            - message: batchSize above 1 requires spineSelector, so that spines are
+                released one at a time
+              rule: '!has(self.batchSize) || self.batchSize <= 1 || has(self.spineSelector)'
           status:
             properties:
               aborted:
@@ -744,8 +755,9 @@ spec:
                       maxLength: 64
                       type: string
                     message:
-                      description: Message is, for a failure, what the API server
-                        or the switch reported.
+                      description: |-
+                        Message is, for a failure, what the API server reported; for a release
+                        in the batch that is not written yet, the last write error.
                       maxLength: 1024
                       type: string
                     reason:
@@ -793,8 +805,9 @@ spec:
                       maxLength: 64
                       type: string
                     message:
-                      description: Message is, for a failure, what the API server
-                        or the switch reported.
+                      description: |-
+                        Message is, for a failure, what the API server reported; for a release
+                        in the batch that is not written yet, the last write error.
                       maxLength: 1024
                       type: string
                     reason:
@@ -858,8 +871,9 @@ spec:
                       maxLength: 64
                       type: string
                     message:
-                      description: Message is, for a failure, what the API server
-                        or the switch reported.
+                      description: |-
+                        Message is, for a failure, what the API server reported; for a release
+                        in the batch that is not written yet, the last write error.
                       maxLength: 1024
                       type: string
                     reason:
