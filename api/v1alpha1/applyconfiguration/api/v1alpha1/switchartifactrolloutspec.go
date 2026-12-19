@@ -26,18 +26,20 @@ type SwitchArtifactRolloutSpecApplyConfiguration struct {
 	// a bundle that carries it must retain it. A switch without a
 	// SwitchArtifact that declares every retained slot is held back.
 	RetainSlots []string `json:"retainSlots,omitempty"`
-	// BatchSize is the largest number of switches released together. Above 1
-	// it requires spineSelector.
+	// BatchSize is the largest number of switches released together.
 	BatchSize *int32 `json:"batchSize,omitempty"`
 	// Stages orders the rollout. Every switch of a stage is updated before
 	// any switch of a later stage; switches no stage selects come last.
 	// Within a stage, switches are released in name order.
 	Stages []SwitchArtifactRolloutStageApplyConfiguration `json:"stages,omitempty"`
 	// SpineSelector selects the spines among all Switches, selected by this
-	// rollout or not. At most one spine is released per batch, and none
-	// while a SwitchArtifact of another spine, of any owner, has not been
-	// confirmed or rolled back. The two members of an MLAG pair (from
-	// SwitchMLAG objects) are handled the same way.
+	// rollout or not. It is required; a selector that matches no Switch
+	// suits a fabric without spines. A switch is taken as a spine when the
+	// spineSelector of any SwitchArtifactRollout in the cluster matches it,
+	// so that all rollouts agree. At most one spine is released per batch,
+	// and none while a SwitchArtifact of another spine, of any owner, has
+	// not been confirmed or rolled back. The two members of an MLAG pair
+	// (from SwitchMLAG objects) are handled the same way.
 	SpineSelector *v1.LabelSelectorApplyConfiguration `json:"spineSelector,omitempty"`
 	// PauseOnFailure pauses the rollout when a switch rolls back the
 	// declaration it was released with, or its SwitchArtifact cannot be

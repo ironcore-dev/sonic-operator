@@ -37,10 +37,10 @@
 #    confirmed.
 # 5. Fleet rollout pauses on a bad artifact: the SwitchArtifact is handed over
 #    (labelled) to a SwitchArtifactRollout that selects the spine (stage
-#    "canary") and a second switch (no stage, so after it), batch size 1. The
-#    second switch gets an Observe SwitchArtifact handed over too, so that it
-#    is releasable and only the pause can keep it back (its docker agent takes
-#    no artifacts in any case). The agent's TLS pair is per switch and retained
+#    "canary", also its spineSelector) and a second switch (no stage, so after
+#    it), batch size 1. The second switch gets an Observe SwitchArtifact
+#    handed over too, so that it is releasable and only the pause can keep it
+#    back (its docker agent takes no artifacts in any case). The agent's TLS pair is per switch and retained
 #    (retainSlots); the bad artifact in the template is a client CA from
 #    another CA: the restarted agent refuses the manager, the candidate is
 #    never confirmed and the supervisor rolls it back, as in step 3. The spine
@@ -427,6 +427,7 @@ kubectl get switchartifact -n "${NS}" "${NAME}" -o json |
     '{apiVersion: "sonic.k8c.io/v1alpha1", kind: "SwitchArtifactRollout", metadata: {name: $name, namespace: $ns},
       spec: {selector: {matchExpressions: [{key: $label, operator: "Exists"}]},
         stages: [{name: "canary", selector: {matchLabels: {($label): "canary"}}}],
+        spineSelector: {matchLabels: {($label): "canary"}},
         batchSize: 1, retainSlots: ["AgentCertificate", "AgentKey"],
         template: (.spec | del(.switchName) | .files = $files)}}' |
   kubectl create -f - >/dev/null

@@ -4,6 +4,7 @@
 package controller
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	"sigs.k8s.io/yaml"
 )
 
 // The rollout against a real API server: CEL rules, defaults, generation
@@ -54,7 +56,8 @@ func TestArtifactRolloutSchemaAndAPIServer(t *testing.T) {
 	}
 	rollout := func(name string, tmpl api.SwitchArtifactTemplateSpec) *api.SwitchArtifactRollout {
 		return &api.SwitchArtifactRollout{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: rolloutNS}, Spec: api.SwitchArtifactRolloutSpec{
-			Selector: metav1.LabelSelector{MatchLabels: map[string]string{"fleet": "yes"}}, Template: tmpl}}
+			Selector: metav1.LabelSelector{MatchLabels: map[string]string{"fleet": "yes"}}, Template: tmpl,
+			SpineSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "spine"}}}}
 	}
 
 	invalid := map[string]func(*api.SwitchArtifactRollout){
@@ -70,9 +73,9 @@ func TestArtifactRolloutSchemaAndAPIServer(t *testing.T) {
 		"TLS key in template": func(ro *api.SwitchArtifactRollout) {
 			ro.Spec.Template.Files = append(ro.Spec.Template.Files, api.ArtifactFile{Slot: "AgentKey", SHA256: strings.Repeat("c", 64), Chunks: []api.ArtifactContentRef{{Kind: "Secret", Name: "key", UID: "u", Key: "k"}}})
 		},
-		"batch without spine selector": func(ro *api.SwitchArtifactRollout) { ro.Spec.BatchSize = 2 },
-		"zero batch":                   func(ro *api.SwitchArtifactRollout) { ro.Spec.BatchSize = -1 },
-		"short deadline":               func(ro *api.SwitchArtifactRollout) { ro.Spec.ProgressDeadlineSeconds = 10 },
+		"without spine selector": func(ro *api.SwitchArtifactRollout) { ro.Spec.SpineSelector = nil },
+		"zero batch":             func(ro *api.SwitchArtifactRollout) { ro.Spec.BatchSize = -1 },
+		"short deadline":         func(ro *api.SwitchArtifactRollout) { ro.Spec.ProgressDeadlineSeconds = 10 },
 	}
 	for name, change := range invalid {
 		ro := rollout("invalid", template(binA, strings.Repeat("2", 64)))
@@ -84,13 +87,26 @@ func TestArtifactRolloutSchemaAndAPIServer(t *testing.T) {
 
 	allowed := rollout("allowed", template(binA, strings.Repeat("2", 64)))
 	allowed.Spec.BatchSize = 2
-	allowed.Spec.SpineSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"role": "spine"}}
 	allowed.Spec.RetainSlots = []string{"AgentCertificate", "AgentKey"}
 	allowed.Spec.Template.Files = append(allowed.Spec.Template.Files, api.ArtifactFile{Slot: "AgentCA", SHA256: strings.Repeat("c", 64), Chunks: []api.ArtifactContentRef{{Kind: "Secret", Name: "ca", UID: "u", Key: "k"}}})
 	if err := c.Create(ctx, allowed); err != nil {
 		t.Fatal("shared CA with retained TLS pair rejected", err)
 	}
 	_ = c.Delete(ctx, allowed)
+
+	sample, err := os.ReadFile(filepath.Join("..", "..", "config", "samples", "sonic_v1alpha1_switchartifactrollout.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromSample := &api.SwitchArtifactRollout{}
+	if err := yaml.UnmarshalStrict(sample, fromSample); err != nil {
+		t.Fatal(err)
+	}
+	fromSample.Namespace = rolloutNS
+	if err := c.Create(ctx, fromSample); err != nil {
+		t.Fatal("sample rejected: ", err)
+	}
+	_ = c.Delete(ctx, fromSample)
 
 	ro := rollout("agents", template(binA, strings.Repeat("2", 64)))
 	if err := c.Create(ctx, ro); err != nil {

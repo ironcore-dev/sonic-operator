@@ -81,9 +81,8 @@ spec:
                 type: string
               batchSize:
                 default: 1
-                description: |-
-                  BatchSize is the largest number of switches released together. Above 1
-                  it requires spineSelector.
+                description: BatchSize is the largest number of switches released
+                  together.
                 format: int32
                 maximum: 500
                 minimum: 1
@@ -182,10 +181,13 @@ spec:
               spineSelector:
                 description: |-
                   SpineSelector selects the spines among all Switches, selected by this
-                  rollout or not. At most one spine is released per batch, and none
-                  while a SwitchArtifact of another spine, of any owner, has not been
-                  confirmed or rolled back. The two members of an MLAG pair (from
-                  SwitchMLAG objects) are handled the same way.
+                  rollout or not. It is required; a selector that matches no Switch
+                  suits a fabric without spines. A switch is taken as a spine when the
+                  spineSelector of any SwitchArtifactRollout in the cluster matches it,
+                  so that all rollouts agree. At most one spine is released per batch,
+                  and none while a SwitchArtifact of another spine, of any owner, has
+                  not been confirmed or rolled back. The two members of an MLAG pair
+                  (from SwitchMLAG objects) are handled the same way.
                 properties:
                   matchExpressions:
                     description: matchExpressions is a list of label selector requirements.
@@ -718,6 +720,7 @@ spec:
                     || (has(self.agent) && has(self.agent.hostGuard) && self.agent.hostGuard)'
             required:
             - selector
+            - spineSelector
             - template
             type: object
             x-kubernetes-validations:
@@ -728,9 +731,6 @@ spec:
                 and AgentKey (retainSlots) instead of declaring them in the template'
               rule: self.template.files.all(f, f.slot != 'AgentCertificate' && f.slot
                 != 'AgentKey')
-            - message: batchSize above 1 requires spineSelector, so that spines are
-                released one at a time
-              rule: '!has(self.batchSize) || self.batchSize <= 1 || has(self.spineSelector)'
           status:
             properties:
               aborted:

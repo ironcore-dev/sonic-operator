@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -142,6 +143,10 @@ type artifactRolloutInput struct {
 	children map[string]*api.SwitchArtifact
 	// artifacts are all SwitchArtifacts by switch, of any namespace and owner.
 	artifacts map[string][]*api.SwitchArtifact
+	// exists holds the switches that have a Switch object. A SwitchArtifact
+	// of any other switch is in every release group: its labels and MLAG
+	// pairs are unknown.
+	exists map[string]bool
 	// desired is the rendered spec of each member that can be released.
 	desired map[string]*api.SwitchArtifactSpec
 	// held says why a member cannot be released.
@@ -334,7 +339,7 @@ func stepArtifactRollout(in *artifactRolloutInput, prev api.SwitchArtifactRollou
 	}
 	st.Stalled = stalled
 
-	var writes []api.SwitchArtifactRolloutRelease
+	var writes, retry []api.SwitchArtifactRolloutRelease
 	var expired, unwritten []api.SwitchArtifactRolloutRelease
 	batch := st.Batch[:0:0]
 	pastDeadline := st.BatchStartedAt != nil && !in.now.Before(st.BatchStartedAt.Add(in.deadline()))
@@ -351,8 +356,9 @@ func stepArtifactRollout(in *artifactRolloutInput, prev api.SwitchArtifactRollou
 				unwritten = append(unwritten, r)
 				continue
 			}
-			writes = append(writes, r)
-			batch = append(batch, r)
+			// Decided below, after this step's failures: a recorded release
+			// is written only if it would still be released now.
+			retry = append(retry, r)
 			continue
 		}
 		r.Message = ""
@@ -372,6 +378,7 @@ func stepArtifactRollout(in *artifactRolloutInput, prev api.SwitchArtifactRollou
 		batch = append(batch, r)
 	}
 	st.Batch = batch
+	started := st.BatchStartedAt
 	if len(st.Batch) == 0 {
 		st.BatchStartedAt = nil
 	}
@@ -391,6 +398,27 @@ func stepArtifactRollout(in *artifactRolloutInput, prev api.SwitchArtifactRollou
 	if len(unwritten) > 0 {
 		pauseArtifactRollout(&st, sticky, api.ArtifactRolloutReasonDeadlineExceeded, fmt.Sprintf("SwitchArtifact not written within %s: %s. Set spec.resume to continue", in.deadline(), in.describe(unwritten)))
 		sticky = true
+	}
+	// A release recorded in an earlier step but not written (the write failed,
+	// or the manager stopped in between) passes the same checks as a new one:
+	// in the gap another rollout, or a hand-written SwitchArtifact, may have
+	// started changing its MLAG peer or another spine, and a failure may have
+	// paused the rollout. A release that no longer passes is dropped: nothing
+	// of it reached the switch, and the switch stays pending.
+	if len(retry) > 0 && !sticky && !st.Aborted && !spec.Paused {
+		picked := map[string]bool{}
+		for _, r := range retry {
+			if in.gate(r.Switch, picked) != "" {
+				continue
+			}
+			picked[r.Switch] = true
+			writes = append(writes, r)
+			st.Batch = append(st.Batch, r)
+		}
+		if len(st.Batch) > 0 {
+			// The deadline still counts from the release.
+			st.BatchStartedAt = started
+		}
 	}
 
 	// Pending: members whose SwitchArtifact does not declare the template.
@@ -523,7 +551,9 @@ func findFailedAt(list []api.SwitchArtifactRolloutRelease, revision string) bool
 
 // gate applies the rule of MLAG pairs and spines: no two members of a group
 // in one batch, and none while any SwitchArtifact of another member, of any
-// rollout or owner and selected or not, may still be changing. The switch's
+// rollout or owner and selected or not, may still be changing. The spines
+// are the switches any rollout's spineSelector matches; a switch that has a
+// SwitchArtifact but no Switch is in every group. The switch's
 // own SwitchArtifact may be changing: its new declaration changes nothing
 // else.
 //
@@ -545,7 +575,13 @@ func (in *artifactRolloutInput) gate(sw string, picked map[string]bool) string {
 			}
 		}
 	}
+	for m := range in.artifacts {
+		if m != sw && !in.exists[m] {
+			group = append(group, m)
+		}
+	}
 	sort.Strings(group)
+	group = slices.Compact(group)
 	for _, m := range group {
 		if picked[m] {
 			return "waits for the next batch: " + m + " is released in this one"
@@ -674,7 +710,7 @@ func (r *ArtifactRolloutReconciler) input(ctx context.Context, ro *api.SwitchArt
 		now: r.now(), rollout: ro, revision: artifactRolloutRevision(&ro.Spec.Template),
 		stage: map[string]int{}, spine: map[string]bool{}, peers: map[string][]string{},
 		children: map[string]*api.SwitchArtifact{}, artifacts: map[string][]*api.SwitchArtifact{},
-		desired: map[string]*api.SwitchArtifactSpec{}, held: map[string]string{},
+		desired: map[string]*api.SwitchArtifactSpec{}, held: map[string]string{}, exists: map[string]bool{},
 	}
 	selector, err := metav1.LabelSelectorAsSelector(&ro.Spec.Selector)
 	if err != nil {
@@ -686,14 +722,12 @@ func (r *ArtifactRolloutReconciler) input(ctx context.Context, ro *api.SwitchArt
 			return nil, reconcile.TerminalError(fmt.Errorf("spec.stages[%d].selector: %w", i, err))
 		}
 	}
-	var spines labels.Selector
-	if ro.Spec.SpineSelector != nil {
-		if spines, err = metav1.LabelSelectorAsSelector(ro.Spec.SpineSelector); err != nil {
-			return nil, reconcile.TerminalError(fmt.Errorf("spec.spineSelector: %w", err))
-		}
-	}
 	// Everything is read without the cache: the decisions below gate
 	// changes on other switches.
+	spines, err := r.spineSelectors(ctx, ro)
+	if err != nil {
+		return nil, err
+	}
 	switches := &api.SwitchList{}
 	if err := r.reader().List(ctx, switches); err != nil {
 		return nil, err
@@ -701,7 +735,12 @@ func (r *ArtifactRolloutReconciler) input(ctx context.Context, ro *api.SwitchArt
 	for i := range switches.Items {
 		sw := &switches.Items[i]
 		set := labels.Set(sw.Labels)
-		in.spine[sw.Name] = spines != nil && spines.Matches(set)
+		in.exists[sw.Name] = true
+		for _, sel := range spines {
+			if sel.Matches(set) {
+				in.spine[sw.Name] = true
+			}
+		}
 		if !sw.DeletionTimestamp.IsZero() || selector.Empty() || !selector.Matches(set) {
 			continue
 		}
@@ -770,6 +809,33 @@ func (r *ArtifactRolloutReconciler) input(ctx context.Context, ro *api.SwitchArt
 	return in, nil
 }
 
+// spineSelectors returns the spineSelector of every rollout in the cluster, so
+// that a switch is a spine for all rollouts as soon as one of them says so.
+func (r *ArtifactRolloutReconciler) spineSelectors(ctx context.Context, ro *api.SwitchArtifactRollout) ([]labels.Selector, error) {
+	if ro.Spec.SpineSelector == nil {
+		return nil, reconcile.TerminalError(fmt.Errorf("spec.spineSelector is required"))
+	}
+	own, err := metav1.LabelSelectorAsSelector(ro.Spec.SpineSelector)
+	if err != nil {
+		return nil, reconcile.TerminalError(fmt.Errorf("spec.spineSelector: %w", err))
+	}
+	spines := []labels.Selector{own}
+	rollouts := &api.SwitchArtifactRolloutList{}
+	if err := r.reader().List(ctx, rollouts); err != nil {
+		return nil, err
+	}
+	for i := range rollouts.Items {
+		o := &rollouts.Items[i]
+		if o.UID == ro.UID || !o.DeletionTimestamp.IsZero() || o.Spec.SpineSelector == nil {
+			continue
+		}
+		if sel, err := metav1.LabelSelectorAsSelector(o.Spec.SpineSelector); err == nil {
+			spines = append(spines, sel)
+		}
+	}
+	return spines, nil
+}
+
 func (r *ArtifactRolloutReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	all := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
 		list := &api.SwitchArtifactRolloutList{}
@@ -783,6 +849,11 @@ func (r *ArtifactRolloutReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return reqs
 	})
 	return ctrl.NewControllerManagedBy(mgr).For(&api.SwitchArtifactRollout{}).
+		// One worker, always: the gate of one rollout reads, without the cache,
+		// the SwitchArtifacts another rollout's step wrote, and that is only a
+		// serial order when no two steps run at once. This also needs a single
+		// active manager (--leader-elect when more than one replica runs).
+		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
 		// Any SwitchArtifact may conflict with a rollout's switch.
 		Watches(&api.SwitchArtifact{}, all).
 		Watches(&api.Switch{}, all).

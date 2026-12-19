@@ -2,6 +2,7 @@
 package controller
 
 import (
+	"context"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 // The MLAG and spine gate of SwitchArtifactRollouts against the API server:
@@ -54,13 +56,28 @@ var _ = Describe("SwitchArtifactRollout MLAG and spine gate", func() {
 	}
 	newRollout := func(name string, selector map[string]string, change func(*api.SwitchArtifactRollout)) *api.SwitchArtifactRollout {
 		ro := &api.SwitchArtifactRollout{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}, Spec: api.SwitchArtifactRolloutSpec{
-			Selector: metav1.LabelSelector{MatchLabels: selector}, Template: *template.DeepCopy()}}
+			Selector: metav1.LabelSelector{MatchLabels: selector}, Template: *template.DeepCopy(),
+			SpineSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"aro-no-spines": "none"}}}}
 		if change != nil {
 			change(ro)
 		}
 		Expect(k8sClient.Create(ctx, ro)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, ro) })
 		return ro
+	}
+	stepWith := func(c client.Client, ro *api.SwitchArtifactRollout) (*api.SwitchArtifactRollout, error) {
+		r := &ArtifactRolloutReconciler{Client: c, APIReader: k8sClient, Now: func() time.Time { return time.Now() }}
+		var err error
+		for range 3 {
+			var res ctrl.Result
+			res, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ro)})
+			if err != nil || !res.Requeue { //nolint:staticcheck // set on a conflict
+				break
+			}
+		}
+		got := &api.SwitchArtifactRollout{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ro), got)).To(Succeed())
+		return got, err
 	}
 	step := func(ro *api.SwitchArtifactRollout) *api.SwitchArtifactRollout {
 		GinkgoHelper()
@@ -195,5 +212,69 @@ var _ = Describe("SwitchArtifactRollout MLAG and spine gate", func() {
 		confirm("aro-c-leaf-2")
 		got = step(ro)
 		Expect(batchOf(got)).To(Equal([]string{"aro-c-leaf-1"}))
+	})
+
+	It("does not write a recorded release whose spine another rollout started changing in the gap", func() {
+		cleanupArtifacts()
+		role := map[string]string{"aro-f1-role": "spine"}
+		newSwitch("aro-f1-spine-1", map[string]string{"aro-f1": "one", "aro-f1-role": "spine"})
+		newSwitch("aro-f1-spine-2", map[string]string{"aro-f1": "two", "aro-f1-role": "spine"})
+		spines := func(ro *api.SwitchArtifactRollout) {
+			ro.Spec.SpineSelector = &metav1.LabelSelector{MatchLabels: role}
+		}
+		one := newRollout("aro-f1-one", map[string]string{"aro-f1": "one"}, spines)
+		two := newRollout("aro-f1-two", map[string]string{"aro-f1": "two"}, spines)
+
+		// One records its release, and its write fails (a conflict, or the
+		// manager stops).
+		watching, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+		Expect(err).NotTo(HaveOccurred())
+		failing := interceptor.NewClient(watching, interceptor.Funcs{
+			Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+				return apierrors.NewConflict(api.GroupVersion.WithResource("switchartifacts").GroupResource(), "aro-f1-one-aro-f1-spine-1", nil)
+			},
+		})
+		got, err := stepWith(failing, one)
+		Expect(err).To(HaveOccurred())
+		Expect(batchOf(got)).To(Equal([]string{"aro-f1-spine-1"}))
+		Expect(artifactsOf("aro-f1-spine-1")).To(BeEmpty())
+
+		// Two sees spine-1 settled and releases spine-2.
+		got = step(two)
+		Expect(batchOf(got)).To(Equal([]string{"aro-f1-spine-2"}))
+		Expect(artifactsOf("aro-f1-spine-2")).To(HaveLen(1))
+
+		// One must not write spine-1 now.
+		got = step(one)
+		Expect(artifactsOf("aro-f1-spine-1")).To(BeEmpty())
+		Expect(got.Status.Batch).To(BeEmpty())
+		Expect(got.Status.Reason).To(Equal(api.ArtifactRolloutReasonBlocked))
+		Expect(got.Status.Message).To(ContainSubstring("aro-f1-spine-1 (waits for aro-f1-spine-2"))
+
+		confirm("aro-f1-spine-2")
+		got = step(one)
+		Expect(batchOf(got)).To(Equal([]string{"aro-f1-spine-1"}))
+		Expect(artifactsOf("aro-f1-spine-1")).To(HaveLen(1))
+	})
+
+	It("takes a switch as a spine when any rollout's spineSelector matches it", func() {
+		cleanupArtifacts()
+		newSwitch("aro-f2-spine-1", map[string]string{"aro-f2": "one", "aro-f2-spine": "a"})
+		newSwitch("aro-f2-spine-2", map[string]string{"aro-f2": "two", "aro-f2-spine": "b"})
+		// Each rollout's own spineSelector matches only its own spine.
+		one := newRollout("aro-f2-one", map[string]string{"aro-f2": "one"}, func(ro *api.SwitchArtifactRollout) {
+			ro.Spec.SpineSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"aro-f2-spine": "a"}}
+		})
+		two := newRollout("aro-f2-two", map[string]string{"aro-f2": "two"}, func(ro *api.SwitchArtifactRollout) {
+			ro.Spec.SpineSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"aro-f2-spine": "b"}}
+		})
+		got := step(one)
+		Expect(batchOf(got)).To(Equal([]string{"aro-f2-spine-1"}))
+		got = step(two)
+		Expect(got.Status.Reason).To(Equal(api.ArtifactRolloutReasonBlocked))
+		Expect(got.Status.Message).To(ContainSubstring("aro-f2-spine-2 (waits for aro-f2-spine-1"))
+		Expect(artifactsOf("aro-f2-spine-2")).To(BeEmpty())
+		confirm("aro-f2-spine-1")
+		Expect(batchOf(step(two))).To(Equal([]string{"aro-f2-spine-2"}))
 	})
 })

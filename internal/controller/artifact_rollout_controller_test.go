@@ -107,6 +107,7 @@ func newRollout(template api.SwitchArtifactTemplateSpec) *api.SwitchArtifactRoll
 		Spec: api.SwitchArtifactRolloutSpec{
 			Selector: metav1.LabelSelector{MatchLabels: map[string]string{"fleet": "yes"}},
 			Template: template, BatchSize: 1, ProgressDeadlineSeconds: 900,
+			SpineSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "spine"}},
 		},
 	}
 }
@@ -589,5 +590,47 @@ func TestArtifactRolloutDeadlineReportsUnwrittenRelease(t *testing.T) {
 	}
 	if len(l.children()) != 0 {
 		t.Fatal("released past the deadline")
+	}
+}
+
+// A release recorded with another one in the same batch, whose write failed,
+// is not written once the other one rolled back.
+func TestArtifactRolloutDoesNotWriteRecordedReleaseAfterFailure(t *testing.T) {
+	ro := newRollout(rolloutTemplate(binA))
+	ro.Spec.BatchSize = 2
+	l := newRolloutLab(t, ro, rolloutSwitch("sw-a", nil), rolloutSwitch("sw-b", nil))
+	l.broken["agents-sw-b"] = apierrors.NewInternalError(fmt.Errorf("try again"))
+	got := l.step()
+	if b := batchSwitches(got); !reflect.DeepEqual(b, []string{"sw-a", "sw-b"}) || l.children()["sw-b"] != nil {
+		t.Fatalf("batch %v", b)
+	}
+	delete(l.broken, "agents-sw-b")
+	l.play("sw-a", "RolledBack")
+	got = l.step()
+	expectPhase(t, got, api.ArtifactRolloutPaused, api.ArtifactRolloutReasonFailed)
+	if l.children()["sw-b"] != nil || len(got.Status.Batch) != 0 {
+		t.Fatalf("the bad template was written to sw-b after sw-a rolled it back: batch %+v", got.Status.Batch)
+	}
+}
+
+// A switch that has a SwitchArtifact but no Switch may be anything: it holds
+// back every release while its SwitchArtifact is changing.
+func TestArtifactRolloutWaitsForSwitchArtifactWithoutSwitch(t *testing.T) {
+	ro := newRollout(rolloutTemplate(binA))
+	ghost := &api.SwitchArtifact{ObjectMeta: metav1.ObjectMeta{Name: "ghost", Namespace: "elsewhere", Generation: 2},
+		Spec: api.SwitchArtifactSpec{SwitchName: "gone", Baseline: "base", Files: []api.ArtifactFile{{Slot: "AgentBinary", SHA256: binA}}}}
+	l := newRolloutLab(t, ro, ghost, rolloutSwitch("sw-1", nil))
+	got := l.step()
+	expectPhase(t, got, api.ArtifactRolloutPaused, api.ArtifactRolloutReasonBlocked)
+	if !strings.Contains(got.Status.Message, "waits for gone (SwitchArtifact elsewhere/ghost)") || len(l.children()) != 1 {
+		t.Fatalf("message %q children %d", got.Status.Message, len(l.children()))
+	}
+	g := l.children()["gone"]
+	g.Status.ObservedGeneration, g.Status.RolledBackGeneration = 2, 2
+	if err := l.c.Status().Update(context.Background(), g); err != nil {
+		t.Fatal(err)
+	}
+	if b := batchSwitches(l.step()); !reflect.DeepEqual(b, []string{"sw-1"}) {
+		t.Fatalf("batch %v", b)
 	}
 }
