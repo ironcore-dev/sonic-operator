@@ -150,6 +150,15 @@ docker run ... -v /var/lib/sonic-operator-host-units:/var/lib/sonic-operator-hos
   stdout and stderr are files in a private directory under `--host-unit-dir`
   (0700), removed afterwards. `--host-unit-host-dir` names that directory as
   the host sees it, when the agent mounts it elsewhere.
+- `--host-unit-dir` must be a directory of the agent's own. The agent refuses
+  to start with a shared system directory (`/tmp`, `/var/lib`, `/etc`, ...),
+  with a directory another user owns, and with an existing directory that is
+  not mode 0700 and holds files or has a sticky bit; it never changes the mode
+  of such a directory. A missing or empty directory is created or made 0700.
+  The generated ZTP script refuses a shared system directory as well.
+- `sonic-cfggen` renders only the switch's own templates and the agent's
+  template input files (`.input-*` directly in `--host-unit-dir`), never
+  another file in that directory.
 - Units that only read or render run sandboxed: `ProtectSystem=strict` (the
   only writable path is their own directory), `NoNewPrivileges`,
   `PrivateTmp`, `ProtectHome`, `ProtectKernelModules`,
@@ -157,7 +166,9 @@ docker run ... -v /var/lib/sonic-operator-host-units:/var/lib/sonic-operator-hos
   network (`sonic-cfggen -d`, `chronyc`, `ntpq`, the traditional BGP check).
   Only the `ip` writes of `eth0` change the host (a MAC address change as one
   `python3` unit that runs `ip` three times), and they also run under
-  `ProtectSystem=strict`.
+  `ProtectSystem=strict`. The MAC unit ignores SIGTERM until its three steps
+  (5s each) ended, and sets its own `TimeoutStopSec=20s`, so a short host
+  default cannot kill it with the link down.
 - Each unit has a timeout (`TimeoutStartSec` and `RuntimeMaxSec`, at most
   60s, less when the request has less time left). When the request ends
   first, the unit is stopped.

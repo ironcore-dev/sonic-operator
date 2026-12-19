@@ -57,8 +57,28 @@ func (d HostDir) valid() error {
 		if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" {
 			return fmt.Errorf("host unit directory %q: not an absolute directory path", p)
 		}
+		if SharedDir(p) {
+			return fmt.Errorf("host unit directory %q: a shared system directory; give the agent a directory of its own, for example /var/lib/sonic-operator-host-units", p)
+		}
 	}
 	return nil
+}
+
+// sharedDirs are system directories that others use. The host unit
+// directory is never one of them: the runner removes its own entries there
+// and needs it private.
+var sharedDirs = []string{
+	"/bin", "/boot", "/dev", "/dev/shm", "/etc", "/etc/sonic", "/home", "/host", "/lib", "/lib64",
+	"/media", "/mnt", "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp",
+	"/usr", "/usr/bin", "/usr/lib", "/usr/local", "/usr/local/bin", "/usr/sbin", "/usr/share",
+	"/var", "/var/cache", "/var/lib", "/var/local", "/var/log", "/var/opt", "/var/run",
+	"/var/spool", "/var/tmp",
+}
+
+// SharedDir reports whether p, a clean absolute path, is a shared system
+// directory that cannot be a host unit directory.
+func SharedDir(p string) bool {
+	return slices.Contains(sharedDirs, p)
 }
 
 // HostPath returns the host path of p, a path under d.Container, and
@@ -73,6 +93,20 @@ func (d HostDir) HostPath(p string) (string, bool) {
 	}
 	return filepath.Join(d.Host, rel), true
 }
+
+// inputFile returns the host path of p when p is a file InputFile made: an
+// .input-* file directly in d.Container. Any other file under the directory
+// (another unit's stdin or output, which hold request data) is refused as a
+// template, which sonic-cfggen would run as root.
+func (d HostDir) inputFile(p string) (string, bool) {
+	if !filepath.IsAbs(p) || filepath.Clean(p) != p || filepath.Dir(p) != d.Container || !strings.HasPrefix(filepath.Base(p), inputPrefix) {
+		return "", false
+	}
+	return d.HostPath(p)
+}
+
+// inputPrefix names the files InputFile writes.
+const inputPrefix = ".input-"
 
 // ErrNotAllowed refuses an argv that is not an allowlisted host program.
 var ErrNotAllowed = errors.New("not an allowlisted host program")
@@ -116,6 +150,11 @@ type hostCommand struct {
 	// one at a time, each after every earlier write unit has ended; the
 	// units that only read do not hold them up.
 	writes bool
+	// stopTimeout, when set, is the unit's own TimeoutStopUSec: how long
+	// systemd waits after SIGTERM before SIGKILL. A program that ignores
+	// SIGTERM to finish its bounded steps sets it, so that a short
+	// DefaultTimeoutStopSec of the host cannot kill it between them.
+	stopTimeout time.Duration
 }
 
 // ChronydCheckScript runs `chronyd -p -f /dev/stdin` with the unit's stdin,
@@ -132,7 +171,8 @@ sys.exit(r.returncode)
 // down) and `... up`, which runs whatever happened before, so the link is not
 // left down between the steps. A stop (the caller's deadline, the unit's
 // timeout) does not end it between the steps either: it ignores SIGTERM and
-// each step is bounded.
+// each step is bounded (5 s each, 15 s in all); the unit's own stop timeout
+// (setMACStopTimeout) lets all three end before systemd sends SIGKILL.
 const SetMACScript = `import signal,subprocess,sys
 signal.signal(signal.SIGTERM,signal.SIG_IGN)
 def ip(*a):
@@ -146,6 +186,10 @@ if r==0:
 u=ip('up')
 sys.exit(r or u)
 `
+
+// setMACStopTimeout is the SetMACScript unit's TimeoutStopUSec: longer than
+// its three bounded steps (3 x 5 s), whatever the host's default.
+const setMACStopTimeout = 20 * time.Second
 
 // Templates the host renders from stdin.
 var hostTemplates = []string{
@@ -204,7 +248,7 @@ func (d HostDir) command(args []string) (hostCommand, error) {
 		case len(a) == 4 && a[0] == "-j" && a[1] == "/dev/stdin" && a[2] == "-t":
 			if slices.Contains(hostTemplates, a[3]) {
 				allowed = true
-			} else if p, ok := d.HostPath(a[3]); ok {
+			} else if p, ok := d.inputFile(a[3]); ok {
 				c.args[3], allowed = p, true
 			}
 		}
@@ -213,7 +257,7 @@ func (d HostDir) command(args []string) (hostCommand, error) {
 		case len(a) == 3 && a[0] == "-c" && a[1] == SetMACScript:
 			// The MAC change of the management interface: a write.
 			allowed = macAddress(a[2])
-			c.network, c.writes = true, true
+			c.network, c.writes, c.stopTimeout = true, true, setMACStopTimeout
 		case len(a) >= 2 && a[0] == "-c":
 			if s, ok := lookupScript(a[1]); ok && s.args(a[2:]) {
 				allowed, c.network = true, s.network
@@ -314,6 +358,15 @@ const (
 
 // NewHostUnits returns a runner whose files are in dir. It creates
 // dir.Container (mode 0700) when it is missing.
+//
+// The directory must be the agent's own: the runner removes entries in it
+// that look like its own (sonic-operator-host-*, old .input-* files), and the
+// host units read their input from it. An existing directory is used only
+// when it is a directory (not a link) owned by the agent's user with mode
+// 0700. One with another mode is made 0700 only when it is owned by the
+// agent's user, has no sticky, setuid or setgid bit and is empty, as a
+// container runtime creates a missing bind-mount source (0755); a shared
+// directory (/tmp, /var/lib) is refused, never changed.
 func NewHostUnits(dir HostDir) (*HostUnits, error) {
 	if err := dir.valid(); err != nil {
 		return nil, err
@@ -325,7 +378,17 @@ func NewHostUnits(dir HostDir) (*HostUnits, error) {
 	if err != nil || !info.IsDir() {
 		return nil, fmt.Errorf("host unit directory %s: not a directory", dir.Container)
 	}
-	if info.Mode().Perm() != 0o700 {
+	if uid, ok := fileOwner(info); ok && uid != os.Geteuid() {
+		return nil, fmt.Errorf("host unit directory %s: owned by uid %d, not by the agent (uid %d); it must be the agent's own directory, mode 0700", dir.Container, uid, os.Geteuid())
+	}
+	if mode := info.Mode(); mode.Perm() != 0o700 || mode&(os.ModeSticky|os.ModeSetuid|os.ModeSetgid) != 0 {
+		entries, err := os.ReadDir(dir.Container)
+		if err != nil {
+			return nil, fmt.Errorf("host unit directory: %w", err)
+		}
+		if len(entries) != 0 || mode&(os.ModeSticky|os.ModeSetuid|os.ModeSetgid) != 0 {
+			return nil, fmt.Errorf("host unit directory %s: mode %s and not empty; it must be the agent's own directory, mode 0700 (the agent does not change a shared directory)", dir.Container, mode)
+		}
 		if err := os.Chmod(dir.Container, 0o700); err != nil {
 			return nil, fmt.Errorf("host unit directory: %w", err)
 		}
@@ -347,7 +410,7 @@ func (h *HostUnits) Allowed(args []string) bool {
 // agent sees it, which the allowlist maps to the host, and a function that
 // removes it.
 func (h *HostUnits) InputFile(data []byte) (string, func(), error) {
-	f, err := os.CreateTemp(h.dir.Container, ".input-")
+	f, err := os.CreateTemp(h.dir.Container, inputPrefix)
 	if err != nil {
 		return "", nil, err
 	}
@@ -469,7 +532,7 @@ func ExecStartArgv(v dbus.Variant) (string, []string, bool) {
 func (h *HostUnits) properties(c hostCommand, hostDir string, timeout time.Duration) []unitProperty {
 	v := dbus.MakeVariant
 	usec := uint64(timeout / time.Microsecond)
-	return []unitProperty{
+	props := []unitProperty{
 		{"Description", v(c.unitDescription())},
 		{"Type", v("oneshot")},
 		{"ExecStart", v([]execCommand{{Path: c.program.path, Argv: append([]string{c.program.path}, c.args...)}})},
@@ -494,6 +557,10 @@ func (h *HostUnits) properties(c hostCommand, hostDir string, timeout time.Durat
 		{"ProtectControlGroups", v(true)},
 		{"PrivateNetwork", v(!c.network)},
 	}
+	if c.stopTimeout > 0 {
+		props = append(props, unitProperty{"TimeoutStopUSec", v(uint64(c.stopTimeout / time.Microsecond))})
+	}
+	return props
 }
 
 func newUnitName(c hostCommand) (string, error) {
@@ -712,7 +779,7 @@ func (h *HostUnits) removeEnded(ctx context.Context, env Env) {
 		}
 		for _, e := range entries {
 			name := e.Name()
-			old := strings.HasPrefix(name, ".input-")
+			old := strings.HasPrefix(name, inputPrefix)
 			if old {
 				info, err := e.Info()
 				old = err == nil && time.Since(info.ModTime()) > time.Hour

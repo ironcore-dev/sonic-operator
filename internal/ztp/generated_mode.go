@@ -14,6 +14,7 @@ import (
 	"text/template"
 
 	networkingv1alpha1 "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/nativeprog"
 )
 
 var generatedModeTemplate = template.Must(
@@ -134,6 +135,10 @@ func buildGeneratedModeTemplateData(
 		if err != nil {
 			return nil, err
 		}
+		unitDir, err := hostUnitDir(container, volumes)
+		if err != nil {
+			return nil, fmt.Errorf("container %q: %w", container.Name, err)
+		}
 
 		containerData := generatedModeContainerData{
 			Name:                     container.Name,
@@ -141,7 +146,7 @@ func buildGeneratedModeTemplateData(
 			HostPID:                  container.HostPID,
 			DockerUser:               dockerUser,
 			VolumeMounts:             volumeMounts,
-			HostUnitDir:              hostUnitDir(container, volumes),
+			HostUnitDir:              unitDir,
 			InjectControlKubeconfig:  container.InjectControlKubeconfig,
 			EncodedControlKubeconfig: encodedControlKubeconfig,
 			Args:                     container.Args,
@@ -233,8 +238,11 @@ func containerVolumeMounts(container networkingv1alpha1.Container, volumes map[s
 // hostUnitDir returns the host directory of the container's -host-unit-dir:
 // -host-unit-host-dir when given, else the host path of the volume mounted
 // at -host-unit-dir, else -host-unit-dir itself. Empty without the flag or
-// with a path that is not absolute.
-func hostUnitDir(container networkingv1alpha1.Container, volumes map[string]string) string {
+// with a path that is not absolute. A shared system directory (/tmp,
+// /var/lib, ...) is an error: the script would make it private (install -d
+// -m 0700) and the agent removes its own entries there, so it must be a
+// directory of the agent's own; the agent refuses one as well.
+func hostUnitDir(container networkingv1alpha1.Container, volumes map[string]string) (string, error) {
 	flag := func(name string) string {
 		value := ""
 		for i, a := range container.Args {
@@ -258,9 +266,14 @@ func hostUnitDir(container networkingv1alpha1.Container, volumes map[string]stri
 		}
 	}
 	if dir == "" || !path.IsAbs(hostDir) || path.Clean(hostDir) == "/" {
-		return ""
+		return "", nil
 	}
-	return path.Clean(hostDir)
+	for _, p := range []string{dir, hostDir} {
+		if path.IsAbs(p) && nativeprog.SharedDir(path.Clean(p)) {
+			return "", fmt.Errorf("host unit directory %s is a shared system directory; give the agent a directory of its own, for example /var/lib/sonic-operator-host-units", path.Clean(p))
+		}
+	}
+	return path.Clean(hostDir), nil
 }
 
 func shellQuote(value string) string {
