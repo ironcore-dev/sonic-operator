@@ -186,8 +186,8 @@ func vlanDesired(v *api.SwitchVLAN) (*agent.VLAN, error) {
 	if p := v.Spec.ReconcilePolicy; p != "" && p != api.VLANReconcilePolicyAdditive && p != api.VLANReconcilePolicyOwned {
 		return nil, fmt.Errorf("invalid reconcile policy %q", p)
 	}
-	if v.Spec.ReconcilePolicy == api.VLANReconcilePolicyOwned && v.Spec.DeletionPolicy == api.VLANDeletionPolicyDelete {
-		return nil, fmt.Errorf("deletionPolicy Delete requires reconcilePolicy Authoritative")
+	if p := v.Spec.DeletionPolicy; p != "" && p != api.VLANDeletionPolicyOrphan && p != api.VLANDeletionPolicyDelete {
+		return nil, fmt.Errorf("invalid deletion policy %q", p)
 	}
 	if p := v.Spec.ManagementPolicy; p != "" && p != api.VLANManagementPolicyObserve && p != api.VLANManagementPolicyManage {
 		return nil, fmt.Errorf("invalid management policy %q", p)
