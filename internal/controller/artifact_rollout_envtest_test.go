@@ -36,13 +36,12 @@ var _ = Describe("SwitchArtifactRollout MLAG and spine gate", func() {
 		}
 	})
 
-	newSwitch := func(name string, labels map[string]string) *api.Switch {
+	newSwitch := func(name string, labels map[string]string) {
 		sw := &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}}
 		sw.Spec.Management.Host = "203.0.113.20"
 		sw.Spec.Management.Port = "57400"
 		Expect(k8sClient.Create(ctx, sw)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, sw) })
-		return sw
 	}
 	newMLAG := func(name, a, b string) {
 		m := &api.SwitchMLAG{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: api.SwitchMLAGSpec{
