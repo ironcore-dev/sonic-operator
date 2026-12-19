@@ -134,7 +134,8 @@ only while no SwitchConfig transaction is open:
    defaults before anything is written.
 3. The old ports are set admin down, their default rows and then their PORT
    entries are deleted. The agent waits, at most 60 seconds, until orchagent
-   has removed them from ASIC_DB and APPL_DB.
+   has removed them from ASIC_DB, APPL_DB and STATE_DB and their netdevs are
+   gone.
 4. The new PORT entries, their default rows and `BREAKOUT_CFG` are written.
 5. CONFIG_DB is verified, then APPL_DB, STATE_DB and the kernel, for at
    most 30 seconds.
@@ -194,8 +195,11 @@ orchagent does not remove and roll back.
 - The agent offers only modes that cover all lanes of the parent; the CLI
   also accepts modes on part of the lanes, such as `1x100G(4)` on an 8-lane
   port.
-- The agent waits for orchagent through APPL_DB and STATE_DB in addition to
-  ASIC_DB, and verifies the result before it saves.
+- The agent waits for orchagent through APPL_DB, STATE_DB and the kernel
+  netdev in addition to ASIC_DB, and verifies the result before it saves. A
+  port added again under the same name before its old netdev is gone gets no
+  host interface, and orchagent aborts when it later removes it (seen on
+  SONiC-VS 202511).
 - The agent does not start while orchagent still uses the ports (see above);
   the CLI deletes the ports and then fails after its 60-second wait.
 

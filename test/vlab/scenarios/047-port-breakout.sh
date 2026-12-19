@@ -150,12 +150,12 @@ dump() {
   vlab::ssh "${ip}" "sudo grep -hiE 'remov|ref.?count|in use' /var/log/syslog 2>/dev/null | grep -iE 'orchagent|syncd' | tail -40" >&2 || true
 }
 # ports logs where each port of the parent is: CONFIG_DB, APPL_DB, STATE_DB,
-# its OID and the ASIC_DB port object.
+# its OID, the ASIC_DB port object and the kernel netdev.
 ports() {
   vlab::ssh "${ip}" "bash -s -- $(printf '%q ' "${children[@]}")" >&2 <<'EOF' || true
 for p in "$@"; do
   oid=$(sonic-db-cli COUNTERS_DB HGET COUNTERS_PORT_NAME_MAP "$p")
-  echo "$(date +%T) $p config=$(sonic-db-cli CONFIG_DB EXISTS "PORT|$p") appl=$(sonic-db-cli APPL_DB EXISTS "PORT_TABLE:$p") state=$(sonic-db-cli STATE_DB HGET "PORT_TABLE|$p" state) oid=${oid} asic=$(sonic-db-cli ASIC_DB EXISTS "ASIC_STATE:SAI_OBJECT_TYPE_PORT:${oid}")"
+  echo "$(date +%T) $p config=$(sonic-db-cli CONFIG_DB EXISTS "PORT|$p") appl=$(sonic-db-cli APPL_DB EXISTS "PORT_TABLE:$p") state=$(sonic-db-cli STATE_DB HGET "PORT_TABLE|$p" state) oid=${oid} asic=$(sonic-db-cli ASIC_DB EXISTS "ASIC_STATE:SAI_OBJECT_TYPE_PORT:${oid}") kernel=$(ip link show "$p" >/dev/null 2>&1 && echo 1 || echo 0)"
 done
 EOF
 }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/vishvananda/netlink"
 )
 
 // The native apply follows ConfigMgmtDPB.breakOutPort of sonic-utilities
@@ -207,7 +208,8 @@ func (m *SonicAgent) breakoutPortOIDs(ctx context.Context, names []string) map[s
 
 // breakoutPortsRemoved reports whether orchagent has removed the ports:
 // ASIC_DB has no port object for a known OID (ConfigMgmtDPB._checkNoPortsInAsicDb),
-// and APPL_DB has no PORT_TABLE entry. While a port remains, the error names
+// APPL_DB and STATE_DB have no PORT_TABLE entry, and the kernel has no
+// netdev of the name. While a port remains, the error names
 // where.
 func (m *SonicAgent) breakoutPortsRemoved(ctx context.Context, names []string, oids map[string]string) (bool, error) {
 	if m.breakoutRemoved != nil {
@@ -229,6 +231,22 @@ func (m *SonicAgent) breakoutPortsRemoved(ctx context.Context, names []string, o
 		}
 		if n != 0 {
 			return false, fmt.Errorf("APPL_DB still has PORT_TABLE:%s", name)
+		}
+		// The host interface goes after the port object. A port of the same
+		// name added before its netdev is gone gets no host interface, and
+		// orchagent aborts when it later removes that port (seen on SONiC-VS
+		// 202511: "Remove hostif for the port failed").
+		n, err = m.breakoutDB("STATE_DB").Exists(ctx, "PORT_TABLE|"+name).Result()
+		if err != nil {
+			return false, err
+		}
+		if n != 0 {
+			return false, fmt.Errorf("STATE_DB still has PORT_TABLE|%s", name)
+		}
+		if _, err := m.getLinkByName(name); err == nil {
+			return false, fmt.Errorf("the kernel still has %s", name)
+		} else if notFound := (netlink.LinkNotFoundError{}); !errors.As(err, &notFound) {
+			return false, fmt.Errorf("kernel link %s: %w", name, err)
 		}
 	}
 	return true, nil
