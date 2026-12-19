@@ -61,8 +61,14 @@ import (
 //     clock; see observe) plus startMargin is refused as well. Within the
 //     process, the record cannot go back unnoticed (seen), also not when a
 //     second process writes it: every read-modify-write holds an flock on
-//     the directory (see lock), and a write over this process's write by
-//     one that did not read it is told apart by its name (Write).
+//     the directory (see lock), a write over this process's write by one
+//     that did not read it is told apart by its name (Write), and a rebase
+//     by another process names the state it started from (Parents), so it
+//     is not taken for one that went back. A process that handles a
+//     destructive request holds a second lock (see claim) from before its
+//     admission until its result is written, so that a second process that
+//     shares the record neither records it as never started nor reports
+//     the Running status of the first one as interrupted.
 //     Across processes
 //     it can: SONiC boots another image, whose overlay holds another
 //     /var/lib; a disk or VM snapshot is restored; an older copy is put
@@ -165,9 +171,24 @@ type executedFile struct {
 	// Write names this write: a random value chosen by every write. Another
 	// writer that wrote the same seq over this process's write (it read
 	// the record before that write) is told apart by it.
-	Write   string          `json:"write,omitempty"`
+	Write string `json:"write,omitempty"`
+	// Parents are the states (epoch, seq, write) the latest rebases started
+	// from, the latest last: a process that last saw one of them, or an
+	// earlier write of its epoch, sees a record that moved forward, not one
+	// that went back (see executedRecord.loadIn).
+	Parents []executedState `json:"parents,omitempty"`
 	Entries []executedEntry `json:"entries"`
 }
+
+// executedState names one written state of the record.
+type executedState struct {
+	Epoch string `json:"epoch"`
+	Seq   uint64 `json:"seq"`
+	Write string `json:"write"`
+}
+
+// maxRecordParents bounds executedFile.Parents.
+const maxRecordParents = 8
 
 // executedRecord is the record in a private (0700) directory, as one 0600
 // file that is replaced atomically and fsynced on every change. Every
@@ -358,12 +379,25 @@ func (r *executedRecord) loadIn(d *os.File) (executedFile, error) {
 	if err != nil {
 		return executedFile{}, err
 	}
-	if r.seen.ok && (f.Epoch != r.seen.epoch || f.Seq < r.seen.seq || f.Seq == r.seen.seq && f.Write != r.seen.write) {
+	if r.seen.ok && !r.descends(f) {
 		return executedFile{}, fmt.Errorf("%w (%s: epoch %q seq %d write %q, this process last saw epoch %q seq %d write %q)",
 			errRecordBehind, r.path(), f.Epoch, f.Seq, f.Write, r.seen.epoch, r.seen.seq, r.seen.write)
 	}
 	r.saw(f)
 	return f, nil
+}
+
+// descends reports whether f is the state this process last saw or a later
+// one: a later write of the same epoch, or a rebase (of any process) that
+// started from such a state.
+func (r *executedRecord) descends(f executedFile) bool {
+	follows := func(epoch string, seq uint64, write string) bool {
+		return epoch == r.seen.epoch && (seq > r.seen.seq || seq == r.seen.seq && write == r.seen.write)
+	}
+	if follows(f.Epoch, f.Seq, f.Write) {
+		return true
+	}
+	return slices.ContainsFunc(f.Parents, func(p executedState) bool { return follows(p.Epoch, p.Seq, p.Write) })
 }
 
 func (r *executedRecord) saw(f executedFile) {
@@ -477,15 +511,27 @@ func (r *executedRecord) rebase(since time.Time) error {
 	if f.Since == nil || f.Since.Before(since) {
 		f.Since = &since
 	}
+	f.Parents = append(f.Parents, executedState{Epoch: f.Epoch, Seq: f.Seq, Write: f.Write})
+	if n := len(f.Parents); n > maxRecordParents {
+		f.Parents = slices.Clone(f.Parents[n-maxRecordParents:])
+	}
 	f.Epoch = newEpoch()
 	return r.store(d, f)
 }
 
 // recordLockWait bounds the wait for the record's lock (see lock).
-const recordLockWait = 2 * time.Second
+// recordAddLockWait bounds it in Add, which runs once status shows the
+// request Running: giving up there refuses a request that was admitted, so
+// it waits longer. Every holder of the lock holds it only for one
+// read-modify-write.
+const (
+	recordLockWait    = 2 * time.Second
+	recordAddLockWait = 30 * time.Second
+)
 
-// errRecordLocked marks a record whose lock another process holds.
-var errRecordLocked = fmt.Errorf("%w: another process holds its lock (a second switchlet for this switch sharing the record directory?)", ErrRecordUnavailable)
+// errRecordLocked marks a record whose lock another process held for longer
+// than the switchlet waits.
+var errRecordLocked = fmt.Errorf("%w: another process held its lock (an flock on the record directory) for longer than the switchlet waits", ErrRecordUnavailable)
 
 // lock takes an exclusive flock on the record directory d, for a
 // read-modify-write of the record: a second switchlet process that shares
@@ -496,7 +542,11 @@ var errRecordLocked = fmt.Errorf("%w: another process holds its lock (a second s
 // and then fails closed: the destructive request is refused, not run and
 // not blocked for good.
 func (r *executedRecord) lock(d *os.File) error {
-	wait := recordLockWait
+	return r.lockFor(d, recordLockWait)
+}
+
+// lockFor is lock with another wait.
+func (r *executedRecord) lockFor(d *os.File, wait time.Duration) error {
 	if r.lockWait > 0 {
 		wait = r.lockWait
 	}
@@ -515,6 +565,70 @@ func (r *executedRecord) lock(d *os.File) error {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// executedRecordClaim is the file in the record directory whose flock a
+// process holds while it handles a destructive request (see claim).
+const executedRecordClaim = executedRecordFile + ".claim"
+
+// errClaimed marks a destructive request that another process that shares
+// the record is handling (see claim).
+var errClaimed = errors.New("another switchlet process that shares the record of executed requests is handling a Reboot")
+
+// claim takes the exclusive flock on the claim file in the record directory
+// without waiting, and returns its release. A process holds it while it
+// handles a destructive request: from before its admission (before status
+// shows it Running) until its result is written or given up, and while it
+// judges one that status shows Running. Another process that shares the
+// record is refused with errClaimed then, and leaves the request and its
+// status alone: it neither records a request the first one admitted as
+// never started, nor reports its Running status as interrupted
+// (kubermatic-labs/sonic-operator#128). The kernel releases the lock of a
+// process that ends, so a Running status left by one that died is judged
+// as before.
+//
+// A record directory that does not exist yet has no claim: release does
+// nothing then. A record that does not exist refuses every request anyway
+// (see vouches). Any other error is returned; the caller goes on without the
+// claim, and the record's own checks fail closed.
+func (r *executedRecord) claim() (release func(), err error) {
+	if r == nil {
+		return func() {}, nil
+	}
+	d, err := r.openDir(false)
+	if errors.Is(err, errRecordMissing) {
+		return func() {}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = d.Close() }()
+	fd, err := unix.Openat(int(d.Fd()), executedRecordClaim, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("%w: opening %s: %v", ErrRecordUnavailable, filepath.Join(r.dir, executedRecordClaim), err)
+	}
+	f := os.NewFile(uintptr(fd), filepath.Join(r.dir, executedRecordClaim))
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != processUID() {
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: %s must be a regular file owned by the agent's user (uid %d)", ErrRecordUnavailable, f.Name(), processUID())
+	}
+	for {
+		err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+		if !errors.Is(err, unix.EINTR) {
+			break
+		}
+	}
+	switch {
+	case errors.Is(err, unix.EWOULDBLOCK):
+		_ = f.Close()
+		return nil, fmt.Errorf("%w (it holds the lock on %s)", errClaimed, f.Name())
+	case err != nil:
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: locking %s: %v", ErrRecordUnavailable, f.Name(), err)
+	}
+	var once sync.Once
+	return func() { once.Do(func() { _ = f.Close() }) }, nil
 }
 
 // newEpoch returns a random name for a record.
@@ -701,7 +815,7 @@ func (r *executedRecord) Add(e executedEntry, verified time.Time) error {
 		return err
 	}
 	defer func() { _ = d.Close() }()
-	if err := r.lock(d); err != nil {
+	if err := r.lockFor(d, recordAddLockWait); err != nil {
 		return err
 	}
 	f, err := r.loadIn(d)
@@ -791,7 +905,7 @@ func (r *executedRecord) vouches(req *api.SwitchCommandRequest, verified time.Ti
 		return nil
 	}
 	if started := r.observe(verified); req.IssuedAt.Time.Before(started.Add(startMargin)) {
-		return fmt.Errorf("%w: the switchlet started at about %s (kube-apiserver's clock), and the request was issued before %s; an earlier switchlet may have run it against a copy of the record that is gone (another SONiC image, a restored snapshot or backup), so it may have run before. Issue it again with a new id (kubectl sonic does)",
+		return fmt.Errorf("%w: the switchlet started at about %s (kube-apiserver's clock: the latest of its readings in this process minus the time the switchlet had run then; a reading from a kube-apiserver whose clock is ahead moves it later), and the request was issued before %s; an earlier switchlet may have run it against a copy of the record that is gone (another SONiC image, a restored snapshot or backup), so it may have run before. Issue it again with a new id (kubectl sonic does)",
 			ErrRecordUnavailable, started.UTC().Format(time.RFC3339), started.Add(startMargin).UTC().Format(time.RFC3339))
 	}
 	return nil
