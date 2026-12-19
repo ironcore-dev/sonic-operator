@@ -351,7 +351,7 @@ func stepArtifactRollout(in *artifactRolloutInput, prev api.SwitchArtifactRollou
 	}
 
 	if len(newFailures) > 0 && in.pauseOnFailure() {
-		msgs := []string{}
+		msgs := make([]string, 0, len(newFailures))
 		for _, f := range newFailures {
 			msgs = append(msgs, describeFailure(f))
 		}
@@ -572,7 +572,7 @@ func (r *ArtifactRolloutReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 func (r *ArtifactRolloutReconciler) recordRefused(ctx context.Context, ro *api.SwitchArtifactRollout, in *artifactRolloutInput, refused []api.SwitchArtifactRolloutRelease) error {
 	st := &ro.Status
 	wasSticky := artifactRolloutSticky(st)
-	msgs := []string{}
+	msgs := make([]string, 0, len(refused))
 	for _, f := range refused {
 		if i := findRelease(st.Batch, f.Switch, f.Revision); i >= 0 {
 			st.Batch = slices.Delete(st.Batch, i, i+1)
