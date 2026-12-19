@@ -553,8 +553,11 @@ sleep 10
 kubectl patch switchportbreakout "${name}" --type merge -p '{"spec":{"managementPolicy":"Manage"}}' >/dev/null
 
 # 4. Split (the request of 3b, now with the OID back).
+# Only a status of the Manage generation counts: the observation before it
+# still reports the rolled-back request of step 3.
 split_done() {
   ports
+  [[ "$(field '{.status.observedGeneration}')" == "$(field '{.metadata.generation}')" ]] && ! says "Observation only" || return 1
   ready "${four}" || says "was rolled back: "
 }
 vlab::wait_for 300 5 "${name} to split ${port} to ${four}" split_done || {
