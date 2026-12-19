@@ -54,7 +54,7 @@ access](#sonic-container-access).
 | `--transaction-deadline` | `60s` | Commit-confirm deadline of a SwitchConfig generation, on the boot-relative clock. |
 | `--allow-transactions-without-watchdog` | `false` | Apply SwitchConfig generations although the independent rollback watchdog is not running. Lab use only: a crashed or hung agent then cannot roll back. |
 | `--transaction-confirm-settle` | `5s` | How long after verification a confirmation is refused as too early. Capped at half the confirm window (a quarter of the deadline). |
-| `--sonic-container-socket` | unset | Docker Engine API socket of the switch, for example `/var/run/docker.sock`, mounted into the agent container. Turns on [SONiC container access](#sonic-container-access). Unset: kinds that need it are refused or not verified. |
+| `--sonic-container-socket` | unset | Docker Engine API socket of the switch, for example `/var/run/docker.sock`, mounted into the agent container. Turns on [SONiC container access](#sonic-container-access). Unset: writes of the kinds that need it are refused. |
 | `--host-unit-dir` | unset | Directory of the [host units](#host-units)' files, mounted into the agent container, for example `/var/lib/sonic-operator-host-units`. Set: the switch's programs the image lacks run on the host as systemd transient units. Unset: management and system changes are refused in the published image. |
 | `--host-unit-host-dir` | `--host-unit-dir` | The host unit directory as the host sees it, when the agent container mounts it at another path. |
 | `--switchconfig-ownership-file` | | Private, absolute path of the local ownership record (see [Ownership and deletes](#ownership-and-deletes)). Requires `--switchconfig-transactions`. Unset: the agent never deletes. |
@@ -85,13 +85,15 @@ answer. It runs only fixed, read-only commands in the containers; nothing
 from a request reaches a command.
 
 Without container access these kinds are not available. The agent says so in
-its log at start. Where a kind's preflight needs a container, the write is
-refused before anything is written, with a message that names the container
-and `--sonic-container-socket`. Not every write has such a preflight: a
-`StaticRoute`, a `BGPPeer` created administratively down, or `BGP` fields
-already in CONFIG_DB are written and then reported as not verified, with the
-same reason. These kinds are not among those a generation rolls back, so such
-a generation is still confirmed. The agent never waits for container access.
+its log at start. A write of one of them is refused before anything is
+written, with a message that names what the check needs and
+`--sonic-container-socket`, also when its own preflight needs no container (a
+`StaticRoute`, a `BGPPeer` created administratively down, `BGP` fields already
+in CONFIG_DB, a `DHCPRelay`): written without its checks it would be reported
+only as not verified, and a generation with it confirmed and saved. A
+generation with such a kind therefore fails and rolls back. Recovery of a
+pending write, a transaction's resave of an entry it already wrote, and the
+reads are not refused. The agent never waits for container access.
 
 | Kind | Needs the container for |
 | --- | --- |
