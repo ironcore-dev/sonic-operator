@@ -141,7 +141,20 @@ ready() { [[ "$(field '{.status.conditions[?(@.type=="Ready")].status}')" == Tru
 says() { grep -qF -- "$1" <<<"$(message)"; }
 dump() {
   kubectl get switchportbreakout "${name}" -o yaml >&2 || true
-  vlab::ssh "${ip}" "docker logs --tail 40 ${VLAB_AGENT_CONTAINER}" >&2 || true
+  vlab::ssh "${ip}" "docker logs --tail 40 ${VLAB_AGENT_CONTAINER} 2>&1 | grep -v GetInterface" >&2 || true
+  ports
+  # What swss logged about the ports of the parent.
+  vlab::ssh "${ip}" "sudo grep -hE '$(IFS='|'; echo "${children[*]}")' /var/log/syslog /var/log/swss/*.log 2>/dev/null | grep -iE 'orchagent|portmgrd|portsyncd|syncd|buffermgrd' | tail -60" >&2 || true
+}
+# ports logs where each port of the parent is: CONFIG_DB, APPL_DB, STATE_DB,
+# its OID and the ASIC_DB port object.
+ports() {
+  vlab::ssh "${ip}" "bash -s -- $(printf '%q ' "${children[@]}")" >&2 <<'EOF' || true
+for p in "$@"; do
+  oid=$(sonic-db-cli COUNTERS_DB HGET COUNTERS_PORT_NAME_MAP "$p")
+  echo "$(date +%T) $p config=$(sonic-db-cli CONFIG_DB EXISTS "PORT|$p") appl=$(sonic-db-cli APPL_DB EXISTS "PORT_TABLE:$p") state=$(sonic-db-cli STATE_DB HGET "PORT_TABLE|$p" state) oid=${oid} asic=$(sonic-db-cli ASIC_DB EXISTS "ASIC_STATE:SAI_OBJECT_TYPE_PORT:${oid}")"
+done
+EOF
 }
 # rows NAME... prints the PORT entries of the names, one field per line.
 rows() {
@@ -376,10 +389,20 @@ says "not attempted again" && [[ "$(rows "${children[@]}")" == "${before}" ]] ||
 
 # 4. Split.
 kubectl patch switchportbreakout "${name}" --type merge -p '{"spec":{"childAdminState":"Up"}}' >/dev/null
-vlab::wait_for 300 5 "${name} to split ${port} to ${four}" ready "${four}" || {
+split_done() {
+  ports
+  ready "${four}" || says "was rolled back: "
+}
+vlab::wait_for 300 5 "${name} to split ${port} to ${four}" split_done || {
   dump
   vlab::die "${name}: split not confirmed: $(message)"
 }
+if ! ready "${four}"; then
+  # The transition failed and the agent restored the previous layout.
+  dump
+  [[ "$(native "$(rows "${children[@]}")")" == "$(native "${before}")" ]] || vlab::die "the in-request rollback did not restore ${port}"
+  vlab::die "${name}: split rolled back: $(message)"
+fi
 agent_rows="$(native "$(rows "${children[@]}")")"
 vlab::log "${name}: split; the agent wrote:"$'\n'"${agent_rows}"
 for c in "${children[@]}"; do
