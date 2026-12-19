@@ -55,6 +55,10 @@ type NetworkReconciler struct {
 	// request: only the delivery does, so the recorded request always matches
 	// what was last sent. Other kinds are unaffected.
 	DeliverThroughSwitchConfig bool
+	// evpnSelection holds, for the SwitchEVPN or SwitchEVPNPeer that the
+	// SwitchConfig delivery stages, the mappings its mappingSelector selected
+	// into the generation (compileOutcome.Mappings); nil elsewhere.
+	evpnSelection []selectedMapping
 	// RecoveryOnSwitch leaves recovery of the kinds that SwitchConfig
 	// delivers to the switch's transaction engine, which completes or rolls
 	// back its own journal (--switchconfig-recovery-on-switch). For those
@@ -332,6 +336,12 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 		return result, err
 	}
 	dependenciesFresh, err := r.resolveEVPNRequest(ctx, obj, sw, desired)
+	if errors.Is(err, errSelectorAwaitsCompiler) && stage == awaitSwitchConfig {
+		// The SwitchConfig delivery checks and writes the object with the
+		// mappings the compiler selected (#147).
+		reason, message = networkReasonAwaitingSwitchConfig, "The mappings of the mappingSelector are resolved by the SwitchConfig compiler; the object is checked and written with the switch's SwitchConfig generation"
+		return result, nil
+	}
 	if err != nil {
 		reason = "DependencyNotReady"
 		return result, err

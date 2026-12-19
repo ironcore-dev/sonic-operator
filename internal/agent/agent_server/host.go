@@ -14,6 +14,7 @@ import (
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
 	hp "github.com/kubermatic-labs/sonic-operator/internal/agent/hostproto"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/sonic"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/stats"
@@ -53,10 +54,8 @@ type hostServer struct {
 
 func (s *hostServer) hostEngine(ctx context.Context) (*host.Engine, error) {
 	for !s.engineMu.TryLock() {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(5 * time.Millisecond):
+		if err := txn.Backoff(ctx, 5*time.Millisecond); err != nil {
+			return nil, err
 		}
 	}
 	defer s.engineMu.Unlock()

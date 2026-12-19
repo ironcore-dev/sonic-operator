@@ -975,10 +975,10 @@ func (m *SonicAgent) networkPreflight(ctx context.Context, p *networkPlan) error
 			return err
 		}
 		m.txnPreflightWait -= networkPreflightRetry
-		select {
-		case <-ctx.Done():
+		// A dependency that is not ready yet is the switch being busy, not
+		// the generation's own work (txn.WaitMeter).
+		if txn.Backoff(ctx, networkPreflightRetry) != nil {
 			return err
-		case <-time.After(networkPreflightRetry):
 		}
 	}
 }
@@ -1017,10 +1017,8 @@ func withUnderlay(observed json.RawMessage, err error) json.RawMessage {
 // lockConfigMutex takes configMutex, or gives up when ctx ends.
 func (m *SonicAgent) lockConfigMutex(ctx context.Context) error {
 	for !m.configMutex.TryLock() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(5 * time.Millisecond):
+		if err := txn.Backoff(ctx, 5*time.Millisecond); err != nil {
+			return err
 		}
 	}
 	return nil
