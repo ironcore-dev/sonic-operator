@@ -117,7 +117,7 @@ esac
 docker rm -f "${name}" >/dev/null
 # shellcheck disable=SC2086 # units is a list of mount flags
 docker run -d --user 0 ${units} --name "${name}" --entrypoint /switch-agent-server --network host --restart unless-stopped \
-  -v /var/run/dbus:/var/run/dbus:rw -v /etc/sonic:/etc/sonic:ro -v "${tls}:${tls}:ro" \
+  -v /var/run/dbus:/var/run/dbus:rw -v /etc/sonic:/etc/sonic:ro -v /usr/share/sonic/device:/usr/share/sonic/device:ro -v "${tls}:${tls}:ro" \
   -v /var/lib/sonic-operator-network:/var/lib/sonic-operator-network:rw \
   -v /var/lib/sonic-operator-txn:/var/lib/sonic-operator-txn:rw \
   -v /var/lib/sonic-operator-host-journal:/var/lib/sonic-operator-host-journal:rw \

@@ -201,6 +201,7 @@ EOF
       --user 0 \
       -v /etc/sonic/sonic_version.yml:/etc/sonic/sonic_version.yml:ro \
       -v /var/run/dbus:/var/run/dbus:rw \
+      -v /usr/share/sonic/device:/usr/share/sonic/device:ro \
       ghcr.io/ironcore-dev/sonic-agent:sha-a0ea09d
 
     # 9. Stop ZTP daemon

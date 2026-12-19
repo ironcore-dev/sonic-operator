@@ -153,6 +153,8 @@ for h in "${SWITCH_IPS[@]}"; do
     # SNMP (a new file renamed over the old one, so a mount of the single
     # file does not do); with it read-only the agent refuses those changes,
     # naming /etc/sonic, before anything is written. NTP writes /etc/chrony.
+    # /usr/share/sonic/device is mounted read-only for port breakout, which
+    # reads the platform's platform.json and hwsku.json.
     # The Docker socket only for an agent with SONiC container access.
     DOCKER_SOCKET_MOUNT=""
     case " ${AGENT_ARGS} " in
@@ -176,6 +178,7 @@ for h in "${SWITCH_IPS[@]}"; do
       --restart unless-stopped \
       -v /var/run/dbus:/var/run/dbus:rw \
       -v /etc/sonic:/etc/sonic:ro \
+      -v /usr/share/sonic/device:/usr/share/sonic/device:ro \
       -v "${TLS_DIR}:${TLS_DIR}:ro" \
       -v "${JOURNAL_DIR}:${JOURNAL_DIR}:rw" \
       -v "${TXN_DIR}:${TXN_DIR}:rw" \

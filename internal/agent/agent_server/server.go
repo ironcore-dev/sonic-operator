@@ -615,6 +615,7 @@ func StartServer() {
 	if err := configureNetworkJournal(swAgent, *networkJournalDir, writes.Allows(ceiling.Network), writes.ObserveOnly()); err != nil {
 		log.Fatalf("invalid network journal configuration: %v", err)
 	}
+	startBreakoutRecovery(swAgent, *breakoutJournalDir, writes)
 
 	server := &proxyServer{SwitchAgent: swAgent, writes: writes, switchlet: *switchletMode}
 	confirmer, confirm := newSwitchletConfirmerFor(*switchletMode)
@@ -648,6 +649,31 @@ func StartServer() {
 	log.Printf("gRPC server listening at %v", lis.Addr())
 	if err := s.Serve(lis); err != nil {
 		log.Fatalf("failed to serve: %v", err)
+	}
+}
+
+// startBreakoutRecovery starts recoverBreakout when the agent may write
+// breakouts and has a breakout journal.
+func startBreakoutRecovery(a *sonic.SonicAgent, journalDir string, writes ceiling.Ceiling) {
+	if journalDir != "" && writes.Allows(ceiling.Breakout) && !writes.ObserveOnly() {
+		go recoverBreakout(a)
+	}
+}
+
+// recoverBreakout rolls back a breakout transition the agent did not confirm
+// before it stopped, retrying while the journals or a SwitchConfig
+// transaction hold it back.
+func recoverBreakout(a *sonic.SonicAgent) {
+	for range 60 {
+		rolledBack, err := a.RecoverBreakout(context.Background())
+		if err == nil {
+			if rolledBack {
+				log.Printf("breakout recovery: an unconfirmed breakout was rolled back; the previous layout is restored")
+			}
+			return
+		}
+		log.Printf("breakout recovery: an unconfirmed breakout is not rolled back yet: %v", err)
+		time.Sleep(10 * time.Second)
 	}
 }
 

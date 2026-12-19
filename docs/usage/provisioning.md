@@ -115,6 +115,13 @@ This renders a Docker mount before the image, for example
 `-v /var/run/dbus:/var/run/dbus:rw`. The volume and mount names must match;
 host paths and mount paths must be absolute.
 
+Port breakout reads the platform's `platform.json` and `hwsku.json` from
+`/usr/share/sonic/device`. To use `SwitchPortBreakout`, mount that directory
+read-only at the same path (a `hostPath` volume with
+`readOnly: true` on the mount, rendered as
+`-v /usr/share/sonic/device:/usr/share/sonic/device:ro`); see
+[Port breakout](breakout.md).
+
 An agent in switchlet mode keeps state that must survive a reboot and a
 replacement of its container: its credentials and the record of the
 `Reboot` requests it started (see [Switchlet mode](switchlet.md)). Mount
