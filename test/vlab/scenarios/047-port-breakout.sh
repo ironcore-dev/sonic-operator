@@ -106,7 +106,10 @@ docker run -d --user 0 --name "${name}" --entrypoint /switch-agent-server --netw
 sleep 3
 [ "$(docker inspect -f '{{.State.Running}}' "${name}")" = true ] || { docker logs --tail 20 "${name}"; exit 1; }
 EOF
-  vlab::wait_for 60 2 "the agent on ${sw}" vlab::agent_tls_ok "${ip}" || vlab::die "the agent on ${sw} did not come back"
+  vlab::wait_for 60 2 "the agent on ${sw}" vlab::agent_tls_ok "${ip}" || {
+    vlab::ssh "${ip}" "docker ps -a --filter name=${VLAB_AGENT_CONTAINER}; docker logs --tail 40 ${VLAB_AGENT_CONTAINER}" >&2 || true
+    vlab::die "the agent on ${sw} did not come back"
+  }
 }
 
 cdb() { vlab::ssh "${ip}" "sonic-db-cli CONFIG_DB $*" | tr -d '\r'; }
