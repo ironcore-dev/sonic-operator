@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/ceiling"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/nativeprog"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/transport"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
@@ -51,6 +52,8 @@ var (
 	allowRedundancy         = flag.Bool("allow-redundancy", false, "Deprecated: use the write ceiling group redundancy. Allow MLAG and EVPN/VXLAN configuration when network configuration is enabled and read-only is disabled")
 	networkJournalDir       = flag.String("network-journal-dir", "", "Private persistent absolute network journal directory; required for network writes and all cooperating writers after first use")
 	sonicContainerSocket    = flag.String("sonic-container-socket", "", "Docker Engine API socket of the switch (for example /var/run/docker.sock, mounted into the agent container). Needed by the kinds whose checks run in a SONiC container (StaticRoute, BGP, BGPPeer, DHCPRelay, MLAG, EVPN kinds, Scheduler, buffer kinds). Access to this socket is root on the switch. Unset: those checks are refused")
+	hostUnitDir             = flag.String("host-unit-dir", "", "Directory of the host units' input and output files (for example /var/lib/sonic-operator-host-units, mounted into the agent container). Set, the agent runs the switch's programs that its image does not have (sonic-cfggen, python3, chronyd, chronyc, ntpq, the management ip writes) on the host as systemd transient units over the system D-Bus, which management and system settings need. Unset: they are started in the agent's own file system")
+	hostUnitHostDir         = flag.String("host-unit-host-dir", "", "The -host-unit-dir directory as the host sees it, when the agent container mounts it elsewhere. Default: the same path")
 	writeCeiling            = flag.String("write-ceiling", "", "Local write ceiling, fixed on the switch: \""+ceiling.ObserveOnly+"\" or a comma-separated list of the table groups the agent may write (base, network, traffic-policy, redundancy, frr-migration, authoritative-vlans, breakout, host, artifacts, reboot). The controller cannot raise it. Replaces --read-only and the --allow-* write flags; when those are also given, only what both permit is allowed. Unset: the deprecated flags apply, which default to observe-only")
 )
 
@@ -593,6 +596,16 @@ func StartServer() {
 		log.Fatalf("invalid SONiC container access: %v", err)
 	}
 	sonic.LogContainerAccess(swAgent.ContainerAccess())
+	units, err := hostUnitDirs(*hostUnitDir, *hostUnitHostDir)
+	if err != nil {
+		log.Fatalf("invalid host units: %v", err)
+	}
+	if units != nil {
+		if err := swAgent.SetHostUnits(*units); err != nil {
+			log.Fatalf("invalid host units: %v", err)
+		}
+	}
+	sonic.LogHostUnits(units)
 	if err := configureVLANAuthorityJournal(swAgent, *vlanAuthorityJournalDir, writes.Allows(ceiling.AuthoritativeVLANs), writes.ObserveOnly()); err != nil {
 		log.Fatalf("invalid VLAN authority journal configuration: %v", err)
 	}
@@ -602,9 +615,7 @@ func StartServer() {
 	if err := configureNetworkJournal(swAgent, *networkJournalDir, writes.Allows(ceiling.Network), writes.ObserveOnly()); err != nil {
 		log.Fatalf("invalid network journal configuration: %v", err)
 	}
-	if *breakoutJournalDir != "" && writes.Allows(ceiling.Breakout) && !writes.ObserveOnly() {
-		go recoverBreakout(swAgent)
-	}
+	startBreakoutRecovery(swAgent, *breakoutJournalDir, writes)
 
 	server := &proxyServer{SwitchAgent: swAgent, writes: writes, switchlet: *switchletMode}
 	confirmer, confirm := newSwitchletConfirmerFor(*switchletMode)
@@ -641,6 +652,14 @@ func StartServer() {
 	}
 }
 
+// startBreakoutRecovery starts recoverBreakout when the agent may write
+// breakouts and has a breakout journal.
+func startBreakoutRecovery(a *sonic.SonicAgent, journalDir string, writes ceiling.Ceiling) {
+	if journalDir != "" && writes.Allows(ceiling.Breakout) && !writes.ObserveOnly() {
+		go recoverBreakout(a)
+	}
+}
+
 // recoverBreakout rolls back a breakout transition the agent did not confirm
 // before it stopped, retrying while the journals or a SwitchConfig
 // transaction hold it back.
@@ -656,4 +675,19 @@ func recoverBreakout(a *sonic.SonicAgent) {
 		log.Printf("breakout recovery: an unconfirmed breakout is not rolled back yet: %v", err)
 		time.Sleep(10 * time.Second)
 	}
+}
+
+// hostUnitDirs returns the host unit directory of the flags; nil when
+// -host-unit-dir is unset.
+func hostUnitDirs(dir, hostDir string) (*nativeprog.HostDir, error) {
+	if dir == "" {
+		if hostDir != "" {
+			return nil, fmt.Errorf("-host-unit-host-dir needs -host-unit-dir")
+		}
+		return nil, nil
+	}
+	if hostDir == "" {
+		hostDir = dir
+	}
+	return &nativeprog.HostDir{Container: dir, Host: hostDir}, nil
 }

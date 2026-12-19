@@ -6,7 +6,9 @@
 # work with the published agent image.
 #
 # The agent runs the image of the Dockerfile (stage sonic-agent): no shell,
-# no ip, no docker, no python3, and without SONiC container access. A
+# no ip, no docker, no python3, and without SONiC container access. With
+# -host-unit-dir it runs the switch's own programs for the host kinds on the
+# host (046-management-system covers those); the kinds here need none. A
 # SwitchPortChannel and a SwitchL3Interface on a loopback go through a
 # SwitchConfig generation; PortChannel and L3Interface must be verified in
 # effect, or the generation is rolled back, so Applied proves that the agent
@@ -119,6 +121,13 @@ done
 vlab::ssh "${ip}" "docker logs ${VLAB_AGENT_CONTAINER} 2>&1 | grep -q 'SONiC container access off'" ||
   vlab::die "${sw}: the agent does not report which kinds need container access"
 vlab::log "${sw} (${ip}): agent ${image} has no sh, ip, docker, python3 or systemctl, and no container access"
+# With -host-unit-dir it runs the switch's programs on the host instead (see
+# 046-management-system), and says so.
+if grep -q -- '-host-unit-dir' <<<"${agent_args}"; then
+  vlab::ssh "${ip}" "docker logs ${VLAB_AGENT_CONTAINER} 2>&1 | grep -q 'host units on'" ||
+    vlab::die "${sw}: the agent runs with -host-unit-dir but does not report host units"
+  vlab::log "${sw}: the agent runs the switch's programs as host units"
+fi
 
 # 2. A free member port: the last front-panel port has no lab link. The
 # lab's addresses on it make it a routed port, which cannot be a LAG member.

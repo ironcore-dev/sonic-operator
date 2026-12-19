@@ -48,6 +48,13 @@ REMOTE_STATE_DIR="/var/lib/sonic-operator"
 # The directory is created and mounted always; the VLAB switchlet scenarios
 # (test/vlab/switchlet.sh) restart the agent of one switch as switchlet.
 REMOTE_RECORD_DIR="/host/sonic-operator-switchlet-commands"
+# Host units (-host-unit-dir ${REMOTE_HOST_UNIT_DIR}): the agent runs the
+# switch's programs its image lacks (sonic-cfggen, python3, chronyd, chronyc,
+# ntpq, the ip writes of eth0) on the host as systemd transient units, with
+# their stdin and output files here. With the flag the directory is mounted,
+# and so are the host files the host write path reads and writes directly
+# (HOST_UNIT_MOUNTS, those that exist on the switch).
+REMOTE_HOST_UNIT_DIR="/var/lib/sonic-operator-host-units"
 
 # Extra agent flags. The default lets the operator write network configuration;
 # set AGENT_ARGS="" for a read-only agent.
@@ -113,7 +120,7 @@ for h in "${SWITCH_IPS[@]}"; do
   # Install the TLS material root-only; the agent rejects anything laxer.
   tar -C "${TLS_DIR}" -cf - ca.crt server.crt server.key |
     sshpass -p 'admin' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "admin@${h}" \
-      "sudo install -d -m 0700 -o root -g root ${REMOTE_TLS_DIR} ${REMOTE_JOURNAL_DIR} ${REMOTE_TXN_DIR} ${REMOTE_HOST_JOURNAL_DIR} ${REMOTE_STATE_DIR} ${REMOTE_RECORD_DIR} && sudo tar -C ${REMOTE_TLS_DIR} --no-same-owner -xf - && sudo sh -c 'chown root:root ${REMOTE_TLS_DIR}/* && chmod 0600 ${REMOTE_TLS_DIR}/*'"
+      "sudo install -d -m 0700 -o root -g root ${REMOTE_TLS_DIR} ${REMOTE_JOURNAL_DIR} ${REMOTE_TXN_DIR} ${REMOTE_HOST_JOURNAL_DIR} ${REMOTE_STATE_DIR} ${REMOTE_RECORD_DIR} ${REMOTE_HOST_UNIT_DIR} && sudo tar -C ${REMOTE_TLS_DIR} --no-same-owner -xf - && sudo sh -c 'chown root:root ${REMOTE_TLS_DIR}/* && chmod 0600 ${REMOTE_TLS_DIR}/*'"
 
   # Execute remote commands to load image and restart container.
   # Pass variables as arguments to the remote script for safety and clarity.
@@ -149,8 +156,18 @@ for h in "${SWITCH_IPS[@]}"; do
     case " ${AGENT_ARGS} " in
     *" -sonic-container-socket "* | *" --sonic-container-socket "*) DOCKER_SOCKET_MOUNT="-v /var/run/docker.sock:/var/run/docker.sock" ;;
     esac
+    # Host units: their directory and the host files of the host write path.
+    HOST_UNIT_MOUNTS=""
+    case " ${AGENT_ARGS} " in
+    *" -host-unit-dir "* | *" --host-unit-dir "*)
+      for m in /var/lib/sonic-operator-host-units:rw /etc/chrony:rw /etc/network:rw /etc/systemd/system/interfaces-config.service.d:rw \
+        /usr/share/sonic/templates:ro /usr/bin/chrony-config.sh:ro /usr/local/sbin/chronyd-starter.sh:ro /usr/sbin/chronyd:ro /usr/bin/interfaces-config.sh:ro; do
+        if [ -e "${m%:*}" ]; then HOST_UNIT_MOUNTS="${HOST_UNIT_MOUNTS} -v ${m%:*}:${m}"; fi
+      done
+      ;;
+    esac
     # shellcheck disable=SC2086 # AGENT_ARGS is a list of flags
-    docker run -d --user 0 ${DOCKER_SOCKET_MOUNT} \
+    docker run -d --user 0 ${DOCKER_SOCKET_MOUNT} ${HOST_UNIT_MOUNTS} \
       --name "${REMOTE_CONTAINER_NAME}" \
       --entrypoint /switch-agent-server \
       --network host \
