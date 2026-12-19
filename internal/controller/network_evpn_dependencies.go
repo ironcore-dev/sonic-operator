@@ -14,6 +14,7 @@ import (
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -86,7 +87,7 @@ func (r *NetworkReconciler) resolveEVPNRequest(ctx context.Context, obj client.O
 	case *api.SwitchEVPN:
 		refs, selector = o.Spec.MappingRefs, o.Spec.MappingSelector
 	}
-	var selected []string
+	var selected []selectedMapping
 	if selector != nil {
 		// The selected set can change between the checks and the write, which
 		// the per-kind freshness check does not cover. Only the SwitchConfig
@@ -97,9 +98,9 @@ func (r *NetworkReconciler) resolveEVPNRequest(ctx context.Context, obj client.O
 		}
 		selected = r.evpnSelection
 		refs = slices.Clone(refs)
-		for _, name := range selected {
-			if !slices.ContainsFunc(refs, func(ref api.NetworkSwitchReference) bool { return ref.Name == name }) {
-				refs = append(refs, api.NetworkSwitchReference{Name: name})
+		for _, m := range selected {
+			if !slices.ContainsFunc(refs, func(ref api.NetworkSwitchReference) bool { return ref.Name == m.Name }) {
+				refs = append(refs, api.NetworkSwitchReference{Name: m.Name})
 			}
 		}
 		if len(refs) == 0 {
@@ -113,6 +114,15 @@ func (r *NetworkReconciler) resolveEVPNRequest(ctx context.Context, obj client.O
 	if err != nil {
 		return nil, err
 	}
+	// The mappings are read by name, uncached: each selected one must be
+	// the object the compiler selected, not a newer one the compiler has
+	// not seen (a cache that lags behind the API).
+	for _, want := range selected {
+		i := slices.IndexFunc(mappings, func(m agent.EVPNMappingSnapshot) bool { return m.Name == want.Name })
+		if i < 0 || mappings[i].UID != string(want.UID) || mappings[i].Generation != want.Generation {
+			return nil, fmt.Errorf("mapping %s changed since the SwitchConfig compiler selected it; it is sent with the next generation", want.Name)
+		}
+	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(request.Spec, &fields); err != nil {
 		return nil, err
@@ -124,7 +134,7 @@ func (r *NetworkReconciler) resolveEVPNRequest(ctx context.Context, obj client.O
 		if fields["mappingRefs"], err = json.Marshal(refs); err != nil {
 			return nil, err
 		}
-		fresh = selectionFresh(ctx, r.APIReader, selector, selected, fresh)
+		fresh = selectionFresh(ctx, r.APIReader, sw.Name, selector, selected, fresh)
 	}
 	fields["mappings"], err = json.Marshal(mappings)
 	if err != nil {
@@ -134,12 +144,22 @@ func (r *NetworkReconciler) resolveEVPNRequest(ctx context.Context, obj client.O
 	return fresh, err
 }
 
+// selectedMapping is a mapping that the mappingSelector of an EVPN object
+// selected into a SwitchConfig generation, as the compiler saw it.
+type selectedMapping struct {
+	Name       string
+	UID        types.UID
+	Generation int64
+}
+
 // selectionFresh extends fresh, the check that the resolved mappings are
 // unchanged, with the selection itself, repeated directly before the send
-// (#147): every mapping the compiler selected must still match the
-// selector. A mapping selected since changes the compile inputs, so the
-// compiler writes a new generation for it.
-func selectionFresh(ctx context.Context, reader client.Reader, selector *metav1.LabelSelector, selected []string, fresh func() error) func() error {
+// (#147): every mapping the compiler selected must still be the object it
+// selected (UID and generation), match the selector, and be a verified
+// Subnet product of the switch (verifySubnetMapping). A mapping selected
+// since changes the compile inputs, so the compiler writes a new generation
+// for it.
+func selectionFresh(ctx context.Context, reader client.Reader, switchName string, selector *metav1.LabelSelector, selected []selectedMapping, fresh func() error) func() error {
 	return func() error {
 		if err := fresh(); err != nil {
 			return err
@@ -148,13 +168,23 @@ func selectionFresh(ctx context.Context, reader client.Reader, selector *metav1.
 		if err != nil {
 			return err
 		}
-		for _, name := range selected {
+		for _, want := range selected {
 			m := &api.SwitchVLANVNI{}
-			if err := reader.Get(ctx, client.ObjectKey{Name: name}, m); err != nil {
+			if err := reader.Get(ctx, client.ObjectKey{Name: want.Name}, m); err != nil {
 				return err
 			}
+			if m.UID != want.UID || m.Generation != want.Generation {
+				return fmt.Errorf("mapping %s changed since the SwitchConfig compiler selected it", want.Name)
+			}
 			if !sel.Matches(labels.Set(m.GetLabels())) {
-				return fmt.Errorf("mapping %s is no longer selected by the mappingSelector", name)
+				return fmt.Errorf("mapping %s is no longer selected by the mappingSelector", want.Name)
+			}
+			verified, err := verifySubnetMapping(ctx, reader, switchName, m)
+			if err != nil {
+				return err
+			}
+			if !verified {
+				return fmt.Errorf("mapping %s is no longer a verified product of a Subnet on this switch", want.Name)
 			}
 		}
 		return nil

@@ -58,7 +58,7 @@ type NetworkReconciler struct {
 	// evpnSelection holds, for the SwitchEVPN or SwitchEVPNPeer that the
 	// SwitchConfig delivery stages, the mappings its mappingSelector selected
 	// into the generation (compileOutcome.Mappings); nil elsewhere.
-	evpnSelection []string
+	evpnSelection []selectedMapping
 	// RecoveryOnSwitch leaves recovery of the kinds that SwitchConfig
 	// delivers to the switch's transaction engine, which completes or rolls
 	// back its own journal (--switchconfig-recovery-on-switch). For those

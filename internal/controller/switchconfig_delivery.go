@@ -704,7 +704,7 @@ func (d *SwitchConfigDelivery) deliverGated(ctx context.Context, sc *api.SwitchC
 			report.sources[id] = perKindApply(s)
 			continue
 		}
-		state, entry := d.stage(ctx, sc, s, id, outcome.Mappings)
+		state, entry := d.stage(ctx, sc, s, id, selectedMappings(sources, outcome.Mappings))
 		report.sources[id] = state
 		if entry != nil {
 			staged = append(staged, entry)
@@ -978,10 +978,28 @@ func (d *SwitchConfigDelivery) inflightIDs(sc *api.SwitchConfig) map[string]bool
 
 // stage runs the full per-kind check sequence for one object. If every check
 // passes, the request is returned for the generation instead of being written.
+// selectedMappings returns the SwitchVLANVNIs named in names as the compiler
+// saw them in sources: name, UID and generation. A name without a source is
+// returned without UID, which no live object matches.
+func selectedMappings(sources []compileSource, names []string) []selectedMapping {
+	out := make([]selectedMapping, 0, len(names))
+	for _, name := range names {
+		m := selectedMapping{Name: name}
+		for _, s := range sources {
+			if s.Kind == "VLANVNI" && s.Obj.GetName() == name {
+				m.UID, m.Generation = s.Obj.GetUID(), s.Obj.GetGeneration()
+				break
+			}
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
 // mappings are the mappings that the object's mappingSelector selected into
 // the generation (compileOutcome.Mappings), for a SwitchEVPN or
 // SwitchEVPNPeer.
-func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, s compileSource, id string, mappings []string) (sourceApply, *stagedEntry) {
+func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, s compileSource, id string, mappings []selectedMapping) (sourceApply, *stagedEntry) {
 	if s.Kind == compileKindVLAN {
 		return d.stageVLAN(ctx, sc, s, id)
 	}
@@ -990,7 +1008,7 @@ func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, 
 	}
 	nr := d.network(s.Kind)
 	if s.Kind == "EVPN" || s.Kind == "EVPNPeer" {
-		nr.evpnSelection = append([]string{}, mappings...)
+		nr.evpnSelection = append([]selectedMapping{}, mappings...)
 	}
 	var entry *stagedEntry
 	stage := &networkStage{bind: true}
