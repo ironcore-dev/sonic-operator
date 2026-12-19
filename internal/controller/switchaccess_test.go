@@ -39,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/yaml"
 
@@ -1146,6 +1147,187 @@ var _ = Describe("Switch API access", Ordered, func() {
 		Expect(sw.Status.PendingEnrollmentGrant).To(BeNil())
 		Expect(accessLeft(d.name)).To(BeEmpty())
 		Expect(recorder.has(d.name, "EnrollmentGrantWithdrawn")).To(BeTrue())
+	})
+
+	// stoppedBeforeApproval returns the approver until a restart: it records
+	// the generation and writes the access, and is gone before its approval
+	// reaches kube-apiserver. Only requests of switch only fail that way if
+	// only is set.
+	stoppedBeforeApproval := func(c client.WithWatch, only string) *CSRApproverReconciler {
+		r := *approver
+		r.Client = interceptor.NewClient(c, interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if sub == "approval" && (only == "" || obj.GetAnnotations()[enrollment.CSRAnnotationSwitch] == only) {
+					return apierrors.NewServiceUnavailable("the approver stopped")
+				}
+				return c.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		})
+		return &r
+	}
+	// decide adds a condition to a request as someone other than the
+	// approver: Approved and Denied through the approval subresource, as
+	// kubectl certificate does, Failed through status, as a signer does.
+	decide := func(name string, t certificatesv1.RequestConditionType) {
+		GinkgoHelper()
+		csr := getCSR(name)
+		csr.Status.Conditions = append(csr.Status.Conditions, certificatesv1.CertificateSigningRequestCondition{
+			Type: t, Status: corev1.ConditionTrue, Reason: "SomeoneElse", LastUpdateTime: metav1.Now(),
+		})
+		if t == certificatesv1.CertificateFailed {
+			Expect(k8sClient.Status().Update(ctx, csr)).To(Succeed())
+			return
+		}
+		Expect(k8sClient.SubResource("approval").Update(ctx, csr)).To(Succeed())
+	}
+	// grantedNotApproved enrolls s through an approver that stops before its
+	// approval, and returns the request the grant marker names.
+	grantedNotApproved := func(s *fakeSwitch) string {
+		GinkgoHelper()
+		name := enroll(s)
+		_, err := stoppedBeforeApproval(approverClient, "").Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
+		Expect(err).To(HaveOccurred())
+		sw := getSwitch(s.name)
+		Expect(sw.Status.EnrolledProvisioningGeneration).To(BeEquivalentTo(1))
+		Expect(sw.Status.PendingEnrollmentGrant).To(HaveField("CertificateSigningRequest", name))
+		return name
+	}
+	reopen := func(name, token string) {
+		GinkgoHelper()
+		sw := getSwitch(name)
+		sw.Spec.Enrollment = &api.SwitchEnrollment{ReopenWindow: token}
+		Expect(k8sClient.Update(ctx, sw)).To(Succeed())
+		now = now.Add(time.Minute)
+		_, err := windows.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
+		Expect(err).NotTo(HaveOccurred())
+	}
+
+	// kubermatic-labs/sonic-operator#182, item 1: a request whose approval
+	// landed but whose marker was not removed, and which then fails the
+	// checks, must not leave the marker for a later request of the same
+	// generation, whose denial would take back the access the approved
+	// request's certificate uses.
+	It("removes the grant marker of an approved request that fails the checks, so a later request's denial keeps its access", func() {
+		s := newSwitch("access-stale-marker", "192.0.2.171", "")
+		first := grantedNotApproved(s)
+		// The approval reached kube-apiserver, the marker's removal did not.
+		decide(first, certificatesv1.CertificateApproved)
+		// The window moves before the approver sees the approval.
+		reopen(s.name, "again")
+		reconcileCSR(first)
+		sw := getSwitch(s.name)
+		Expect(sw.Status.EnrolledProvisioningGeneration).To(BeEquivalentTo(1))
+		Expect(sw.Status.PendingEnrollmentGrant).To(BeNil())
+
+		// A later request of the same generation is granted, and the approver
+		// stops before approving it again ...
+		second := enroll(s)
+		Expect(second).NotTo(Equal(first))
+		_, err := stoppedBeforeApproval(approverClient, "").Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: second}})
+		Expect(err).To(HaveOccurred())
+		// ... then it is denied: the first request's certificate keeps its
+		// generation and access.
+		reopen(s.name, "once-more")
+		reconcileCSR(second)
+		Expect(conditionTypes(getCSR(second))).To(ConsistOf(certificatesv1.CertificateDenied))
+		sw = getSwitch(s.name)
+		Expect(sw.Status.EnrolledProvisioningGeneration).To(BeEquivalentTo(1))
+		Expect(sw.Status.PendingEnrollmentGrant).To(BeNil())
+		rb, err := binding(s.name)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rb.Subjects).To(ConsistOf(HaveField("Name", api.SwitchIdentityUsername(s.name, sw.UID, 1))))
+		Expect(recorder.has(s.name, "EnrollmentGrantWithdrawn")).To(BeFalse())
+	})
+
+	// kubermatic-labs/sonic-operator#182, item 2: a grant recorded for a
+	// request that someone else denies, or that fails, before the approver
+	// approved it is taken back too; one whose request was approved is not.
+	It("takes back a grant whose request someone else denied or that failed before the approver approved it", func() {
+		for _, c := range []struct {
+			name, addr string
+			decide     []certificatesv1.RequestConditionType
+		}{
+			{"access-denied-elsewhere", "192.0.2.172", []certificatesv1.RequestConditionType{certificatesv1.CertificateDenied}},
+			{"access-failed", "192.0.2.173", []certificatesv1.RequestConditionType{certificatesv1.CertificateFailed}},
+		} {
+			s := newSwitch(c.name, c.addr, "")
+			name := grantedNotApproved(s)
+			for _, t := range c.decide {
+				decide(name, t)
+			}
+			reconcileCSR(name)
+			sw := getSwitch(s.name)
+			Expect(sw.Status.EnrolledProvisioningGeneration).To(BeZero(), c.name)
+			Expect(sw.Status.PendingEnrollmentGrant).To(BeNil(), c.name)
+			Expect(accessLeft(s.name)).To(BeEmpty(), c.name)
+			Expect(recorder.has(s.name, "EnrollmentGrantWithdrawn")).To(BeTrue(), c.name)
+		}
+
+		// Approved, then failed by the signer: the approval stands, only the
+		// marker goes.
+		s := newSwitch("access-approved-failed", "192.0.2.174", "")
+		name := grantedNotApproved(s)
+		decide(name, certificatesv1.CertificateApproved)
+		decide(name, certificatesv1.CertificateFailed)
+		reconcileCSR(name)
+		sw := getSwitch(s.name)
+		Expect(sw.Status.EnrolledProvisioningGeneration).To(BeEquivalentTo(1))
+		Expect(sw.Status.PendingEnrollmentGrant).To(BeNil())
+		_, err := binding(s.name)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(recorder.has(s.name, "EnrollmentGrantWithdrawn")).To(BeFalse())
+	})
+
+	It("takes back a grant whose request is deleted before the approver approved it, and keeps one whose request was approved", func() {
+		// The running approver: the request's last state reaches it only
+		// through the watch. Its approvals of this switch's request never
+		// land.
+		mgr, err := ctrl.NewManager(approverConfig, ctrl.Options{
+			Scheme:     scheme.Scheme,
+			Metrics:    metricsserver.Options{BindAddress: "0"},
+			Controller: ctrlconfig.Controller{SkipNameValidation: ptr.To(true)},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		d := newSwitch("access-deleted", "192.0.2.175", "")
+		running := stoppedBeforeApproval(approverClient, d.name)
+		running.APIReader = approverClient
+		Expect(running.SetupWithManager(mgr)).To(Succeed())
+		mgrCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		go func() {
+			defer GinkgoRecover()
+			Expect(mgr.Start(mgrCtx)).To(Succeed())
+		}()
+
+		name := enroll(d)
+		Eventually(func() *api.PendingEnrollmentGrant { return getSwitch(d.name).Status.PendingEnrollmentGrant }).
+			WithTimeout(time.Minute).Should(HaveField("CertificateSigningRequest", name))
+		Expect(getSwitch(d.name).Status.EnrolledProvisioningGeneration).To(BeEquivalentTo(1))
+		Expect(k8sClient.Delete(ctx, getCSR(name))).To(Succeed())
+		Eventually(func() int64 { return getSwitch(d.name).Status.EnrolledProvisioningGeneration }).WithTimeout(time.Minute).Should(BeZero())
+		Expect(getSwitch(d.name).Status.PendingEnrollmentGrant).To(BeNil())
+		Eventually(func() []string { return accessLeft(d.name) }).WithTimeout(time.Minute).Should(BeEmpty())
+		Expect(recorder.has(d.name, "EnrollmentGrantWithdrawn")).To(BeTrue())
+		stop()
+
+		// Approved before it was deleted, while the marker still named it:
+		// its certificate may be in use, so only the marker goes.
+		tracking := stoppedBeforeApproval(approverClient, "")
+		tracking.deleted = &deletedEnrollments{byName: map[string]deletedEnrollment{}}
+		a := newSwitch("access-approved-deleted", "192.0.2.176", "")
+		name = grantedNotApproved(a)
+		decide(name, certificatesv1.CertificateApproved)
+		final := getCSR(name)
+		Expect(k8sClient.Delete(ctx, final)).To(Succeed())
+		Expect(tracking.recordDeletion().Delete(event.DeleteEvent{Object: final})).To(BeTrue())
+		_, err = tracking.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}})
+		Expect(err).NotTo(HaveOccurred())
+		sw := getSwitch(a.name)
+		Expect(sw.Status.EnrolledProvisioningGeneration).To(BeEquivalentTo(1))
+		Expect(sw.Status.PendingEnrollmentGrant).To(BeNil())
+		_, err = binding(a.name)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(recorder.has(a.name, "EnrollmentGrantWithdrawn")).To(BeFalse())
 	})
 
 	It("denies an enrollment request that is not the one the join token was redeemed for, and does not approve after the window", func() {

@@ -575,9 +575,15 @@ every 5 minutes per Switch while the failure persists). Until the request is
 approved, `status.pendingEnrollmentGrant` names it and the generation
 recorded before; if the approver stops in between and the request is denied
 when it is checked again (its window was replaced meanwhile, for example),
-the approver sets `status.enrolledProvisioningGeneration` back, removes the
-access it wrote for it and raises an `EnrollmentGrantWithdrawn` warning, so
-the Switch never shows a generation for which no certificate was issued.
+or if someone else denies it, the signer fails it or it is deleted before
+it was approved, the approver sets `status.enrolledProvisioningGeneration`
+back, removes the access it wrote for it and raises an
+`EnrollmentGrantWithdrawn` warning, so the Switch never shows a generation
+for which no certificate was issued. A request that was approved, by the
+approver or anyone else, never has its access taken back this way; only
+the marker is removed. The approver learns of a deletion from its watch, so
+a request deleted while the approver is not running leaves the marker and
+the generation in place until the switch's next enrollment.
 An operator's
 approval is followed by the same RBAC only if the request passes the same
 checks. A pending request is checked again whenever its Switch's spec or

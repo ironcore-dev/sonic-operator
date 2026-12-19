@@ -519,12 +519,14 @@ type SwitchStatus struct {
 	// PendingEnrollmentGrant is set while enrolledProvisioningGeneration was
 	// recorded for an enrollment certificate request that is not approved
 	// yet: the approver records it, and writes the identity's access, just
-	// before it approves the request. If the request is denied instead (the
-	// approver restarted in between and the request no longer passes its
-	// checks), enrolledProvisioningGeneration is set back, so that it never
-	// names a generation for which no certificate was issued. It is removed
-	// once the request is approved or denied. It is written only while the
-	// CSR approver is enabled.
+	// before it approves the request. If the request is denied, fails or is
+	// deleted instead without having been approved (the approver restarted
+	// in between and the request no longer passes its checks, or someone
+	// else denied or deleted it), enrolledProvisioningGeneration is set back,
+	// so that it never names a generation for which no certificate was
+	// issued. It is removed once the request is approved, denied, failed or
+	// deleted; a request approved by anyone keeps the generation. It is
+	// written only while the CSR approver is enabled.
 	// +optional
 	PendingEnrollmentGrant *PendingEnrollmentGrant `json:"pendingEnrollmentGrant,omitempty"`
 
