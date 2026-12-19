@@ -30,10 +30,10 @@
 #    every new port and the saved configuration holds the new layout.
 # 5. The agent wrote the PORT entries `config interface breakout` writes for
 #    the same mode, as the switch's portconfig.get_child_ports computes them
-#    (config/main.py writes these). The CLI itself is not run, so that a
-#    SONiC-VS port without a host interface (see heal_vs) cannot abort
-#    orchagent once more.
+#    (config/main.py writes these).
 # 6. A merge restores the parent port.
+# 7. `config interface breakout` itself writes the same PORT entries (alias,
+#    lanes, speed, index, subport, fec) for the same mode, and merges back.
 #
 # After a transition that left a port of the parent without a host
 # interface, a SONiC-VS limitation, the scenario restarts swss before going
@@ -538,3 +538,21 @@ vlab::wait_for 300 5 "${name} to merge ${port} to ${one}" ready "${one}" || {
 vlab::log "${name}: merged back"
 
 heal_vs
+
+# 7. The same split with the config CLI itself. The claim goes first, so the
+# controller does not merge the port back meanwhile. The CLI refuses ports
+# with dependencies, so the port's default QoS row goes too.
+kubectl delete switchportbreakout "${name}" --wait=true >/dev/null
+cdb DEL "'PORT_QOS_MAP|${port}'" >/dev/null
+out="$(vlab::ssh "${ip}" "sudo config interface breakout ${port} '${four}' -y" 2>&1)" || {
+  printf '%s\n' "${out}" | tail -20 >&2
+  vlab::die "config interface breakout ${port} ${four} failed"
+}
+ran_rows="$(native "$(rows "${children[@]}")")"
+vlab::ssh "${ip}" "sudo config interface breakout ${port} '${one}' -y" >/dev/null 2>&1 || vlab::log "config interface breakout ${port} ${one} failed; the cleanup restores ${port}"
+heal_vs
+[[ "${agent_rows}" == "${ran_rows}" ]] || {
+  diff <(echo "${agent_rows}") <(echo "${ran_rows}") >&2 || true
+  vlab::die "the agent's PORT entries differ from those config interface breakout wrote"
+}
+vlab::log "${sw}: config interface breakout ${port} ${four} wrote the same PORT entries as the agent"
