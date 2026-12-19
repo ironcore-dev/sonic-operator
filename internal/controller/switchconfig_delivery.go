@@ -704,7 +704,7 @@ func (d *SwitchConfigDelivery) deliverGated(ctx context.Context, sc *api.SwitchC
 			report.sources[id] = perKindApply(s)
 			continue
 		}
-		state, entry := d.stage(ctx, sc, s, id)
+		state, entry := d.stage(ctx, sc, s, id, outcome.Mappings)
 		report.sources[id] = state
 		if entry != nil {
 			staged = append(staged, entry)
@@ -978,7 +978,10 @@ func (d *SwitchConfigDelivery) inflightIDs(sc *api.SwitchConfig) map[string]bool
 
 // stage runs the full per-kind check sequence for one object. If every check
 // passes, the request is returned for the generation instead of being written.
-func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, s compileSource, id string) (sourceApply, *stagedEntry) {
+// mappings are the mappings that the object's mappingSelector selected into
+// the generation (compileOutcome.Mappings), for a SwitchEVPN or
+// SwitchEVPNPeer.
+func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, s compileSource, id string, mappings []string) (sourceApply, *stagedEntry) {
 	if s.Kind == compileKindVLAN {
 		return d.stageVLAN(ctx, sc, s, id)
 	}
@@ -986,6 +989,9 @@ func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, 
 		return d.stageHost(ctx, sc, s, id)
 	}
 	nr := d.network(s.Kind)
+	if s.Kind == "EVPN" || s.Kind == "EVPNPeer" {
+		nr.evpnSelection = append([]string{}, mappings...)
+	}
 	var entry *stagedEntry
 	stage := &networkStage{bind: true}
 	stage.run = func(obj client.Object, sw *api.Switch, target string, desired *agent.NetworkRequest, fresh func() error) (string, string) {
