@@ -1563,6 +1563,9 @@ func (r *deliveryReport) summarize(generation int64, st *api.SwitchConfigStatus)
 	case len(blocking) > 0:
 		reason, message = switchConfigReasonPending, fmt.Sprintf("Generation %d: waiting for %s", generation, summarizeIDs(blocking))
 	}
+	if st.FailedGeneration == generation {
+		message += stayedApplied(ids, r.sources)
+	}
 	if f := r.resendFailed; f != nil {
 		message = fmt.Sprintf("%s; resending the generation's ownership claims after a manager restart got no answer (%s: %s), retried", message, f.reason, f.message)
 	}
@@ -1585,6 +1588,24 @@ func (r *deliveryReport) summarize(generation int64, st *api.SwitchConfigStatus)
 		// an earlier round of the generation does not replace it.
 		r.summarizeOwnership(generation, st)
 	}
+}
+
+// stayedApplied names the objects that stay applied on the switch after it
+// rolled back a generation (#180): a generation sent in parts
+// (limitEVPNEntries), or with only the entries not in sync yet, is rolled back
+// only in the part the switch failed, and the objects that an earlier part
+// or generation applied stay in place. It is empty when there are none.
+func stayedApplied(ids []string, sources map[string]sourceApply) string {
+	var stay []string
+	for _, id := range ids {
+		if sources[id].applied {
+			stay = append(stay, id)
+		}
+	}
+	if len(stay) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("; the rollback undid only the entries of the part sent last: %d objects of the generation that an earlier part or generation applied stay in place (%s)", len(stay), summarizeIDs(stay))
 }
 
 // recordGenerations records the round's outcome in the generation fields:

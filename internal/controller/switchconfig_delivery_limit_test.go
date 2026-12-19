@@ -4,12 +4,14 @@ package controller
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
 	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -104,5 +106,33 @@ func TestSwitchConfigDeliveryContinuesDeferredRounds(t *testing.T) {
 	}
 	if !(&deliveryReport{deferred: true}).continues() {
 		t.Fatal("a deferred round does not continue")
+	}
+}
+
+// When the switch rolls back a part of a generation sent in parts, the
+// status names the objects that an earlier part applied and that stay in
+// place, instead of implying that the whole generation was undone (#180).
+func TestSwitchConfigDeliveryRollbackOfAPartNamesWhatStays(t *testing.T) {
+	report := &deliveryReport{sources: map[string]sourceApply{
+		"VLANVNI/v1": {applied: true, configured: true, running: true, persisted: true},
+		"VLANVNI/v9": failedApply(appliedReasonRolledBack, "generation 2 rolled back: verification failed"),
+	}, rolledBack: true}
+	report.failRound(nil, failedApply(appliedReasonRolledBack, "generation 2 rolled back: verification failed"))
+	st := &api.SwitchConfigStatus{AppliedGeneration: 1}
+	report.summarize(2, st)
+	if st.FailedGeneration != 2 {
+		t.Fatalf("failedGeneration %d", st.FailedGeneration)
+	}
+	c := meta.FindStatusCondition(st.Conditions, api.SwitchConfigConditionConfigured)
+	if c == nil || c.Status != metav1.ConditionFalse || !strings.Contains(c.Message, "1 objects of the generation that an earlier part or generation applied stay in place (VLANVNI/v1)") {
+		t.Fatalf("configured: %+v", c)
+	}
+	// A rollback with nothing left in place says nothing about it.
+	report = &deliveryReport{sources: map[string]sourceApply{"VLANVNI/v9": failedApply(appliedReasonRolledBack, "rolled back")}, rolledBack: true}
+	report.failRound(nil, failedApply(appliedReasonRolledBack, "rolled back"))
+	st = &api.SwitchConfigStatus{}
+	report.summarize(2, st)
+	if c := meta.FindStatusCondition(st.Conditions, api.SwitchConfigConditionConfigured); strings.Contains(c.Message, "stay in place") {
+		t.Fatalf("configured: %+v", c)
 	}
 }
