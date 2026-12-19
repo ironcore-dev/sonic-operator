@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -244,6 +245,26 @@ func (n *Native) removeFile(path string) error {
 	return nil
 }
 
+// requireRestoreDestinations refuses, with Host, a restore that would put a
+// file back in a directory the agent cannot write (requireDestinations):
+// it checks the directory of each file that differs from want.
+func (n *Native) requireRestoreDestinations(want map[string]*[]byte, modes map[string]os.FileMode) error {
+	if n.Host == nil {
+		return nil
+	}
+	current, err := n.readFiles(modes)
+	if err != nil {
+		return err
+	}
+	var dirs []string
+	for path := range modes {
+		if !fileEqual(want[path], current[path]) {
+			dirs = append(dirs, filepath.Dir(path))
+		}
+	}
+	return n.requireDestinations(dirs...)
+}
+
 // restoreFiles puts every file back to its snapshot content. It reports
 // which files it changed.
 func (n *Native) restoreFiles(want map[string]*[]byte, modes map[string]os.FileMode) ([]string, error) {
@@ -436,6 +457,11 @@ func (g *hostGroup) restoreManagement(ctx context.Context, snap *hostTxnSnapshot
 	if err != nil {
 		return err
 	}
+	// A file it would put back in a directory the agent cannot write stops
+	// the restore here, before the CAS and every write, and says which.
+	if err := g.n.requireRestoreDestinations(snap.Files, managementFiles); err != nil {
+		return fmt.Errorf("restore the management interface: %w", err)
+	}
 	if !rowsEqual(db, snap.Rows, managementTables) || !managementEqual(current.Management, snap.Runtime.Management) || current.ActiveMAC != snap.Runtime.ActiveMAC {
 		// The restore renders and writes the kernel state with the
 		// switch's programs. Without one it stops here, before the CAS
@@ -496,6 +522,11 @@ func (g *hostGroup) restoreSystem(ctx context.Context, snap *hostTxnSnapshot) er
 			}
 			snmpOwed = true
 		}
+	}
+	// A file it would put back in a directory the agent cannot write stops
+	// the restore here, before the rows and every file are written.
+	if err := g.n.requireRestoreDestinations(snap.Files, g.files()); err != nil {
+		return fmt.Errorf("restore the system settings: %w", err)
 	}
 	ntpRows, err := g.restoreRows(ctx, snap.Rows, ntpTables)
 	if err != nil {

@@ -95,9 +95,12 @@ type Native struct {
 	RemoveFile     func(string) error
 	SNMPExchange   func(context.Context, []byte) ([]byte, error)
 	BeforeRecovery func(context.Context) error
-	stateDir       string
-	journalDir     string
-	bootNow        func() (bootClock, error)
+	// dirWritable replaces the check of a destination directory
+	// (destinationWritable); tests use it.
+	dirWritable func(string) error
+	stateDir    string
+	journalDir  string
+	bootNow     func() (bootClock, error)
 }
 
 type nativeExclusiveKey struct{}
@@ -332,15 +335,18 @@ func (n *Native) write(path string, data []byte, mode os.FileMode) error {
 	if n.WriteFile != nil {
 		return n.WriteFile(path, data, mode)
 	}
+	failed := func(e error) error { return fmt.Errorf("%w: write %s: %w", ErrNative, path, e) }
 	// Destinations are constants at call sites; refuse symlink replacement.
 	if info, e := os.Lstat(path); e == nil && (!info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0) {
-		return ErrNative
+		return failed(errors.New("not a regular file"))
 	} else if e != nil && !errors.Is(e, os.ErrNotExist) {
-		return ErrNative
+		return failed(e)
 	}
 	f, e := os.CreateTemp(filepath.Dir(path), ".sonic-host-*")
 	if e != nil {
-		return ErrNative
+		// A missing or read-only directory (of the agent's container):
+		// the same error as the refusal before a change (requireDestinations).
+		return fmt.Errorf("%w: %w (%s: %w)", ErrNative, ErrDestinationNotWritable, filepath.Dir(path), e)
 	}
 	defer func() { _ = os.Remove(f.Name()) }()
 	if e = f.Chmod(mode); e == nil {
@@ -349,20 +355,22 @@ func (n *Native) write(path string, data []byte, mode os.FileMode) error {
 	if e == nil {
 		e = f.Sync()
 	}
-	ce := f.Close()
-	if e != nil || ce != nil {
-		return ErrNative
+	if ce := f.Close(); e == nil {
+		e = ce
 	}
-	if os.Rename(f.Name(), path) != nil {
-		return ErrNative
+	if e != nil {
+		return failed(e)
+	}
+	if e = os.Rename(f.Name(), path); e != nil {
+		return failed(e)
 	}
 	d, e := os.Open(filepath.Dir(path))
 	if e != nil {
-		return ErrNative
+		return failed(e)
 	}
 	defer func() { _ = d.Close() }()
-	if d.Sync() != nil {
-		return ErrNative
+	if e = d.Sync(); e != nil {
+		return failed(e)
 	}
 	return nil
 }

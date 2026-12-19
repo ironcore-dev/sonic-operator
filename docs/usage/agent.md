@@ -155,13 +155,15 @@ docker run ... -v /var/lib/sonic-operator-host-units:/var/lib/sonic-operator-hos
   `PrivateTmp`, `ProtectHome`, `ProtectKernelModules`,
   `ProtectControlGroups`, and `PrivateNetwork` unless they read over the
   network (`sonic-cfggen -d`, `chronyc`, `ntpq`, the traditional BGP check).
-  Only the `ip` writes of `eth0` change the host, and they also run under
+  Only the `ip` writes of `eth0` change the host (a MAC address change as one
+  `python3` unit that runs `ip` three times), and they also run under
   `ProtectSystem=strict`.
 - Each unit has a timeout (`TimeoutStartSec` and `RuntimeMaxSec`, at most
   60s, less when the request has less time left). When the request ends
   first, the unit is stopped.
-- A unit that changes the host starts only after every earlier host unit,
-  also one of an earlier agent process, has ended. A restarted agent never
+- A unit that changes the host starts only after every earlier unit that
+  changes the host, also one of an earlier agent process, has ended. Units
+  that only read do not hold it up. A restarted agent never
   attaches to a unit; the transaction engine reruns the step, and every
   write is idempotent.
 
@@ -180,6 +182,27 @@ pins (for example `/usr/bin/chrony-config.sh`,
 `/usr/local/sbin/chronyd-starter.sh`, `/usr/sbin/chronyd`), and for
 management `/etc/network` and
 `/etc/systemd/system/interfaces-config.service.d`.
+
+The directories the host write path writes files into must exist and be
+writable in the agent's container:
+
+| Change | Directories |
+| --- | --- |
+| Management | `/etc/network`, `/etc/sonic` (`sonic-operator-management.json`), `/etc/systemd/system/interfaces-config.service.d` |
+| NTP | `/etc/chrony`, and `/etc/chrony/conf.d` with `makeStep` (chrony); `/etc/ntpsec` (ntpsec) |
+| SNMP | `/etc/sonic` (`snmp.yml`) |
+
+The agent writes a new file next to the old one and renames it over it, so a
+mount of the single file does not do: the directory must be writable. Before
+a change, and before a rollback, the agent creates and removes a file in each
+of them. If one is missing or read-only, the change or rollback is refused
+before the CAS and before anything is written, naming the directory. A
+read-only `/etc/sonic` is enough for NTP, but refuses management and SNMP
+changes.
+
+On the host, a MAC address change is one host unit: it takes `eth0` down, sets
+the address and brings `eth0` up again, also when a step failed, so a
+deadline cannot leave `eth0` down between the steps.
 
 Port breakout still starts `python3` and `config` in the agent, and does not
 work with the published image.
