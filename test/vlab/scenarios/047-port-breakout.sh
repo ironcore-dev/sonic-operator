@@ -35,9 +35,9 @@
 # 7. `config interface breakout` itself writes the same PORT entries (alias,
 #    lanes, speed, index, subport, fec) for the same mode, and merges back.
 #
-# After a transition that left a port of the parent without a host
-# interface, a SONiC-VS limitation, the scenario restarts swss before going
-# on. It picks a port whose VM NIC exists.
+# It picks a port whose VM NIC exists, and fails when a transition leaves
+# a port of the parent without a host interface; only the cleanup restarts
+# swss for that.
 #
 # Needs the manager with --allow-breakout and the agent with a write ceiling;
 # the scenario restarts the agent with breakout added to it, a breakout
@@ -224,10 +224,22 @@ hostif_failures() {
   vlab::ssh "${ip}" "sudo grep -hE 'Failed to create host interface for port ($(IFS='|'; echo "${children[*]}"))\$' /var/log/syslog" | tr -d '\r' || true
 }
 failure_count() { hostif_failures | wc -l | tr -d " "; }
-# heal_vs restarts swss when orchagent could not create the host interface
-# of a port of the parent since the last call (heal_mark counts the
-# failures seen): orchagent would abort when it removes that port. The
-# agent is not involved: config interface breakout adds ports the same way.
+# hostifs_created fails the scenario when orchagent could not create the
+# host interface of a port of the parent since the last check (heal_mark
+# counts the failures seen). The scenario picks a port whose VM NIC exists,
+# so after a transition this means a port was added while its old netdev
+# was still there, which the agent's removal wait must prevent.
+hostifs_created() {
+  local hit
+  hit="$(hostif_failures | tail -n +"$((heal_mark + 1))")"
+  heal_mark="$(failure_count)"
+  [[ -z "${hit}" ]] || {
+    dump
+    vlab::die "$1 left a port of ${port} without a host interface:"$'\n'"${hit}"
+  }
+}
+# heal_vs restarts swss in the cleanup when a port of the parent has no host
+# interface, since orchagent would abort when it removes that port.
 heal_vs() {
   local hit
   hit="$(hostif_failures | tail -n +"$((heal_mark + 1))")"
@@ -501,7 +513,7 @@ sleep 30
 says "not attempted again" && [[ "$(rows "${children[@]}")" == "${before}" ]] ||
   vlab::die "${name}: the rolled-back request was attempted again: $(message)"
 
-heal_vs
+hostifs_created "the rollback at agent start"
 
 # 4. Split.
 kubectl patch switchportbreakout "${name}" --type merge -p '{"spec":{"childAdminState":"Up"}}' >/dev/null
@@ -538,7 +550,7 @@ want_rows="$(sort <<<"${want_rows}")"
   vlab::die "the agent's PORT entries differ from those config interface breakout writes"
 }
 vlab::log "${sw}: the agent's PORT entries for ${four} equal those config interface breakout writes (portconfig.get_child_ports)"
-heal_vs
+hostifs_created "the split"
 
 # 6. Merge.
 kubectl patch switchportbreakout "${name}" --type merge -p "{\"spec\":{\"mode\":\"${one}\"}}" >/dev/null
@@ -549,7 +561,7 @@ vlab::wait_for 300 5 "${name} to merge ${port} to ${one}" ready "${one}" || {
 [[ "$(native "$(rows "${children[@]}")")" == "$(native "${before}")" ]] || vlab::die "the merge did not restore ${port}"
 vlab::log "${name}: merged back"
 
-heal_vs
+hostifs_created "the merge"
 
 # 7. The same split with the config CLI itself. The claim goes first, so the
 # controller does not merge the port back meanwhile. The CLI refuses ports
@@ -562,7 +574,7 @@ out="$(vlab::ssh "${ip}" "sudo config interface breakout ${port} '${four}' -y" 2
 }
 ran_rows="$(native "$(rows "${children[@]}")")"
 vlab::ssh "${ip}" "sudo config interface breakout ${port} '${one}' -y" >/dev/null 2>&1 || vlab::log "config interface breakout ${port} ${one} failed; the cleanup restores ${port}"
-heal_vs
+hostifs_created "config interface breakout"
 [[ "${agent_rows}" == "${ran_rows}" ]] || {
   diff <(echo "${agent_rows}") <(echo "${ran_rows}") >&2 || true
   vlab::die "the agent's PORT entries differ from those config interface breakout wrote"

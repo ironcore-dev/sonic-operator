@@ -213,6 +213,7 @@ func (m *SonicAgent) ReconcilePortBreakout(ctx context.Context, request *agent.P
 		return fail(fmt.Sprintf("the breakout of %s to %s was rolled back (%s); it is not attempted again until the request changes", r.Port, r.Mode, record.Failure.Reason))
 	}
 	var defaults *breakoutDefaults
+	var oids map[string]string
 	if transition {
 		if err := breakoutNetworkDependencies(p, networkState); err != nil {
 			return fail(err.Error())
@@ -225,7 +226,10 @@ func (m *SonicAgent) ReconcilePortBreakout(ctx context.Context, request *agent.P
 			return fail(err.Error())
 		}
 		oldNames := slices.Sorted(maps.Keys(p.Modes[currentMode]))
-		users, err := m.breakoutRuntimeUsers(ctx, oldNames, m.breakoutPortOIDs(ctx, oldNames))
+		// The OIDs go into the journal before the first write, so that a
+		// rollback after a crash still waits for ASIC_DB.
+		oids = m.breakoutPortOIDs(ctx, oldNames)
+		users, err := m.breakoutRuntimeUsers(ctx, oldNames, oids)
 		if err != nil {
 			return fail("cannot read what orchagent holds on the ports: " + err.Error())
 		}
@@ -262,6 +266,9 @@ func (m *SonicAgent) ReconcilePortBreakout(ctx context.Context, request *agent.P
 	}
 	defaultsBefore := breakoutDefaultScope(db, p)
 	record = &breakoutRecord{Version: breakoutRecordVersion, Request: r, Platform: *p, Before: before, Native: native, After: after, UnrelatedHash: breakoutUnrelatedHash(db, p), Pending: true, NativeSucceeded: !transition, Phase: phase, Defaults: defaults, DefaultsBefore: defaultsBefore}
+	if len(oids) > 0 {
+		record.OIDs = oids
+	}
 	if err := storeBreakoutRecord(j, record); err != nil {
 		return fail("breakout intent durability uncertain; inspect/recover before retry: " + err.Error())
 	}

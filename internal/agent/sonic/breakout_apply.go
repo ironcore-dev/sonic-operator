@@ -400,9 +400,7 @@ func (m *SonicAgent) applyBreakout(ctx context.Context, r *breakoutRecord) error
 	if defaults == nil {
 		defaults = &breakoutDefaults{}
 	}
-	if oids := m.breakoutPortOIDs(ctx, oldNames); len(oids) > 0 {
-		r.OIDs = oids
-	}
+	// r.OIDs were journalled with the record, before the first write.
 	// 2. shutdown.
 	before := breakoutRows(r.Before, oldKeys)
 	down := cloneVLANChangeDB(before)

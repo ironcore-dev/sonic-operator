@@ -4,6 +4,7 @@ package sonic
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -633,5 +634,33 @@ func TestBreakoutWaitsForRuntimeUsers(t *testing.T) {
 	m.breakoutBusy = func(context.Context, []string, map[string]string) ([]string, error) { return nil, nil }
 	if got, status := m.ReconcilePortBreakout(t.Context(), splitRequest()); status != nil || !got.PersistenceVerified {
 		t.Fatalf("the same request once the ports are free: %+v %+v", got, status)
+	}
+}
+
+// The OIDs of the ports a transition deletes are in the journal before the
+// first write, so a rollback after a crash waits for ASIC_DB too.
+func TestBreakoutJournalsOIDsBeforeFirstWrite(t *testing.T) {
+	m, _, _, _ := breakoutFixture(t)
+	cas := m.breakoutCAS
+	checked := false
+	m.breakoutCAS = func(ctx context.Context, raw string, before, after vlanChangeDB) (bool, error) {
+		if !checked {
+			checked = true
+			raw, err := os.ReadFile(filepath.Join(m.breakoutJournalDir, "breakout.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var r breakoutRecord
+			if err := json.Unmarshal(raw, &r); err != nil {
+				t.Fatal(err)
+			}
+			if r.OIDs["Ethernet0"] != "oid:0x10000000000" || r.Phase != breakoutPhaseApplying {
+				t.Errorf("journal before the first write: phase %s, OIDs %v", r.Phase, r.OIDs)
+			}
+		}
+		return cas(ctx, raw, before, after)
+	}
+	if got, status := m.ReconcilePortBreakout(t.Context(), splitRequest()); status != nil || !got.PersistenceVerified || !checked {
+		t.Fatalf("split: %+v %+v", got, status)
 	}
 }

@@ -261,6 +261,11 @@ func breakoutDependencies(db vlanChangeDB, p *breakoutPlatform, currentMode, tar
 					block(key+" field "+field, "foreign")
 				}
 			}
+			if n := len(defaults.Remove[key]); n > 0 && n < len(deleted) {
+				// Removing what some deleted ports carry and creating nothing
+				// would drop the default; refuse instead of guessing.
+				block(key, partialDefault(deleted, func(port string) bool { _, ok := defaults.Remove[key][port]; return ok }))
+			}
 			if len(defaults.Remove[key]) == len(deleted) && value != "" {
 				for _, name := range created {
 					if defaults.Create[key] == nil {
@@ -304,6 +309,17 @@ func breakoutDependencies(db vlanChangeDB, p *breakoutPlatform, currentMode, tar
 		}
 	}
 	for table, n := range defaultTables {
+		if n > 0 && n < len(deleted) {
+			// Removing the rows some deleted ports carry and creating none
+			// would drop the default; refuse instead of guessing.
+			reason := partialDefault(deleted, func(port string) bool { return len(breakoutPortRows(defaults.Remove, table, port)) > 0 })
+			for key := range defaults.Remove {
+				if strings.HasPrefix(key, table+"|") {
+					block(key, reason)
+				}
+			}
+			continue
+		}
 		if n != len(deleted) {
 			continue
 		}
@@ -359,4 +375,16 @@ func breakoutOwners(network *networkJournalState, vlan map[uint32]*vlanAuthority
 		}
 	}
 	return owners
+}
+
+// partialDefault explains a per-port default that only some of the deleted
+// ports carry.
+func partialDefault(deleted []string, has func(string) bool) string {
+	var without []string
+	for _, port := range deleted {
+		if !has(port) {
+			without = append(without, port)
+		}
+	}
+	return "per-port default missing on " + strings.Join(without, ",") + "; give all deleted ports the default or none"
 }

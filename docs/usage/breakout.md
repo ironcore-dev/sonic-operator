@@ -170,7 +170,9 @@ names and aliases of the ports the transition deletes or creates:
   the new ones, as `config interface breakout -f -l` does. A row counts as
   default only when it equals, with the port name substituted, the rows most
   other ports carry. Lossless priority groups are not copied: buffermgrd
-  writes them for the new speed.
+  writes them for the new speed. A default that only some of the deleted
+  ports carry refuses the breakout and names the ports without it: the
+  agent would otherwise remove it and create nothing.
 - Entries an operator record owns (a SwitchConfig network record or a VLAN
   authority) refuse the breakout and name the owner.
 - Everything else (an IP on the port, VLAN or LAG membership, ACL bindings,
