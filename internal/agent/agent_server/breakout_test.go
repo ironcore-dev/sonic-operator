@@ -201,7 +201,7 @@ func TestBreakoutRecoveryRetriesWithoutCap(t *testing.T) {
 			return false, fmt.Errorf("held back")
 		}
 		return true, nil
-	}, func(d time.Duration) { waits = append(waits, d) })
+	}, func(_ context.Context, d time.Duration) error { waits = append(waits, d); return nil })
 	if attempts != 101 || len(waits) != 100 {
 		t.Fatalf("attempts %d, waits %d", attempts, len(waits))
 	}

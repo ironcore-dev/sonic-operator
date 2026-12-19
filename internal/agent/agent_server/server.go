@@ -670,7 +670,7 @@ func startBreakoutRecovery(a *sonic.SonicAgent, journalDir string, writes ceilin
 // write stays frozen until the rollback finishes, so giving up would leave
 // the switch stuck until the next agent restart.
 func recoverBreakout(a *sonic.SonicAgent) {
-	retryBreakoutRecovery(context.Background(), a.RecoverBreakout, time.Sleep)
+	retryBreakoutRecovery(context.Background(), a.RecoverBreakout, txn.Backoff)
 }
 
 // breakoutRecoveryBackoff returns the wait before retry attempt (from 1):
@@ -683,7 +683,7 @@ func breakoutRecoveryBackoff(attempt int) time.Duration {
 	return min(d, 5*time.Minute)
 }
 
-func retryBreakoutRecovery(ctx context.Context, recover func(context.Context) (bool, error), sleep func(time.Duration)) {
+func retryBreakoutRecovery(ctx context.Context, recover func(context.Context) (bool, error), backoff func(context.Context, time.Duration) error) {
 	for attempt := 1; ctx.Err() == nil; attempt++ {
 		rolledBack, err := recover(ctx)
 		if err == nil {
@@ -694,7 +694,9 @@ func retryBreakoutRecovery(ctx context.Context, recover func(context.Context) (b
 		}
 		wait := breakoutRecoveryBackoff(attempt)
 		log.Printf("breakout recovery: an unconfirmed breakout is not rolled back yet (attempt %d, next in %s): %v", attempt, wait, err)
-		sleep(wait)
+		if backoff(ctx, wait) != nil {
+			return
+		}
 	}
 }
 
