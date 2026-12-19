@@ -127,7 +127,7 @@ func (m *SonicAgent) recoverPendingBreakout(ctx context.Context, j *vlanAuthorit
 		if r.Failure != nil {
 			reason = r.Failure.Reason
 		}
-		if err := m.rollbackBreakout(ctx, j, r, reason); err != nil {
+		if err := m.rollbackBreakout(ctx, j, r, reason, m.configDirty); err != nil {
 			return &agent.Status{Code: agenterrors.SERVER_ERROR, Message: "breakout rollback incomplete: " + err.Error()}
 		}
 		return nil

@@ -147,6 +147,11 @@ func breakoutDependencyPattern(names []string, aliases []string) *regexp.Regexp 
 	refs := []string{}
 	for _, name := range names {
 		refs = append(refs, regexp.QuoteMeta(name))
+		// SONiC also names sub-interfaces by the short form of the parent
+		// (VLAN_SUB_INTERFACE|Eth0.10 for Ethernet0.10).
+		if short := breakoutShortName(name); short != "" {
+			refs = append(refs, regexp.QuoteMeta(short))
+		}
 	}
 	for _, alias := range aliases {
 		if alias != "" {
@@ -155,6 +160,16 @@ func breakoutDependencyPattern(names []string, aliases []string) *regexp.Regexp 
 	}
 	sort.Strings(refs)
 	return regexp.MustCompile(`(^|[^a-zA-Z0-9])(` + strings.Join(refs, "|") + `)([^a-zA-Z0-9]|$)`)
+}
+
+// breakoutShortName returns the short sub-interface form of an Ethernet
+// port name ("Eth0" for "Ethernet0"), as sonic-utilities' subintf naming
+// uses it, or "".
+func breakoutShortName(name string) string {
+	if _, ok := ethernetNumber(name); !ok {
+		return ""
+	}
+	return "Eth" + strings.TrimPrefix(name, "Ethernet")
 }
 
 // breakoutOpaqueSelector reports a selector that may include any port.
@@ -308,12 +323,13 @@ func breakoutDependencies(db vlanChangeDB, p *breakoutPlatform, currentMode, tar
 			}
 		}
 	}
-	for table, n := range defaultTables {
+	for _, table := range slices.Sorted(maps.Keys(defaultTables)) {
+		n := defaultTables[table]
 		if n > 0 && n < len(deleted) {
 			// Removing the rows some deleted ports carry and creating none
 			// would drop the default; refuse instead of guessing.
 			reason := partialDefault(deleted, func(port string) bool { return len(breakoutPortRows(defaults.Remove, table, port)) > 0 })
-			for key := range defaults.Remove {
+			for _, key := range slices.Sorted(maps.Keys(defaults.Remove)) {
 				if strings.HasPrefix(key, table+"|") {
 					block(key, reason)
 				}

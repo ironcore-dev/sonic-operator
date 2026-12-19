@@ -341,7 +341,7 @@ func TestBreakoutRedisCrashRollback(t *testing.T) {
 				if err != nil || r == nil || !r.Pending || r.Phase != breakoutPhaseApplying {
 					t.Fatalf("crash record: %+v %v", r, err)
 				}
-				err = restarted.rollbackBreakout(t.Context(), j, r, "the agent stopped before the transition was confirmed")
+				err = restarted.rollbackBreakout(t.Context(), j, r, "the agent stopped before the transition was confirmed", false)
 				j.close()
 				if err != nil {
 					t.Fatal(err)
@@ -488,5 +488,28 @@ func TestBreakoutRedisWaitsForRuntimeUsers(t *testing.T) {
 	}
 	if got, status := m.ReconcilePortBreakout(ctx, splitRequest()); status != nil || !got.PersistenceVerified {
 		t.Fatalf("split once the port is free: %+v %+v", got, status)
+	}
+}
+
+// A sub-interface of the port, by its long or short name, holds the port in
+// orchagent too (kubermatic-labs/sonic-operator#190).
+func TestBreakoutRedisWaitsForSubInterfaceUsers(t *testing.T) {
+	m, rdb, _, _, _ := breakoutRedisFixture(t)
+	ctx := t.Context()
+	before := breakoutRedisDump(t, rdb)
+	appl := m.breakoutDB("APPL_DB")
+	keys := []string{"INTF_TABLE:Eth0.10", "INTF_TABLE:Ethernet0.20:203.0.113.190/31", "NEIGH_TABLE:Eth0.10:203.0.113.191"}
+	for _, k := range keys {
+		if err := appl.HSet(ctx, k, "NULL", "NULL").Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, status := m.ReconcilePortBreakout(ctx, splitRequest())
+	want := "orchagent still holds APPL_DB INTF_TABLE:Eth0.10, APPL_DB INTF_TABLE:Ethernet0.20:203.0.113.190/31, APPL_DB NEIGH_TABLE:Eth0.10:203.0.113.191"
+	if status == nil || got.Pending || !strings.Contains(status.Message, want) {
+		t.Fatalf("busy sub-interfaces: %+v %+v", got, status)
+	}
+	if after := breakoutRedisDump(t, rdb); !reflect.DeepEqual(before, after) {
+		t.Fatal("a waiting breakout changed CONFIG_DB")
 	}
 }
