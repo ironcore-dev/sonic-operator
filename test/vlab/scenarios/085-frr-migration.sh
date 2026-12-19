@@ -141,7 +141,7 @@ daemons() { vlab::ssh "${ip}" "docker exec bgp supervisorctl status" 2>/dev/null
 invocation() { vlab::ssh "${ip}" "systemctl show -p InvocationID --value $1" | tr -d '\r'; }
 diagnose() {
   kubectl get switchfrrmigration "${NAME}" -o yaml >&2 || true
-  vlab::ssh "${ip}" "docker exec bgp vtysh -c 'show running-config'; docker exec bgp vtysh -c 'show ip route'; docker exec bgp vtysh -c 'show ipv6 route'; ip -6 route show table all | grep -v ' dev Ethernet'; docker exec bgp supervisorctl status; sonic-db-cli CONFIG_DB KEYS '*' | sort | cut -d'|' -f1 | uniq -c; sonic-db-cli CONFIG_DB HGETALL 'DEVICE_METADATA|localhost'; docker logs --tail 40 ${VLAB_AGENT_CONTAINER}" >&2 || true
+  vlab::ssh "${ip}" "systemctl status --no-pager bgp.service | head -20; systemctl show -p NRestarts,Result,ActiveState,SubState bgp.service; docker exec bgp vtysh -c 'show running-config'; docker exec bgp vtysh -c 'show ip route'; docker exec bgp vtysh -c 'show ipv6 route'; ip -6 route show table all | grep -v ' dev Ethernet'; docker exec bgp supervisorctl status; sonic-db-cli CONFIG_DB KEYS '*' | sort | cut -d'|' -f1 | uniq -c; sonic-db-cli CONFIG_DB HGETALL 'DEVICE_METADATA|localhost'; docker logs --tail 40 ${VLAB_AGENT_CONTAINER}" >&2 || true
   grep -i 'frr' "${VLAB_MANAGER_LOG}" | tail -n 30 >&2 || true
 }
 
@@ -287,6 +287,9 @@ bgp_traditional() {
   grep -qx 'bgpcfgd RUNNING' <<<"${d}"
 }
 vlab::wait_for 180 5 "bgp with bgpcfgd on ${sw}" bgp_traditional || vlab::die "bgp does not run bgpcfgd after the restart"
+# SONiC's units allow three starts in 20 minutes (StartLimitBurst=3). The
+# scenario's own restart above must not use up the migrations' starts.
+vlab::ssh "${ip}" "sudo systemctl reset-failed bgp.service"
 
 # ---- 2. agent with container access ---------------------------------------
 
