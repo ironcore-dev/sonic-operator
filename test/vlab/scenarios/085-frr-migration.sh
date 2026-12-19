@@ -20,7 +20,9 @@
 #    (it takes eth0's global addresses and link-local gateways): both are
 #    removed for the scenario and put back at the end, and IPv6 is turned off
 #    on the VM's interfaces that are not SONiC's (eth1), whose link-local
-#    routes the preflight refuses. The manager reaches the switch over IPv4.
+#    routes the preflight refuses, and docker0's IPv6 multicast route (not on
+#    the preflight's docker0 allowlist) is removed and put back. The manager
+#    reaches the switch over IPv4.
 # 2. The agent is restarted with frr-migration added to its write ceiling and
 #    with -sonic-container-socket /var/run/docker.sock.
 # 3. Traditional -> Unified: the preview is eligible, the approved digest
@@ -139,7 +141,7 @@ daemons() { vlab::ssh "${ip}" "docker exec bgp supervisorctl status" 2>/dev/null
 invocation() { vlab::ssh "${ip}" "systemctl show -p InvocationID --value $1" | tr -d '\r'; }
 diagnose() {
   kubectl get switchfrrmigration "${NAME}" -o yaml >&2 || true
-  vlab::ssh "${ip}" "docker exec bgp vtysh -c 'show running-config'; docker exec bgp vtysh -c 'show ip route'; docker exec bgp vtysh -c 'show ipv6 route'; ip -6 route show table all | head -40; docker exec bgp supervisorctl status; sonic-db-cli CONFIG_DB KEYS '*' | sort | cut -d'|' -f1 | uniq -c; sonic-db-cli CONFIG_DB HGETALL 'DEVICE_METADATA|localhost'; docker logs --tail 40 ${VLAB_AGENT_CONTAINER}" >&2 || true
+  vlab::ssh "${ip}" "docker exec bgp vtysh -c 'show running-config'; docker exec bgp vtysh -c 'show ip route'; docker exec bgp vtysh -c 'show ipv6 route'; ip -6 route show table all | grep -v ' dev Ethernet'; docker exec bgp supervisorctl status; sonic-db-cli CONFIG_DB KEYS '*' | sort | cut -d'|' -f1 | uniq -c; sonic-db-cli CONFIG_DB HGETALL 'DEVICE_METADATA|localhost'; docker logs --tail 40 ${VLAB_AGENT_CONTAINER}" >&2 || true
   grep -i 'frr' "${VLAB_MANAGER_LOG}" | tail -n 30 >&2 || true
 }
 
@@ -153,6 +155,7 @@ restarted=""
 eth0_changed=""
 eth0_v6=""
 extra_ifs=""
+docker0_multicast=""
 cleanup() {
   local rc=$?
   set +e
@@ -174,8 +177,12 @@ cleanup() {
     # Router advertisements add the site-local prefix again once
     # accept_ra_pinfo is back; the static default routes are added here.
     read -r -a v6 <<<"${eth0_v6}"
-    vlab::ssh "${ip}" "sudo sysctl -qw net.ipv6.conf.eth0.accept_ra_pinfo=${v6[0]:-1}; for gw in ${v6[*]:1}; do sudo ip -6 route replace default via \${gw} dev eth0; done" ||
+    vlab::ssh "${ip}" "sudo sysctl -qw net.ipv6.conf.eth0.accept_ra_pinfo=${v6[0]:-1}; for gw in ${v6[*]:1}; do sudo ip -6 route replace default via \${gw} dev eth0 onlink metric 1024; done" ||
       { vlab::log "cannot restore the IPv6 management settings of ${sw}"; rc=1; }
+  fi
+  if [[ -n "${docker0_multicast}" ]]; then
+    vlab::ssh "${ip}" "sudo ip -6 route replace multicast ff00::/8 dev docker0 table local proto kernel metric 256" ||
+      { vlab::log "cannot restore docker0's IPv6 multicast route on ${sw}"; rc=1; }
   fi
   for n in ${extra_ifs}; do
     vlab::ssh "${ip}" "echo 0 | sudo tee /proc/sys/net/ipv6/conf/${n}/disable_ipv6 >/dev/null" ||
@@ -266,6 +273,12 @@ done
 EOS
 )"
 extra_ifs="$(tr -d '\r' <<<"${extra_ifs}" | paste -sd' ')"
+# docker0's IPv6 multicast route is not on the preflight's docker0 allowlist
+# (fd00::/80 only); the bridge has no member. Removed for the scenario.
+if vlab::ssh "${ip}" "ip -6 route show table local dev docker0 | grep -q '^multicast ff00::/8'"; then
+  vlab::ssh "${ip}" "sudo ip -6 route del multicast ff00::/8 dev docker0 table local"
+  docker0_multicast=yes
+fi
 vlab::log "IPv6 off for the scenario on: ${extra_ifs:-none}"
 vlab::ssh "${ip}" "sudo systemctl restart bgp.service"
 bgp_traditional() {
