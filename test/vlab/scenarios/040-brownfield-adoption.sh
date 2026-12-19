@@ -98,6 +98,11 @@ case " $* " in
   done
   ;;
 esac
+# /etc/sonic stays read-only: the lab sends only NTP to the host write path,
+# which writes /etc/chrony. A management or SNMP change writes into
+# /etc/sonic itself (a new file renamed over the old one, so a mount of the
+# single file does not do), and the agent refuses it, naming /etc/sonic,
+# before anything is written.
 docker rm -f "${name}" >/dev/null
 # shellcheck disable=SC2086 # sock and units are lists of mount flags
 docker run -d --user 0 ${sock} ${units} --name "${name}" --entrypoint /switch-agent-server --network host --restart unless-stopped \

@@ -149,6 +149,10 @@ for h in "${SWITCH_IPS[@]}"; do
     echo "Starting new container '${REMOTE_CONTAINER_NAME}' with image '${REMOTE_IMAGE_SPEC}'..."
     # /etc/sonic is mounted read-only so the agent can report the SONiC
     # version from sonic_version.yml and read the saved config_db.json.
+    # The host write path writes /etc/sonic itself only for management and
+    # SNMP (a new file renamed over the old one, so a mount of the single
+    # file does not do); with it read-only the agent refuses those changes,
+    # naming /etc/sonic, before anything is written. NTP writes /etc/chrony.
     # The Docker socket only for an agent with SONiC container access.
     DOCKER_SOCKET_MOUNT=""
     case " ${AGENT_ARGS} " in
