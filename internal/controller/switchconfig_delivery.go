@@ -703,7 +703,7 @@ func (d *SwitchConfigDelivery) deliverGated(ctx context.Context, sc *api.SwitchC
 	}
 	staged = d.recheck(ctx, staged, report)
 	staged = d.restageInFlight(ctx, sc, sources, staged, report)
-	staged = d.limitEVPNEntries(staged, report)
+	staged = d.limitEVPNEntries(sc, staged, report)
 	if len(staged) > 0 && sc.Status.FailedGeneration == sc.Generation {
 		// The switch latched this generation; it is not sent again until
 		// the generation changes.
@@ -909,28 +909,62 @@ var switchConfigEVPNKinds = map[string]bool{"VXLANTunnel": true, "VLANVNI": true
 // next round, so that the switch can apply and verify the generation's
 // transaction within its deadline (#142). Everything after the cut is
 // deferred, not only EVPN entries: a later entry may depend on a deferred
-// one. A generation awaiting its confirmation was cut the same way, so its
-// entries stay within the limit.
-func (d *SwitchConfigDelivery) limitEVPNEntries(staged []*stagedEntry, report *deliveryReport) []*stagedEntry {
+// one.
+//
+// The entries of the generation awaiting its confirmation on the switch
+// (inflightIDs) are never deferred (#180): the switch confirms the
+// transaction only when it receives every one of them unchanged, and an
+// entry earlier in compile order that has become stageable since must not
+// push one of them past the cut. They were cut by the same limit when they
+// were sent, so they fit; the limit applies to the other entries with what
+// is left of it.
+func (d *SwitchConfigDelivery) limitEVPNEntries(sc *api.SwitchConfig, staged []*stagedEntry, report *deliveryReport) []*stagedEntry {
 	limit := d.MaxEVPNEntries
 	if limit <= 0 {
 		limit = switchConfigMaxEVPNEntries
 	}
-	n := 0
-	for i, e := range staged {
-		if !switchConfigEVPNKinds[e.kind] {
-			continue
+	inflight := d.inflightIDs(sc)
+	left := limit
+	for _, e := range staged {
+		if inflight[e.id] && switchConfigEVPNKinds[e.kind] {
+			left--
 		}
-		if n++; n <= limit {
-			continue
-		}
-		for _, later := range staged[i:] {
-			report.sources[later.id] = pendingApply(fmt.Sprintf("Deferred to the next round: one SwitchConfig transaction carries at most %d EVPN entries, because the switch checks them one at a time within the transaction's deadline", limit))
-		}
-		report.deferred = true
-		return staged[:i]
 	}
-	return staged
+	n, cut := 0, false
+	kept := make([]*stagedEntry, 0, len(staged))
+	for _, e := range staged {
+		if inflight[e.id] {
+			kept = append(kept, e)
+			continue
+		}
+		if !cut && switchConfigEVPNKinds[e.kind] {
+			n++
+			cut = n > left
+		}
+		if cut {
+			report.sources[e.id] = pendingApply(fmt.Sprintf("Deferred to the next round: one SwitchConfig transaction carries at most %d EVPN entries, because the switch checks them one at a time within the transaction's deadline", limit))
+			report.deferred = true
+			continue
+		}
+		kept = append(kept, e)
+	}
+	return kept
+}
+
+// inflightIDs returns the IDs of the entries of sc's generation that await
+// their confirmation on the switch (rememberInFlight), or nil.
+func (d *SwitchConfigDelivery) inflightIDs(sc *api.SwitchConfig) map[string]bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	prior, ok := d.inflight[sc.Name]
+	if !ok || prior.uid != sc.UID || prior.generation != sc.Generation || time.Now().After(prior.until) {
+		return nil
+	}
+	ids := make(map[string]bool, len(prior.entries))
+	for id := range prior.entries {
+		ids[id] = true
+	}
+	return ids
 }
 
 // stage runs the full per-kind check sequence for one object. If every check

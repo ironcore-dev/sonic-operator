@@ -6,6 +6,10 @@ import (
 	"fmt"
 	"testing"
 
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -19,8 +23,9 @@ func TestSwitchConfigDeliveryLimitsEVPNEntries(t *testing.T) {
 		staged = append(staged, &stagedEntry{id: fmt.Sprintf("VRF/r%d", i), kind: "VRF"})
 	}
 	d := &SwitchConfigDelivery{MaxEVPNEntries: 4}
+	sc := &api.SwitchConfig{ObjectMeta: metav1.ObjectMeta{Name: "leaf", UID: "sc-uid", Generation: 2}}
 	report := &deliveryReport{sources: map[string]sourceApply{}}
-	sent := d.limitEVPNEntries(staged, report)
+	sent := d.limitEVPNEntries(sc, staged, report)
 	// The tunnel and three mappings, with the VRFs between them; the cut is
 	// before the fifth EVPN entry.
 	if len(sent) != 7 || sent[6].id != "VRF/r2" || !report.deferred {
@@ -37,12 +42,48 @@ func TestSwitchConfigDeliveryLimitsEVPNEntries(t *testing.T) {
 		}
 	}
 	report = &deliveryReport{sources: map[string]sourceApply{}}
-	if sent := d.limitEVPNEntries(staged[:7], report); len(sent) != 7 || report.deferred {
+	if sent := d.limitEVPNEntries(sc, staged[:7], report); len(sent) != 7 || report.deferred {
 		t.Fatalf("a generation within the limit was cut: %d %v", len(sent), report.deferred)
 	}
 	report = &deliveryReport{sources: map[string]sourceApply{}}
-	if sent := (&SwitchConfigDelivery{}).limitEVPNEntries(staged, report); len(sent) != 15 || !report.deferred {
+	if sent := (&SwitchConfigDelivery{}).limitEVPNEntries(sc, staged, report); len(sent) != 15 || !report.deferred {
 		t.Fatalf("default limit: %d %v", len(sent), report.deferred)
+	}
+}
+
+// The entries of the generation awaiting its confirmation are never cut
+// (#180): an EVPN entry earlier in compile order that has become stageable
+// since must not push one of them past the limit, or the switch would not
+// receive every entry it applied, would refuse the confirmation and roll the
+// generation back at its deadline.
+func TestSwitchConfigDeliveryLimitKeepsTheGenerationInFlight(t *testing.T) {
+	d := &SwitchConfigDelivery{MaxEVPNEntries: 2}
+	sc := &api.SwitchConfig{ObjectMeta: metav1.ObjectMeta{Name: "leaf", UID: "sc-uid", Generation: 2}}
+	entry := func(id, kind string) *stagedEntry { return &stagedEntry{id: id, kind: kind} }
+	// The first round sent v1 and v2; v0 was not stageable then.
+	sent := []*stagedEntry{entry("VLANVNI/v1", "VLANVNI"), entry("VLANVNI/v2", "VLANVNI")}
+	awaiting := &agentclient.SwitchConfigStatusError{Code: agenterrors.CONFIRMATION_REQUIRED, Message: "confirm"}
+	answered := []agent.SwitchConfigEntryResult{{Attempted: true}, {Attempted: true}}
+	d.rememberInFlight(sc, sent, answered, &agent.SwitchConfigReport{Transactional: true, ConfirmOnlySupported: true}, awaiting)
+	staged := []*stagedEntry{entry("VLANVNI/v0", "VLANVNI"), entry("VLANVNI/v1", "VLANVNI"), entry("VRF/r", "VRF"), entry("VLANVNI/v2", "VLANVNI"), entry("VLANVNI/v3", "VLANVNI")}
+	report := &deliveryReport{sources: map[string]sourceApply{}}
+	out := d.limitEVPNEntries(sc, staged, report)
+	ids := map[string]bool{}
+	for _, e := range out {
+		ids[e.id] = true
+	}
+	if !ids["VLANVNI/v1"] || !ids["VLANVNI/v2"] {
+		t.Fatalf("an entry of the generation in flight was cut: %v", ids)
+	}
+	if ids["VLANVNI/v0"] || ids["VLANVNI/v3"] || ids["VRF/r"] || !report.deferred {
+		t.Fatalf("the limit does not hold for the other entries: %v deferred=%v", ids, report.deferred)
+	}
+	// Another generation is cut as usual.
+	next := sc.DeepCopy()
+	next.Generation++
+	report = &deliveryReport{sources: map[string]sourceApply{}}
+	if out := d.limitEVPNEntries(next, staged, report); len(out) != 3 || out[0].id != "VLANVNI/v0" || out[1].id != "VLANVNI/v1" || out[2].id != "VRF/r" {
+		t.Fatalf("generation 3: %+v", out)
 	}
 }
 
