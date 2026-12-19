@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -244,6 +245,26 @@ func (n *Native) removeFile(path string) error {
 	return nil
 }
 
+// requireRestoreDestinations refuses, with Host, a restore that would put a
+// file back in a directory the agent cannot write (requireDestinations):
+// it checks the directory of each file that differs from want.
+func (n *Native) requireRestoreDestinations(want map[string]*[]byte, modes map[string]os.FileMode) error {
+	if n.Host == nil {
+		return nil
+	}
+	current, err := n.readFiles(modes)
+	if err != nil {
+		return err
+	}
+	var dirs []string
+	for path := range modes {
+		if !fileEqual(want[path], current[path]) {
+			dirs = append(dirs, filepath.Dir(path))
+		}
+	}
+	return n.requireDestinations(dirs...)
+}
+
 // restoreFiles puts every file back to its snapshot content. It reports
 // which files it changed.
 func (n *Native) restoreFiles(want map[string]*[]byte, modes map[string]os.FileMode) ([]string, error) {
@@ -436,7 +457,18 @@ func (g *hostGroup) restoreManagement(ctx context.Context, snap *hostTxnSnapshot
 	if err != nil {
 		return err
 	}
+	// A file it would put back in a directory the agent cannot write stops
+	// the restore here, before the CAS and every write, and says which.
+	if err := g.n.requireRestoreDestinations(snap.Files, managementFiles); err != nil {
+		return fmt.Errorf("restore the management interface: %w", err)
+	}
 	if !rowsEqual(db, snap.Rows, managementTables) || !managementEqual(current.Management, snap.Runtime.Management) || current.ActiveMAC != snap.Runtime.ActiveMAC {
+		// The restore renders and writes the kernel state with the
+		// switch's programs. Without one it stops here, before the CAS
+		// and every write, and says which.
+		if err := g.n.missingPrograms(ctx, "Management", nil); err != nil {
+			return fmt.Errorf("restore the management interface: %w", err)
+		}
 		candidate := snap.Runtime.Management
 		if snap.Candidate != nil {
 			candidate = *snap.Candidate
@@ -467,17 +499,34 @@ func (g *hostGroup) restoreSystem(ctx context.Context, snap *hostTxnSnapshot) er
 	if err != nil {
 		return err
 	}
-	if !snmpOwed {
+	if snmpOwed {
+		// A restart owed by an earlier attempt: refuse before the rows
+		// and files are written again.
+		if err := g.n.snmpRestartPrograms(ctx); err != nil {
+			return fmt.Errorf("restore SNMP: %w", err)
+		}
+	} else {
 		differs, err := g.snmpDiffers(ctx, snap)
 		if err != nil {
 			return err
 		}
 		if differs {
+			// Also when the transaction changed only NTP: SNMP rows
+			// that changed meanwhile restart snmpd. Every step of that
+			// restart must be available before anything is written.
+			if err := g.n.snmpRestartPrograms(ctx); err != nil {
+				return fmt.Errorf("restore SNMP: %w", err)
+			}
 			if err := g.n.writeRuntime(snmpRestartOwed, struct{}{}); err != nil {
 				return fmt.Errorf("record the owed SNMP restart: %w", err)
 			}
 			snmpOwed = true
 		}
+	}
+	// A file it would put back in a directory the agent cannot write stops
+	// the restore here, before the rows and every file are written.
+	if err := g.n.requireRestoreDestinations(snap.Files, g.files()); err != nil {
+		return fmt.Errorf("restore the system settings: %w", err)
 	}
 	ntpRows, err := g.restoreRows(ctx, snap.Rows, ntpTables)
 	if err != nil {
@@ -614,6 +663,9 @@ func (e *Engine) EnsureWithin(ctx context.Context, q Request) (out Result, err e
 			return nil
 		}
 		if er = e.backend.Validate(locked, q); er != nil {
+			if errors.Is(er, ErrProgramsMissing) {
+				return er
+			}
 			return fmt.Errorf("%w: the switch refused the %s configuration (host profile, templates or current state)", ErrNative, strings.ToLower(q.Kind))
 		}
 		if er = claimIt(); er != nil {

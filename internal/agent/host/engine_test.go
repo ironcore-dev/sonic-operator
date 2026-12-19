@@ -18,6 +18,7 @@ type fakeBackend struct {
 	apply, restore, system          int
 	native, persist, gateway        bool
 	invalid, failApply, failRestore bool
+	validateErr                     error
 	beforeApply                     func()
 }
 
@@ -47,6 +48,9 @@ func (f *fakeBackend) Snapshot(context.Context) (Snapshot, error) {
 	return Snapshot{Management: f.state, ActiveMAC: f.activeMAC}, nil
 }
 func (f *fakeBackend) Validate(context.Context, Request) error {
+	if f.validateErr != nil {
+		return f.validateErr
+	}
 	if f.invalid {
 		return errors.New("credential-looking backend output")
 	}

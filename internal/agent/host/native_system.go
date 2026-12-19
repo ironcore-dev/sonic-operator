@@ -32,10 +32,7 @@ func (n *Native) validateSystem(ctx context.Context, s System, p NativeProfile, 
 		if e != nil {
 			return e
 		}
-		f := n.Run
-		if f == nil {
-			f = boundedRun
-		}
+		f := n.runner()
 		if p.NTPBackend != "ntpsec" {
 			if _, e = f(ctx, []string{"chronyd", "-p", "-f", "/dev/stdin"}, candidate); e != nil {
 				return ErrNative
@@ -192,6 +189,9 @@ func ntpSourcesMatch(want []string, data []byte) bool {
 func (n *Native) ApplySystem(ctx context.Context, q Request) error {
 	if ValidateRequest(q) != nil || q.System == nil {
 		return ErrInvalid
+	}
+	if err := n.missingPrograms(ctx, "System", q.System); err != nil {
+		return err
 	}
 	s := *q.System
 	return n.mutate(ctx, func() error {

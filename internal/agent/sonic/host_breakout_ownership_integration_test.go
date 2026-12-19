@@ -8,7 +8,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -30,7 +29,7 @@ func TestStandaloneHostBreakoutRecoveryRetainsTypedPortExclusion(t *testing.T) {
 			{name: "unrelated-port", ownerPort: "Ethernet4"},
 			{name: "exact-noop", ownerPort: "Ethernet0", noop: true},
 		} {
-			for _, targetState := range []string{"native", "after"} {
+			for _, targetState := range []string{"after"} {
 				t.Run(fmt.Sprintf("%s/%s/reserved=%v", tc.name, targetState, reserved), func(t *testing.T) {
 					f, rdb, _ := hostNetworkFixture(t)
 					m := f.agent
@@ -60,7 +59,9 @@ func TestStandaloneHostBreakoutRecoveryRetainsTypedPortExclusion(t *testing.T) {
 					bm, initial, _, _ := breakoutFixture(t)
 					m.breakoutJournalDir = bm.breakoutJournalDir
 					m.resolveBreakout = bm.resolveBreakout
-					m.validateBreakoutConfig = bm.validateBreakoutConfig
+					m.breakoutOIDs = bm.breakoutOIDs
+					m.breakoutRemoved = bm.breakoutRemoved
+					m.breakoutBusy = bm.breakoutBusy
 					m.verifyBreakoutRuntime = bm.verifyBreakoutRuntime
 					p, err := m.resolveBreakout(t.Context(), "Ethernet0", nil)
 					if err != nil {
@@ -98,21 +99,20 @@ func TestStandaloneHostBreakoutRecoveryRetainsTypedPortExclusion(t *testing.T) {
 						request.AdoptOnly = true
 					}
 					cli, attributes, saves := 0, 0, 0
-					m.runBreakout = func(ctx context.Context, _ *exec.Cmd) ([]byte, error) {
-						cli++
-						db, _, err := m.readBreakoutDB(ctx)
-						if err != nil {
-							return nil, err
-						}
-						native, _, err := breakoutTargets(db, p, *request)
-						if err != nil {
-							return nil, err
-						}
-						replaceTarget(breakoutTarget(db, p), native)
-						return nil, nil
-					}
 					m.breakoutCAS = func(ctx context.Context, raw string, before, after vlanChangeDB) (bool, error) {
-						attributes++
+						// The native transition deletes PORT entries; anything
+						// else is an attribute write.
+						deletes := false
+						for key := range before {
+							if strings.HasPrefix(key, "PORT|") && after[key] == nil {
+								deletes = true
+							}
+						}
+						if deletes {
+							cli++
+						} else {
+							attributes++
+						}
 						return m.casVLANChange(ctx, raw, before, after)
 					}
 					save := m.saveConfig
@@ -130,9 +130,6 @@ func TestStandaloneHostBreakoutRecoveryRetainsTypedPortExclusion(t *testing.T) {
 					j.close()
 					if err != nil {
 						t.Fatal(err)
-					}
-					if targetState == "native" {
-						replaceTarget(r.After, r.Native)
 					}
 					db, _, err := m.vlanChangeSnapshot(t.Context())
 					if err != nil {

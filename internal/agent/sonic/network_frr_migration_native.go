@@ -83,22 +83,25 @@ func runFRRMigration(ctx context.Context, command frrMigrationCommand) ([]byte, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.WaitDelay = time.Second
 	var output []byte
 	var err error
 	if run, ok := ctx.Value(routingCommandRunnerKey{}).(routingCommandRunner); ok {
+		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+		cmd.WaitDelay = time.Second
 		output, err = run(cmd)
 	} else {
+		// No program is started: the bgp container through the Docker
+		// Engine API, systemctl through D-Bus, ip through netlink.
 		var stdout routingBoundedOutput
-		cmd.Stdout = &stdout
-		err = cmd.Run()
+		err = runProgram(ctx, argv, &stdout)
 		output = stdout.buffer.Bytes()
 	}
 	// Even fixture/execution errors may contain FRR passwords. Fixed errors only.
-	var exitErr *exec.ExitError
-	if command == frrMigrationDaemons && errors.As(err, &exitErr) && exitErr.ExitCode() == 3 && frrMigrationSupervisorReport(output) {
+	if code, ok := exitCode(err); command == frrMigrationDaemons && ok && code == 3 && frrMigrationSupervisorReport(output) {
 		err = nil
+	}
+	if errors.Is(err, ErrContainerAccessOff) {
+		return nil, fmt.Errorf("%w: %w", frrMigrationCommandReason(command), ErrContainerAccessOff)
 	}
 	if err != nil || ctx.Err() != nil || len(output) > 4<<20 {
 		return nil, frrMigrationCommandReason(command)

@@ -9,9 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
-	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -82,10 +80,30 @@ func breakoutTarget(db vlanChangeDB, p *breakoutPlatform) vlanChangeDB {
 	return target
 }
 
+// breakoutUnrelatedHash fingerprints CONFIG_DB without the breakout's scope:
+// the PORT and BREAKOUT_CFG entries, the per-port defaults of every name the
+// parent can produce, and the lossless buffer profiles buffermgrd writes for
+// port speeds.
 func breakoutUnrelatedHash(db vlanChangeDB, p *breakoutPlatform) string {
 	other := maps.Clone(db)
 	for key := range breakoutTarget(db, p) {
 		delete(other, key)
+	}
+	for key, fields := range breakoutDefaultScope(db, p) {
+		if strings.HasPrefix(key, "CABLE_LENGTH|") {
+			rest := maps.Clone(other[key])
+			for f := range fields {
+				delete(rest, f)
+			}
+			other[key] = rest
+			continue
+		}
+		delete(other, key)
+	}
+	for key := range other {
+		if strings.HasPrefix(key, "BUFFER_PROFILE|pg_lossless_") {
+			delete(other, key)
+		}
 	}
 	return vlanAuthorityHash(other)
 }
@@ -126,82 +144,6 @@ func breakoutConfigMatches(db vlanChangeDB, p *breakoutPlatform, mode string) er
 	for name := range expected {
 		if len(db["PORT|"+name]) == 0 {
 			return fmt.Errorf("missing child %s", name)
-		}
-	}
-	return nil
-}
-
-// Unknown tables fail closed even for opaque selectors ("all", aliases, ranges).
-// This allowlist covers non-port system configuration only; it is not a blanket
-// dependency deletion list. Explicit references are checked even in known tables.
-//
-//nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.
-func breakoutDependencies(db vlanChangeDB, p *breakoutPlatform) error {
-	names := breakoutNames(p)
-	refs := []string{}
-	for name := range names {
-		refs = append(refs, regexp.QuoteMeta(name))
-		if alias := db["PORT|"+name]["alias"]; alias != "" {
-			refs = append(refs, regexp.QuoteMeta(alias))
-		}
-	}
-	ref := regexp.MustCompile(`(^|[^a-zA-Z0-9])(` + strings.Join(refs, "|") + `)([^a-zA-Z0-9]|$)`)
-	for key, fields := range db {
-		table, identity, _ := strings.Cut(key, "|")
-		if table == "VLAN" {
-			id, err := strconv.ParseUint(strings.TrimPrefix(identity, "Vlan"), 10, 32)
-			if err != nil || id < 1 || id > 4094 || identity != fmt.Sprintf("Vlan%d", id) || len(fields) != 1 || fields["vlanid"] != fmt.Sprint(id) {
-				return fmt.Errorf("unknown or legacy VLAN fields/selector")
-			}
-		}
-		if table == "VLAN_MEMBER" {
-			parts := strings.Split(identity, "|")
-			if len(parts) != 2 || len(fields) != 1 || (fields["tagging_mode"] != "tagged" && fields["tagging_mode"] != "untagged") {
-				return fmt.Errorf("unknown VLAN member grammar")
-			}
-			id, err := strconv.ParseUint(strings.TrimPrefix(parts[0], "Vlan"), 10, 32)
-			valid := vlanMemberNameValid(parts[1])
-			if err != nil || id < 1 || id > 4094 || parts[0] != fmt.Sprintf("Vlan%d", id) || !valid {
-				return fmt.Errorf("noncanonical VLAN member or opaque selector")
-			}
-		}
-		if table == "PORTCHANNEL" || table == "PORTCHANNEL_MEMBER" || table == "INTERFACE" || table == "PORTCHANNEL_INTERFACE" || table == "VLAN_INTERFACE" || table == "VRF" {
-			if err := lagL3DependencyGrammar(key, fields); err != nil {
-				return err
-			}
-			// Canonical rows are safe to inspect for exact affected ports below.
-			// Unknown fields, aliases and opaque selectors still fail closed.
-		}
-		if table == "PORT" {
-			if names[identity] {
-				continue
-			}
-			// References in unrelated PORT fields are still dependencies.
-		} else if table == "BREAKOUT_CFG" {
-			if _, valid := ethernetNumber(identity); !valid || len(fields) != 1 || !vlanAuthorityBreakoutMode.MatchString(fields["brkout_mode"]) {
-				return fmt.Errorf("malformed BREAKOUT_CFG metadata")
-			}
-			continue
-		} else if table == "LOGGER" {
-			// Reuse the narrowly validated LOGGER grammar, without any VLAN target.
-			if err := vlanAuthoritySafe(vlanChangeDB{key: fields}, 4094, vlanChangeDB{}); err != nil {
-				return err
-			}
-			continue
-		} else {
-			switch table {
-			case "CONFIG_DB_INITIALIZED", "DEVICE_METADATA", "AUTO_TECHSUPPORT", "AUTO_TECHSUPPORT_FEATURE", "BANNER_MESSAGE", "BGP_DEVICE_GLOBAL", "CRM", "FEATURE", "FLEX_COUNTER_TABLE", "KDUMP", "MGMT_INTERFACE", "MGMT_PORT", "MGMT_VRF_CONFIG", "NTP", "NTP_SERVER", "PASSW_HARDENING", "SNMP", "SNMP_COMMUNITY", "SNMP_USER", "SNMP_LOCATION", "SNMP_CONTACT", "SYSLOG_CONFIG", "SYSLOG_CONFIG_FEATURE", "SYSLOG_SERVER", "SYSTEM_DEFAULTS", "VERSIONS", "TACPLUS", "TACPLUS_SERVER", "AAA", "DNS_NAMESERVER", "VLAN", "VLAN_MEMBER", "PORTCHANNEL", "PORTCHANNEL_MEMBER", "INTERFACE", "PORTCHANNEL_INTERFACE", "VLAN_INTERFACE", "VRF":
-			default:
-				return fmt.Errorf("unknown or unsupported dependency table %s; inspect before breakout", table)
-			}
-		}
-		if ref.MatchString(key) {
-			return fmt.Errorf("breakout dependency in %s", key)
-		}
-		for field, value := range fields {
-			if ref.MatchString(field) || ref.MatchString(value) {
-				return fmt.Errorf("breakout dependency in %s field %s", key, field)
-			}
 		}
 	}
 	return nil
@@ -406,10 +348,19 @@ func (m *SonicAgent) checkBreakoutRuntime(ctx context.Context, p *breakoutPlatfo
 			}
 		}
 	}
+	state := m.breakoutDB("STATE_DB")
 	for name := range names {
 		_, wanted := target["PORT|"+name]
 		if wanted && !seen[name] {
 			return fmt.Errorf("missing APPL_DB child %s", name)
+		}
+		// portsyncd records every port it has created in STATE_DB.
+		n, err := state.Exists(ctx, "PORT_TABLE|"+name).Result()
+		if err != nil {
+			return err
+		}
+		if wanted && n == 0 {
+			return fmt.Errorf("missing STATE_DB child %s", name)
 		}
 		link, err := m.getLinkByName(name)
 		if wanted {

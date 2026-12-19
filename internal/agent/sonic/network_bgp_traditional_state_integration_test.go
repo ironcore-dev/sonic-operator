@@ -75,6 +75,7 @@ func TestTraditionalBGPCompleteLoopbackStateSet(t *testing.T) {
 				saves, restarts := 0, 0
 				injectAtDispatch := false
 				m.saveConfig = func(context.Context) *agent.Status { saves++; return nil }
+				m.readSavedPortConfig = func() ([]byte, error) { return []byte(saved), nil }
 				ctx := context.WithValue(t.Context(), routingCommandRunnerKey{}, routingCommandRunner(func(cmd *exec.Cmd) ([]byte, error) {
 					a := cmd.Args
 					switch {
@@ -86,13 +87,11 @@ func TestTraditionalBGPCompleteLoopbackStateSet(t *testing.T) {
 							}
 						}
 						return []byte(traditionalHostDigest), nil
-					case reflect.DeepEqual(a, []string{"cat", "/etc/sonic/config_db.json"}):
-						return []byte(saved), nil
 					case len(a) == 6 && a[5] == traditionalBundleScript:
 						return []byte(traditionalBundleDigest), nil
 					case len(a) == 8 && a[5] == traditionalRenderScript:
 						return render, nil
-					case reflect.DeepEqual(a, []string{"docker", "inspect", "bgp", "--format", "{{json .Mounts}}"}):
+					case reflect.DeepEqual(a, []string{"docker", "inspect", "--format", "{{json .Mounts}}", "bgp"}):
 						return []byte(`[{"Type":"bind","Source":"/etc/sonic/frr","Destination":"/etc/frr","RW":true},{"Type":"bind","Source":"/etc/sonic","Destination":"/etc/sonic","RW":false}]`), nil
 					case reflect.DeepEqual(a, []string{"docker", "exec", "bgp", "supervisorctl", "status"}):
 						return []byte("bgpcfgd RUNNING\nbgpd RUNNING\nzebra RUNNING\nstaticd RUNNING\nfpmsyncd RUNNING\n"), nil

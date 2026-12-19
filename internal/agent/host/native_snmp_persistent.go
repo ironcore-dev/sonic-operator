@@ -97,10 +97,7 @@ func (n *Native) scrubSNMPPersistent(ctx context.Context, c snmpContainer) error
 	if _, e = w.Write(data); e != nil || w.Close() != nil {
 		return ErrNative
 	}
-	run := n.Run
-	if run == nil {
-		run = boundedRun
-	}
+	run := n.runner()
 	if _, e = run(ctx, []string{"docker", "cp", "-a", "-", c.ID + ":" + snmpPersistentDir}, archive.Bytes()); e != nil {
 		return ErrNative
 	}

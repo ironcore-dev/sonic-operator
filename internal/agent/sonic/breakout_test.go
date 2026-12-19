@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -49,91 +48,36 @@ func breakoutFixture(t *testing.T) (*SonicAgent, *vlanChangeDB, *int, *int) {
 		"PORT|Ethernet4":            {"lanes": "53,54,55,56", "speed": "100000", "admin_status": "up"},
 	}
 	m.resolveBreakout = func(context.Context, string, map[string]string) (*breakoutPlatform, error) { return cap, nil }
-	m.validateBreakoutConfig = func(context.Context) error { return nil }
 	m.breakoutSnapshot = func(context.Context) (vlanChangeDB, string, error) { return cloneBreakoutDB(db), "snapshot", nil }
 	m.readSavedPortConfig = func() ([]byte, error) { return portConfigJSON(t, db), nil }
+	calls := 0
 	m.breakoutCAS = func(_ context.Context, _ string, before, after vlanChangeDB) (bool, error) {
 		for k, v := range before {
 			if !reflect.DeepEqual(db[k], v) {
 				return false, nil
 			}
 		}
+		// A transition (or its rollback) deletes PORT entries.
+		for k := range before {
+			if strings.HasPrefix(k, "PORT|") && after[k] == nil {
+				calls++
+				break
+			}
+		}
 		db = vlanAuthorityReplaceTarget(db, before, cloneBreakoutDB(after))
 		return true, nil
 	}
 	m.verifyBreakoutRuntime = func(context.Context, *breakoutPlatform, vlanChangeDB) error { return nil }
-	calls := 0
-	m.runBreakout = func(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
-		calls++
-		want := []string{"config", "interface", "breakout", "Ethernet0", "4x25G[10G]", "-y"}
-		if !reflect.DeepEqual(cmd.Args, want) || cmd.Stdin != nil || cmd.Dir == "" {
-			t.Fatalf("unsafe command: %#v", cmd)
+	m.breakoutOIDs = func(_ context.Context, names []string) map[string]string {
+		out := map[string]string{}
+		for _, n := range names {
+			out[n] = "oid:0x1000000000" + strings.TrimPrefix(n, "Ethernet")
 		}
-		info, err := os.Stat(cmd.Dir)
-		if err != nil || info.Mode().Perm() != 0700 {
-			t.Fatalf("nonprivate command cwd: %v", err)
-		}
-		deadline, ok := ctx.Deadline()
-		if !ok || time.Until(deadline) > 120*time.Second {
-			t.Fatal("native command is not bounded")
-		}
-		data, err := os.ReadFile(filepath.Join(dir, "breakout.json"))
-		if err != nil || !strings.Contains(string(data), `"pending":true`) {
-			t.Fatal("CLI before durable intent")
-		}
-		for name := range cap.Modes["1x100G[40G]"] {
-			delete(db, "PORT|"+name)
-		}
-		for name, fields := range cap.NativeModes["4x25G[10G]"] {
-			db["PORT|"+name] = maps.Clone(fields)
-		}
-		db["BREAKOUT_CFG|Ethernet0"] = map[string]string{"brkout_mode": "4x25G[10G]"}
-		return nil, nil
+		return out
 	}
+	m.breakoutRemoved = func(context.Context, []string, map[string]string) (bool, error) { return true, nil }
+	m.breakoutBusy = func(context.Context, []string, map[string]string) ([]string, error) { return nil, nil }
 	return m, &db, &calls, saves
-}
-
-func TestBreakoutExactNativeDefaults(t *testing.T) {
-	for _, foreign := range []bool{false, true} {
-		t.Run(fmt.Sprint("foreign=", foreign), func(t *testing.T) {
-			m, db, calls, saves := breakoutFixture(t)
-			p, _ := m.resolveBreakout(t.Context(), "Ethernet0", nil)
-			for _, modes := range p.NativeModes {
-				for _, f := range modes {
-					f["admin_status"] = "down"
-					f["dhcp_rate_limit"] = "300"
-					f["role"] = "Ext"
-				}
-			}
-			run := m.runBreakout
-			m.runBreakout = func(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
-				out, err := run(ctx, cmd)
-				if foreign {
-					(*db)["PORT|Ethernet1"]["role"] = "Int"
-				}
-				return out, err
-			}
-			got, s := m.ReconcilePortBreakout(t.Context(), splitRequest())
-			if foreign {
-				if s == nil || !got.Pending || *saves != 0 {
-					t.Fatalf("foreign defaults accepted: %+v %+v", got, s)
-				}
-				return
-			}
-			if s != nil || !got.PersistenceVerified || *calls != 1 {
-				t.Fatalf("native defaults wedged: %+v %+v", got, s)
-			}
-			for _, child := range got.Children {
-				if (*db)["PORT|"+child.Name]["role"] != "Ext" {
-					t.Fatal("modeled native default lost")
-				}
-			}
-			// Defaults present on existing children must not prevent the next transition.
-			if _, _, err := breakoutTargets(*db, p, agent.PortBreakoutRequest{Port: "Ethernet0", Mode: "1x100G[40G]", ChildAdminState: "down"}); err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
 }
 
 func TestBreakoutConfigurationVerificationIndependent(t *testing.T) {
@@ -234,38 +178,6 @@ func TestBreakoutPreservesSurvivingAdmin(t *testing.T) {
 	}
 }
 
-func TestBreakoutUnknownOutcomeNeverReplays(t *testing.T) {
-	for _, state := range []string{"before", "partial", "native"} {
-		t.Run(state, func(t *testing.T) {
-			m, db, calls, saves := breakoutFixture(t)
-			run := m.runBreakout
-			m.runBreakout = func(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
-				if state == "native" {
-					_, _ = run(ctx, cmd)
-				} else {
-					*calls++
-					if state == "partial" {
-						delete(*db, "PORT|Ethernet0")
-					}
-				}
-				return nil, context.DeadlineExceeded
-			}
-			for range 2 {
-				got, status := m.ReconcilePortBreakout(t.Context(), splitRequest())
-				if status == nil || got == nil || !got.Pending || got.PersistenceVerified {
-					t.Fatalf("unknown accepted: %+v %+v", got, status)
-				}
-			}
-			if *calls != 1 || *saves != 0 {
-				t.Fatalf("replayed/saved unknown outcome: %d %d", *calls, *saves)
-			}
-			if s := m.SaveConfig(t.Context()); s == nil {
-				t.Fatal("ordinary save bypassed pending breakout")
-			}
-		})
-	}
-}
-
 func TestBreakoutSaveRecovery(t *testing.T) {
 	m, _, calls, _ := breakoutFixture(t)
 	m.saveConfig = func(context.Context) *agent.Status { return &agent.Status{Code: 500, Message: "failed"} }
@@ -332,52 +244,28 @@ func TestBreakoutValidation(t *testing.T) {
 	}
 }
 
-func TestBreakoutResolverCommand(t *testing.T) {
-	m := &SonicAgent{}
-	m.runBreakout = func(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
-		if len(cmd.Args) != 7 || cmd.Args[0] != "python3" || cmd.Args[1] != "-c" || !strings.Contains(cmd.Args[2], "from portconfig import get_child_ports") || !strings.Contains(cmd.Args[2], "get_child_ports(port, mode, platform_file)") || cmd.Stdin != nil {
-			t.Fatalf("resolver command: %v", cmd.Args)
-		}
-		if !strings.Contains(cmd.Args[2], "ConfigMgmtDPB.__new__(ConfigMgmtDPB)") || !strings.Contains(cmd.Args[2], "loadDefConfig=False") || !strings.Contains(cmd.Args[2], "ConfigDBConnector.typed_to_raw(fields)") || strings.Contains(cmd.Args[2], "cm.writeConfigDB(") || strings.Contains(cmd.Args[2], "cm.breakOutPort(") {
-			t.Fatal("resolver must calculate only the in-memory native addition diff")
-		}
-		return json.Marshal(breakoutPlatform{Port: "Ethernet0", Lanes: "49", DefaultMode: "1x25G", Modes: map[string]vlanChangeDB{"1x25G": {"Ethernet0": {"lanes": "49", "speed": "25000"}}}, NativeModes: map[string]vlanChangeDB{"1x25G": {"Ethernet0": {"lanes": "49", "speed": "25000"}}}})
-	}
-	if _, err := m.nativeBreakoutPlatform(t.Context(), "Ethernet0", map[string]string{"platform": "platform", "hwsku": "sku"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.nativeBreakoutPlatform(t.Context(), "Ethernet0", map[string]string{"platform": "../escape", "hwsku": "sku"}); err == nil {
-		t.Fatal("unsafe metadata path accepted")
-	}
-}
-
 func TestBreakoutMerge(t *testing.T) {
 	m, db, calls, _ := breakoutFixture(t)
 	if _, status := m.ReconcilePortBreakout(t.Context(), splitRequest()); status != nil {
 		t.Fatal(status)
 	}
 	(*db)["PORT|Ethernet0"]["admin_status"] = "down"
-	cap, _ := m.resolveBreakout(t.Context(), "Ethernet0", nil)
-	m.runBreakout = func(_ context.Context, cmd *exec.Cmd) ([]byte, error) {
-		*calls++
-		if cmd.Args[4] != "1x100G[40G]" {
-			t.Fatal(cmd.Args)
-		}
-		for name := range cap.Modes["4x25G[10G]"] {
-			delete(*db, "PORT|"+name)
-		}
-		(*db)["PORT|Ethernet0"] = maps.Clone(cap.Modes["1x100G[40G]"]["Ethernet0"])
-		(*db)["BREAKOUT_CFG|Ethernet0"] = map[string]string{"brkout_mode": "1x100G[40G]"}
-		return nil, nil
-	}
 	got, status := m.ReconcilePortBreakout(t.Context(), &agent.PortBreakoutRequest{Port: "Ethernet0", Mode: "1x100G[40G]", ChildAdminState: "up"})
 	if status != nil || len(got.Children) != 1 || got.Children[0].AdminState != "down" || got.Children[0].MTU != "9100" || *calls != 2 {
 		t.Fatalf("merge: %+v %+v", got, status)
 	}
+	for i := 1; i < 4; i++ {
+		if (*db)[fmt.Sprint("PORT|Ethernet", i)] != nil {
+			t.Fatal("merged child left behind")
+		}
+	}
+	if (*db)["PORT|Ethernet0"]["lanes"] != "49,50,51,52" || (*db)["BREAKOUT_CFG|Ethernet0"]["brkout_mode"] != "1x100G[40G]" {
+		t.Fatalf("merged layout: %v", *db)
+	}
 }
 
 func TestBreakoutRuntimeEvidence(t *testing.T) {
-	for _, tc := range []string{"exact carrier down", "wrong lanes", "wrong speed", "missing APPL", "stale APPL", "stale kernel", "missing kernel", "foreign lanes", "unknown netlink error"} {
+	for _, tc := range []string{"exact carrier down", "wrong lanes", "wrong speed", "missing APPL", "stale APPL", "stale kernel", "missing kernel", "foreign lanes", "unknown netlink error", "missing STATE"} {
 		t.Run(tc, func(t *testing.T) {
 			m, dbs, _ := newTestAgent(t)
 			p := &breakoutPlatform{Port: "Ethernet0", Lanes: "49,50", DefaultMode: "1x50G", Modes: map[string]vlanChangeDB{
@@ -387,6 +275,9 @@ func TestBreakoutRuntimeEvidence(t *testing.T) {
 			target := vlanChangeDB{"PORT|Ethernet0": {"lanes": "49,50", "speed": "50000", "admin_status": "up", "mtu": "9100"}}
 			dbs["APPL_DB"].hashes["PORT_TABLE:Ethernet0"] = maps.Clone(target["PORT|Ethernet0"])
 			dbs["APPL_DB"].hashes["PORT_TABLE:Ethernet0"]["oper_status"] = "down"
+			if tc != "missing STATE" {
+				dbs["STATE_DB"].hashes["PORT_TABLE|Ethernet0"] = map[string]string{"state": "ok"}
+			}
 			m.linkByName = func(name string) (netlink.Link, error) {
 				if tc == "unknown netlink error" && name == "Ethernet1" {
 					return nil, fmt.Errorf("permission denied")
@@ -479,9 +370,9 @@ func TestBreakoutJournalsBlockBothDirections(t *testing.T) {
 		t.Fatal(err)
 	}
 	j.close()
-	m.runBreakout = func(context.Context, *exec.Cmd) ([]byte, error) { return nil, fmt.Errorf("unknown") }
+	m.saveConfig = func(context.Context) *agent.Status { return &agent.Status{Code: 500, Message: "failed"} }
 	if _, s := m.ReconcilePortBreakout(t.Context(), splitRequest()); s == nil {
-		t.Fatal("expected unknown")
+		t.Fatal("expected pending save")
 	}
 	if _, s := m.ReconcileVLANAuthority(t.Context(), &request); s == nil || !strings.Contains(s.Message, "pending breakout") {
 		t.Fatalf("authority bypassed pending breakout: %+v", s)
@@ -535,41 +426,39 @@ func TestBreakoutJournalCorruptionAndDurability(t *testing.T) {
 	}
 }
 
-func TestBreakoutNativeClosedStdin(t *testing.T) {
-	if os.Getenv("SONIC_BREAKOUT_STDIN_TEST") == "1" {
-		var b [1]byte
-		if n, _ := os.Stdin.Read(b[:]); n != 0 {
-			os.Exit(2)
-		}
-		fmt.Print("closed")
-		return
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestBreakoutNativeClosedStdin$")
-	cmd.Env = append(os.Environ(), "SONIC_BREAKOUT_STDIN_TEST=1")
-	m := &SonicAgent{}
-	out, err := m.executeBreakout(ctx, cmd)
-	if err != nil || !strings.Contains(string(out), "closed") {
-		t.Fatalf("stdin: %v %s", err, out)
-	}
-}
-
-func TestBreakoutConvergenceDeadline(t *testing.T) {
+// A transition whose runtime does not converge is rolled back within the
+// request: the previous layout is restored, nothing is saved, and the same
+// request is latched until it changes.
+func TestBreakoutConvergenceRollsBack(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		m, _, calls, saves := breakoutFixture(t)
-		checks := 0
-		m.verifyBreakoutRuntime = func(context.Context, *breakoutPlatform, vlanChangeDB) error {
-			checks++
-			if checks == 1 {
-				return nil
+		m, db, calls, saves := breakoutFixture(t)
+		before := cloneBreakoutDB(*db)
+		m.verifyBreakoutRuntime = func(_ context.Context, _ *breakoutPlatform, target vlanChangeDB) error {
+			if target["BREAKOUT_CFG|Ethernet0"]["brkout_mode"] == "4x25G[10G]" {
+				return fmt.Errorf("not converged")
 			}
-			return fmt.Errorf("not converged")
+			return nil
 		}
 		start := time.Now()
 		got, status := m.ReconcilePortBreakout(t.Context(), splitRequest())
-		if status == nil || !got.Pending || !got.ConfigurationVerified || got.RuntimeVerified || *calls != 1 || *saves != 0 || time.Since(start) != 30*time.Second {
-			t.Fatalf("convergence deadline: %+v %+v %s", got, status, time.Since(start))
+		if status == nil || got.Pending || !strings.Contains(status.Message, "rolled back") || *calls != 2 || *saves != 0 || time.Since(start) != breakoutConvergenceTimeout {
+			t.Fatalf("convergence rollback: %+v %+v calls=%d %s", got, status, *calls, time.Since(start))
+		}
+		if !reflect.DeepEqual(before, *db) {
+			t.Fatalf("previous layout not restored:\n%v\n%v", before, *db)
+		}
+		got, status = m.ReconcilePortBreakout(t.Context(), splitRequest())
+		if status == nil || !strings.Contains(status.Message, "not attempted again") || *calls != 2 {
+			t.Fatalf("rolled-back request retried: %+v %+v", got, status)
+		}
+		if s := m.SaveConfig(t.Context()); s != nil {
+			t.Fatalf("a completed rollback must not block other writes: %+v", s)
+		}
+		m.verifyBreakoutRuntime = func(context.Context, *breakoutPlatform, vlanChangeDB) error { return nil }
+		changed := splitRequest()
+		changed.ChildAdminState = "up"
+		if got, status := m.ReconcilePortBreakout(t.Context(), changed); status != nil || !got.PersistenceVerified {
+			t.Fatalf("changed request after rollback: %+v %+v", got, status)
 		}
 	})
 }
@@ -583,30 +472,6 @@ func TestBreakoutSaveFailureMustNotClaimStaleConfiguration(t *testing.T) {
 	got, s := m.ReconcilePortBreakout(t.Context(), splitRequest())
 	if s == nil || got.ConfigurationVerified || got.RuntimeVerified || got.PersistenceVerified {
 		t.Fatalf("stale evidence: %+v %+v", got, s)
-	}
-}
-
-func TestBreakoutExactDesiredAfterLostReply(t *testing.T) {
-	m, db, calls, saves := breakoutFixture(t)
-	cap, _ := m.resolveBreakout(t.Context(), "Ethernet0", nil)
-	_, desired, err := breakoutTargets(*db, cap, *splitRequest())
-	if err != nil {
-		t.Fatal(err)
-	}
-	run := m.runBreakout
-	m.runBreakout = func(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
-		_, _ = run(ctx, cmd)
-		for key, fields := range desired {
-			(*db)[key] = maps.Clone(fields)
-		}
-		return nil, fmt.Errorf("lost reply")
-	}
-	if _, s := m.ReconcilePortBreakout(t.Context(), splitRequest()); s == nil {
-		t.Fatal("lost reply should remain pending")
-	}
-	got, s := m.ReconcilePortBreakout(t.Context(), splitRequest())
-	if s != nil || !got.PersistenceVerified || *calls != 1 || *saves != 1 {
-		t.Fatalf("exact desired recovery: %+v %+v", got, s)
 	}
 }
 
@@ -671,21 +536,6 @@ func TestBreakoutObservationRechecksSnapshot(t *testing.T) {
 	}
 }
 
-func TestBreakoutNativeCancellation(t *testing.T) {
-	if os.Getenv("SONIC_BREAKOUT_SLEEP_TEST") == "1" {
-		time.Sleep(time.Minute)
-		return
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestBreakoutNativeCancellation$")
-	cmd.Env = append(os.Environ(), "SONIC_BREAKOUT_SLEEP_TEST=1")
-	m := &SonicAgent{}
-	if _, err := m.executeBreakout(ctx, cmd); err == nil || ctx.Err() == nil {
-		t.Fatalf("native cancellation not enforced: %v", err)
-	}
-}
-
 func TestBreakoutPendingWriteFailureDoesNotDispatch(t *testing.T) {
 	m, _, calls, saves := breakoutFixture(t)
 	syncs := 0
@@ -701,29 +551,12 @@ func TestBreakoutPendingWriteFailureDoesNotDispatch(t *testing.T) {
 		t.Fatalf("intent failure dispatched: %+v %+v", got, s)
 	}
 	m.journalSync = nil
+	// The uncertain intent is resolved by restoring the recorded previous
+	// layout (unchanged here), never by dispatching the transition.
 	got, s = m.ReconcilePortBreakout(t.Context(), splitRequest())
-	if s == nil || !got.Pending || *calls != 0 || *saves != 0 {
+	if s == nil || got.Pending || !strings.Contains(s.Message, "rolled back") || *calls != 0 || *saves != 0 {
 		t.Fatalf("uncertain intent blindly dispatched on retry: %+v %+v", got, s)
 	}
-}
-
-func TestBreakoutNativeBudgetAndWorkdirCleanup(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		m := &SonicAgent{}
-		cwd := ""
-		m.runBreakout = func(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
-			cwd = cmd.Dir
-			<-ctx.Done()
-			return nil, ctx.Err()
-		}
-		start := time.Now()
-		if err := m.nativeBreakout(t.Context(), "Ethernet0", "4x25G[10G]"); err == nil || time.Since(start) != 120*time.Second {
-			t.Fatalf("native budget: %v %s", err, time.Since(start))
-		}
-		if _, err := os.Stat(cwd); !os.IsNotExist(err) {
-			t.Fatalf("temporary cwd leaked: %v", err)
-		}
-	})
 }
 
 func TestBreakoutJournalConfiguration(t *testing.T) {
@@ -779,5 +612,55 @@ func TestBreakoutPlatformValidation(t *testing.T) {
 				t.Fatal("unsafe platform capability accepted")
 			}
 		})
+	}
+}
+
+func TestBreakoutWaitsForRuntimeUsers(t *testing.T) {
+	m, db, calls, saves := breakoutFixture(t)
+	before := cloneBreakoutDB(*db)
+	m.breakoutBusy = func(_ context.Context, names []string, oids map[string]string) ([]string, error) {
+		if !reflect.DeepEqual(names, []string{"Ethernet0"}) || oids["Ethernet0"] == "" {
+			t.Errorf("checked %v %v", names, oids)
+		}
+		return []string{"APPL_DB INTF_TABLE:Ethernet0", "ASIC_DB router interface on Ethernet0"}, nil
+	}
+	got, status := m.ReconcilePortBreakout(t.Context(), splitRequest())
+	if status == nil || got.Pending || !strings.Contains(status.Message, "orchagent still holds APPL_DB INTF_TABLE:Ethernet0, ASIC_DB router interface on Ethernet0") || *calls != 0 || *saves != 0 {
+		t.Fatalf("busy ports: %+v %+v calls=%d", got, status, *calls)
+	}
+	if !reflect.DeepEqual(before, *db) {
+		t.Fatal("a waiting breakout changed CONFIG_DB")
+	}
+	m.breakoutBusy = func(context.Context, []string, map[string]string) ([]string, error) { return nil, nil }
+	if got, status := m.ReconcilePortBreakout(t.Context(), splitRequest()); status != nil || !got.PersistenceVerified {
+		t.Fatalf("the same request once the ports are free: %+v %+v", got, status)
+	}
+}
+
+// The OIDs of the ports a transition deletes are in the journal before the
+// first write, so a rollback after a crash waits for ASIC_DB too.
+func TestBreakoutJournalsOIDsBeforeFirstWrite(t *testing.T) {
+	m, _, _, _ := breakoutFixture(t)
+	cas := m.breakoutCAS
+	checked := false
+	m.breakoutCAS = func(ctx context.Context, raw string, before, after vlanChangeDB) (bool, error) {
+		if !checked {
+			checked = true
+			raw, err := os.ReadFile(filepath.Join(m.breakoutJournalDir, "breakout.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var r breakoutRecord
+			if err := json.Unmarshal(raw, &r); err != nil {
+				t.Fatal(err)
+			}
+			if r.OIDs["Ethernet0"] != "oid:0x10000000000" || r.Phase != breakoutPhaseApplying {
+				t.Errorf("journal before the first write: phase %s, OIDs %v", r.Phase, r.OIDs)
+			}
+		}
+		return cas(ctx, raw, before, after)
+	}
+	if got, status := m.ReconcilePortBreakout(t.Context(), splitRequest()); status != nil || !got.PersistenceVerified || !checked {
+		t.Fatalf("split: %+v %+v", got, status)
 	}
 }

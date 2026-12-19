@@ -30,6 +30,7 @@ import (
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/ceiling"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/sonic"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"github.com/kubermatic-labs/sonic-operator/internal/kubectlsonic"
 	"github.com/kubermatic-labs/sonic-operator/internal/switchcommand"
@@ -505,5 +506,53 @@ func TestBootID(t *testing.T) {
 	}
 	if len(id) != 36 {
 		t.Fatalf("boot ID %q", id)
+	}
+}
+
+type fakeContainers struct {
+	on    bool
+	argvs [][]string
+}
+
+func (f *fakeContainers) ContainerAccess() bool { return f.on }
+func (f *fakeContainers) RunContainerCommand(_ context.Context, args []string, out io.Writer) error {
+	f.argvs = append(f.argvs, args)
+	_, err := io.WriteString(out, "{}")
+	return err
+}
+
+// With SONiC container access a show command in the bgp container goes to
+// the Docker Engine API: no docker CLI is started.
+func TestSwitchletCommandThroughDockerAPI(t *testing.T) {
+	var argvs [][]string
+	c := newSwitchletCommander(&proxyServer{}, ceiling.Ceiling{})
+	c.exec = func(_ context.Context, argv []string, _ io.Writer) error { argvs = append(argvs, argv); return nil }
+	containers := &fakeContainers{on: true}
+	c.containers = containers
+	var out bytes.Buffer
+	for _, r := range []api.SwitchCommandRequest{
+		{ID: "r1", Command: api.SwitchCommandShowBGPSummary},
+		{ID: "r2", Command: api.SwitchCommandShowIPRoute, VRF: "Vrf-a"},
+	} {
+		if err := c.Run(t.Context(), r, &out); err != nil {
+			t.Fatalf("%+v: %v", r, err)
+		}
+	}
+	if len(argvs) != 0 || len(containers.argvs) != 2 || out.String() != "{}{}" {
+		t.Fatalf("programs %q, API %q, out %q", argvs, containers.argvs, out.String())
+	}
+	if got := containers.argvs[1]; !slices.Equal(got, []string{"docker", "exec", "bgp", "vtysh", "-c", "show ip route vrf Vrf-a json"}) {
+		t.Fatalf("argv %q", got)
+	}
+	// Without container access the docker CLI runs where there is one; in
+	// the agent image there is none and the reason says so.
+	containers.on = false
+	err := c.Run(t.Context(), api.SwitchCommandRequest{ID: "r3", Command: api.SwitchCommandShowBGPSummary}, io.Discard)
+	if _, statErr := os.Stat(switchcommand.Docker); statErr != nil {
+		if !errors.Is(err, sonic.ErrContainerAccessOff) || len(argvs) != 0 {
+			t.Fatalf("without docker: %v %q", err, argvs)
+		}
+	} else if err != nil || len(argvs) != 1 {
+		t.Fatalf("with docker: %v %q", err, argvs)
 	}
 }

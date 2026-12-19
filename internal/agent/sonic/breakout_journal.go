@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
@@ -30,7 +31,26 @@ type breakoutRecord struct {
 	UnrelatedHash   string                    `json:"unrelated_hash"`
 	Pending         bool                      `json:"pending"`
 	NativeSucceeded bool                      `json:"native_succeeded"`
+
+	// From version 2, written by the native (CONFIG_DB) apply.
+
+	// Phase is breakoutPhaseApplying until the transition is verified and
+	// confirmed (breakoutPhaseConfirmed); a pending record before
+	// confirmation is rolled back, never finished.
+	Phase string `json:"phase,omitempty"`
+	// Defaults are the per-port default rows the transition removes and
+	// creates; DefaultsBefore is the default scope before it.
+	Defaults       *breakoutDefaults `json:"defaults,omitempty"`
+	DefaultsBefore vlanChangeDB      `json:"defaults_before,omitempty"`
+	// OIDs are the SAI OIDs of the deleted ports, for the removal wait.
+	OIDs map[string]string `json:"oids,omitempty"`
+	// Failure latches a request that was rolled back.
+	Failure *breakoutFailure `json:"failure,omitempty"`
 }
+
+// breakoutRecordVersion is the record format written. Version 1 records,
+// written by the former CLI path, are still read.
+const breakoutRecordVersion = 2
 
 // ConfigureBreakoutJournal is a startup-only opt-in, not the RPC allow-breakout
 // gate. Configure BOTH journal paths on EVERY cooperating writer, even after
@@ -113,13 +133,32 @@ func loadBreakoutRecord(j *vlanAuthorityJournal) (*breakoutRecord, error) {
 		return nil, fmt.Errorf("breakout journal checksum mismatch")
 	}
 	r.Checksum = checksum
-	if r.Version != 1 || validateBreakoutRequest(&r.Request) != nil || validateBreakoutPlatform(&r.Platform) != nil || r.Platform.Port != r.Request.Port || !vlanAuthorityDigestValid(r.UnrelatedHash) || r.Before == nil || r.Native == nil || r.After == nil {
-		return nil, fmt.Errorf("invalid breakout journal identity or targets")
-	}
-	if err := breakoutConfigMatches(r.After, &r.Platform, r.Request.Mode); err != nil {
-		return nil, fmt.Errorf("invalid breakout journal desired target: %w", err)
+	if err := validateBreakoutRecord(&r); err != nil {
+		return nil, err
 	}
 	return &r, nil
+}
+
+// validateBreakoutRecord checks a decoded record: version and phase, the
+// request and platform, and that the previous and desired layouts are
+// complete layouts of the parent.
+func validateBreakoutRecord(r *breakoutRecord) error {
+	switch {
+	case r.Version == 1 && r.Phase == "" && r.Defaults == nil && r.DefaultsBefore == nil && r.OIDs == nil && r.Failure == nil:
+	case r.Version == breakoutRecordVersion && slices.Contains([]string{breakoutPhaseApplying, breakoutPhaseConfirmed, breakoutPhaseRollingBack, breakoutPhaseRolledBack}, r.Phase):
+	default:
+		return fmt.Errorf("invalid breakout journal version or phase")
+	}
+	if validateBreakoutRequest(&r.Request) != nil || validateBreakoutPlatform(&r.Platform) != nil || r.Platform.Port != r.Request.Port || !vlanAuthorityDigestValid(r.UnrelatedHash) || r.Before == nil || r.Native == nil || r.After == nil {
+		return fmt.Errorf("invalid breakout journal identity or targets")
+	}
+	if err := breakoutConfigMatches(r.Before, &r.Platform, breakoutMode(r.Before, &r.Platform)); r.Version == breakoutRecordVersion && err != nil {
+		return fmt.Errorf("invalid breakout journal previous layout: %w", err)
+	}
+	if err := breakoutConfigMatches(r.After, &r.Platform, r.Request.Mode); err != nil {
+		return fmt.Errorf("invalid breakout journal desired target: %w", err)
+	}
+	return nil
 }
 
 func storeBreakoutRecord(j *vlanAuthorityJournal, r *breakoutRecord) error {

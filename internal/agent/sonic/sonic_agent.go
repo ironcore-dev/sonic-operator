@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"reflect"
 	"sort"
 	"strconv"
@@ -19,6 +18,7 @@ import (
 	"github.com/godbus/dbus/v5"
 	errors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/nativeprog"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 
 	"github.com/redis/go-redis/v9"
@@ -45,24 +45,34 @@ type SonicAgent struct {
 	poolMutex        sync.RWMutex
 	linkByName       func(string) (netlink.Link, error)
 	containers       *dockerClient // SONiC container access; nil when off (SetContainerAccess).
-	saveConfig       func(context.Context) *agent.Status
-	versionInfo      func() (map[string]string, error)
-	configMutex      sync.Mutex
-	configDirty      bool                 // A failed write/save may leave Redis and persisted config inconsistent.
-	journalDir       string               // Explicit persistent root-only VLAN authority journal.
-	journalSync      func(*os.File) error // Optional directory fsync implementation.
+	// hostUnits runs the switch's programs on the host as systemd
+	// transient units; nil when off (SetHostUnits).
+	hostUnits   *nativeprog.HostUnits
+	saveConfig  func(context.Context) *agent.Status
+	versionInfo func() (map[string]string, error)
+	configMutex sync.Mutex
+	configDirty bool                 // A failed write/save may leave Redis and persisted config inconsistent.
+	journalDir  string               // Explicit persistent root-only VLAN authority journal.
+	journalSync func(*os.File) error // Optional directory fsync implementation.
 
 	readSavedPortConfig func() ([]byte, error) // Optional local saved-file reader for tests.
 
 	verifyVLANRuntime func(context.Context, uint32, vlanChangeDB) error // Optional single APPL_DB observation, for tests.
 
-	breakoutJournalDir     string
-	resolveBreakout        func(context.Context, string, map[string]string) (*breakoutPlatform, error)
-	runBreakout            func(context.Context, *exec.Cmd) ([]byte, error)
-	validateBreakoutConfig func(context.Context) error
-	breakoutSnapshot       func(context.Context) (vlanChangeDB, string, error)
-	breakoutCAS            func(context.Context, string, vlanChangeDB, vlanChangeDB) (bool, error)
-	verifyBreakoutRuntime  func(context.Context, *breakoutPlatform, vlanChangeDB) error
+	breakoutJournalDir string
+	// breakoutDeviceRoot overrides /usr/share/sonic/device, for tests.
+	breakoutDeviceRoot    string
+	resolveBreakout       func(context.Context, string, map[string]string) (*breakoutPlatform, error)
+	breakoutSnapshot      func(context.Context) (vlanChangeDB, string, error)
+	breakoutCAS           func(context.Context, string, vlanChangeDB, vlanChangeDB) (bool, error)
+	verifyBreakoutRuntime func(context.Context, *breakoutPlatform, vlanChangeDB) error
+	// breakoutOIDs and breakoutRemoved replace the COUNTERS_DB, ASIC_DB and
+	// APPL_DB reads of the port removal wait, for tests.
+	breakoutOIDs    func(context.Context, []string) map[string]string
+	breakoutRemoved func(context.Context, []string, map[string]string) (bool, error)
+	// breakoutBusy replaces the APPL_DB and ASIC_DB reads of what still uses
+	// the ports before a transition, for tests.
+	breakoutBusy func(context.Context, []string, map[string]string) ([]string, error)
 
 	readDaemons    func(context.Context) (map[string]string, error) // Optional systemd reader, for tests.
 	daemonRestarts ownRestarts
