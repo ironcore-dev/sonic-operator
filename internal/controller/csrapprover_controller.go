@@ -504,8 +504,9 @@ func (r *CSRApproverReconciler) settlePendingGrant(ctx context.Context, sw *api.
 
 // clearPendingGrantOf removes status.pendingEnrollmentGrant from the Switch
 // for request e, for which a certificate was or may still be issued: the
-// recorded generation stands, and nothing is taken back. It clears a marker that names e (by UID), and also one of
-// another request of the generation e asked an identity of this Switch for:
+// recorded generation stands, and nothing is taken back. It clears a marker
+// that names e (by UID), and also one of another request of the generation
+// e asked an identity of this Switch for:
 // e's certificate uses the access recorded for that generation, so the
 // denial or deletion of the request the marker names must not take it back
 // (kubermatic-labs/sonic-operator#191). This is the match settlePendingGrant
