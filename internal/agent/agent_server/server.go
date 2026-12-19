@@ -146,6 +146,9 @@ type proxyServer struct {
 	inflight inflightSwitchConfig
 	// baselines is the runtime state before that transaction.
 	baselines runtimeBaselines
+	// tooSlow counts consecutive applies of one generation that ran out
+	// their apply time by their own work (switchConfigTooSlow).
+	tooSlow tooSlowCounter
 	// hostEngine returns the host engine that applies Management and
 	// System entries; it is set once at start-up and unset without
 	// --host-journal-dir.
@@ -184,6 +187,7 @@ func (s *proxyServer) GetDeviceInfo(ctx context.Context, request *pb.GetDeviceIn
 		SonicOsVersion:  device.SonicOSVersion,
 		AsicType:        device.AsicType,
 		Readiness:       device.Readiness,
+		PushDelivery:    !s.switchlet,
 	}, nil
 }
 

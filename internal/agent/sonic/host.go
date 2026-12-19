@@ -12,6 +12,7 @@ import (
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 )
 
 func (m *SonicAgent) ConfigureHostJournal(dir string) error {
@@ -220,10 +221,8 @@ type hostWriterLocks struct{ vlan, breakout, network *vlanAuthorityJournal }
 
 func (m *SonicAgent) withHostWriterLocks(ctx context.Context, fn func(hostWriterLocks) error) error {
 	for !m.configMutex.TryLock() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(5 * time.Millisecond):
+		if err := txn.Backoff(ctx, 5*time.Millisecond); err != nil {
+			return err
 		}
 	}
 	defer m.configMutex.Unlock()

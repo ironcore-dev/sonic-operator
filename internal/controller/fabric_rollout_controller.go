@@ -969,7 +969,10 @@ func (in *rolloutInput) joinOutOfOrderApplies(st *api.FabricRolloutStatus, names
 // sends (rank 0) is never withdrawn. The delivery checks the release again
 // immediately before it records the attempt (see rolloutHoldsSend); only a
 // step between that check and the record can still be followed by one send,
-// as after an abort.
+// as after an abort. The step reads the SwitchConfig and Switch of such a
+// release without the cache first (confirmUnsent), so that a cache that lags
+// behind a send that was recorded does not withdraw a release that was sent
+// (#156).
 func (in *rolloutInput) withdrawUnsent(st *api.FabricRolloutStatus, names []string) []string {
 	var withdrawn []string
 	st.Batch = slices.DeleteFunc(st.Batch, func(r api.FabricRolloutRelease) bool {
@@ -1151,6 +1154,11 @@ func (in *rolloutInput) evaluateBatch(st *api.FabricRolloutStatus) ([]string, []
 		// Remembered until the switch leaves the batch: its switchlet may
 		// apply the released generation from now on. An agent that refused
 		// a push as switchlet does the same, whatever the spec says.
+		// The flag stays set when the agent answers as a push agent again
+		// (reason AgentAcceptsPush, #120): the delivery then pushes again,
+		// but the agent's current mode does not prove that its switchlet
+		// never applied the released revision, so the release is still
+		// treated as possibly applied until its deadline.
 		r.Switchlet = r.Switchlet || sw.UsesSwitchlet() || refusesPush(in.configs[r.Switch])
 		state := releaseState(sw, in.configs[r.Switch], r.Revision, in.fabric)
 		if state == memberWaiting && in.pushes(sw) && supersededWritten(sw, in.configs[r.Switch], r.Revision, in.fabric) {
@@ -1635,15 +1643,29 @@ func (r *FabricRolloutReconciler) reader() client.Reader {
 }
 
 // confirmUnsent rereads, without the cache, each switch of the batch that
-// the cache shows with a superseded revision that was never sent, so that a
-// switch whose revision was sent in the meantime does not leave its batch.
+// the cache shows with a release the manager has not sent: a superseded
+// revision that was never sent, or a release that withdrawUnsent may take
+// out of the batch (not written yet, or written and not sent, #156). A
+// switch whose revision was sent in the meantime then neither leaves its
+// batch nor has its release withdrawn after the delivery recorded and sent
+// it.
 func (r *FabricRolloutReconciler) confirmUnsent(ctx context.Context, in *rolloutInput, st *api.FabricRolloutStatus) error {
 	if !in.push || st == nil {
 		return nil
 	}
 	for _, rel := range st.Batch {
 		sw, sc := in.members[rel.Switch], in.configs[rel.Switch]
-		if sw == nil || !in.pushedSinceRelease(sw, rel) || !supersededWritten(sw, sc, rel.Revision, in.fabric) || switchConfigSent(sc) {
+		if sw == nil || sc == nil || !in.pushedSinceRelease(sw, rel) {
+			continue
+		}
+		unsent := !switchConfigSent(sc)
+		superseded := unsent && supersededWritten(sw, sc, rel.Revision, in.fabric)
+		// The cases of withdrawUnsent: the compiler holds the release (the
+		// cached SwitchConfig may predate the generation that carries it), or
+		// wrote it and the cache shows it unsent.
+		withdrawable := !rel.Joined && (pendingRevision(sw, in.fabric) == rel.Revision ||
+			(unsent && sw.Status.SwitchConfigRevision == rel.Revision && switchConfigRevision(&sc.Spec) == rel.Revision))
+		if !superseded && !withdrawable {
 			continue
 		}
 		freshSC, freshSW := &api.SwitchConfig{}, &api.Switch{}

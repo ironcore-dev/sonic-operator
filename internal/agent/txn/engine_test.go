@@ -934,24 +934,25 @@ func TestInFlightTransactionOfALatchedGenerationStillConfirms(t *testing.T) {
 	}
 }
 
-// The crash counter uses the same identity as the in-flight check: UID,
-// number and digest. An interruption of one entry set is not counted for
-// another.
-func TestCrashCountIsIdentifiedByDigest(t *testing.T) {
+// The crash counter is kept per generation number, like the latch: an
+// interruption of one entry set counts for another entry set of the same
+// generation (#180), so that a generation whose entry set changes between
+// attempts cannot be retried forever.
+func TestCrashCountIsIdentifiedByGenerationNumber(t *testing.T) {
 	f := newFixture(t)
-	for _, value := range []string{"x", "y"} {
+	for i, value := range []string{"x", "y"} {
 		ctx, cancel := context.WithCancel(t.Context())
 		p := f.plan(2, value)
 		apply := p.Apply
 		p.Apply = func(c context.Context) error { _ = apply(c); cancel(); return c.Err() }
-		_, err := f.e.Apply(ctx, p, "c1")
+		r, err := f.e.Apply(ctx, p, "c1")
 		cancel()
-		if err == nil {
-			t.Fatal("interrupted apply reported success")
+		if i == 0 && (err == nil || r.Outcome != "") {
+			t.Fatalf("first interruption: %+v %v", r, err)
 		}
 	}
-	if s := f.status(t); s.Failed != nil && s.Failed.Generation.Number == 2 {
-		t.Fatalf("two interruptions of different contents latched the generation: %+v", s.Failed)
+	if s := f.status(t); s.Failed == nil || s.Failed.Generation.Number != 2 {
+		t.Fatalf("two interruptions of one generation number, with different contents, did not latch it: %+v", s)
 	}
 }
 
@@ -1125,6 +1126,36 @@ func TestNotReadyApplyIsRolledBackWithoutLatch(t *testing.T) {
 	q.Apply = func(context.Context) error { return errors.New("invalid entry") }
 	if r, _ := f.e.Apply(t.Context(), q, "c1"); r.Outcome != OutcomeRolledBack {
 		t.Fatalf("a failed apply was not latched: %+v", r)
+	}
+}
+
+// The not-ready bound counts every transaction of one generation number,
+// whatever its entry set: the manager sends a different set of entries of
+// the same generation when an EVPN underlay flaps or its EVPN limit cuts the
+// set differently, and the counter must not start again each time (#180).
+func TestNotReadyCountsTheGenerationNumberWhateverItsEntries(t *testing.T) {
+	f := newFixture(t)
+	f.e = f.open(t, Options{MaxNotReady: 3})
+	notReady := func(p Plan) Plan {
+		p.Apply = func(context.Context) error { return ErrNotReady }
+		return p
+	}
+	for attempt, value := range []string{"a", "b", "a"} {
+		r, err := f.e.Apply(t.Context(), notReady(f.plan(1, value)), "c1")
+		s := f.status(t)
+		if attempt < 2 {
+			if s.Failed != nil || err == nil || !strings.Contains(err.Error(), fmt.Sprintf("attempt %d of 3", attempt+1)) {
+				t.Fatalf("attempt %d: %+v %v %+v", attempt+1, r, err, s)
+			}
+			continue
+		}
+		if r.Outcome != OutcomeRolledBack || s.Failed == nil || s.Failed.Generation.Number != 1 {
+			t.Fatalf("not latched at the bound across entry sets: %+v %v %+v", r, err, s)
+		}
+	}
+	// Another generation number starts its own count.
+	if _, err := f.e.Apply(t.Context(), notReady(f.plan(2, "a")), "c1"); err == nil || !strings.Contains(err.Error(), "attempt 1 of 3") {
+		t.Fatalf("generation 2: %v", err)
 	}
 }
 

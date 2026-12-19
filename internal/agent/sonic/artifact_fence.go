@@ -138,10 +138,8 @@ func (f *ArtifactWriterFence) WithAgentRecovery(ctx context.Context, owner, toke
 func (f *ArtifactWriterFence) withLocks(ctx context.Context, dependency bool, action func() error) error {
 	m := f.agent
 	for !m.configMutex.TryLock() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(5 * time.Millisecond):
+		if err := txn.Backoff(ctx, 5*time.Millisecond); err != nil {
+			return err
 		}
 	}
 	defer m.configMutex.Unlock()

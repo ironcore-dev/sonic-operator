@@ -89,7 +89,11 @@ func TestRolloutStaleRefusalStalledIsNotSentNextToAnUnconvergedPeer(t *testing.T
 // R2 is held. s joins the batch with R1 because of the refusal; nothing
 // applies R1, so the batch waits for the progress deadline, whose message
 // says why (the documented pause). After the resume, s's newest revision is
-// released and the rollout completes once it converged.
+// released and the rollout completes once it converged. This is the path
+// for an agent that the manager could not ask whether it serves push
+// delivery (it did not answer, or predates the field); see
+// TestRolloutStaleRefusalClearedCompletesWithoutAResume for an agent that
+// answered as a push agent (#120).
 func TestRolloutStaleRefusalJoinWaitsForTheDeadlineThenReleasesTheNewestRevision(t *testing.T) {
 	f := newStepFixture(t, api.FabricRollout{})
 	f.converged("p", nil)
