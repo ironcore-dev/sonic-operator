@@ -259,15 +259,15 @@ var _ = Describe("Intent port ownership", func() {
 	})
 
 	// kubermatic-labs/sonic-operator#132: a forged dependent of a Subnet that
-	// carries a port another VPC's Subnet records. The other Subnet's record
-	// keeps that port from every other tenant already; a hold of it would
-	// only refuse it to the other VPC's further Subnets until the hold is
-	// released. A port the deleted Subnet never recorded or asked for, and
-	// that another Subnet records, is therefore not held. The forged VLAN ID,
-	// and its port that nothing records, are held as before.
-	It("does not hold a forged dependent's port that another VPC's Subnet records, and still holds its VLAN ID and other ports", func() {
+	// carries a port another VPC's Subnet records. The forged VLAN may be on
+	// the switch with the port, so the placeholder holds every member,
+	// including that port: the release group removes it from the held VLAN.
+	// The hold does not refuse the port to the VPC whose Subnet records it
+	// (that VPC is in the held VLAN with it anyway), but it refuses it to every
+	// other VPC once no Subnet of that VPC records it any more.
+	It("holds every member of a forged dependent, and does not refuse a held port to the VPC that records it", func() {
 		const sw = "own6-leaf"
-		fabric(sw, "10.255.115.1", "own6-a", "own6-b")
+		fabric(sw, "10.255.115.1", "own6-a", "own6-b", "own6-c")
 		tagged := func(port string) api.SubnetAttachment {
 			return api.SubnetAttachment{Switch: sw, InterfaceName: port, Tagged: true}
 		}
@@ -276,6 +276,7 @@ var _ = Describe("Intent port ownership", func() {
 		c := compiler(3850)
 		reconcileVPC(c, "own6-a")
 		reconcileVPC(c, "own6-b")
+		reconcileVPC(c, "own6-c")
 		for range 2 {
 			reconcileSubnet(c, "own6-b1")
 			reconcileSubnet(c, "own6-a1")
@@ -302,23 +303,54 @@ var _ = Describe("Intent port ownership", func() {
 			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: forged.Name}, &api.SwitchVLAN{}))
 		}).Should(BeTrue(), "the forged SwitchVLAN stays Terminating")
 
-		var holds []api.SwitchVLAN
-		for _, v := range vlansOn(sw) {
-			if v.Spec.VLANID == 4003 {
-				holds = append(holds, v)
+		held := func() api.SwitchVLAN {
+			GinkgoHelper()
+			var holds []api.SwitchVLAN
+			for _, v := range vlansOn(sw) {
+				if v.Spec.VLANID == 4003 {
+					holds = append(holds, v)
+				}
 			}
+			Expect(holds).To(HaveLen(1), "exactly one placeholder holds the forged VLAN ID")
+			return holds[0]
 		}
-		Expect(holds).To(HaveLen(1), "exactly one placeholder holds the forged VLAN ID")
-		Expect(holds[0].Spec.ManagementPolicy).To(Equal(api.VLANManagementPolicyObserve))
-		Expect(holds[0].Spec.Members).To(Equal([]api.SwitchVLANMember{{InterfaceName: "Ethernet9", TaggingMode: "untagged"}}),
-			"own6-b1's port is held for a Subnet that never recorded or asked for it")
+		hold := held()
+		Expect(hold.Spec.ManagementPolicy).To(Equal(api.VLANManagementPolicyObserve))
+		Expect(hold.Spec.Members).To(Equal([]api.SwitchVLANMember{{InterfaceName: "Ethernet5", TaggingMode: "tagged"}, {InterfaceName: "Ethernet9", TaggingMode: "untagged"}}),
+			"a port the forged VLAN may still carry on the switch is not held, so the release group would not remove it")
 
-		By("another Subnet of own6-b gets the port")
+		By("another Subnet of own6-b gets the port: its VPC records it")
 		Expect(k8sClient.Create(ctx, subnet("own6-b2", "own6-b", "10.115.3.0/24", tagged("Ethernet5")))).To(Succeed())
 		reconcileSubnet(c, "own6-b2")
 		reconcileSubnet(c, "own6-b2")
 		Expect(recordedVLANMembers(getSubnet("own6-b2"))[sw]).To(ConsistOf(HaveField("InterfaceName", "Ethernet5")), "%v", compiled("own6-b2"))
 		Expect(recordedVLANMembers(getSubnet("own6-b1"))[sw]).To(ConsistOf(HaveField("InterfaceName", "Ethernet5")))
+
+		By("a Subnet of own6-c is refused the port while own6-b records it")
+		Expect(k8sClient.Create(ctx, subnet("own6-c1", "own6-c", "10.115.4.0/24", tagged("Ethernet5")))).To(Succeed())
+		reconcileSubnet(c, "own6-c1")
+		reconcileSubnet(c, "own6-c1")
+		Expect(recordedVLANMembers(getSubnet("own6-c1"))[sw]).To(BeEmpty())
+
+		By("own6-b's Subnets let the port go and their records are pruned (simulated: proven off the switch)")
+		for _, name := range []string{"own6-b1", "own6-b2"} {
+			s := getSubnet(name)
+			s.Spec.Attachments = nil
+			Expect(k8sClient.Update(ctx, s)).To(Succeed())
+			v := getVLAN(subnetProductName(name, sw))
+			v.Spec.Members = nil
+			Expect(k8sClient.Update(ctx, v)).To(Succeed())
+			s = getSubnet(name)
+			s.Status.VLANMembers = nil
+			Expect(k8sClient.Status().Update(ctx, s)).To(Succeed())
+		}
+
+		By("the hold still lists the port and refuses it to own6-c, whose port would be in the held VLAN on the switch")
+		reconcileSubnet(c, "own6-c1")
+		reconcileSubnet(c, "own6-c1")
+		Expect(recordedVLANMembers(getSubnet("own6-c1"))[sw]).To(BeEmpty(), "own6-c1 got a port that is still in held VLAN 4003")
+		Expect(compiled("own6-c1").Message).To(ContainSubstring(hold.Name))
+		Expect(held().Spec.Members).To(ContainElement(api.SwitchVLANMember{InterfaceName: "Ethernet5", TaggingMode: "tagged"}))
 	})
 
 	It("leaves out and reports an attachment beyond the bound of the member record, and keeps the recorded ones", func() {
