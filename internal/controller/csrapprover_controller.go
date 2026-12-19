@@ -93,40 +93,70 @@ type CSRApproverReconciler struct {
 	deleted *deletedEnrollments
 }
 
-// deletedEnrollment is the last state of a deleted enrollment request, as
-// its watch delete event carried it.
-type deletedEnrollment struct {
+// finishedEnrollment is the last state of an enrollment request that was
+// denied, failed or deleted; for a deleted one, as its watch delete event
+// carried it.
+type finishedEnrollment struct {
 	uid        types.UID
 	switchName string
 	approved   bool
+	// identities are the switch identities the request asked for: an
+	// approved request's certificate uses the access of its identity.
+	identities []enrollment.SwitchIdentity
 }
 
-// deletedEnrollments maps the names of deleted enrollment requests to their
-// last state. A reconcile gets only the name of a deleted request; whether a
-// grant recorded for it may be taken back depends on its UID and on whether
-// it was approved.
+func finishedEnrollmentOf(csr *certificatesv1.CertificateSigningRequest) finishedEnrollment {
+	return finishedEnrollment{
+		uid: csr.UID, switchName: csr.Annotations[enrollment.CSRAnnotationSwitch], approved: enrollment.IsApproved(csr),
+		identities: enrollment.RequestedSwitchIdentities(csr.Spec.Request),
+	}
+}
+
+// deletedEnrollmentKey identifies a deleted enrollment request. A name can
+// be reused by a new request, so the UID is part of the key: a request
+// created and deleted under the same name before the first deletion is
+// settled does not overwrite its record.
+type deletedEnrollmentKey struct {
+	name string
+	uid  types.UID
+}
+
+// deletedEnrollments holds the last state of deleted enrollment requests. A
+// reconcile gets only the name of a deleted request; whether a grant
+// recorded for it may be taken back depends on its UID and on whether it was
+// approved.
 type deletedEnrollments struct {
-	mu     sync.Mutex
-	byName map[string]deletedEnrollment
+	mu      sync.Mutex
+	entries map[deletedEnrollmentKey]finishedEnrollment
 }
 
-func (d *deletedEnrollments) record(name string, e deletedEnrollment) {
+func newDeletedEnrollments() *deletedEnrollments {
+	return &deletedEnrollments{entries: map[deletedEnrollmentKey]finishedEnrollment{}}
+}
+
+func (d *deletedEnrollments) record(name string, e finishedEnrollment) {
 	if d == nil {
 		return
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.byName[name] = e
+	d.entries[deletedEnrollmentKey{name: name, uid: e.uid}] = e
 }
 
-func (d *deletedEnrollments) get(name string) (deletedEnrollment, bool) {
+// named returns the recorded requests deleted under name.
+func (d *deletedEnrollments) named(name string) []finishedEnrollment {
 	if d == nil {
-		return deletedEnrollment{}, false
+		return nil
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	e, ok := d.byName[name]
-	return e, ok
+	var out []finishedEnrollment
+	for k, e := range d.entries {
+		if k.name == name {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 func (d *deletedEnrollments) forget(name string, uid types.UID) {
@@ -135,9 +165,7 @@ func (d *deletedEnrollments) forget(name string, uid types.UID) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.byName[name].uid == uid {
-		delete(d.byName, name)
-	}
+	delete(d.entries, deletedEnrollmentKey{name: name, uid: uid})
 }
 
 // recordDeletion is a predicate that passes every event and keeps the last
@@ -152,9 +180,7 @@ func (r *CSRApproverReconciler) recordDeletion() predicate.Funcs {
 				csr.Annotations[enrollment.CSRAnnotationSwitch] == "" {
 				return true
 			}
-			r.deleted.record(csr.Name, deletedEnrollment{
-				uid: csr.UID, switchName: csr.Annotations[enrollment.CSRAnnotationSwitch], approved: enrollment.IsApproved(csr),
-			})
+			r.deleted.record(csr.Name, finishedEnrollmentOf(csr))
 			return true
 		},
 	}
@@ -221,12 +247,22 @@ func (r *CSRApproverReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		}
 		return ctrl.Result{}, err
 	}
-	if err := r.reconcileDeleted(ctx, req.Name, csr.UID); err != nil {
-		return ctrl.Result{}, err
+	// A failure to settle an earlier request deleted under this name does
+	// not hold up the current request; it is returned afterwards, so the
+	// reconcile is retried.
+	settleErr := r.reconcileDeleted(ctx, req.Name, csr.UID)
+	if settleErr != nil {
+		logf.FromContext(ctx).Error(settleErr, "settling the grant of an earlier enrollment request deleted under this name", "csr", req.Name)
 	}
+	err := r.reconcileExisting(ctx, csr)
+	return ctrl.Result{}, errors.Join(err, settleErr)
+}
+
+// reconcileExisting reconciles a request that exists.
+func (r *CSRApproverReconciler) reconcileExisting(ctx context.Context, csr *certificatesv1.CertificateSigningRequest) error {
 	kind := enrollment.ClassifyCSR(csr, r.EnrollmentRequester)
 	if kind == enrollment.CSRNotOurs || !csr.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, nil
+		return nil
 	}
 	// A finished request is left alone, except under a reserved renewal
 	// name that is not the requester's own: there it still holds the name
@@ -237,33 +273,33 @@ func (r *CSRApproverReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			// took its grant back already): no certificate was issued for
 			// it, so a grant recorded for it before an approval that never
 			// came is taken back (kubermatic-labs/sonic-operator#182).
-			if err := r.settleUnissued(ctx, csr.Annotations[enrollment.CSRAnnotationSwitch], csr.Name, csr.UID, enrollment.IsApproved(csr)); err != nil {
-				return ctrl.Result{}, err
+			if err := r.settleUnissued(ctx, csr.Name, finishedEnrollmentOf(csr)); err != nil {
+				return err
 			}
 		}
 		switch {
 		case !enrollment.IsRenewalCSRName(csr.Name):
-			return ctrl.Result{}, nil
+			return nil
 		case kind == enrollment.CSRRenewal:
 			if id, ok := enrollment.ParseSwitchUsername(csr.Spec.Username); ok && csr.Name == enrollment.RenewalCSRName(id.Name) {
-				return ctrl.Result{}, nil
+				return nil
 			}
 			uid := csr.UID
-			return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, csr, client.Preconditions{UID: &uid}))
+			return client.IgnoreNotFound(r.Delete(ctx, csr, client.Preconditions{UID: &uid}))
 		}
 	}
 	switch kind {
 	case enrollment.CSRForeignSwitchIdentity:
-		return ctrl.Result{}, r.reconcileForeign(ctx, csr)
+		return r.reconcileForeign(ctx, csr)
 	case enrollment.CSREnrollment:
-		return ctrl.Result{}, r.reconcileEnrollment(ctx, csr)
+		return r.reconcileEnrollment(ctx, csr)
 	case enrollment.CSRRenewal:
 		if enrollment.IsApproved(csr) {
-			return ctrl.Result{}, nil
+			return nil
 		}
-		return ctrl.Result{}, r.reconcileRenewal(ctx, csr)
+		return r.reconcileRenewal(ctx, csr)
 	}
-	return ctrl.Result{}, nil
+	return nil
 }
 
 // reconcileForeign denies and deletes a request for a switch identity or a
@@ -366,8 +402,11 @@ func (r *CSRApproverReconciler) reconcileEnrollment(ctx context.Context, csr *ce
 			// before the approval stands and its marker goes: left in place,
 			// a later request of the generation would take it over, and that
 			// request's denial would take back the access csr's certificate
-			// uses (kubermatic-labs/sonic-operator#182).
-			if err := r.clearPendingGrantOf(ctx, sw, csr.UID); err != nil {
+			// uses (kubermatic-labs/sonic-operator#182). The same holds for a
+			// marker of another, unapproved request of csr's generation: the
+			// generation was recorded for csr's identity, and its certificate
+			// uses that access (kubermatic-labs/sonic-operator#191).
+			if err := r.clearPendingGrantOf(ctx, sw, finishedEnrollmentOf(csr)); err != nil {
 				return err
 			}
 			if sw != nil && sw.Status.EnrolledProvisioningGeneration != sw.Spec.ProvisioningGeneration {
@@ -451,9 +490,14 @@ func (r *CSRApproverReconciler) settlePendingGrant(ctx context.Context, sw *api.
 }
 
 // clearPendingGrantOf removes status.pendingEnrollmentGrant from the Switch
-// if it names the request with UID uid, which was approved: the recorded
-// generation stands. Nothing is taken back.
-func (r *CSRApproverReconciler) clearPendingGrantOf(ctx context.Context, sw *api.Switch, uid types.UID) error {
+// for approved request e: the recorded generation stands, and nothing is
+// taken back. It clears a marker that names e (by UID), and also one of
+// another request of the generation e asked an identity of this Switch for:
+// e's certificate uses the access recorded for that generation, so the
+// denial or deletion of the request the marker names must not take it back
+// (kubermatic-labs/sonic-operator#191). This is the match settlePendingGrant
+// uses.
+func (r *CSRApproverReconciler) clearPendingGrantOf(ctx context.Context, sw *api.Switch, e finishedEnrollment) error {
 	if sw == nil {
 		return nil
 	}
@@ -463,7 +507,7 @@ func (r *CSRApproverReconciler) clearPendingGrantOf(ctx context.Context, sw *api
 			return client.IgnoreNotFound(err)
 		}
 		p := current.Status.PendingEnrollmentGrant
-		if current.UID != sw.UID || p == nil || p.UID != string(uid) {
+		if current.UID != sw.UID || p == nil || (p.UID != string(e.uid) && !asksForGeneration(e.identities, current, p.ProvisioningGeneration)) {
 			return nil
 		}
 		original := current.DeepCopy()
@@ -472,40 +516,57 @@ func (r *CSRApproverReconciler) clearPendingGrantOf(ctx context.Context, sw *api
 	})
 }
 
-// settleUnissued settles a grant recorded for enrollment request name (UID
-// uid) of switch switchName once the request is finished without the
-// approver's approval: denied, failed or deleted. A request that was
-// approved keeps its grant and only loses the marker (clearPendingGrantOf):
-// its certificate may have been issued. Otherwise withdrawGrant takes the
-// grant back if the marker still names the request.
-func (r *CSRApproverReconciler) settleUnissued(ctx context.Context, switchName, name string, uid types.UID, approved bool) error {
-	sw, err := r.getSwitch(ctx, switchName)
+// asksForGeneration reports whether one of the identities is that of Switch
+// sw (same name and UID tag) at generation gen.
+func asksForGeneration(ids []enrollment.SwitchIdentity, sw *api.Switch, gen int64) bool {
+	for _, id := range ids {
+		if id.Of(sw, gen) {
+			return true
+		}
+	}
+	return false
+}
+
+// settleUnissued settles a grant recorded for enrollment request name of
+// switch e.switchName once the request is finished without the approver's
+// approval: denied, failed or deleted. A request that was approved keeps its
+// grant and only clears the marker (clearPendingGrantOf): its certificate may
+// have been issued. Otherwise withdrawGrant takes the grant back if the
+// marker still names the request.
+func (r *CSRApproverReconciler) settleUnissued(ctx context.Context, name string, e finishedEnrollment) error {
+	sw, err := r.getSwitch(ctx, e.switchName)
 	if err != nil || sw == nil {
 		return err
 	}
-	if approved {
-		return r.clearPendingGrantOf(ctx, sw, uid)
+	if e.approved {
+		return r.clearPendingGrantOf(ctx, sw, e)
 	}
-	return r.withdrawGrant(ctx, sw, &certificatesv1.CertificateSigningRequest{ObjectMeta: metav1.ObjectMeta{Name: name, UID: uid}})
+	return r.withdrawGrant(ctx, sw, &certificatesv1.CertificateSigningRequest{ObjectMeta: metav1.ObjectMeta{Name: name, UID: e.uid}})
 }
 
-// reconcileDeleted settles the grant of an enrollment request seen deleted
-// under name, unless current is its UID (the request still exists). It uses
-// the request's last state from its delete event (recordDeletion): a
-// reconcile of a deleted request has only its name, and a grant may be
-// taken back only for the request the marker names, and only if that was
-// never approved. A request deleted while the approver was not running is
-// not seen; its marker stays until the switch's next enrollment.
+// reconcileDeleted settles the grants of enrollment requests seen deleted
+// under name, except one whose UID is current (that request still exists:
+// its record is dropped). It uses each request's last state from its delete
+// event (recordDeletion): a reconcile of a deleted request has only its name,
+// and a grant may be taken back only for the request the marker names, and
+// only if that was never approved. The records live only in memory: a
+// request deleted while the approver was not running, or whose deletion was
+// seen just before a restart or a leader failover, is not settled; its
+// marker stays until the switch's next enrollment.
 func (r *CSRApproverReconciler) reconcileDeleted(ctx context.Context, name string, current types.UID) error {
-	e, ok := r.deleted.get(name)
-	if !ok || e.uid == current {
-		return nil
+	var errs []error
+	for _, e := range r.deleted.named(name) {
+		if e.uid == current {
+			r.deleted.forget(name, e.uid)
+			continue
+		}
+		if err := r.settleUnissued(ctx, name, e); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		r.deleted.forget(name, e.uid)
 	}
-	if err := r.settleUnissued(ctx, e.switchName, name, e.uid, e.approved); err != nil {
-		return err
-	}
-	r.deleted.forget(name, e.uid)
-	return nil
+	return errors.Join(errs...)
 }
 
 // withdrawGrant takes back the enrolled generation the approver recorded
@@ -569,8 +630,9 @@ func (r *CSRApproverReconciler) withdrawGrant(ctx context.Context, sw *api.Switc
 // the generation recorded before: if the approver restarts before it
 // approves csr and csr is denied afterwards, withdrawGrant sets it back. A
 // marker of an earlier request of the same generation that was never
-// approved moves to csr. For an approved request the marker of its
-// generation is removed (settlePendingGrant).
+// approved moves to csr; one of an earlier request that was approved is
+// removed. For an approved request the marker of its generation is removed
+// (settlePendingGrant).
 func (r *CSRApproverReconciler) grant(ctx context.Context, sw *api.Switch, csr *certificatesv1.CertificateSigningRequest, approved bool) error {
 	gen := sw.Spec.ProvisioningGeneration
 	var recorded bool
@@ -597,7 +659,21 @@ func (r *CSRApproverReconciler) grant(ctx context.Context, sw *api.Switch, csr *
 				sw = current
 				return nil
 			default:
-				current.Status.PendingEnrollmentGrant = pendingGrantFor(csr, gen, p.PreviousEnrolledProvisioningGeneration)
+				// The marker names another request of the generation. If
+				// that one was approved but its marker never cleared, a
+				// certificate may have been issued for it and uses the
+				// recorded generation: the marker goes instead of moving to
+				// csr, whose denial would otherwise take that access back
+				// (kubermatic-labs/sonic-operator#191).
+				named, err := r.markedRequestApproved(ctx, p)
+				if err != nil {
+					return err
+				}
+				if named {
+					current.Status.PendingEnrollmentGrant = nil
+				} else {
+					current.Status.PendingEnrollmentGrant = pendingGrantFor(csr, gen, p.PreviousEnrolledProvisioningGeneration)
+				}
 			}
 			if err := r.Status().Patch(ctx, current, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
 				return err
@@ -649,6 +725,17 @@ func (r *CSRApproverReconciler) grant(ctx context.Context, sw *api.Switch, csr *
 		return err
 	}
 	return r.confirmGrant(ctx, granted)
+}
+
+// markedRequestApproved reports whether the request marker p names still
+// exists (same name and UID) and was approved. It reads uncached: the
+// approval may be newer than the cache.
+func (r *CSRApproverReconciler) markedRequestApproved(ctx context.Context, p *api.PendingEnrollmentGrant) (bool, error) {
+	named := &certificatesv1.CertificateSigningRequest{}
+	if err := r.APIReader.Get(ctx, client.ObjectKey{Name: p.CertificateSigningRequest}, named); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	return string(named.UID) == p.UID && enrollment.IsApproved(named), nil
 }
 
 // ungrant takes back a recorded enrolled generation after writing the
@@ -809,7 +896,7 @@ func (r *CSRApproverReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return fmt.Errorf("the CSR approver needs the provisioning server's user name")
 	}
 	if r.deleted == nil {
-		r.deleted = &deletedEnrollments{byName: map[string]deletedEnrollment{}}
+		r.deleted = newDeletedEnrollments()
 	}
 	signer := predicate.NewPredicateFuncs(func(o client.Object) bool {
 		csr, ok := o.(*certificatesv1.CertificateSigningRequest)

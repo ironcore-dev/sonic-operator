@@ -1313,7 +1313,7 @@ var _ = Describe("Switch API access", Ordered, func() {
 		// Approved before it was deleted, while the marker still named it:
 		// its certificate may be in use, so only the marker goes.
 		tracking := stoppedBeforeApproval(approverClient, "")
-		tracking.deleted = &deletedEnrollments{byName: map[string]deletedEnrollment{}}
+		tracking.deleted = newDeletedEnrollments()
 		a := newSwitch("access-approved-deleted", "192.0.2.176", "")
 		name = grantedNotApproved(a)
 		decide(name, certificatesv1.CertificateApproved)
@@ -1328,6 +1328,76 @@ var _ = Describe("Switch API access", Ordered, func() {
 		_, err = binding(a.name)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(recorder.has(a.name, "EnrollmentGrantWithdrawn")).To(BeFalse())
+	})
+
+	// keepsGrant checks that switch s is still enrolled at generation 1 with
+	// its access, and that nothing was taken back.
+	keepsGrant := func(s *fakeSwitch, desc string) {
+		GinkgoHelper()
+		sw := getSwitch(s.name)
+		Expect(sw.Status.EnrolledProvisioningGeneration).To(BeEquivalentTo(1), desc)
+		Expect(sw.Status.PendingEnrollmentGrant).To(BeNil(), desc)
+		rb, err := binding(s.name)
+		Expect(err).NotTo(HaveOccurred(), desc)
+		Expect(rb.Subjects).To(ConsistOf(HaveField("Name", api.SwitchIdentityUsername(s.name, sw.UID, 1))), desc)
+		Expect(recorder.has(s.name, "EnrollmentGrantWithdrawn")).To(BeFalse(), desc)
+	}
+
+	// kubermatic-labs/sonic-operator#191, item 1: the marker names R0, which
+	// the approver granted but never approved. R1, of the same switch and
+	// generation, is approved by someone else and then fails the checks or is
+	// failed by the signer. R1's certificate uses the generation recorded for
+	// R0, so R0's later denial must not take it back.
+	It("clears another request's grant marker of the generation when an approved request fails the checks or is failed", func() {
+		for _, c := range []struct {
+			name, addr string
+			failed     bool
+		}{
+			{"access-gen-marker-checks", "192.0.2.177", false},
+			{"access-gen-marker-failed", "192.0.2.178", true},
+		} {
+			s := newSwitch(c.name, c.addr, "")
+			r0 := grantedNotApproved(s)
+			reopen(s.name, "again")
+			r1 := enroll(s)
+			Expect(r1).NotTo(Equal(r0), c.name)
+			decide(r1, certificatesv1.CertificateApproved)
+			if c.failed {
+				decide(r1, certificatesv1.CertificateFailed)
+			} else {
+				// The window moves, so R1 fails the checks.
+				reopen(s.name, "once-more")
+			}
+			reconcileCSR(r1)
+			Expect(getSwitch(s.name).Status.PendingEnrollmentGrant).To(BeNil(), c.name)
+
+			// R0 is denied by someone else while still unapproved.
+			decide(r0, certificatesv1.CertificateDenied)
+			reconcileCSR(r0)
+			keepsGrant(s, c.name)
+		}
+	})
+
+	// kubermatic-labs/sonic-operator#191, item 2: R1 was approved, but its
+	// marker was not cleared. Granting R2 of the same generation must clear
+	// the marker instead of moving it to R2, or R2's denial would take back
+	// the access R1's certificate uses.
+	It("clears instead of moving a grant marker that names an approved request when a later request of the generation is granted", func() {
+		s := newSwitch("access-marker-approved", "192.0.2.179", "")
+		r1 := grantedNotApproved(s)
+		decide(r1, certificatesv1.CertificateApproved)
+
+		reopen(s.name, "again")
+		r2 := enroll(s)
+		Expect(r2).NotTo(Equal(r1))
+		_, err := stoppedBeforeApproval(approverClient, "").Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: r2}})
+		Expect(err).To(HaveOccurred())
+		Expect(getSwitch(s.name).Status.PendingEnrollmentGrant).To(BeNil())
+
+		// R2 is denied by someone else before it is approved.
+		decide(r2, certificatesv1.CertificateDenied)
+		reconcileCSR(r2)
+		keepsGrant(s, s.name)
 	})
 
 	It("denies an enrollment request that is not the one the join token was redeemed for, and does not approve after the window", func() {
