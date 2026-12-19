@@ -18,8 +18,9 @@
 #    IPv6 prefix (fec0::/64, by SLAAC) and a static IPv6 default route via
 #    2001:db8::1, which the preflight's management evidence does not cover
 #    (it takes eth0's global addresses and link-local gateways): both are
-#    removed for the scenario and put back at the end. The manager reaches
-#    the switch over IPv4.
+#    removed for the scenario and put back at the end, and IPv6 is turned off
+#    on the VM's interfaces that are not SONiC's (eth1), whose link-local
+#    routes the preflight refuses. The manager reaches the switch over IPv4.
 # 2. The agent is restarted with frr-migration added to its write ceiling and
 #    with -sonic-container-socket /var/run/docker.sock.
 # 3. Traditional -> Unified: the preview is eligible, the approved digest
@@ -151,6 +152,7 @@ stripped=""
 restarted=""
 eth0_changed=""
 eth0_v6=""
+extra_ifs=""
 cleanup() {
   local rc=$?
   set +e
@@ -175,6 +177,10 @@ cleanup() {
     vlab::ssh "${ip}" "sudo sysctl -qw net.ipv6.conf.eth0.accept_ra_pinfo=${v6[0]:-1}; for gw in ${v6[*]:1}; do sudo ip -6 route replace default via \${gw} dev eth0; done" ||
       { vlab::log "cannot restore the IPv6 management settings of ${sw}"; rc=1; }
   fi
+  for n in ${extra_ifs}; do
+    vlab::ssh "${ip}" "echo 0 | sudo tee /proc/sys/net/ipv6/conf/${n}/disable_ipv6 >/dev/null" ||
+      { vlab::log "cannot turn IPv6 on again on ${n} of ${sw}"; rc=1; }
+  done
   if [[ -n "${restarted}" ]]; then
     vlab::log "restarting the agent on ${sw} with its own flags"
     restart_agent "${agent_args[@]}" || rc=1
@@ -226,7 +232,7 @@ if db.get_entry("SYSTEM_DEFAULTS", "software_bfd"):
 print("removed tables:", " ".join(removed))
 EOF
 vlab::log "1. removing the QEMU network's site-local IPv6 prefix and static IPv6 default route from eth0"
-eth0_v6="$(vlab::ssh "${ip}" "sysctl -n net.ipv6.conf.eth0.accept_ra_pinfo; ip -6 route show default dev eth0 | grep -v ' proto ra ' | awk '{print \$3}'" | tr -d '\r' | paste -sd' ')"
+eth0_v6="$(vlab::ssh "${ip}" "cat /proc/sys/net/ipv6/conf/eth0/accept_ra_pinfo; ip -6 route show default dev eth0 | grep -v ' proto ra ' | awk '{print \$3}'" | tr -d '\r' | paste -sd' ')"
 vlab::log "eth0 accept_ra_pinfo and static IPv6 gateways before: ${eth0_v6}"
 eth0_changed=yes
 vlab::ssh "${ip}" "sudo bash -s" <<'EOS'
@@ -242,6 +248,25 @@ ip -6 route show default dev eth0 | grep -v ' proto ra ' | awk '{print $3}' | wh
   ip -6 route del default via "${gw}" dev eth0
 done
 EOS
+# Interfaces of the lab VM that are not SONiC's (eth1 of the VM's network)
+# carry IPv6 link-local routes the preflight refuses: IPv6 off on them for the
+# scenario.
+extra_ifs="$(vlab::ssh "${ip}" "sudo bash -s" <<'EOS'
+set -eu
+for d in /sys/class/net/*; do
+  n="${d##*/}"
+  case "${n}" in
+  lo | eth0 | docker0 | Bridge | dummy | sr0 | Ethernet* | Vlan* | PortChannel* | Loopback* | pimreg* | vrf*) continue ;;
+  esac
+  f="/proc/sys/net/ipv6/conf/${n}/disable_ipv6"
+  [ -w "${f}" ] && [ "$(cat "${f}")" = 0 ] || continue
+  echo 1 >"${f}"
+  echo "${n}"
+done
+EOS
+)"
+extra_ifs="$(tr -d '\r' <<<"${extra_ifs}" | paste -sd' ')"
+vlab::log "IPv6 off for the scenario on: ${extra_ifs:-none}"
 vlab::ssh "${ip}" "sudo systemctl restart bgp.service"
 bgp_traditional() {
   local d
