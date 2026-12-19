@@ -41,6 +41,15 @@ const (
 // Fixed commands only. No spec field, approval, hostname or DB content is ever
 // interpolated into a shell/program. Candidate rendering prints to stdout only.
 func runFRRMigration(ctx context.Context, command frrMigrationCommand) ([]byte, error) {
+	argv := frrMigrationArgv(command)
+	if argv == nil {
+		return nil, fmt.Errorf("unsupported FRR migration probe")
+	}
+	return runFRRMigrationArgv(ctx, command, argv)
+}
+
+// frrMigrationArgv is the fixed argv of command; nil when there is none.
+func frrMigrationArgv(command frrMigrationCommand) []string {
 	var argv []string
 	switch command {
 	case frrMigrationConfig:
@@ -77,9 +86,11 @@ func runFRRMigration(ctx context.Context, command frrMigrationCommand) ([]byte, 
 		argv = []string{"systemctl", "show", "bgp.service", "-p", "Result", "-p", "StartLimitBurst", "-p", "StartLimitIntervalUSec"}
 	case frrMigrationContainer:
 		argv = []string{"docker", "inspect", "--format", `{"id":{{json .Id}},"running":{{json .State.Running}},"startedAt":{{json .State.StartedAt}}}`, "bgp"}
-	default:
-		return nil, fmt.Errorf("unsupported FRR migration probe")
 	}
+	return argv
+}
+
+func runFRRMigrationArgv(ctx context.Context, command frrMigrationCommand, argv []string) ([]byte, error) {
 	timeout := 8 * time.Second
 	if command == frrMigrationRestart {
 		timeout = 60 * time.Second

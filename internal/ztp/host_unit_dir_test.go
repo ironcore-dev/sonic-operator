@@ -52,7 +52,7 @@ func TestHostUnitDirRefusesSharedDirectories(t *testing.T) {
 	sw := &networkingv1alpha1.Switch{}
 	sw.Name = "leaf-1"
 	sw.Spec.Containers = []networkingv1alpha1.Container{{Name: "sonic-agent", Image: "agent", Args: []string{"-host-unit-dir", "/tmp"}}}
-	if _, err := renderGeneratedScript(sw, ""); err == nil || !strings.Contains(err.Error(), "shared system directory") {
+	if _, err := renderGeneratedScript(sw, "/nonexistent/control-kubeconfig"); err == nil || !strings.Contains(err.Error(), "shared system directory") {
 		t.Errorf("rendered with /tmp: %v", err)
 	}
 }
