@@ -79,6 +79,14 @@ VLAB_SWITCH_LABEL="vlab.sonic.k8c.io/lab=clos"
 # Exit code a scenario uses to report that it was skipped.
 VLAB_SKIP_CODE=77
 
+# run.sh runs every scenario under timeout(1), which ends it with SIGTERM.
+# Without a trap bash runs the scenario's EXIT trap with the status of the
+# last command, often 0, and the cleanup would take the timeout for a pass
+# and skip its diagnostics. With this trap the EXIT trap sees 143.
+if [[ "$0" == */scenarios/*.sh ]]; then
+  trap 'exit 143' TERM
+fi
+
 vlab::log() {
   printf '[vlab %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2
 }
