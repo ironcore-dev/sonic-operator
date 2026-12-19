@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/nativeprog"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 )
 
 // lockConfigSave takes the config save lock, an flock on
@@ -44,11 +45,9 @@ func (m *SonicAgent) lockConfigSave(ctx context.Context) (func(), error) {
 			_ = f.Close()
 			return nil, fmt.Errorf("config save lock %s: %w", path, err)
 		}
-		select {
-		case <-ctx.Done():
+		if err := txn.Backoff(ctx, 10*time.Millisecond); err != nil {
 			_ = f.Close()
-			return nil, fmt.Errorf("config save lock %s held by another process (the ZTP script's hostname save): %w", path, ctx.Err())
-		case <-time.After(10 * time.Millisecond):
+			return nil, fmt.Errorf("config save lock %s held by another process (the ZTP script's hostname save): %w", path, err)
 		}
 	}
 }
