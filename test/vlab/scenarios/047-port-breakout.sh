@@ -155,6 +155,19 @@ for name in sys.argv[1:]:
         print(name, k, v)
 EOF
 }
+# saved_layout MODE PORT [CHILD...] succeeds when config_db.json has the
+# breakout mode MODE and exactly the given ports of the parent.
+saved_layout() {
+  vlab::ssh "${ip}" "sudo python3 - $(printf '%q ' "$@" "${children[@]}")" <<'EOF'
+import json, sys
+mode, want, names = sys.argv[1], sys.argv[2:-4], sys.argv[-4:]
+d = json.load(open("/etc/sonic/config_db.json"))
+have = sorted(n for n in names if n in d.get("PORT", {}))
+got = d.get("BREAKOUT_CFG", {}).get(names[0], {}).get("brkout_mode", "")
+print("saved:", got or "no BREAKOUT_CFG", have)
+sys.exit(0 if have == sorted(want) and (got == mode or (got == "" and len(want) == 1)) else 1)
+EOF
+}
 # native ROWS keeps the fields the platform defines.
 native() { grep -E ' (alias|lanes|speed|index|subport|fec) ' <<<"$1" || true; }
 
@@ -256,8 +269,6 @@ cleanup() {
 trap cleanup EXIT
 
 vlab::sync_saved_config "${ip}"
-saved="$(vlab::keep_saved_config "${ip}")"
-[[ -n "${saved}" ]] || vlab::die "${sw}: cannot read the saved configuration"
 snapshot "${snap}" "${patterns[@]}"
 installed=yes
 
@@ -354,7 +365,9 @@ vlab::ssh "${ip}" "docker logs ${VLAB_AGENT_CONTAINER} 2>&1 | grep 'breakout rec
 }
 [[ "$(cdb HGET "'BREAKOUT_CFG|${port}'" brkout_mode)" == "${one}" && "$(cdb HGET "'PORT_QOS_MAP|${port}'" tc_to_queue_map)" == VLAB047 ]] ||
   vlab::die "the rollback did not restore BREAKOUT_CFG|${port} or PORT_QOS_MAP|${port}"
-vlab::check_saved_config "${ip}" "${saved}" || vlab::die "the rolled-back breakout changed the saved configuration"
+# SwitchConfig transactions save the whole running configuration meanwhile,
+# so only the port layout of the saved file is checked.
+saved_layout "${one}" "${port}" || vlab::die "the saved configuration does not hold the previous layout of ${port}"
 appl_back() { [[ "$(db APPL_DB EXISTS "'PORT_TABLE:${port}'")" == 1 && "$(db STATE_DB EXISTS "'PORT_TABLE|${port}'")" == 1 ]]; }
 vlab::wait_for 60 2 "${port} back in APPL_DB and STATE_DB" appl_back || vlab::die "${port} is not back in APPL_DB/STATE_DB"
 sleep 30
@@ -372,8 +385,7 @@ vlab::log "${name}: split; the agent wrote:"$'\n'"${agent_rows}"
 for c in "${children[@]}"; do
   [[ "$(cdb HGET "'PORT_QOS_MAP|${c}'" tc_to_queue_map)" == VLAB047 ]] || vlab::die "no default PORT_QOS_MAP for ${c}"
 done
-vlab::ssh "${ip}" "sudo python3 -c 'import json, sys; d = json.load(open(\"/etc/sonic/config_db.json\")); sys.exit(0 if d.get(\"BREAKOUT_CFG\", {}).get(\"${port}\", {}).get(\"brkout_mode\") == \"${four}\" and \"${children[3]}\" in d.get(\"PORT\", {}) else 1)'" ||
-  vlab::die "the saved configuration does not hold the split"
+saved_layout "${four}" "${children[@]}" || vlab::die "the saved configuration does not hold the split"
 
 # 5. Merge.
 kubectl patch switchportbreakout "${name}" --type merge -p "{\"spec\":{\"mode\":\"${one}\"}}" >/dev/null
