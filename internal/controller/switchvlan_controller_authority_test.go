@@ -6,6 +6,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -644,5 +645,60 @@ func TestSwitchVLANAuthorityWaitsForTheStagedRollout(t *testing.T) {
 	}
 	if len(a.requests) != requests+1 || !a.requests[requests].Delete || len(a.releases) != 1 {
 		t.Fatalf("the deletion did not resume after the release: %#v %#v", a.requests, a.releases)
+	}
+}
+
+// A hold that the staged rollout sets while the agent is read is seen before
+// the write (#177).
+func TestSwitchVLANAuthorityRereadsTheHoldBeforeTheWrite(t *testing.T) {
+	t.Parallel()
+	for _, deleting := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deleting=%t", deleting), func(t *testing.T) {
+			t.Parallel()
+			v, s, a, c, r := authorityFixture(t)
+			if deleting {
+				acquireAuthority(t, r, v, a)
+				got := getAuthorityVLAN(t, c, v)
+				got.Spec.DeletionPolicy = api.VLANDeletionPolicyDelete
+				if err := c.Update(t.Context(), got); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Delete(t.Context(), got); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// Up to the first write: the finalizer and binding are set.
+				if err := authorityReconcile(t, r, v); err != nil {
+					t.Fatal(err)
+				}
+				if len(a.requests) != 0 {
+					t.Fatal("written before the test")
+				}
+			}
+			requests := len(a.requests)
+			a.onAuthorityRead = func() {
+				a.onAuthorityRead = nil
+				sw := &api.Switch{}
+				if err := c.Get(t.Context(), client.ObjectKeyFromObject(s), sw); err != nil {
+					t.Fatal(err)
+				}
+				sw.Status.PendingSwitchConfig = &api.PendingSwitchConfig{Revision: "rev-3", Fabric: "fabric-b", Since: metav1.Now()}
+				if err := c.Update(t.Context(), sw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := authorityReconcile(t, r, v); err != nil {
+				t.Fatal(err)
+			}
+			if len(a.requests) != requests || len(a.releases) != 0 {
+				t.Fatalf("written although the rollout held the switch back meanwhile: %#v %#v", a.requests[requests:], a.releases)
+			}
+			if !deleting {
+				ready := meta.FindStatusCondition(getAuthorityVLAN(t, c, v).Status.Conditions, "Ready")
+				if ready == nil || ready.Reason != vlanReasonRolloutHeld {
+					t.Fatalf("Ready = %#v, want reason %s", ready, vlanReasonRolloutHeld)
+				}
+			}
+		})
 	}
 }

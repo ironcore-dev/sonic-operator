@@ -219,7 +219,11 @@ journal, save and recovery. So:
   back the switch (Switch `status.pendingSwitchConfig`): the `SwitchVLAN`
   reports `Ready=False`, reason `RolloutHeld`, and writes once the switch's batch
   is released. This also holds a deletion with `deletionPolicy: Delete`; a
-  release (`Orphan`) changes no configuration and is not held.
+  release (`Orphan`) changes no configuration and is not held. The manager
+  reads the hold again right before each write. The hold only delays the
+  write: once the batch is released, the write is still made and saved outside
+  the generation. If the rollout halts for good, a held deletion waits until
+  the rollout is resumed, or until `deletionPolicy` is set to `Orphan`.
 
 To get a generation's rollback for a VLAN, use `Owned` instead. Changing a
 delivered `SwitchVLAN` to `Authoritative` in place hands the VLAN over on the
