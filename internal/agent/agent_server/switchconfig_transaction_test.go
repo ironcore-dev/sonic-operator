@@ -38,7 +38,10 @@ type txBackend struct {
 	// failCode is the status code of failOwn's failure; zero is
 	// ALREADY_EXISTS.
 	failCode uint32
-	guard    func(context.Context) error
+	// wait runs before an owner's write; a status it returns fails the
+	// write without writing.
+	wait  map[string]func(context.Context) *agent.Status
+	guard func(context.Context) error
 	// runtime overrides the runtime state of an owner's resource; it is in
 	// effect as soon as it is applied otherwise.
 	runtime map[string]func() (bool, *agent.Status)
@@ -68,6 +71,11 @@ func (b *txBackend) EnsureNetworkResource(ctx context.Context, r *agent.NetworkR
 	if b.guard != nil {
 		if err := b.guard(ctx); err != nil {
 			return nil, agenterrors.NewErrorStatus(agenterrors.SERVER_ERROR, err.Error())
+		}
+	}
+	if wait := b.wait[r.OwnerID]; wait != nil {
+		if st := wait(ctx); st != nil {
+			return nil, st
 		}
 	}
 	b.mu.Lock()
@@ -713,6 +721,62 @@ func TestSwitchConfigTransactionNotReadyEntryDoesNotLatch(t *testing.T) {
 	if out, _ = s.ApplySwitchConfig(onConnection(t.Context(), "c3"), request); out.GetStatus().GetCode() != agenterrors.ROLLED_BACK {
 		t.Fatalf("a failed entry did not latch: %+v", out.GetStatus())
 	}
+}
+
+// A generation whose own entries take most of the apply time, so that a
+// later entry's wait for a lock runs out the time, does not fit into the
+// transaction: it is latched at once like any other failure. A wait for
+// another writer that takes most of the apply time is NOT_READY and is not
+// latched (#180).
+func TestSwitchConfigTransactionTooSlowGenerationLatches(t *testing.T) {
+	const deadline = 800 * time.Millisecond // apply time: 600 ms
+	run := func(t *testing.T, work time.Duration) (*pb.ApplySwitchConfigResponse, txn.Status) {
+		t.Helper()
+		b := &txBackend{applied: map[string]bool{}, saved: map[string]bool{}}
+		dir := filepath.Join(t.TempDir(), "txn")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		e, err := txn.Open(dir, []txn.Group{txGroup{b}}, txn.Options{Clock: &txClock{sec: 10}, Logf: t.Logf, ConfirmSettle: -1, Deadline: deadline})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Recover(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		b.guard = e.Guard
+		s := &proxyServer{SwitchAgent: b, transactions: e}
+		b.wait = map[string]func(context.Context) *agent.Status{
+			// a: the generation's own work.
+			"a": func(context.Context) *agent.Status { time.Sleep(work); return nil },
+			// b: a lock wait that runs out the apply time.
+			"b": func(ctx context.Context) *agent.Status {
+				<-ctx.Done()
+				return agenterrors.NewErrorStatus(agenterrors.NOT_READY, "not written, the switch is busy: "+ctx.Err().Error())
+			},
+		}
+		out, _ := s.ApplySwitchConfig(onConnection(t.Context(), "c1"), switchConfigRequest([2]string{"VRF", "a"}, [2]string{"VRF", "b"}))
+		st, err := e.Status(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b.applied["a"] || b.saved["a"] {
+			t.Fatal("entry a not rolled back, or saved")
+		}
+		return out, st
+	}
+	t.Run("slow", func(t *testing.T) {
+		out, st := run(t, 400*time.Millisecond)
+		if out.GetStatus().GetCode() != agenterrors.ROLLED_BACK || st.Failed == nil {
+			t.Fatalf("a too slow generation was not latched: %+v %+v", out.GetStatus(), st)
+		}
+	})
+	t.Run("busy", func(t *testing.T) {
+		out, st := run(t, 0)
+		if code := out.GetStatus().GetCode(); code == agenterrors.ROLLED_BACK || st.Failed != nil || !strings.Contains(out.GetStatus().GetMessage(), "attempt 1 of") {
+			t.Fatalf("a busy switch latched the generation: %+v %+v", out.GetStatus(), st)
+		}
+	})
 }
 
 // The manager sends entries of a generation awaiting confirmation again,

@@ -141,6 +141,7 @@ func (s *proxyServer) switchConfigPlan(request *pb.ApplySwitchConfigRequest, dig
 		Generation: txn.Generation{UID: request.GetSwitchConfigUid(), Number: request.GetGeneration(), Digest: digest},
 		Groups:     planGroups(request),
 		Apply: func(ctx context.Context) error {
+			began := time.Now()
 			s.baselines.set(digest, s.observeBaseline(ctx, request))
 			// Dropped claims are deleted first, so that their fields are
 			// free for the entries of this generation.
@@ -149,15 +150,20 @@ func (s *proxyServer) switchConfigPlan(request *pb.ApplySwitchConfigRequest, dig
 					return err
 				}
 			}
-			*applied = s.dispatchSwitchConfig(ctx, request)
+			var took []time.Duration
+			*applied, took = s.dispatchSwitchConfigTimed(ctx, request)
 			if (*applied).GetStatus().GetCode() != 0 {
+				message := (*applied).GetStatus().GetMessage()
 				if switchConfigNotReady(*applied) {
+					if switchConfigTooSlow(ctx, time.Since(began), *applied, took) {
+						return fmt.Errorf("the generation does not fit into the transaction's apply time (%s): %s", time.Since(began).Round(time.Second), message)
+					}
 					// Rolled back like any failed apply, but not latched
 					// (up to a bound): the generation is applied again
 					// once the switch is ready.
-					return fmt.Errorf("%w: %s", txn.ErrNotReady, (*applied).GetStatus().GetMessage())
+					return fmt.Errorf("%w: %s", txn.ErrNotReady, message)
 				}
-				return errors.New((*applied).GetStatus().GetMessage())
+				return errors.New(message)
 			}
 			return nil
 		},
@@ -186,6 +192,27 @@ func switchConfigNotReady(out *pb.ApplySwitchConfigResponse) bool {
 		failed++
 	}
 	return failed > 0
+}
+
+// switchConfigTooSlow reports whether a generation whose failed entries were
+// all answered NOT_READY ran out of its apply time by itself rather than
+// because the switch was busy (#180): the apply time ended, and the entries
+// answered NOT_READY took less than half of the time the apply ran. A wait
+// for another writer's lock that runs out the apply time takes most of it;
+// a generation whose own entries took most of it does not fit into the
+// transaction's time and is latched like any other failure, instead of
+// being applied again up to the not-ready bound.
+func switchConfigTooSlow(ctx context.Context, elapsed time.Duration, out *pb.ApplySwitchConfigResponse, took []time.Duration) bool {
+	if ctx.Err() == nil {
+		return false
+	}
+	var waited time.Duration
+	for i, r := range out.GetResults() {
+		if i < len(took) && r.GetStatus().GetCode() == agenterrors.NOT_READY {
+			waited += took[i]
+		}
+	}
+	return waited < elapsed/2
 }
 
 // applySwitchConfigTransaction applies a validated generation through the
