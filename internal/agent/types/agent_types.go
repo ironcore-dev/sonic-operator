@@ -85,6 +85,10 @@ type SwitchDevice struct {
 	SonicOSVersion  string `json:"sonic_os_version"`
 	AsicType        string `json:"asic_type"`
 	Readiness       uint32 `json:"readiness"`
+	// PushDelivery is set by an agent that serves push delivery (it runs
+	// without --switchlet); an agent that runs as switchlet, or predates the
+	// field, leaves it false.
+	PushDelivery bool `json:"push_delivery,omitempty"`
 
 	Status Status `json:"status"`
 }

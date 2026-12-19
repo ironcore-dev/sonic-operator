@@ -13,6 +13,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 )
 
 var (
@@ -342,10 +344,8 @@ func (e *Engine) withExclusiveRecord(ctx context.Context, exclusive func(context
 		if entered || !errors.Is(err, ErrBusy) {
 			return err
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(5 * time.Millisecond):
+		if err := txn.Backoff(ctx, 5*time.Millisecond); err != nil {
+			return err
 		}
 	}
 }

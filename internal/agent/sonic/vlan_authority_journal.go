@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"golang.org/x/sys/unix"
@@ -190,11 +191,9 @@ func (m *SonicAgent) lockVLANAuthorityJournal(ctx context.Context) (*vlanAuthori
 			j.close()
 			return nil, err
 		}
-		select {
-		case <-ctx.Done():
+		if err := txn.Backoff(ctx, 10*time.Millisecond); err != nil {
 			j.close()
-			return nil, ctx.Err()
-		case <-time.After(10 * time.Millisecond):
+			return nil, err
 		}
 	}
 }
