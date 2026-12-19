@@ -231,7 +231,8 @@ EOF
 # "addr DEV ARGS..." and "route DEV ROUTE..." for ip -6 addr/route add.
 # Link-local and temporary addresses and the local and anycast routes the
 # kernel derives from addresses are left out; lifetimes are the remaining
-# ones, and route expiry and nexthop object ids are dropped.
+# ones, and route expiry and nexthop object ids are dropped. A route through
+# a gateway the kernel no longer takes as on-link is added with onlink.
 ipv6_snapshot() {
   vlab::ssh "${ip}" "sudo bash -s -- $(printf '%q' "${IPV6_STATE}")" <<'EOS'
 set -eu
@@ -270,10 +271,12 @@ ipv6_replay() {
   vlab::ssh "${ip}" "sudo bash -s -- $(printf '%q' "${IPV6_STATE}")" <<'EOS'
 set -u
 state="$1"
+# Routes are compared without onlink: see replay.
 norm() {
   ip -6 route show table all dev "$1" |
-    sed -E 's/ expires [0-9]+sec//; s/ nhid [0-9]+//; s/ (linkdown|rt_offload_failed|rt_offload|offload|rt_trap|trap)( |$)/\2/g; s/ +$//'
+    sed -E 's/ expires [0-9]+sec//; s/ nhid [0-9]+//; s/ (linkdown|rt_offload_failed|rt_offload|offload|rt_trap|trap|onlink)( |$)/\2/g; s/ +$//'
 }
+unonlink() { sed -E 's/ onlink( |$)/\1/g' <<<"$1"; }
 has_addr() { ip -6 -o addr show dev "$1" | awk '{print $4}' | grep -qxF -- "$2"; }
 # The kernel adds the link-local routes of an interface whose IPv6 was turned
 # on again; give it a moment before adding anything by hand.
@@ -283,7 +286,16 @@ replay() {
   while read -r kind dev rest; do
     case "${kind}" in
     addr) has_addr "${dev}" "${rest%% *}" || ip -6 addr add ${rest} dev "${dev}" 2>/dev/null ;;
-    route) norm "${dev}" | grep -qxF -- "${rest}" || ip -6 route add ${rest} dev "${dev}" 2>/dev/null ;;
+    route)
+      norm "${dev}" | grep -qxF -- "$(unonlink "${rest}")" && continue
+      ip -6 route add ${rest} dev "${dev}" 2>/dev/null && continue
+      # The lab's static default route via 2001:db8::1 was added while the
+      # kernel took its gateway as on-link; now it refuses it without onlink.
+      case " ${rest} " in
+      *" via "*" onlink "*) ;;
+      *" via "*) ip -6 route add ${rest} onlink dev "${dev}" 2>/dev/null && echo "added with onlink: route ${rest} on ${dev}" >&2 ;;
+      esac
+      ;;
     esac
   done <"${state}"
 }
@@ -294,7 +306,7 @@ missing=0
 while read -r kind dev rest; do
   case "${kind}" in
   addr) has_addr "${dev}" "${rest%% *}" || { echo "not restored: address ${rest%% *} on ${dev}" >&2; missing=1; } ;;
-  route) norm "${dev}" | grep -qxF -- "${rest}" || { echo "not restored: route ${rest} on ${dev}" >&2; missing=1; } ;;
+  route) norm "${dev}" | grep -qxF -- "$(unonlink "${rest}")" || { echo "not restored: route ${rest} on ${dev}" >&2; missing=1; } ;;
   esac
 done <"${state}"
 if [ "${missing}" = 0 ]; then
