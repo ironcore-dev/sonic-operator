@@ -5,7 +5,9 @@ package sonic
 import (
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -221,6 +223,14 @@ func (m *SonicAgent) ReconcilePortBreakout(ctx context.Context, request *agent.P
 		native, after, err = breakoutTargets(db, p, r)
 		if err != nil {
 			return fail(err.Error())
+		}
+		oldNames := slices.Sorted(maps.Keys(p.Modes[currentMode]))
+		users, err := m.breakoutRuntimeUsers(ctx, oldNames, m.breakoutPortOIDs(ctx, oldNames))
+		if err != nil {
+			return fail("cannot read what orchagent holds on the ports: " + err.Error())
+		}
+		if len(users) > 0 {
+			return fail(fmt.Sprintf("breakout of %s waits: orchagent still holds %s, so it would not remove the ports; nothing was changed; retry once they are gone", r.Port, strings.Join(users, ", ")))
 		}
 	}
 	// Verify the old runtime before deleting anything. First adoption still

@@ -176,6 +176,16 @@ names and aliases of the ports the transition deletes or creates:
   changed QoS, mirror sessions, ...) refuses the breakout and is named in the
   message. Remove or move it first.
 
+Removing the configuration is not enough: orchagent removes a port only when
+nothing uses it any more. Before it changes anything, the agent also checks
+what orchagent still holds on the ports it deletes: router interfaces and
+neighbours in APPL_DB (`INTF_TABLE`, `NEIGH_TABLE`), and router interfaces,
+bridge ports and LAG members on the port's OID in ASIC_DB. While any remains,
+for example while the routes through a removed IP are withdrawn, the request
+fails with a message naming them, nothing is changed, and the controller
+retries. Without this check the transition would wait 60 seconds for a port
+orchagent does not remove and roll back.
+
 ### Differences from `config interface breakout`
 
 - The agent keeps `admin_status`, `mtu`, `description`, `alias` and
@@ -186,6 +196,8 @@ names and aliases of the ports the transition deletes or creates:
   port.
 - The agent waits for orchagent through APPL_DB and STATE_DB in addition to
   ASIC_DB, and verifies the result before it saves.
+- The agent does not start while orchagent still uses the ports (see above);
+  the CLI deletes the ports and then fails after its 60-second wait.
 
 ## Not delivered through SwitchConfig
 

@@ -142,7 +142,7 @@ func breakoutRedisFixture(t *testing.T) (*SonicAgent, *redis.Client, *vlanChange
 	rdb := newVLANRedis(t)
 	m, initial, _, _ := breakoutFixture(t)
 	m.clientPool = breakoutRedisPool(t, rdb)
-	m.breakoutSnapshot, m.breakoutCAS, m.verifyBreakoutRuntime, m.breakoutOIDs, m.breakoutRemoved = nil, nil, nil, nil, nil
+	m.breakoutSnapshot, m.breakoutCAS, m.verifyBreakoutRuntime, m.breakoutOIDs, m.breakoutRemoved, m.breakoutBusy = nil, nil, nil, nil, nil, nil
 	for key, fields := range *initial {
 		if err := rdb.HSet(t.Context(), key, fields).Err(); err != nil {
 			t.Fatal(err)
@@ -414,7 +414,7 @@ func TestBreakoutRedisPopulatedAdoption(t *testing.T) {
 	rdb := newVLANRedis(t)
 	m, initial, calls, _ := populatedBreakoutFixture(t)
 	m.clientPool = breakoutRedisPool(t, rdb)
-	m.breakoutSnapshot, m.breakoutCAS, m.verifyBreakoutRuntime, m.breakoutOIDs, m.breakoutRemoved = nil, nil, nil, nil, nil
+	m.breakoutSnapshot, m.breakoutCAS, m.verifyBreakoutRuntime, m.breakoutOIDs, m.breakoutRemoved, m.breakoutBusy = nil, nil, nil, nil, nil, nil
 	for key, fields := range *initial {
 		if err := rdb.HSet(t.Context(), key, fields).Err(); err != nil {
 			t.Fatal(err)
@@ -446,5 +446,47 @@ func TestBreakoutRedisPopulatedAdoption(t *testing.T) {
 	after, _, err := m.readBreakoutDB(t.Context())
 	if status != nil || err != nil || !got.PersistenceVerified || *calls != 0 || !reflect.DeepEqual(before, after) {
 		t.Fatalf("populated Redis adoption: %+v %+v %v calls=%d", got, status, err, *calls)
+	}
+}
+
+// A port that orchagent still uses (a router interface left from a removed
+// IP) is not touched: the request waits, names what holds the port, and
+// proceeds once it is gone.
+func TestBreakoutRedisWaitsForRuntimeUsers(t *testing.T) {
+	m, rdb, _, _, _ := breakoutRedisFixture(t)
+	ctx := t.Context()
+	before := breakoutRedisDump(t, rdb)
+	oid, err := m.breakoutDB("COUNTERS_DB").HGet(ctx, "COUNTERS_PORT_NAME_MAP", "Ethernet0").Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	appl, asic := m.breakoutDB("APPL_DB"), m.breakoutDB("ASIC_DB")
+	rif := "ASIC_STATE:SAI_OBJECT_TYPE_ROUTER_INTERFACE:oid:0x6000000000999"
+	for _, err := range []error{
+		appl.HSet(ctx, "INTF_TABLE:Ethernet0", "NULL", "NULL").Err(),
+		appl.HSet(ctx, "NEIGH_TABLE:Ethernet0:10.0.0.1", "neigh", "00:00:00:00:00:01").Err(),
+		asic.HSet(ctx, rif, "SAI_ROUTER_INTERFACE_ATTR_PORT_ID", oid).Err(),
+		asic.HSet(ctx, "ASIC_STATE:SAI_OBJECT_TYPE_ROUTER_INTERFACE:oid:0x6000000000998", "SAI_ROUTER_INTERFACE_ATTR_PORT_ID", "oid:0x1").Err(),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, status := m.ReconcilePortBreakout(ctx, splitRequest())
+	want := "orchagent still holds APPL_DB INTF_TABLE:Ethernet0, APPL_DB NEIGH_TABLE:Ethernet0:10.0.0.1, ASIC_DB router interface on Ethernet0"
+	if status == nil || got.Pending || !strings.Contains(status.Message, want) {
+		t.Fatalf("busy port: %+v %+v", got, status)
+	}
+	if after := breakoutRedisDump(t, rdb); !reflect.DeepEqual(before, after) {
+		t.Fatal("a waiting breakout changed CONFIG_DB")
+	}
+	if err := appl.Del(ctx, "INTF_TABLE:Ethernet0", "NEIGH_TABLE:Ethernet0:10.0.0.1").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := asic.Del(ctx, rif).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if got, status := m.ReconcilePortBreakout(ctx, splitRequest()); status != nil || !got.PersistenceVerified {
+		t.Fatalf("split once the port is free: %+v %+v", got, status)
 	}
 }

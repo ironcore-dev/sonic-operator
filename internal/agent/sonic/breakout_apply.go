@@ -5,6 +5,7 @@ package sonic
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
@@ -206,7 +207,8 @@ func (m *SonicAgent) breakoutPortOIDs(ctx context.Context, names []string) map[s
 
 // breakoutPortsRemoved reports whether orchagent has removed the ports:
 // ASIC_DB has no port object for a known OID (ConfigMgmtDPB._checkNoPortsInAsicDb),
-// and APPL_DB has no PORT_TABLE entry.
+// and APPL_DB has no PORT_TABLE entry. While a port remains, the error names
+// where.
 func (m *SonicAgent) breakoutPortsRemoved(ctx context.Context, names []string, oids map[string]string) (bool, error) {
 	if m.breakoutRemoved != nil {
 		return m.breakoutRemoved(ctx, names, oids)
@@ -218,7 +220,7 @@ func (m *SonicAgent) breakoutPortsRemoved(ctx context.Context, names []string, o
 				return false, err
 			}
 			if n != 0 {
-				return false, nil
+				return false, fmt.Errorf("ASIC_DB still has port %s (%s)", name, oid)
 			}
 		}
 		n, err := m.breakoutDB("APPL_DB").Exists(ctx, "PORT_TABLE:"+name).Result()
@@ -226,10 +228,65 @@ func (m *SonicAgent) breakoutPortsRemoved(ctx context.Context, names []string, o
 			return false, err
 		}
 		if n != 0 {
-			return false, nil
+			return false, fmt.Errorf("APPL_DB still has PORT_TABLE:%s", name)
 		}
 	}
 	return true, nil
+}
+
+// breakoutRuntimeUsers lists what orchagent still holds on the ports before
+// a transition starts: router interfaces and neighbours in APPL_DB, and
+// router interfaces, bridge ports and LAG members on the port OIDs in
+// ASIC_DB. orchagent does not remove a port that is still referenced, so a
+// breakout started meanwhile would wait for the removal, time out and roll
+// back. The CLI does not check this; ConfigMgmtDPB checks CONFIG_DB only.
+func (m *SonicAgent) breakoutRuntimeUsers(ctx context.Context, names []string, oids map[string]string) ([]string, error) {
+	if m.breakoutBusy != nil {
+		return m.breakoutBusy(ctx, names, oids)
+	}
+	var users []string
+	appl := m.breakoutDB("APPL_DB")
+	for _, name := range names {
+		for _, pattern := range []string{"INTF_TABLE:" + name, "INTF_TABLE:" + name + ":*", "NEIGH_TABLE:" + name + ":*"} {
+			keys, err := appl.Keys(ctx, pattern).Result()
+			if err != nil {
+				return nil, err
+			}
+			for _, k := range keys {
+				users = append(users, "APPL_DB "+k)
+			}
+		}
+	}
+	byOID := map[string]string{}
+	for name, oid := range oids {
+		byOID[oid] = name
+	}
+	if len(byOID) == 0 {
+		slices.Sort(users)
+		return users, nil
+	}
+	asic := m.breakoutDB("ASIC_DB")
+	for _, ref := range []struct{ kind, attr string }{
+		{"ROUTER_INTERFACE", "SAI_ROUTER_INTERFACE_ATTR_PORT_ID"},
+		{"BRIDGE_PORT", "SAI_BRIDGE_PORT_ATTR_PORT_ID"},
+		{"LAG_MEMBER", "SAI_LAG_MEMBER_ATTR_PORT_ID"},
+	} {
+		keys, err := asic.Keys(ctx, "ASIC_STATE:SAI_OBJECT_TYPE_"+ref.kind+":*").Result()
+		if err != nil {
+			return nil, err
+		}
+		for _, k := range keys {
+			v, err := asic.HGet(ctx, k, ref.attr).Result()
+			if err != nil && !errors.Is(err, redis.Nil) {
+				return nil, err
+			}
+			if name := byOID[v]; name != "" {
+				users = append(users, fmt.Sprintf("ASIC_DB %s on %s", strings.ToLower(strings.ReplaceAll(ref.kind, "_", " ")), name))
+			}
+		}
+	}
+	slices.Sort(users)
+	return users, nil
 }
 
 func (m *SonicAgent) waitBreakoutRemoval(ctx context.Context, names []string, oids map[string]string) error {

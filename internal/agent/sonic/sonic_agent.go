@@ -66,6 +66,9 @@ type SonicAgent struct {
 	// APPL_DB reads of the port removal wait, for tests.
 	breakoutOIDs    func(context.Context, []string) map[string]string
 	breakoutRemoved func(context.Context, []string, map[string]string) (bool, error)
+	// breakoutBusy replaces the APPL_DB and ASIC_DB reads of what still uses
+	// the ports before a transition, for tests.
+	breakoutBusy func(context.Context, []string, map[string]string) ([]string, error)
 
 	readDaemons    func(context.Context) (map[string]string, error) // Optional systemd reader, for tests.
 	daemonRestarts ownRestarts

@@ -43,7 +43,7 @@ func TestBreakoutTypedPortOwnership(t *testing.T) {
 			(*initial)["PORT|Ethernet4"]["mtu"] = "9100"
 			(*initial)["BREAKOUT_CFG|Ethernet0"]["brkout_mode"] = "4x25G[10G]"
 			m.clientPool = breakoutRedisPool(t, db)
-			m.breakoutSnapshot, m.breakoutCAS, m.verifyBreakoutRuntime, m.breakoutOIDs, m.breakoutRemoved = nil, nil, nil, nil, nil
+			m.breakoutSnapshot, m.breakoutCAS, m.verifyBreakoutRuntime, m.breakoutOIDs, m.breakoutRemoved, m.breakoutBusy = nil, nil, nil, nil, nil, nil
 			m.networkJournalDir = t.TempDir()
 			if err := os.Chmod(m.networkJournalDir, 0700); err != nil {
 				t.Fatal(err)

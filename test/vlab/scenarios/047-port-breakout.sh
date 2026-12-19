@@ -20,9 +20,10 @@
 #    LOOPBACK_INTERFACE and the default QoS rows do not block
 #    (https://github.com/kubermatic-labs/sonic-operator/issues/157). Nothing
 #    changes.
-# 3. With the port's IP removed, the agent is killed after it deleted the old
-#    PORT entry and before it added the new ones (swss is paused meanwhile, so
-#    the agent waits for orchagent). Restarted, the agent restores the
+# 3. With the port's IP removed and released by orchagent (the agent does not
+#    start while orchagent holds a router interface on the port), the agent
+#    is killed after it deleted the old PORT entry and before it added the
+#    new ones (swss is paused meanwhile, so the agent waits for orchagent). Restarted, the agent restores the
 #    previous layout when it starts and reports the rollback; the same
 #    request is not attempted again.
 # 4. A changed request splits the port; the default QoS row is created for
@@ -144,7 +145,9 @@ dump() {
   vlab::ssh "${ip}" "docker logs --tail 40 ${VLAB_AGENT_CONTAINER} 2>&1 | grep -v GetInterface" >&2 || true
   ports
   # What swss logged about the ports of the parent.
-  vlab::ssh "${ip}" "sudo grep -hE '$(IFS='|'; echo "${children[*]}")' /var/log/syslog /var/log/swss/*.log 2>/dev/null | grep -iE 'orchagent|portmgrd|portsyncd|syncd|buffermgrd' | tail -60" >&2 || true
+  vlab::ssh "${ip}" "sudo grep -hE '$(IFS='|'; echo "${children[*]}")' /var/log/syslog /var/log/swss/*.log 2>/dev/null | grep -iE 'orchagent|portmgrd|portsyncd|syncd|buffermgrd' | grep -vE 'COUNTERS_[A-Z]+_NAME_MAP|does not support' | tail -80" >&2 || true
+  # Why orchagent keeps a port it was asked to remove.
+  vlab::ssh "${ip}" "sudo grep -hiE 'remov|ref.?count|in use' /var/log/syslog 2>/dev/null | grep -iE 'orchagent|syncd' | tail -40" >&2 || true
 }
 # ports logs where each port of the parent is: CONFIG_DB, APPL_DB, STATE_DB,
 # its OID and the ASIC_DB port object.
@@ -348,10 +351,29 @@ for unwanted in BGP_NEIGHBOR LOOPBACK_INTERFACE PORT_QOS_MAP; do
 done
 [[ "$(rows "${children[@]}")" == "${before}" ]] || vlab::die "the refused breakout changed PORT entries"
 
-# 3. Killed between deletion and addition: rolled back.
+# 3. Killed between deletion and addition: rolled back. The request is
+# observed only while the IP goes: the agent does not start while orchagent
+# still holds a router interface or neighbours on the port, and it would
+# wait for them while swss is paused.
+kubectl patch switchportbreakout "${name}" --type merge -p '{"spec":{"managementPolicy":"Observe"}}' >/dev/null
+for key in $(cdb KEYS "'INTERFACE|${port}*'"); do cdb DEL "'${key}'" >/dev/null; done
+released() {
+  [[ -z "$(db APPL_DB KEYS "'INTF_TABLE:${port}*'")$(db APPL_DB KEYS "'NEIGH_TABLE:${port}:*'")" ]] || return 1
+  vlab::ssh "${ip}" "bash -s -- ${port}" <<'EOF2'
+oid=$(sonic-db-cli COUNTERS_DB HGET COUNTERS_PORT_NAME_MAP "$1")
+for k in $(sonic-db-cli ASIC_DB KEYS 'ASIC_STATE:SAI_OBJECT_TYPE_ROUTER_INTERFACE:*'); do
+  [ "$(sonic-db-cli ASIC_DB HGET "$k" SAI_ROUTER_INTERFACE_ATTR_PORT_ID)" != "${oid}" ] || exit 1
+done
+EOF2
+}
+vlab::wait_for 300 5 "orchagent to release ${port}" released || {
+  dump
+  vlab::die "orchagent still holds ${port} after its IP was removed"
+}
+vlab::log "${sw}: orchagent released ${port} after its IP was removed"
 swss_paused=yes
 vlab::ssh "${ip}" "docker pause swss" >/dev/null
-for key in $(cdb KEYS "'INTERFACE|${port}*'"); do cdb DEL "'${key}'" >/dev/null; done
+kubectl patch switchportbreakout "${name}" --type merge -p '{"spec":{"managementPolicy":"Manage"}}' >/dev/null
 deleted() { [[ "$(cdb EXISTS "'PORT|${port}'")" == 0 ]]; }
 vlab::wait_for 300 1 "the agent to delete PORT|${port}" deleted || {
   dump

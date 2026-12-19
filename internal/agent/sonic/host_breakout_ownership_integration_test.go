@@ -61,6 +61,7 @@ func TestStandaloneHostBreakoutRecoveryRetainsTypedPortExclusion(t *testing.T) {
 					m.resolveBreakout = bm.resolveBreakout
 					m.breakoutOIDs = bm.breakoutOIDs
 					m.breakoutRemoved = bm.breakoutRemoved
+					m.breakoutBusy = bm.breakoutBusy
 					m.verifyBreakoutRuntime = bm.verifyBreakoutRuntime
 					p, err := m.resolveBreakout(t.Context(), "Ethernet0", nil)
 					if err != nil {

@@ -75,6 +75,7 @@ func breakoutFixture(t *testing.T) (*SonicAgent, *vlanChangeDB, *int, *int) {
 		return out
 	}
 	m.breakoutRemoved = func(context.Context, []string, map[string]string) (bool, error) { return true, nil }
+	m.breakoutBusy = func(context.Context, []string, map[string]string) ([]string, error) { return nil, nil }
 	return m, &db, &calls, saves
 }
 
@@ -610,5 +611,27 @@ func TestBreakoutPlatformValidation(t *testing.T) {
 				t.Fatal("unsafe platform capability accepted")
 			}
 		})
+	}
+}
+
+func TestBreakoutWaitsForRuntimeUsers(t *testing.T) {
+	m, db, calls, saves := breakoutFixture(t)
+	before := cloneBreakoutDB(*db)
+	m.breakoutBusy = func(_ context.Context, names []string, oids map[string]string) ([]string, error) {
+		if !reflect.DeepEqual(names, []string{"Ethernet0"}) || oids["Ethernet0"] == "" {
+			t.Errorf("checked %v %v", names, oids)
+		}
+		return []string{"APPL_DB INTF_TABLE:Ethernet0", "ASIC_DB router interface on Ethernet0"}, nil
+	}
+	got, status := m.ReconcilePortBreakout(t.Context(), splitRequest())
+	if status == nil || got.Pending || !strings.Contains(status.Message, "orchagent still holds APPL_DB INTF_TABLE:Ethernet0, ASIC_DB router interface on Ethernet0") || *calls != 0 || *saves != 0 {
+		t.Fatalf("busy ports: %+v %+v calls=%d", got, status, *calls)
+	}
+	if !reflect.DeepEqual(before, *db) {
+		t.Fatal("a waiting breakout changed CONFIG_DB")
+	}
+	m.breakoutBusy = func(context.Context, []string, map[string]string) ([]string, error) { return nil, nil }
+	if got, status := m.ReconcilePortBreakout(t.Context(), splitRequest()); status != nil || !got.PersistenceVerified {
+		t.Fatalf("the same request once the ports are free: %+v %+v", got, status)
 	}
 }
