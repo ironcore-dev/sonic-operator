@@ -584,6 +584,29 @@ func (r *CSRApproverReconciler) reconcileDeleted(ctx context.Context, name strin
 	return errors.Join(errs...)
 }
 
+// otherRequestMayBeIssued returns the name of an enrollment request of
+// Switch sw other than the one with UID except that asks for sw's identity at
+// generation gen and for which a certificate was or may still be issued
+// (certificateMayBeIssued), or "". It lists uncached: an approval or a
+// certificate may be newer than the cache.
+func (r *CSRApproverReconciler) otherRequestMayBeIssued(ctx context.Context, sw *api.Switch, gen int64, except types.UID) (string, error) {
+	csrs := &certificatesv1.CertificateSigningRequestList{}
+	if err := r.APIReader.List(ctx, csrs, client.MatchingLabels{enrollment.CSRLabelEnrollment: "true"}); err != nil {
+		return "", fmt.Errorf("listing the enrollment requests of switch %q: %w", sw.Name, err)
+	}
+	for i := range csrs.Items {
+		c := &csrs.Items[i]
+		if c.UID == except || c.Annotations[enrollment.CSRAnnotationSwitch] != sw.Name ||
+			enrollment.ClassifyCSR(c, r.EnrollmentRequester) != enrollment.CSREnrollment {
+			continue
+		}
+		if certificateMayBeIssued(c) && asksForGeneration(enrollment.RequestedSwitchIdentities(c.Spec.Request), sw, gen) {
+			return c.Name, nil
+		}
+	}
+	return "", nil
+}
+
 // withdrawGrant takes back the enrolled generation the approver recorded
 // for enrollment request csr before it approved it, when csr is denied
 // instead: the approver restarted between the grant and the approval, and
@@ -595,7 +618,10 @@ func (r *CSRApproverReconciler) reconcileDeleted(ctx context.Context, name strin
 // removed. Nothing changes unless status.pendingEnrollmentGrant names csr
 // (by UID) and the enrolled generation is still the one recorded for it: an
 // approved request of the generation removes the marker (settlePendingGrant),
-// and a later grant moves it to its own request (grant).
+// and a later grant moves it to its own request (grant). Nor does it when
+// another request of the switch's identity at that generation still exists
+// and has, or may still get, a certificate (otherRequestMayBeIssued): then
+// only the marker is removed.
 func (r *CSRApproverReconciler) withdrawGrant(ctx context.Context, sw *api.Switch, csr *certificatesv1.CertificateSigningRequest) error {
 	if sw == nil {
 		return nil
@@ -614,8 +640,17 @@ func (r *CSRApproverReconciler) withdrawGrant(ctx context.Context, sw *api.Switc
 		original := current.DeepCopy()
 		current.Status.PendingEnrollmentGrant = nil
 		if current.Status.EnrolledProvisioningGeneration == p.ProvisioningGeneration {
-			current.Status.EnrolledProvisioningGeneration = p.PreviousEnrolledProvisioningGeneration
-			withdrawn = p
+			// Another request of the generation for which a certificate was
+			// or may still be issued uses the recorded generation: only the
+			// marker goes (kubermatic-labs/sonic-operator#196).
+			other, err := r.otherRequestMayBeIssued(ctx, current, p.ProvisioningGeneration, csr.UID)
+			if err != nil {
+				return err
+			}
+			if other == "" {
+				current.Status.EnrolledProvisioningGeneration = p.PreviousEnrolledProvisioningGeneration
+				withdrawn = p
+			}
 		}
 		return r.Status().Patch(ctx, current, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))
 	})
@@ -653,8 +688,10 @@ func (r *CSRApproverReconciler) grant(ctx context.Context, sw *api.Switch, csr *
 	gen := sw.Spec.ProvisioningGeneration
 	var recorded bool
 	var previous int64
+	// clearedGone is the marker cleared because the request it named is gone.
+	var clearedGone *api.PendingEnrollmentGrant
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		recorded = false
+		recorded, clearedGone = false, nil
 		current := &api.Switch{}
 		if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(sw), current); err != nil {
 			return err
@@ -683,11 +720,14 @@ func (r *CSRApproverReconciler) grant(ctx context.Context, sw *api.Switch, csr *
 				// does if that request is gone: a certificate may have been
 				// issued for it, and its record may be lost with a restart
 				// of the approver (kubermatic-labs/sonic-operator#196).
-				inUse, err := r.markedRequestMayBeInUse(ctx, p)
+				inUse, gone, err := r.markedRequestMayBeInUse(ctx, p)
 				if err != nil {
 					return err
 				}
 				if inUse {
+					if gone {
+						clearedGone = p
+					}
 					current.Status.PendingEnrollmentGrant = nil
 				} else {
 					current.Status.PendingEnrollmentGrant = pendingGrantFor(csr, gen, p.PreviousEnrolledProvisioningGeneration)
@@ -714,6 +754,14 @@ func (r *CSRApproverReconciler) grant(ctx context.Context, sw *api.Switch, csr *
 	})
 	if err != nil {
 		return err
+	}
+	if clearedGone != nil {
+		// Nothing can take this generation back any more: report it, so
+		// that an operator who knows the gone request was never issued a
+		// certificate can bump the provisioning generation.
+		r.event(sw, corev1.EventTypeWarning, "EnrollmentGrantMarkerCleared",
+			"CertificateSigningRequest %s, for which provisioning generation %d was recorded before its approval, no longer exists; a certificate may have been issued for it, so the generation stays enrolled even if %s is denied. Bump spec.provisioningGeneration if %s never got a certificate",
+			clearedGone.CertificateSigningRequest, clearedGone.ProvisioningGeneration, csr.Name, clearedGone.CertificateSigningRequest)
 	}
 	granted := sw
 	if err := r.Access.Grant(ctx, granted); err != nil {
@@ -753,15 +801,20 @@ func (r *CSRApproverReconciler) grant(ctx context.Context, sw *api.Switch, csr *
 // be issued for it (certificateMayBeIssued). It is false only for a request
 // that still exists and will never get a certificate. It reads uncached: the
 // approval may be newer than the cache.
-func (r *CSRApproverReconciler) markedRequestMayBeInUse(ctx context.Context, p *api.PendingEnrollmentGrant) (bool, error) {
+//
+// gone reports that the request no longer exists.
+func (r *CSRApproverReconciler) markedRequestMayBeInUse(ctx context.Context, p *api.PendingEnrollmentGrant) (inUse, gone bool, err error) {
 	named := &certificatesv1.CertificateSigningRequest{}
 	if err := r.APIReader.Get(ctx, client.ObjectKey{Name: p.CertificateSigningRequest}, named); err != nil {
 		if apierrors.IsNotFound(err) {
-			return true, nil
+			return true, true, nil
 		}
-		return false, err
+		return false, false, err
 	}
-	return string(named.UID) != p.UID || certificateMayBeIssued(named), nil
+	if string(named.UID) != p.UID {
+		return true, true, nil
+	}
+	return certificateMayBeIssued(named), false, nil
 }
 
 // ungrant takes back a recorded enrolled generation after writing the

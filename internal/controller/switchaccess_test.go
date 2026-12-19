@@ -1458,9 +1458,29 @@ var _ = Describe("Switch API access", Ordered, func() {
 		_, err := stoppedBeforeApproval(approverClient, "").Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: r2}})
 		Expect(err).To(HaveOccurred())
 		Expect(getSwitch(s.name).Status.PendingEnrollmentGrant).To(BeNil())
+		Expect(recorder.has(s.name, "EnrollmentGrantMarkerCleared")).To(BeTrue(), "clearing the marker of a gone request is not reported")
 
 		decide(r2, certificatesv1.CertificateDenied)
 		reconcileCSR(r2)
+		keepsGrant(s, s.name)
+	})
+
+	// kubermatic-labs/sonic-operator#196 (review N3): the marker names R0. R1
+	// of the same generation is approved and issued; then R0 is approved and
+	// failed by the signer, and R0 is reconciled before R1. R0 never got a
+	// certificate, but R1's certificate uses the recorded generation: only the
+	// marker goes.
+	It("does not take back a grant that another issued request of the generation uses", func() {
+		s := newSwitch("access-other-issued", "198.51.100.133", "")
+		r0 := grantedNotApproved(s)
+		reopen(s.name, "again")
+		r1 := enroll(s)
+		Expect(r1).NotTo(Equal(r0))
+		decide(r1, certificatesv1.CertificateApproved)
+		issue(r1)
+		decide(r0, certificatesv1.CertificateApproved)
+		decide(r0, certificatesv1.CertificateFailed)
+		reconcileCSR(r0)
 		keepsGrant(s, s.name)
 	})
 
