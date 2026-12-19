@@ -60,6 +60,13 @@ var ContainerKinds = map[string]string{
 	"FRRMigration":  "FRR configuration, daemons, routes and rendered startup files (vtysh, supervisorctl, python3 in bgp)",
 }
 
+// uncheckedWithoutContainer are the ContainerKinds whose preflight can pass
+// without a container (a StaticRoute, a BGPPeer created down, BGP fields
+// already in CONFIG_DB, a DHCPRelay before its activation probe). Without
+// container access a write of one is refused before anything is written
+// (networkResource); the other kinds' preflight already fails then.
+var uncheckedWithoutContainer = map[string]bool{"StaticRoute": true, "BGP": true, "BGPPeer": true, "DHCPRelay": true}
+
 type containerAccessKey struct{}
 
 // programHookKey lets tests see every program a check would start.

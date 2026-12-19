@@ -853,8 +853,10 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	// is written when container access is off: written without them it
 	// would be confirmed and saved unverified (a StaticRoute, a BGPPeer
 	// created down, BGP fields already in CONFIG_DB) or fail only at its
-	// activation (DHCPRelay). Recovery and a resave write nothing new.
-	if needs := ContainerKinds[r.Kind]; needs != "" && !resave && !containerChecksOn(ctx) {
+	// activation (DHCPRelay). Recovery and a resave write nothing new. The
+	// other container kinds are refused by their own preflight, which needs
+	// the container. A planner of a test (planNetwork) fakes the checks.
+	if needs := ContainerKinds[r.Kind]; needs != "" && uncheckedWithoutContainer[r.Kind] && m.planNetwork == nil && !resave && !containerChecksOn(ctx) {
 		return fail("network preflight failed: nothing written: " + r.Kind + " is checked through " + needs + ", which " + ErrContainerAccessOff.Error())
 	}
 	if record == nil && p.AdoptNeedsContainer && !containerAccessOn(ctx) {
