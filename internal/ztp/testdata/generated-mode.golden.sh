@@ -39,7 +39,35 @@ systemctl enable --now onieboot.mount
 systemctl enable --now sonic-operator-onie-install.service
 
 config hostname 'switch-1.lab.example'
-config save -y
+# Persist only the hostname. Saving the whole running configuration would also
+# write a SwitchConfig generation that is applied but not confirmed yet, and a
+# rollback would then not undo it after a reboot.
+python3 - 'switch-1.lab.example' <<'EOF'
+import json, os, sys
+path, hostname = "/etc/sonic/config_db.json", sys.argv[1]
+with open(path) as f:
+    before = os.fstat(f.fileno())
+    data = json.load(f)
+meta = data.setdefault("DEVICE_METADATA", {}).setdefault("localhost", {})
+if meta.get("hostname") == hostname:
+    sys.exit(0)
+meta["hostname"] = hostname
+tmp = path + ".sonic-operator-ztp"
+with open(tmp, "w") as f:
+    json.dump(data, f, indent=4, sort_keys=True)
+    f.flush()
+    os.fsync(f.fileno())
+os.chmod(tmp, before.st_mode & 0o7777)
+os.chown(tmp, before.st_uid, before.st_gid)
+now = os.stat(path)
+if (now.st_ino, now.st_size, now.st_mtime_ns) != (before.st_ino, before.st_size, before.st_mtime_ns):
+    os.unlink(tmp)
+    sys.exit("sonic-operator: " + path + " changed while the hostname was persisted; run the script again")
+os.rename(tmp, path)
+dir_fd = os.open(os.path.dirname(path), os.O_RDONLY)
+os.fsync(dir_fd)
+os.close(dir_fd)
+EOF
 
 # containers
 if ! (

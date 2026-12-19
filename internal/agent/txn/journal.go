@@ -367,3 +367,22 @@ func (s *store) removeSnapshots(keep *Entry) error {
 	}
 	return nil
 }
+
+// InFlight returns the transaction in flight in the journal directory dir,
+// or nil. It reads the journal without taking its lock: the journal is only
+// ever replaced by an atomic rename, and the engine holds the lock for the
+// whole apply, so waiting for it would wait for the transaction. It is for
+// writers outside the agent that must not start while a transaction runs,
+// such as the artifact supervisor: a change made meanwhile would refuse the
+// transaction's next entry, or be undone by its rollback.
+func InFlight(dir string) (*Entry, error) {
+	if err := secureDir(dir); err != nil {
+		return nil, err
+	}
+	s := store{dir: filepath.Clean(dir)}
+	st, err := s.load()
+	if err != nil {
+		return nil, err
+	}
+	return st.Entry, nil
+}

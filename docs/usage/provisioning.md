@@ -55,8 +55,13 @@ data:
 
 Set `--ztp-mode=generated` to render the entire ZTP script from the matching
 `Switch` object. No ConfigMap script is read in this mode. The generated script
-configures the hostname, saves SONiC configuration, writes any requested global
-credential, and starts declared Docker containers.
+configures the hostname, writes any requested global credential, and starts
+declared Docker containers. It saves only the hostname to
+`/etc/sonic/config_db.json`, and leaves the file alone when the hostname is
+already saved. It never runs `config save`: when the script runs again on an
+enrolled switch, a SwitchConfig generation may be applied but not confirmed,
+and saving the whole running configuration would make it survive its rollback
+after a reboot.
 
 ```yaml
 apiVersion: sonic.k8c.io/v1alpha1
@@ -578,7 +583,20 @@ writes the switch's Lease, Role and RoleBinding in `sonic-switches`, so the
 new certificate works at once; if writing the RBAC fails, it takes the
 generation back and leaves the request pending to try again, and raises an
 `EnrollmentAccessFailed` warning on the Switch with the cause (at most once
-every 5 minutes per Switch while the failure persists). An operator's
+every 5 minutes per Switch while the failure persists). Until the request is
+approved, `status.pendingEnrollmentGrant` names it and the generation
+recorded before; if the approver stops in between and the request is denied
+when it is checked again (its window was replaced meanwhile, for example),
+or if someone else denies it, the signer fails it or it is deleted before
+it was approved, the approver sets `status.enrolledProvisioningGeneration`
+back, removes the access it wrote for it and raises an
+`EnrollmentGrantWithdrawn` warning, so the Switch never shows a generation
+for which no certificate was issued. A request that was approved, by the
+approver or anyone else, never has its access taken back this way; only
+the marker is removed. The approver learns of a deletion from its watch, so
+a request deleted while the approver is not running leaves the marker and
+the generation in place until the switch's next enrollment.
+An operator's
 approval is followed by the same RBAC only if the request passes the same
 checks. A pending request is checked again whenever its Switch's spec or
 annotations change, so bumping `spec.provisioningGeneration`, reopening the
@@ -618,7 +636,15 @@ can stop the hand-over. Every other write of the approver resets the
 metadata the same way, so an annotation (`kubectl annotate`, the
 last-applied-configuration of `kubectl apply`), a label or a finalizer on a
 per-switch object is removed with the next drift repair (every 10 minutes)
-instead of blocking it. On the Lease of the current Switch the one
+instead of blocking it. Drift repair is one pass over all switches: it lists
+the Roles and RoleBindings in `sonic-switches`, the ClusterRoles and
+ClusterRoleBindings and the Switches once, from kube-apiserver, and
+reconciles only the switches whose access differs from what a reconcile
+would leave (an object changed, missing or extra, the Lease's metadata, or
+the condition `AccessRevocationIncomplete` set), and the switches whose
+Switch is gone. A grant or revocation itself, on a change of the Switch or
+of its enrollment, still lists the four kinds when it runs, so that it
+misses no object written just before. On the Lease of the current Switch the one
 annotation the switchlet writes, `sonic.k8c.io/client-certificate-not-after`,
 is kept as it is; every other annotation is drift.
 
@@ -736,6 +762,20 @@ Until the switch has moved, a renewal is approved on the old RoleBinding if
 it binds exactly the renewing identity. A binding of another name that refers to an
 old Role grants nothing once that Role is removed, because it is never
 written again.
+
+The old names are not unique to the switch: `<name>` is any name in
+`sonic-switches`. An object under them counts as the switch's only if it, or
+the role a binding there refers to, carries the per-switch labels or an
+owner reference to a Switch of that name, or if it binds an identity of the
+switch. A binding that binds no identity of the switch, under `<name>` or
+any other name, whose role `<name>` (or `sonic-switch-renewal-<name>`)
+carries neither is left alone and does not hold up the grant, but it is
+reported (condition `AccessRevocationIncomplete`, reason
+`AccessRevocationIncomplete`, naming the binding) for as long as that role
+exists: it may be the switch's old access whose labels and owner reference
+someone removed, which still gives its subjects what the old role grants,
+or objects of someone else's that happen to have the switch's name. Check
+them, and delete them if they are left over.
 
 The switch's own writes are confined by two more ValidatingAdmissionPolicies
 in `config/switch-access/switch_policy.yaml`, for the group

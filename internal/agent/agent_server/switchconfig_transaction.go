@@ -151,6 +151,12 @@ func (s *proxyServer) switchConfigPlan(request *pb.ApplySwitchConfigRequest, dig
 			}
 			*applied = s.dispatchSwitchConfig(ctx, request)
 			if (*applied).GetStatus().GetCode() != 0 {
+				if switchConfigNotReady(*applied) {
+					// Rolled back like any failed apply, but not latched
+					// (up to a bound): the generation is applied again
+					// once the switch is ready.
+					return fmt.Errorf("%w: %s", txn.ErrNotReady, (*applied).GetStatus().GetMessage())
+				}
 				return errors.New((*applied).GetStatus().GetMessage())
 			}
 			return nil
@@ -161,6 +167,25 @@ func (s *proxyServer) switchConfigPlan(request *pb.ApplySwitchConfigRequest, dig
 			return err
 		},
 	}
+}
+
+// switchConfigNotReady reports whether a generation failed only because the
+// switch was not ready for some of its entries: every entry that was
+// attempted and failed was answered NOT_READY, which means that nothing of
+// it was written. Entries that were not attempted (the apply time ran out
+// while an entry waited) do not count.
+func switchConfigNotReady(out *pb.ApplySwitchConfigResponse) bool {
+	failed := 0
+	for _, r := range out.GetResults() {
+		if !r.GetAttempted() || r.GetStatus().GetCode() == 0 {
+			continue
+		}
+		if r.GetStatus().GetCode() != agenterrors.NOT_READY {
+			return false
+		}
+		failed++
+	}
+	return failed > 0
 }
 
 // applySwitchConfigTransaction applies a validated generation through the
@@ -178,6 +203,14 @@ func (s *proxyServer) switchConfigPlan(request *pb.ApplySwitchConfigRequest, dig
 // the transaction in flight when it contains every one of its entries
 // unchanged and the same ownership; it is then applied as a new
 // transaction.
+//
+// A confirm-only request (confirm_only) never starts a transaction: it
+// confirms the transaction in flight that it matches or contains, and is
+// answered NOT_IN_FLIGHT, with nothing written, when there is none, for
+// example because an agent restart rolled it back. The controller sends
+// such a request when it carries entries that it could not check again in
+// this round (#179): a new transaction of them would be guarded only by the
+// switch's own checks.
 func (s *proxyServer) applySwitchConfigTransaction(ctx context.Context, request *pb.ApplySwitchConfigRequest) *pb.ApplySwitchConfigResponse {
 	digest, err := switchConfigDigest(request)
 	if err != nil {
@@ -185,13 +218,26 @@ func (s *proxyServer) applySwitchConfigTransaction(ctx context.Context, request 
 	}
 	conn := hostConnection(ctx)
 	if prior, priorDigest := s.inflight.containedIn(request, digest); prior != nil {
-		if out := s.confirmContained(ctx, request, prior, priorDigest, conn); out != nil {
+		out, confirmed := s.confirmContained(ctx, request, prior, priorDigest, conn)
+		switch {
+		case out != nil:
 			return out
+		case confirmed && request.GetConfirmOnly():
+			return s.confirmedOnly(ctx, request, prior)
 		}
 	}
 	round := s.prepareOwnership(request)
 	var applied, verified *pb.ApplySwitchConfigResponse
-	report, err := s.transactions.Apply(withManagementCandidate(ctx, request), s.switchConfigPlan(request, digest, round, &applied, &verified), conn)
+	plan := s.switchConfigPlan(request, digest, round, &applied, &verified)
+	var report txn.Report
+	if request.GetConfirmOnly() {
+		report, err = s.transactions.Confirm(withManagementCandidate(ctx, request), plan, conn)
+		if errors.Is(err, txn.ErrNotInFlight) {
+			return switchConfigNotInFlight(request, fmt.Sprintf("generation %d is not in flight with these entries, and the request is confirm-only; it is not applied as a new transaction", request.GetGeneration()))
+		}
+	} else {
+		report, err = s.transactions.Apply(withManagementCandidate(ctx, request), plan, conn)
+	}
 	if err != nil && report.Outcome == "" {
 		return switchConfigNotAttempted(request, "transaction: "+err.Error())
 	}
@@ -226,9 +272,9 @@ func (s *proxyServer) applySwitchConfigTransaction(ctx context.Context, request 
 
 // confirmContained confirms the in-flight transaction of prior with request,
 // which contains all of prior. It returns nil when request is to be applied
-// itself: prior was confirmed now, or is no longer in flight. Otherwise it
-// returns the answer to request.
-func (s *proxyServer) confirmContained(ctx context.Context, request, prior *pb.ApplySwitchConfigRequest, priorDigest, conn string) *pb.ApplySwitchConfigResponse {
+// itself: prior was confirmed now (confirmed), or is no longer in flight.
+// Otherwise it returns the answer to request.
+func (s *proxyServer) confirmContained(ctx context.Context, request, prior *pb.ApplySwitchConfigRequest, priorDigest, conn string) (out *pb.ApplySwitchConfigResponse, confirmed bool) {
 	round := s.prepareOwnership(prior)
 	var applied, verified *pb.ApplySwitchConfigResponse
 	report, err := s.transactions.Confirm(ctx, s.switchConfigPlan(prior, priorDigest, round, &applied, &verified), conn)
@@ -237,24 +283,45 @@ func (s *proxyServer) confirmContained(ctx context.Context, request, prior *pb.A
 	}
 	switch {
 	case errors.Is(err, txn.ErrNotInFlight):
-		return nil
+		return nil, false
 	case err != nil && report.Outcome == "":
-		return switchConfigNotAttempted(request, "transaction: "+err.Error())
+		return switchConfigNotAttempted(request, "transaction: "+err.Error()), false
 	case report.Outcome == txn.OutcomeApplied:
 		if err := s.recordAppliedOwnership(ctx, prior, round); err != nil {
 			out, _ := s.verifySwitchConfig(ctx, request)
 			out.Status = &pb.Status{Code: agenterrors.SERVER_ERROR, Message: err.Error()}
-			return out
+			return out, true
 		}
-		return nil
+		return nil, true
 	}
 	// Report the in-flight transaction's outcome on this request's entries;
 	// nothing of this request beyond it was applied.
-	out, _ := s.verifySwitchConfig(ctx, request)
+	out, _ = s.verifySwitchConfig(ctx, request)
 	if round != nil {
 		out.Ownership = round.state()
 	}
-	return switchConfigTransactionResponse(out, request, report, err)
+	return switchConfigTransactionResponse(out, request, report, err), false
+}
+
+// confirmedOnly answers a confirm-only request that confirmed the
+// transaction of prior, which it contains: the entries beyond prior were not
+// applied, so the request is answered NOT_IN_FLIGHT with the state of every
+// entry, and those entries as not attempted.
+func (s *proxyServer) confirmedOnly(ctx context.Context, request, prior *pb.ApplySwitchConfigRequest) *pb.ApplySwitchConfigResponse {
+	confirmed := map[string]bool{}
+	for _, e := range prior.GetEntries() {
+		confirmed[e.GetSource()] = true
+	}
+	message := fmt.Sprintf("confirmed the transaction of generation %d in flight; the request's other entries were not applied, because it is confirm-only", request.GetGeneration())
+	out, _ := s.verifySwitchConfig(ctx, request)
+	for _, r := range out.GetResults() {
+		if !confirmed[r.GetSource()] {
+			r.Attempted = false
+			r.Status = &pb.Status{Code: agenterrors.NOT_IN_FLIGHT, Message: "not attempted: " + message}
+		}
+	}
+	out.Status = &pb.Status{Code: agenterrors.NOT_IN_FLIGHT, Message: message}
+	return out
 }
 
 // recordAppliedOwnership saves the ownership record of an applied
@@ -275,6 +342,16 @@ func switchConfigNotAttempted(request *pb.ApplySwitchConfigRequest, message stri
 	out := &pb.ApplySwitchConfigResponse{Status: &pb.Status{Code: agenterrors.SERVER_ERROR, Message: message}, Generation: request.GetGeneration()}
 	for _, entry := range request.GetEntries() {
 		out.Results = append(out.Results, &pb.SwitchConfigEntryResult{Source: entry.GetSource(), Status: &pb.Status{Code: agenterrors.SERVER_ERROR, Message: "not attempted: " + message}})
+	}
+	return out
+}
+
+// switchConfigNotInFlight answers a confirm-only request that confirmed
+// nothing, with NOT_IN_FLIGHT; none of its entries was attempted.
+func switchConfigNotInFlight(request *pb.ApplySwitchConfigRequest, message string) *pb.ApplySwitchConfigResponse {
+	out := &pb.ApplySwitchConfigResponse{Status: &pb.Status{Code: agenterrors.NOT_IN_FLIGHT, Message: message}, Generation: request.GetGeneration()}
+	for _, entry := range request.GetEntries() {
+		out.Results = append(out.Results, &pb.SwitchConfigEntryResult{Source: entry.GetSource(), Status: &pb.Status{Code: agenterrors.NOT_IN_FLIGHT, Message: "not attempted: " + message}})
 	}
 	return out
 }

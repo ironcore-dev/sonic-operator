@@ -40,6 +40,20 @@ const (
 	// object (the controller's recovery finalizer, or a later delivery that
 	// carries the object). Nothing was written.
 	NETWORK_OPERATION_PENDING = 305
+	// NOT_READY: the switch was not ready for the entry yet, and nothing of
+	// the entry was written: a lock that another writer held past the
+	// apply time, an artifact operation that started meanwhile, or a
+	// runtime precondition such as a data-plane route that is down. Within
+	// a transaction the generation is rolled back without being latched,
+	// up to a bound, so that a later delivery applies it again.
+	NOT_READY = 306
+	// NOT_IN_FLIGHT: the request was confirm-only (confirm_only) and no
+	// transaction of its generation whose entries it carries unchanged is in
+	// flight, for example because an agent restart rolled it back. Nothing
+	// was written; the request is not applied as a new transaction. When
+	// the request carried more entries than the transaction it confirmed,
+	// the others were not applied either.
+	NOT_IN_FLIGHT = 307
 )
 
 func NewErrorStatus(code uint32, message string) *agent.Status {

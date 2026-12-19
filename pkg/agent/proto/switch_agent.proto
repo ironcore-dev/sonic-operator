@@ -261,6 +261,15 @@ message ApplySwitchConfigRequest {
   // longer drives recovery of the delivered kinds
   // (--switchconfig-recovery-on-switch).
   bool require_transaction = 5;
+  // ConfirmOnly asks the agent only to confirm the transaction of this
+  // generation that is in flight and whose entries the request carries
+  // unchanged. The agent never starts a transaction for such a request and
+  // writes nothing else: when no such transaction is in flight, for example
+  // because it was rolled back after an agent restart, it answers
+  // NOT_IN_FLIGHT and nothing is written. The manager sets it when it sends
+  // again entries that it could not check again in this round, and only to
+  // an agent that reported confirm_only_supported.
+  bool confirm_only = 6;
 }
 
 // The ownership claims of one SwitchConfig generation.
@@ -316,6 +325,10 @@ message ApplySwitchConfigResponse {
   // Transactional is set when the generation went through the agent's
   // transaction engine, which completes or rolls back its own journal.
   bool transactional = 7;
+  // ConfirmOnlySupported is set by an agent that honours confirm_only. An
+  // agent that does not set it ignores the field and would apply such a
+  // request as a new transaction.
+  bool confirm_only_supported = 8;
 }
 
 // The interface service definition.

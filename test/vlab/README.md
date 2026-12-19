@@ -140,7 +140,7 @@ the next.
 | `055-switchlet-show` | The switchlet leaf from `050` is restarted with `--switchlet-commands` and SONiC container access (the Docker socket mounted). `kubectl sonic show SWITCH bgp-summary` and `ip-route` return FRR's JSON from `vtysh` in the `bgp` container, run through the Docker Engine API: the published agent image has no docker CLI. The switchlet is then restarted as `050` left it. Needs `VLAB_ENROLLMENT=1`; skipped otherwise, and when the agent image has a docker CLI |
 | `060-revocation` | Bumping `spec.provisioningGeneration` of the switchlet leaf cuts the old identity's access at once (403 for the switch's own SwitchConfig and Lease, no RBAC grant left). The switchlet logs the refused Lease renewal and the manager reports `SwitchletConnected` False. A generation written after the revocation does not reach the switch, and the other switches still apply new generations by push. ZTP in the new window lets the running switchlet re-enroll as the next identity, which applies the generation it missed |
 | `070-certificate-rotation` | With 10-minute certificates the switchlet renews its certificate through its renewal request before the old one expires; the manager reports it connected and the Lease renewed without a gap until a minute after the old certificate expired, and a new generation applies with the new certificate. Hands the leaf back to push delivery, revokes its switchlet identity and adds and removes a VRF by push, checked in CONFIG_DB |
-| `080-upgrade` | Placeholder, switchlet and watchdog artifacts |
+| `080-upgrade` | On a spine, the docker agent is replaced by the agent built from this checkout running natively from the unit the artifact lifecycle generates. A `SwitchArtifact` (`managementPolicy: Manage`, `AgentRestart`) declares the bootstrap (the supervisor and a baseline policy for the lab's image that accepts the agent builds A and B) and bundle A, which is confirmed. Declaring binary B restarts the agent under the supervisor and is confirmed over a fresh mTLS connection. A bundle with a TLS pair from another CA is installed, never confirmed and rolled back by the supervisor within the five-minute deadline; the switch serves B with the lab certificate again and the controller does not stage the candidate again. A new generation with the confirmed content is confirmed. The switchlet as an artifact ([#167](https://github.com/kubermatic-labs/sonic-operator/issues/167)), the watchdog upgraded separately ([#168](https://github.com/kubermatic-labs/sonic-operator/issues/168)) and batches that pause on a bad artifact ([#169](https://github.com/kubermatic-labs/sonic-operator/issues/169)) do not exist yet; the scenario logs a `SKIP part` line for each. At the end the docker agent runs again. Needs the manager with `--observe-only=false --allow-artifacts`; skipped otherwise |
 | `085-frr-migration` | On a spine, the routing configuration is removed (only empty routing migrates) and the agent is restarted with `frr-migration` in its write ceiling and `-sonic-container-socket /var/run/docker.sock`, so it runs the `bgp` container's commands through the Docker Engine API and restarts `bgp.service` over D-Bus. A `SwitchFRRMigration` migrates Traditional to Unified after its preview was approved (`frr_mgmt_framework_config` true, `docker_routing_config_mode` unified in CONFIG_DB and `config_db.json`, `frrcfgd` running, only `bgp.service` restarted) and back to Traditional with a fresh approval. The configuration from before the scenario is reloaded and the agent restarted with its own flags at the end. Needs the manager with `--allow-frr-migration`; skipped otherwise |
 
 A `Switch` is `Ready` as soon as the controller accepts it, also when its
@@ -151,15 +151,26 @@ new file with a free number.
 
 ## CI
 
-`.github/workflows/vlab.yml` runs on `workflow_dispatch` only. It is not
-triggered by pull requests and is not a required check. The inputs select
-scenarios, the topology and a runner label. The default `small` topology (two
-switches) is sized for a standard 4 vCPU / 16 GB runner; the full `clos`
+`.github/workflows/vlab.yml` runs on `workflow_dispatch` and every night
+against `feat/switchlet`. It is not triggered by pull requests and is not a
+required check. The inputs select the ref to test (empty: the ref the workflow
+runs on), scenarios, the topology and a runner label, and whether a failure
+opens or updates the nightly failure issue.
+
+GitHub runs a `schedule` only from the default branch's workflow files. Until
+this workflow is on `main`, `main`'s `vlab-nightly.yml` dispatches it on
+`feat/switchlet` every night with `report-failures`; remove that file once this
+one is on `main`. A failed nightly run fails, and its `report` job (the only
+job with `issues: write`) opens an issue titled `Nightly VLAB fails on
+feat/switchlet`, or comments on the open one, with the run's link.
+
+The default `small` topology (two switches) is sized for a standard 4 vCPU / 16 GB runner; the full `clos`
 topology needs a larger runner. Artifacts are uploaded on every run, including
 failed ones.
 
 The workflow sets `AGENT_ARGS` and `VLAB_MANAGER_ARGS` (transaction engine,
 ownership record, SwitchConfig delivery, network writes and the manager's host writes) and installs the
 rollback watchdog after the lab is up, so `020`, `030`, `040`, `042`, `044` and `046` run instead
-of skipping. It also sets `VLAB_ENROLLMENT=1`, so `050`, `060` and `070` run.
+of skipping. It also sets `VLAB_ENROLLMENT=1`, so `050`, `060` and `070` run, and
+`--allow-artifacts`, so `080` runs.
 These flags are off by default in the product.

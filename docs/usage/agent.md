@@ -333,6 +333,16 @@ Apply and verify must finish within the deadline minus the confirm window
   request that contains every entry of the in-flight transaction unchanged
   confirms it, and its additional entries are then applied as a new
   transaction that needs its own confirmation.
+- **Confirm-only requests.** When the controller sends an entry of the
+  generation in flight again without repeating its own checks for it (for
+  example an MLAG entry whose peer's agent does not answer), it marks the
+  request `confirm_only`. Such a request only confirms the transaction in
+  flight that it matches or contains, and never starts one. When none is in
+  flight, for example because an agent restart rolled it back, the agent
+  answers `NOT_IN_FLIGHT` (307) and writes nothing; entries beyond the
+  confirmed transaction are not applied either. The agent reports
+  `confirm_only_supported`, and the controller sends such entries again only
+  to an agent that does.
 - **Rollback restores the saved configuration.** Restore puts back the
   CONFIG_DB fields the generation wrote and leaves `config_db.json` alone
   when it is unchanged since the snapshot. Only when it changed (the
@@ -461,8 +471,8 @@ watchdog complete or roll back those writes:
   `ROLLED_BACK` before pending records are looked at: no record is completed
   for it.
 
-What stays on its own write path (FRRMigration, the admin state of a
-`SwitchInterface`, authoritative VLANs and breakout) and every per-kind
+What stays on its own write path (FRRMigration, authoritative VLANs and
+breakout) and every per-kind
 `Ensure` write keep controller-driven recovery, finalizers and their own
 journals.
 
@@ -504,6 +514,11 @@ the transaction until its own recovery has finished.
 - **An unreachable MLAG peer** does not hold back a switch whose own MLAG
   configuration is applied and saved. It shows on the `SwitchMLAG`
   (`PeerNotReady`).
-- **Port admin state** is written by the `SwitchInterface` reconciler, not by
-  the generation, so a rollback does not restore it. The generation counts as
-  applied once both the port fields and the admin state are saved.
+- **Port admin state** of a `SwitchInterface` with the annotation
+  `sonic.k8c.io/manage-admin-state: "true"` is part of its Port entry
+  (`managedAdminState`), so it is verified, rolled back and staged with the
+  generation and saved only after confirmation. It is set, not adopted: any
+  value `up` or `down` may be replaced. Removing the annotation leaves the port
+  as it is. An agent without this support refuses the entry instead of
+  ignoring it. The `SwitchInterface` reconciler then only observes the port and
+  reports `AdminPersistenceReady=Unknown`, reason `DeliveredThroughSwitchConfig`.

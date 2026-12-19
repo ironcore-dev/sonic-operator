@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -419,12 +420,20 @@ var _ = Describe("Switch access of revoked identities and objects of others", Or
 	// sonic-switch-renewal-<name>, that is not the switch's (no per-switch
 	// labels, no owner reference to the Switch, binds no identity of the
 	// switch): such objects are not the switch's legacy access. The switch is
-	// granted, they are left alone, and nothing is reported.
-	It("grants a switch whose name a binding and role that are not the switch's have under the legacy names", func() {
+	// granted and they are left alone.
+	//
+	// kubermatic-labs/sonic-operator#155: they may also be the switch's
+	// legacy access whose labels and owner reference someone removed, which
+	// still grants alice what the old role grants, so they are reported
+	// (AccessRevocationIncomplete), without blocking the grant; so is a
+	// binding of another name to such a role. Before, nothing was reported.
+	It("grants a switch whose name a binding and role that are not the switch's have under the legacy names, and reports them", func() {
 		const name = "zzr-legacy-foreign"
 		ns := api.SwitchConfigNamespace
 		renewal := legacyAccessName(name, false)
 		rules := []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{"get"}}}
+		other := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name + "-audit"},
+			RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name}, Subjects: []rbacv1.Subject{alice}}
 		foreign := []client.Object{
 			&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}, Rules: rules},
 			&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
@@ -432,25 +441,106 @@ var _ = Describe("Switch access of revoked identities and objects of others", Or
 			&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: renewal}, Rules: rules},
 			&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: renewal},
 				RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: renewal}, Subjects: []rbacv1.Subject{alice}},
+			other,
 		}
-		DeferCleanup(cleanup, name)
+		DeferCleanup(cleanup, name, other)
 		for _, o := range foreign {
 			Expect(k8sClient.Create(ctx, o)).To(Succeed(), "%T", o)
 		}
+		reported := func(err error) []string {
+			GinkgoHelper()
+			var incomplete *RevocationIncompleteError
+			Expect(errors.As(err, &incomplete)).To(BeTrue(), "%v", err)
+			Expect(incomplete.blocksGrant()).To(BeFalse())
+			var out []string
+			for _, o := range incomplete.Objects {
+				out = append(out, o.Kind+" "+o.Object.GetName())
+			}
+			return out
+		}
+		want := []string{"RoleBinding " + name, "RoleBinding " + name + "-audit", "ClusterRoleBinding " + renewal}
 		sw := enrolledSwitch(name, "AA:BB:CC:00:7A:F1")
-		Expect(access.Grant(ctx, sw)).To(Succeed())
+		err := access.Grant(ctx, sw)
+		Expect(reported(err)).To(ConsistOf(want))
+		var incomplete *RevocationIncompleteError
+		Expect(errors.As(err, &incomplete) && incomplete.Granted).To(BeTrue(), "the access is written all the same")
 		Expect(accessOf(identity(sw), name)).To(HaveLen(5))
-		Expect(reconcile(name)).To(Succeed())
-		Expect(condition(name)).To(BeNil())
+		Expect(reconcile(name)).NotTo(Succeed())
+		Expect(accessOf(identity(sw), name)).To(HaveLen(5))
+		Expect(condition(name)).NotTo(BeNil())
+		Expect(condition(name).Reason).To(Equal(ReasonAccessRevocationIncomplete))
+		Expect(condition(name).Message).To(ContainSubstring(name + "-audit"))
 
-		By("revoking the switch leaves them alone and reports nothing")
+		By("revoking the switch leaves them alone and reports them")
 		bumpSwitch(name)
-		Expect(access.Revoke(ctx, name, string(sw.UID))).To(Succeed())
+		err = access.Revoke(ctx, name, string(sw.UID))
+		Expect(reported(err)).To(ConsistOf(want))
 		Expect(accessOf(identity(sw), name)).To(BeEmpty())
 		for _, o := range foreign {
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(o), o)).To(Succeed(), "%T", o)
 			Expect(o.GetDeletionTimestamp()).To(BeNil(), "%T", o)
 		}
+
+		By("once the role is gone, the bindings grant nothing and are not reported")
+		Expect(k8sClient.Delete(ctx, foreign[0])).To(Succeed())
+		Expect(k8sClient.Delete(ctx, foreign[2])).To(Succeed())
+		Expect(access.Revoke(ctx, name, string(sw.UID))).To(Succeed())
+		Expect(reconcile(name)).To(Succeed())
+		Expect(condition(name)).To(BeNil())
+	})
+
+	// kubermatic-labs/sonic-operator#127: the periodic resync lists the four
+	// RBAC kinds and the Switches once per pass, whatever the number of
+	// switches, and reconciles only the switches whose access is not in
+	// place. Before, every switch's resync listed the four kinds itself.
+	It("resyncs all switches from one listing per pass and reconciles only those whose access drifted", func() {
+		const a, b, c = "zzr-resync-a", "zzr-resync-b", "zzr-resync-c"
+		DeferCleanup(cleanup, a)
+		DeferCleanup(cleanup, b)
+		DeferCleanup(cleanup, c)
+		swa, swb := enrolledSwitch(a, "AA:BB:CC:00:7A:E1"), enrolledSwitch(b, "AA:BB:CC:00:7A:E2")
+		Expect(reconcile(a)).To(Succeed())
+		Expect(reconcile(b)).To(Succeed())
+		swc := enrolledSwitch(c, "AA:BB:CC:00:7A:E3")
+		Expect(reconcile(c)).To(Succeed())
+
+		var lists atomic.Int32
+		counting := &SwitchAccessReconciler{Client: approverClient, APIReader: interceptor.NewClient(approverClient, interceptor.Funcs{
+			List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				lists.Add(1)
+				return cl.List(ctx, list, opts...)
+			},
+		})}
+		names, err := counting.resyncCandidates(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(lists.Load()).To(BeEquivalentTo(5), "four RBAC kinds and the Switches, once for the pass")
+		Expect(names).NotTo(ContainElements(a, b, c), "the access of all three is in place")
+
+		By("a drifted Role, an extra binding and a revoked switch with access left are reconciled")
+		role := &rbacv1.Role{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: api.SwitchConfigNamespace, Name: SwitchRoleName(identity(swa))}, role)).To(Succeed())
+		role.Rules = append(role.Rules, rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{"get"}})
+		Expect(k8sClient.Update(ctx, role)).To(Succeed())
+		extra := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: api.SwitchConfigNamespace, Name: b + "-debug"},
+			RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "view"}, Subjects: []rbacv1.Subject{user(identity(swb))}}
+		Expect(k8sClient.Create(ctx, extra)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, extra) })
+		cur := getSwitch(c)
+		cur.Status.EnrolledProvisioningGeneration = 0
+		Expect(k8sClient.Status().Update(ctx, cur)).To(Succeed())
+		lists.Store(0)
+		names, err = counting.resyncCandidates(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(lists.Load()).To(BeEquivalentTo(5))
+		Expect(names).To(ContainElements(a, b, c))
+
+		for _, n := range []string{a, b, c} {
+			_ = reconcile(n)
+		}
+		Expect(accessOf(identity(swc), c)).To(BeEmpty())
+		names, err = counting.resyncCandidates(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(names).NotTo(ContainElements(a, b, c), "the drift is repaired, the extra binding removed, and the revoked switch has nothing left")
 	})
 
 	// kubermatic-labs/sonic-operator#126: the Switch is deleted while the
@@ -633,7 +723,7 @@ var _ = Describe("Switch access of revoked identities and objects of others", Or
 		Expect(k8sClient.Create(ctx, role)).To(Succeed())
 		approver := &CSRApproverReconciler{Client: approverClient, APIReader: approverClient, Access: access, Recorder: recorder}
 
-		err := approver.grant(ctx, getSwitch(name))
+		err := approver.grant(ctx, getSwitch(name), &certificatesv1.CertificateSigningRequest{}, true)
 		stuck, blocks := incomplete(err)
 		Expect(stuck).To(BeTrue(), "%v", err)
 		Expect(blocks).To(BeTrue(), "%v", err)
@@ -658,7 +748,7 @@ var _ = Describe("Switch access of revoked identities and objects of others", Or
 		Expect(k8sClient.Create(ctx, legacyRole)).To(Succeed())
 		Expect(reconcile(name)).To(Succeed())
 		Expect(condition(name)).To(BeNil(), "gone with its cause")
-		Expect(approver.grant(ctx, getSwitch(name))).To(Succeed())
+		Expect(approver.grant(ctx, getSwitch(name), &certificatesv1.CertificateSigningRequest{}, true)).To(Succeed())
 		Expect(reconcile(name)).To(Succeed())
 		Expect(condition(name)).To(BeNil())
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(legacyRole), legacyRole)).To(Succeed(), "left alone")

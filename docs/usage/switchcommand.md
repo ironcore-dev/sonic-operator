@@ -104,13 +104,18 @@ status:
   still pending read again; a `Reboot` is protected by the switch's record.
   Grant that write to nobody but the switch.
 - One switchlet serves a switch. A second switchlet process for the same
-  switch (for example a second agent started by hand) would find the first
-  one's `Running` request and report it `Interrupted` while it still runs.
-  If both share the record, a `Reboot` still runs at most once: when one
-  records the id as never started before the other records it as started,
-  the `Reboot` does not run and both say so (reason `AlreadyRun` names the
-  other process); a process never claims that a `Reboot` the other one
-  started was never started. Run one agent in switchlet mode per switch.
+  switch (for example a second agent started by hand) that does not share
+  the record would find the first one's `Running` request and report it
+  `Interrupted` while it still runs. If both share the record, a process
+  that handles a `Reboot` holds an `flock` on the file
+  `executed-requests.json.claim` in the record directory, from before it
+  admits the request until its result is written: the other process leaves
+  that `Reboot` and its status alone meanwhile (it logs "not handling it
+  now" and tries again), so it neither records the id as never started nor
+  reports the `Running` status as `Interrupted`. The kernel releases the
+  lock when the process ends, so a `Running` request left by a process that
+  died is judged as after a restart. A `Reboot` runs at most once either
+  way. Run one agent in switchlet mode per switch.
 - The switch runs requests only from a `SwitchCommand` whose controller
   owner reference is its own `Switch` object: the tag in the switch's
   identity is derived from that object's UID. A `SwitchCommand` left behind
@@ -211,16 +216,20 @@ object's UID.
 - Every change of the record (create, add, rebase) holds an exclusive
   `flock` on the directory, from reading the file to replacing it, so two
   agents that share the directory (which they must not: one switchlet
-  serves a switch) cannot write over each other's entries. An agent that
-  cannot take the lock within 2 seconds while it checks a new `Reboot`
-  writes nothing and tries again later (the request is refused as
-  `Expired` if it is no longer valid by then); one that cannot take it
-  when it records a `Reboot` it already marked `Running` refuses that
-  `Reboot` with reason `RecordUnavailable` ("another process holds its
-  lock") rather than wait; the kernel releases the lock when the process that holds it ends,
-  so an agent that died leaves none behind. Each write also carries a
-  random name, so that a write over this agent's own by one that did not
-  read it is noticed like a record that went back (see below).
+  serves a switch) cannot write over each other's entries. Every holder
+  keeps the lock for one read-modify-write. An agent that cannot take the
+  lock within 2 seconds while it checks a new `Reboot` writes nothing and
+  tries again later (the request is refused as `Expired` if it is no
+  longer valid by then); one that cannot take it within 30 seconds when it
+  records a `Reboot` it already marked `Running` refuses that `Reboot`
+  with reason `RecordUnavailable` ("another process held its lock ... for
+  longer than the switchlet waits"); the kernel releases the lock when the
+  process that holds it ends, so an agent that died leaves none behind.
+  Each write also carries a random name, so that a write over this agent's
+  own by one that did not read it is noticed like a record that went back
+  (see below), and a rebase (see `since` below) names the state it started
+  from, so that another agent that shares the record does not take it for
+  a record that went back and rebase it again in turn.
 - It must be on host storage that survives a reboot, a replacement of the
   agent and a change of the SONiC image. On SONiC that is `/host`, the
   partition that holds every installed image; `/var/lib` is in the overlay

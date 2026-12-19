@@ -14,13 +14,29 @@ import (
 
 type networkPortSpec struct {
 	routingSpecMeta
-	NativeName string  `json:"nativeName"`
-	Handle     string  `json:"handle,omitempty"`
-	AdminState string  `json:"adminState,omitempty"`
-	Speed      *uint32 `json:"speed,omitempty"`
-	MTU        *uint32 `json:"mtu,omitempty"`
-	FEC        string  `json:"fec,omitempty"`
+	NativeName string `json:"nativeName"`
+	Handle     string `json:"handle,omitempty"`
+	// AdminState is the SwitchInterface's spec field. It is not written: a
+	// manager sends it whether or not the admin state is managed.
+	AdminState string `json:"adminState,omitempty"`
+	// ManagedAdminState ("up" or "down") is the admin state to write. Only a
+	// manager that delivers the admin state through the SwitchConfig
+	// generation sends it, for a SwitchInterface with the manage-admin-state
+	// annotation; an older agent refuses the unknown field.
+	ManagedAdminState string  `json:"managedAdminState,omitempty"`
+	Speed             *uint32 `json:"speed,omitempty"`
+	MTU               *uint32 `json:"mtu,omitempty"`
+	FEC               string  `json:"fec,omitempty"`
 }
+
+// portAdminStatus is the PORT field of the managed admin state.
+const portAdminStatus = "admin_status"
+
+// portAdminField reports whether field is the managed admin state of a Port
+// entry. Unlike speed, MTU and FEC it is set, not adopted: any value up or
+// down may be replaced, and a request that no longer manages it leaves it on
+// the switch.
+func portAdminField(kind, field string) bool { return kind == "Port" && field == portAdminStatus }
 
 func networkPortLayout(db vlanChangeDB, p *networkPlan) string {
 	key := "PORT|" + strings.TrimPrefix(p.Identity, "Port|")
@@ -44,6 +60,9 @@ func networkPortOwnership(db vlanChangeDB, p *networkPlan, r *networkRecord) err
 	}
 	for key, fields := range p.Desired {
 		for field, value := range fields {
+			if field == portAdminStatus {
+				continue
+			}
 			if r != nil {
 				if previous, exists := r.Fields[key][field]; exists {
 					if previous != value {
@@ -80,6 +99,10 @@ func networkPortFields(key string, fields map[string]string) error {
 			if value != "none" && value != "rs" && value != "fc" {
 				return fmt.Errorf("invalid port FEC field")
 			}
+		case portAdminStatus:
+			if value != "up" && value != "down" {
+				return fmt.Errorf("invalid port admin status field")
+			}
 		default:
 			return fmt.Errorf("unsupported port field")
 		}
@@ -89,7 +112,7 @@ func networkPortFields(key string, fields map[string]string) error {
 
 func planNetworkPort(db vlanChangeDB, r *agent.NetworkRequest) (*networkPlan, error) {
 	var s networkPortSpec
-	if err := routingDecode(r, "Port", &s, "nativeName handle adminState speed mtu fec"); err != nil {
+	if err := routingDecode(r, "Port", &s, "nativeName handle adminState managedAdminState speed mtu fec"); err != nil {
 		return nil, err
 	}
 	if _, ok := ethernetNumber(s.NativeName); !ok {
@@ -121,6 +144,12 @@ func planNetworkPort(db vlanChangeDB, r *agent.NetworkRequest) (*networkPlan, er
 			return nil, fmt.Errorf("unsupported native FEC mode")
 		}
 		fields["fec"] = s.FEC
+	}
+	if s.ManagedAdminState != "" {
+		if s.ManagedAdminState != "up" && s.ManagedAdminState != "down" {
+			return nil, fmt.Errorf("managed admin state must be up or down")
+		}
+		fields[portAdminStatus] = s.ManagedAdminState
 	}
 	if len(fields) == 0 {
 		return nil, fmt.Errorf("at least one port field required")
@@ -170,6 +199,8 @@ func networkPortRuntime(ctx context.Context, name string, want map[string]string
 			matched = matched && attrs["SAI_PORT_ATTR_MTU"] == strconv.Itoa(mtu+22)
 		case "fec":
 			matched = matched && attrs["SAI_PORT_ATTR_FEC_MODE"] == map[string]string{"none": "SAI_PORT_FEC_MODE_NONE", "rs": "SAI_PORT_FEC_MODE_RS", "fc": "SAI_PORT_FEC_MODE_FC"}[value]
+		case portAdminStatus:
+			matched = matched && attrs["SAI_PORT_ATTR_ADMIN_STATE"] == map[string]string{"up": "true", "down": "false"}[value]
 		default:
 			return false, nil, fmt.Errorf("unsupported runtime port field")
 		}

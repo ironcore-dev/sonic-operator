@@ -44,6 +44,14 @@ var (
 	// ErrNotInFlight is returned by Confirm when the generation is not the
 	// one in flight.
 	ErrNotInFlight = errors.New("generation is not in flight")
+	// ErrNotReady marks an apply failure that is not a property of the
+	// generation: the switch was not ready for an entry yet (a lock held by
+	// another writer past the apply time, an artifact operation that
+	// started meanwhile, a data-plane route that is down), and nothing of
+	// that entry was written. The generation is rolled back as after any
+	// failed apply, but latched only once this has happened MaxNotReady
+	// times, so that the next delivery applies it again.
+	ErrNotReady = errors.New("the switch is not ready for the generation yet")
 )
 
 // DefaultDeadline is the commit-confirm deadline of a generation whose table
@@ -53,6 +61,11 @@ const DefaultDeadline = 60 * time.Second
 // DefaultMaxCrashes is how many agent restarts, or interrupted requests,
 // hit one generation before it is latched as failed.
 const DefaultMaxCrashes = 2
+
+// DefaultMaxNotReady is how many applies of one generation may fail with
+// ErrNotReady before it is latched as failed. Restarts and interrupted
+// requests of the same generation count towards it too.
+const DefaultMaxNotReady = 5
 
 // DefaultConfirmSettle is how long after verification a confirmation is
 // refused as too early, so that a change whose effect on the management path
@@ -151,8 +164,10 @@ type Options struct {
 	ConfirmSettle time.Duration
 	// MaxCrashes overrides DefaultMaxCrashes.
 	MaxCrashes int
-	Clock      Clock
-	Watchdog   Watchdog
+	// MaxNotReady overrides DefaultMaxNotReady.
+	MaxNotReady int
+	Clock       Clock
+	Watchdog    Watchdog
 	// Confirm, if set, confirms synchronously after verify (for example by
 	// writing status over a fresh API connection). It is retried until the
 	// deadline. Without it, a confirmation is a repeated Apply of the same
@@ -201,6 +216,9 @@ func Open(dir string, groups []Group, opts Options) (*Engine, error) {
 	}
 	if e.opts.MaxCrashes <= 0 {
 		e.opts.MaxCrashes = DefaultMaxCrashes
+	}
+	if e.opts.MaxNotReady <= 0 {
+		e.opts.MaxNotReady = DefaultMaxNotReady
 	}
 	if e.opts.ConfirmSettle == 0 {
 		e.opts.ConfirmSettle = DefaultConfirmSettle
@@ -379,11 +397,27 @@ func (e *Engine) tooEarly(ent *Entry) time.Duration {
 // request is not a property of the generation, but a generation that
 // keeps being interrupted must not flap.
 func (e *Engine) interrupted(st *state, ent *Entry, cause error) (string, bool) {
+	n := e.retried(st, ent)
+	return fmt.Sprintf("request ended during apply (%v; attempt %d of %d)", cause, n, e.opts.MaxCrashes), n >= e.opts.MaxCrashes
+}
+
+// notReady records that an apply failed with ErrNotReady, on the same
+// counter as crashes: the generation is latched once the counter reaches
+// MaxNotReady. It is a bound, so that a switch that never becomes ready
+// does not roll the same generation back forever.
+func (e *Engine) notReady(st *state, ent *Entry) (string, bool) {
+	n := e.retried(st, ent)
+	return fmt.Sprintf("switch not ready (attempt %d of %d)", n, e.opts.MaxNotReady), n >= e.opts.MaxNotReady
+}
+
+// retried counts one more attempt of ent's generation that ended without a
+// verdict on the generation, and returns the count.
+func (e *Engine) retried(st *state, ent *Entry) int {
 	if st.Crashes == nil || !st.Crashes.Generation.Same(ent.Generation) {
 		st.Crashes = &Crashes{Generation: ent.Generation}
 	}
 	st.Crashes.Count++
-	return fmt.Sprintf("request ended during apply (%v; attempt %d of %d)", cause, st.Crashes.Count, e.opts.MaxCrashes), st.Crashes.Count >= e.opts.MaxCrashes
+	return st.Crashes.Count
 }
 
 // detached returns a context for a rollback that must run although the
@@ -640,26 +674,35 @@ func (e *Engine) Apply(ctx context.Context, plan Plan, conn string) (Report, err
 	// failed rolls the entry back after a failed apply or verify. If the
 	// caller's request ended, the failure is not the generation's: it is
 	// counted like a crash and the rollback runs detached from the request.
-	failed := func(reason string) (Report, error) {
-		if cause := ctx.Err(); cause != nil {
-			why, latch := e.interrupted(st, ent, cause)
-			reason = why + ": " + reason
-			rctx, cancel := detached(inner)
+	// An apply that failed with ErrNotReady is counted the same way. The
+	// rollback is the same in every case; only the latch differs.
+	failed := func(reason string, cause error) (Report, error) {
+		why, latch := "", true
+		rctx := inner
+		if ended := ctx.Err(); ended != nil {
+			why, latch = e.interrupted(st, ent, ended)
+			c, cancel := detached(inner)
 			defer cancel()
-			rerr := e.rollback(rctx, st, reason, latch)
-			if latch {
-				return rolledBack(plan.Generation, id, reason, rerr)
-			}
-			// Not latched: the next delivery applies it again.
-			return Report{}, errors.Join(fmt.Errorf("generation %s rolled back: %s", plan.Generation, reason), rerr)
+			rctx = c
+		} else if errors.Is(cause, ErrNotReady) {
+			why, latch = e.notReady(st, ent)
 		}
-		return rolledBack(plan.Generation, id, reason, e.rollback(inner, st, reason, true))
+		if why != "" {
+			reason = why + ": " + reason
+		}
+		rerr := e.rollback(rctx, st, reason, latch)
+		if latch {
+			return rolledBack(plan.Generation, id, reason, rerr)
+		}
+		// Not latched: the next delivery applies it again.
+		return Report{}, errors.Join(fmt.Errorf("generation %s rolled back: %s", plan.Generation, reason), rerr)
 	}
 	if err := plan.Apply(applyCtx); err != nil {
-		return failed("apply failed: " + err.Error())
+		return failed("apply failed: "+err.Error(), err)
 	}
 	if err := plan.Verify(applyCtx); err != nil {
-		return failed("verification failed: " + err.Error())
+		// A verification failure is a verdict on the generation.
+		return failed("verification failed: "+err.Error(), nil)
 	}
 	left, sameBoot := e.remaining(ent)
 	if !sameBoot || left == 0 {

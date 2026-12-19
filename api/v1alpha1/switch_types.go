@@ -407,6 +407,28 @@ type SwitchEnrollmentStatus struct {
 	CertificateSigningRequest string `json:"certificateSigningRequest,omitempty"`
 }
 
+// PendingEnrollmentGrant names the enrollment certificate request for which
+// the CSR approver recorded status.enrolledProvisioningGeneration before it
+// approved the request.
+type PendingEnrollmentGrant struct {
+	// CertificateSigningRequest is the name of the request.
+	// +required
+	// +kubebuilder:validation:MaxLength=253
+	CertificateSigningRequest string `json:"certificateSigningRequest"`
+	// UID is the UID of the request.
+	// +required
+	// +kubebuilder:validation:MaxLength=128
+	UID string `json:"uid"`
+	// ProvisioningGeneration is the generation recorded for the request.
+	// +required
+	ProvisioningGeneration int64 `json:"provisioningGeneration"`
+	// PreviousEnrolledProvisioningGeneration is
+	// status.enrolledProvisioningGeneration before it was recorded for the
+	// request; it is set back to it if the request is denied.
+	// +optional
+	PreviousEnrolledProvisioningGeneration int64 `json:"previousEnrolledProvisioningGeneration,omitempty"`
+}
+
 // PendingSwitchConfig describes a SwitchConfig revision that waits for its
 // rollout batch.
 type PendingSwitchConfig struct {
@@ -493,6 +515,20 @@ type SwitchStatus struct {
 	// It is written only while the CSR approver is enabled.
 	// +optional
 	EnrolledProvisioningGeneration int64 `json:"enrolledProvisioningGeneration,omitempty"`
+
+	// PendingEnrollmentGrant is set while enrolledProvisioningGeneration was
+	// recorded for an enrollment certificate request that is not approved
+	// yet: the approver records it, and writes the identity's access, just
+	// before it approves the request. If the request is denied, fails or is
+	// deleted instead without having been approved (the approver restarted
+	// in between and the request no longer passes its checks, or someone
+	// else denied or deleted it), enrolledProvisioningGeneration is set back,
+	// so that it never names a generation for which no certificate was
+	// issued. It is removed once the request is approved, denied, failed or
+	// deleted; a request approved by anyone keeps the generation. It is
+	// written only while the CSR approver is enabled.
+	// +optional
+	PendingEnrollmentGrant *PendingEnrollmentGrant `json:"pendingEnrollmentGrant,omitempty"`
 
 	// The status of each condition is one of True, False, or Unknown.
 	// +listType=map

@@ -1,9 +1,16 @@
 name: VLAB
 
 # Runs the SONiC-VS virtual lab (test/vlab) on the CLOS lab from
-# test/emulation/clos: kind, Clabernetes and SONiC VMs under KVM. Manual only
-# for now: the lab is too slow for every pull request, and this workflow is not
-# a required check.
+# test/emulation/clos: kind, Clabernetes and SONiC VMs under KVM. The lab is too
+# slow for every pull request, and this workflow is not a required check. It
+# runs on demand and every night against feat/switchlet.
+#
+# Nightly: GitHub runs a schedule only from the workflow files of the default
+# branch. Until this file is on main, main's vlab-nightly.yml dispatches this
+# workflow on feat/switchlet every night with report-failures set (remove that
+# file once this one is on main, or the lab runs twice). A failed nightly run
+# fails, and the report job opens an issue, or comments on the open one, with
+# the run's link.
 #
 # Sizing: every SONiC VM takes 4 GB of RAM and 2 vCPUs. The default "small"
 # topology (two switches) fits a standard 4 vCPU / 16 GB runner; the full
@@ -11,8 +18,21 @@ name: VLAB
 # 32 GB. The first deployment needs about 25 GB of free disk.
 
 on:
+  schedule:
+    # 02:17 UTC; the run takes about an hour.
+    - cron: '17 2 * * *'
   workflow_dispatch:
     inputs:
+      ref:
+        description: 'Branch, tag or commit to test. Empty tests the ref the workflow runs on.'
+        required: false
+        default: ''
+        type: string
+      report-failures:
+        description: 'Open or update the nightly failure issue if the run fails (for the nightly dispatch).'
+        required: false
+        default: false
+        type: boolean
       scenarios:
         description: 'Space-separated scenario names, for example "convergence". Empty runs all.'
         required: false
@@ -36,10 +56,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: vlab-${{ github.ref }}
+  group: vlab-${{ github.event_name == 'schedule' && 'refs/heads/feat/switchlet' || inputs.ref || github.ref }}
   cancel-in-progress: false
 
 env:
+  # What the nightly schedule tests.
+  VLAB_NIGHTLY_REF: 'feat/switchlet'
   KIND_VERSION: 'v0.33.0'
   KIND_SHA256: 'aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d'
 
@@ -51,6 +73,9 @@ jobs:
     steps:
       - name: Clone the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Empty checks out the ref the workflow runs on.
+          ref: ${{ github.event_name == 'schedule' && env.VLAB_NIGHTLY_REF || inputs.ref }}
 
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -84,10 +109,12 @@ jobs:
           # --allow-frr-migration runs the FRR migration scenario (085); it
           # restarts the agent of one switch with frr-migration in its write
           # ceiling and the Docker socket itself.
+          # --allow-artifacts runs the upgrade scenario (080): it declares a
+          # SwitchArtifact for one switch; no other scenario declares one.
           {
             echo "VLAB_ENROLLMENT=1"
             echo "AGENT_ARGS=-write-ceiling=base,network -network-journal-dir /var/lib/sonic-operator-network -switchconfig-transactions -transaction-journal-dir /var/lib/sonic-operator-txn -host-journal-dir /var/lib/sonic-operator-host-journal -host-unit-dir /var/lib/sonic-operator-host-units -switchconfig-ownership-file /var/lib/sonic-operator-txn/ownership.json"
-            echo "VLAB_MANAGER_ARGS=--observe-only=false --allow-network-config --enable-switchconfig-compiler --deliver-switchconfig --switchconfig-ownership --switchconfig-recovery-on-switch --allow-host-config --allow-frr-migration --allow-breakout"
+            echo "VLAB_MANAGER_ARGS=--observe-only=false --allow-network-config --enable-switchconfig-compiler --deliver-switchconfig --switchconfig-ownership --switchconfig-recovery-on-switch --allow-host-config --allow-frr-migration --allow-breakout --allow-artifacts"
           } >> "${GITHUB_ENV}"
 
       # The SONiC image download, its build and every switch's copy of it need
@@ -132,6 +159,7 @@ jobs:
 
       - name: Run scenarios
         env:
+          # The nightly schedule runs every scenario.
           SCENARIOS: ${{ inputs.scenarios }}
         # SCENARIOS is split into words on purpose; run.sh validates each name.
         run: |
@@ -154,3 +182,34 @@ jobs:
       - name: Tear down the lab
         if: always()
         run: test/vlab/down.sh
+
+  # Makes a failed nightly run visible beyond the red run: opens an issue, or
+  # comments on the open one, with the run's link. Only this job may write
+  # issues; the lab job keeps contents: read.
+  report:
+    name: Report nightly failure
+    needs: vlab
+    if: failure() && (github.event_name == 'schedule' || inputs.report-failures)
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the nightly failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TESTED_REF: ${{ github.event_name == 'schedule' && env.VLAB_NIGHTLY_REF || inputs.ref || github.ref_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Nightly VLAB fails on ${TESTED_REF}"
+          body="The nightly VLAB run failed on \`${TESTED_REF}\` ($(date -u +%Y-%m-%d)): ${RUN_URL}"
+          number="$(gh issue list --state open --search "in:title \"${title}\"" --json number,title \
+            --jq "map(select(.title == \"${title}\")) | .[0].number // empty")"
+          if [[ -n "${number}" ]]; then
+            gh issue comment "${number}" --body "${body}"
+          else
+            gh issue create --title "${title}" --body "${body}
+
+          This issue is updated by every failed nightly run. Close it once the lab passes again."
+          fi

@@ -195,7 +195,7 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 	if err := r.APIReader.Get(ctx, req.NamespacedName, obj); err != nil {
 		return result, client.IgnoreNotFound(err)
 	}
-	if port, ok := obj.(*api.SwitchInterface); ok && port.Spec.Speed == nil && port.Spec.MTU == nil && port.Spec.FEC == "" && !controllerutil.ContainsFinalizer(obj, networkRecoveryFinalizer) {
+	if port, ok := obj.(*api.SwitchInterface); ok && port.Spec.Speed == nil && port.Spec.MTU == nil && port.Spec.FEC == "" && !controllerutil.ContainsFinalizer(obj, networkRecoveryFinalizer) && (stage == nil || !portAdminManaged(obj)) {
 		return result, nil
 	}
 	if !obj.GetDeletionTimestamp().IsZero() {
@@ -300,6 +300,16 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 		}
 	}
 	desired, target, err := networkDesired(r.Kind, obj)
+	if err == nil && r.Kind == "Port" && stage != nil && portAdminManaged(obj) {
+		// With SwitchConfig delivery the admin state is part of the Port
+		// entry, and so of the generation (#146).
+		desired, err = withManagedAdminState(desired, obj.(*api.SwitchInterface))
+		if err == nil {
+			manage := *common
+			manage.ManagementPolicy = api.NetworkManagementPolicyManage
+			common = &manage
+		}
+	}
 	if err != nil {
 		reason = "InvalidConfiguration"
 		return result, err
@@ -401,6 +411,13 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 			out.InSync = true
 		}
 		return result, nil
+	}
+	if why := networkUnderlayDown(current); why != "" {
+		// The switch's preflight would refuse the write and roll back the
+		// whole generation. The object waits; the rest of the generation is
+		// delivered without it.
+		reason = "UnderlayNotReady"
+		return result, fmt.Errorf("the EVPN underlay is down on the switch (%s); the write waits until it is up", why)
 	}
 	if evpn, ok := obj.(*api.SwitchEVPNPeer); ok {
 		peerFresh, err = r.checkEVPNStaged(ctx, evpn, sw, nc, stage != nil && current.Exists && current.ConfigurationVerified)
@@ -505,6 +522,26 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 		message = "Agent completed additive reconciliation; verification results are independent"
 	}
 	return result, nil
+}
+
+// networkUnderlayDown returns why the switch reports the EVPN underlay of an
+// object down (observation field underlayReady false), or "". An agent that
+// does not report the underlay reports it up.
+func networkUnderlayDown(current *agent.NetworkResult) string {
+	if current == nil {
+		return ""
+	}
+	var observed struct {
+		Ready  *bool  `json:"underlayReady"`
+		Reason string `json:"underlayReason"`
+	}
+	if json.Unmarshal(current.Observed, &observed) != nil || observed.Ready == nil || *observed.Ready {
+		return ""
+	}
+	if observed.Reason == "" {
+		return "no reason given"
+	}
+	return observed.Reason
 }
 
 // recoveryOnSwitch reports whether this reconcile leaves recovery to the

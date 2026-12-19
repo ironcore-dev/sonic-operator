@@ -349,6 +349,8 @@ func main() {
 		Client:      mgr.GetClient(),
 		Scheme:      mgr.GetScheme(),
 		ObserveOnly: observeOnly,
+		// Only with delivery enabled is the admin state not written here.
+		DeliverThroughSwitchConfig: deliverSwitchConfig,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "SwitchInterface")
 		os.Exit(1)

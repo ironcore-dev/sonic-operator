@@ -94,6 +94,7 @@ func planNetworkVXLANTunnel(db vlanChangeDB, r *agent.NetworkRequest) (*networkP
 		return nil, fmt.Errorf("disable global EVPN advertisement before tunnel changes")
 	}
 	p := &networkPlan{Identity: "VXLANTunnel|" + s.Name, Desired: desired}
+	p.Underlay = func(ctx context.Context) error { return evpnUnderlay(ctx, db, s.SourceAddress, "") }
 	p.Preflight = func(ctx context.Context, m *SonicAgent) error {
 		return evpnBootstrapPreflight(ctx, m, s.SourceAddress)
 	}
@@ -197,6 +198,7 @@ func planNetworkVLANVNI(db vlanChangeDB, r *agent.NetworkRequest) (*networkPlan,
 		}
 	}
 	p := &networkPlan{Identity: fmt.Sprintf("VLANVNI|%s|%d", s.Tunnel, s.VLANID), Desired: desired}
+	p.Underlay = func(ctx context.Context) error { return evpnUnderlay(ctx, db, source, "") }
 	p.Preflight = func(ctx context.Context, m *SonicAgent) error {
 		if err := evpnInitializedMappingPreflight(ctx, m, r, s, desired); err != nil {
 			return err
@@ -298,6 +300,7 @@ func planNetworkEVPNPeer(db vlanChangeDB, r *agent.NetworkRequest) (*networkPlan
 		return nil, err
 	}
 	p := &networkPlan{Identity: "EVPNPeer|default|" + s.Address, Desired: desired}
+	p.Underlay = func(ctx context.Context) error { return evpnUnderlay(ctx, db, s.LocalAddress, s.Address) }
 	p.Preflight = func(ctx context.Context, m *SonicAgent) error {
 		if err := evpnNative(ctx); err != nil {
 			return err

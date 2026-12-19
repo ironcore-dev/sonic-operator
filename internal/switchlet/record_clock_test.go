@@ -5,6 +5,7 @@ package switchlet
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -439,5 +440,72 @@ func TestRecordLocationWarning(t *testing.T) {
 	}
 	if w := recordLocationWarning(legacy, legacy); w != "" {
 		t.Fatalf("record directory that exists: %q", w)
+	}
+}
+
+// kubermatic-labs/sonic-operator#128: two processes that share the record
+// and rebase it in turn do not take each other's rebase for a record that
+// went back, so they do not move its since forward, and refuse Reboots, over
+// and over. A rebase names the state it started from (Parents); a record
+// that really went back is still noticed.
+func TestRebaseByAnotherProcessIsNotARecordThatWentBack(t *testing.T) {
+	dir := filepath.Join(privateTempDir(t), "commands")
+	S := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	a, b := newExecutedRecord(dir), newExecutedRecord(dir)
+	if _, err := a.Create(S.Add(-24 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	x := rebootRequest(S)
+	if err := a.Add(entryFor(x, "uid", "boot", S), S); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Lookup(x.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Both have seen the record; A rebases it (as for a record of an
+	// earlier release), B reads it next, and so on.
+	for i := range maxRecordParents + 3 {
+		if err := a.rebase(S.Add(time.Duration(i) * time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if e, err := b.Lookup(x.ID); err != nil || e == nil {
+			t.Fatalf("round %d: B takes A's rebase for a record that went back: %v", i, err)
+		}
+		if err := b.rebase(S.Add(time.Duration(i) * time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if e, err := a.Lookup(x.ID); err != nil || e == nil {
+			t.Fatalf("round %d: A takes B's rebase for a record that went back: %v", i, err)
+		}
+	}
+	f, err := a.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Parents) != maxRecordParents {
+		t.Fatalf("parents: %d", len(f.Parents))
+	}
+
+	// A record that went back to an older copy is noticed, also when a
+	// rebase of that older copy follows.
+	d, err := a.openDir(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+	older := f
+	older.Entries = nil
+	older.Seq = f.Seq - 1
+	older.Parents = nil
+	data, _ := json.Marshal(older)
+	if err := writeAt(d, executedRecordFile, data); err != nil {
+		t.Fatal(err)
+	}
+	c := newExecutedRecord(dir)
+	if err := c.rebase(S); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Lookup(x.ID); !errors.Is(err, errRecordBehind) {
+		t.Fatalf("a record rebased from an older copy is not taken for one that went back: %v", err)
 	}
 }
