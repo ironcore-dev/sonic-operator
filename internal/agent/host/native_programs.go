@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -17,6 +19,12 @@ import (
 // whose writes or checks need a program that the switch does not have (or,
 // without Host, that the agent's own file system does not have).
 var ErrProgramsMissing = errors.New("management and system settings need programs that are not available")
+
+// ErrDestinationNotWritable refuses a management or system change, or its
+// restore, when a directory it writes a file into does not exist or cannot
+// be written by the agent (a read-only or missing mount of the agent's
+// container).
+var ErrDestinationNotWritable = errors.New("management and system settings need to write files in a directory that is not writable")
 
 // containerAccessProgram names the missing access to the SNMP container in
 // ErrProgramsMissing: with Host, its docker commands go only through the
@@ -43,6 +51,10 @@ func (n *Native) neededPrograms(kind string, s *System) ([]string, bool) {
 	switch kind {
 	case "Management":
 		need = append(need, "ip")
+		if n.Host != nil {
+			// The MAC change is one host unit (nativeprog.SetMACScript).
+			need = append(need, "python3")
+		}
 	case "System":
 		need = append(need, "python3")
 		if s != nil && s.NTP != nil {
@@ -82,7 +94,89 @@ func (n *Native) ntpBackend() string {
 // is not refused.
 func (n *Native) missingPrograms(ctx context.Context, kind string, s *System) error {
 	need, snmp := n.neededPrograms(kind, s)
-	return n.requirePrograms(ctx, need, snmp)
+	if err := n.requirePrograms(ctx, need, snmp); err != nil {
+		return err
+	}
+	return n.requireDestinations(n.destinationDirs(kind, s)...)
+}
+
+// destinationDirs returns the directories that a change of kind, or its
+// restore, writes files into.
+func (n *Native) destinationDirs(kind string, s *System) []string {
+	var dirs []string
+	switch kind {
+	case "Management":
+		dirs = append(dirs, "/etc/network", filepath.Dir(bootFile), filepath.Dir(macDropIn))
+	case "System":
+		if s != nil && s.NTP != nil {
+			switch n.ntpBackend() {
+			case "chrony":
+				dirs = append(dirs, "/etc/chrony")
+				if s.NTP.MakeStep != nil {
+					dirs = append(dirs, filepath.Dir(chronyStepFile))
+				}
+			case "ntpsec":
+				dirs = append(dirs, "/etc/ntpsec")
+			}
+		}
+		if s != nil && s.SNMP != nil {
+			dirs = append(dirs, filepath.Dir(snmpBootstrapPath))
+		}
+	}
+	return dirs
+}
+
+// requireDestinations refuses, with Host, a change or restore whose files
+// would go to a directory that is missing or read-only in the agent's
+// container: such a write would fail after the CAS, and its rollback would
+// fail the same way. Each directory is checked by creating and removing a
+// file in it. Without Host the agent runs on the host itself.
+func (n *Native) requireDestinations(dirs ...string) error {
+	if n.Host == nil {
+		return nil
+	}
+	var failed []string
+	for _, dir := range slices.Compact(slices.Sorted(slices.Values(dirs))) {
+		if err := n.destinationWritable(dir); err != nil {
+			failed = append(failed, fmt.Sprintf("%s: %v", dir, err))
+		}
+	}
+	if len(failed) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w: %w (%s)", ErrNative, ErrDestinationNotWritable, strings.Join(failed, "; "))
+}
+
+// destinationWritable checks that dir exists and that a file can be created
+// in it. A Native whose writes go to WriteFile (tests) has nothing to check.
+func (n *Native) destinationWritable(dir string) error {
+	switch {
+	case n.dirWritable != nil:
+		return n.dirWritable(dir)
+	case n.WriteFile != nil:
+		return nil
+	}
+	return writableDir(dir)
+}
+
+func writableDir(dir string) error {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return errors.New("not a directory")
+	}
+	f, err := os.CreateTemp(dir, ".sonic-operator-probe-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	cerr := f.Close()
+	if err := os.Remove(name); err != nil {
+		return err
+	}
+	return cerr
 }
 
 // snmpRestartPrograms refuses an SNMP daemon restart (prepareSNMPActivation)

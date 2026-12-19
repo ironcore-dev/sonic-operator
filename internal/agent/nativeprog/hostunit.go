@@ -113,7 +113,8 @@ type hostCommand struct {
 	// daemons' UDP control ports, the kernel's routing tables).
 	network bool
 	// writes: the program changes the host (kernel state). Write units run
-	// one at a time, after every earlier unit has ended.
+	// one at a time, each after every earlier write unit has ended; the
+	// units that only read do not hold them up.
 	writes bool
 }
 
@@ -124,6 +125,26 @@ r=subprocess.run(['/usr/sbin/chronyd','-p','-f','/dev/stdin'],input=sys.stdin.bu
 sys.stdout.buffer.write(r.stdout)
 sys.stderr.buffer.write(r.stderr[-4096:])
 sys.exit(r.returncode)
+`
+
+// SetMACScript sets eth0's MAC address with the link down, as one host unit:
+// `ip link set dev eth0 down`, `... address MAC` (only after the link went
+// down) and `... up`, which runs whatever happened before, so the link is not
+// left down between the steps. A stop (the caller's deadline, the unit's
+// timeout) does not end it between the steps either: it ignores SIGTERM and
+// each step is bounded.
+const SetMACScript = `import signal,subprocess,sys
+signal.signal(signal.SIGTERM,signal.SIG_IGN)
+def ip(*a):
+    try:
+        return subprocess.run(['/bin/ip','link','set','dev','eth0']+list(a),timeout=5).returncode
+    except Exception:
+        return 1
+r=ip('down')
+if r==0:
+    r=ip('address',sys.argv[1])
+u=ip('up')
+sys.exit(r or u)
 `
 
 // Templates the host renders from stdin.
@@ -188,7 +209,12 @@ func (d HostDir) command(args []string) (hostCommand, error) {
 			}
 		}
 	case "python3":
-		if len(a) >= 2 && a[0] == "-c" {
+		switch {
+		case len(a) == 3 && a[0] == "-c" && a[1] == SetMACScript:
+			// The MAC change of the management interface: a write.
+			allowed = macAddress(a[2])
+			c.network, c.writes = true, true
+		case len(a) >= 2 && a[0] == "-c":
 			if s, ok := lookupScript(a[1]); ok && s.args(a[2:]) {
 				allowed, c.network = true, s.network
 			}
@@ -277,7 +303,11 @@ type HostUnits struct {
 
 const (
 	hostUnitPrefix = "sonic-operator-host-"
-	serviceIface   = "org.freedesktop.systemd1.Service"
+	// writeUnitPrefix names the units that change the host. Units named
+	// sonic-operator-host-ip-* are the write units of an earlier agent
+	// version, which named every unit by its program only.
+	writeUnitPrefix = hostUnitPrefix + "write-"
+	serviceIface    = "org.freedesktop.systemd1.Service"
 	// hostOutputLimit bounds what a unit may print.
 	hostOutputLimit = 16 << 20
 )
@@ -340,10 +370,12 @@ func (h *HostUnits) InputFile(data []byte) (string, func(), error) {
 //
 // Durability: a unit keeps running when the agent stops. Every unit is
 // bounded by its timeout, and a unit that writes starts only after every
-// unit of this or an earlier agent process has ended, so a restarted agent
-// that runs its step again never runs it alongside the one it replaced. The
-// writes the allowlist has are idempotent (set a link state, replace an
-// address or route), so running a step again is safe.
+// write unit of this or an earlier agent process has ended, so a restarted
+// agent that runs its step again never runs it alongside the one it
+// replaced. The units that only read do not hold a write up: a write never
+// waits, between two steps of a change, for a slow read of another request.
+// The writes the allowlist has are idempotent (set a link state, replace an
+// address or route, set the MAC address), so running a step again is safe.
 func (h *HostUnits) Run(ctx context.Context, args []string, stdin []byte, stdout io.Writer) error {
 	c, err := h.dir.command(args)
 	if err != nil {
@@ -469,7 +501,11 @@ func newUnitName(c hostCommand) (string, error) {
 	if _, err := rand.Read(b); err != nil {
 		return "", err
 	}
-	return hostUnitPrefix + strings.ReplaceAll(c.name, "-", "") + "-" + hex.EncodeToString(b) + ".service", nil
+	prefix := hostUnitPrefix
+	if c.writes {
+		prefix = writeUnitPrefix
+	}
+	return prefix + strings.ReplaceAll(c.name, "-", "") + "-" + hex.EncodeToString(b) + ".service", nil
 }
 
 func (h *HostUnits) run(ctx context.Context, env Env, c hostCommand, stdin []byte, stdout io.Writer) error {
@@ -615,8 +651,9 @@ func stopUnit(conn Bus, name string) {
 	_ = conn.Object(systemdDest, systemdPath).CallWithContext(ctx, managerIface+".StopUnit", 0, name, "replace").Err
 }
 
-// runningUnits returns the host units systemd still runs.
-func runningUnits(ctx context.Context, conn Bus) ([]string, error) {
+// runningUnits returns the host units systemd still runs whose names match
+// one of patterns.
+func runningUnits(ctx context.Context, conn Bus, patterns ...string) ([]string, error) {
 	var units []struct {
 		Name, Description, LoadState, ActiveState, SubState, Following string
 		Path                                                           dbus.ObjectPath
@@ -625,22 +662,26 @@ func runningUnits(ctx context.Context, conn Bus) ([]string, error) {
 		JobPath                                                        dbus.ObjectPath
 	}
 	states := []string{"active", "activating", "deactivating", "reloading", "refreshing"}
-	if err := conn.Object(systemdDest, systemdPath).CallWithContext(ctx, managerIface+".ListUnitsByPatterns", 0, states, []string{hostUnitPrefix + "*"}).Store(&units); err != nil {
+	if err := conn.Object(systemdDest, systemdPath).CallWithContext(ctx, managerIface+".ListUnitsByPatterns", 0, states, patterns).Store(&units); err != nil {
 		return nil, fmt.Errorf("systemd host units: %w", err)
 	}
 	names := make([]string, 0, len(units))
 	for _, u := range units {
-		names = append(names, u.Name)
+		if !slices.Contains(names, u.Name) {
+			names = append(names, u.Name)
+		}
 	}
 	return names, nil
 }
 
-// drain waits until no host unit runs, of this or of an earlier agent
-// process. Each is bounded by its timeout.
+// drain waits until no host unit that writes runs, of this or of an earlier
+// agent process. Each is bounded by its timeout. The units that only read
+// are not waited for: a write between two steps of a change does not wait
+// for the slow read of another request.
 func (h *HostUnits) drain(ctx context.Context, env Env) error {
 	return withBus(ctx, env, func(conn Bus) error {
 		for {
-			running, err := runningUnits(ctx, conn)
+			running, err := runningUnits(ctx, conn, writeUnitPrefix+"*", hostUnitPrefix+"ip-*")
 			if err != nil {
 				return err
 			}
@@ -661,7 +702,7 @@ func (h *HostUnits) drain(ctx context.Context, env Env) error {
 // unit. A failure leaves them; they hold the output of ended units only.
 func (h *HostUnits) removeEnded(ctx context.Context, env Env) {
 	_ = withBus(ctx, env, func(conn Bus) error {
-		running, err := runningUnits(ctx, conn)
+		running, err := runningUnits(ctx, conn, hostUnitPrefix+"*")
 		if err != nil {
 			return err
 		}

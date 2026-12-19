@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/nativeprog"
 )
 
 func managementRuleMatches(a Address, data []byte) bool {
@@ -242,13 +244,7 @@ func (n *Native) applyManagement(ctx context.Context, before Snapshot, m Managem
 	}
 	if activeMAC != "" && before.ActiveMAC != activeMAC {
 		// Only a changed MAC needs a link cycle; address/gateway edits never do.
-		if _, e = n.run(ctx, "ip", "link", "set", "dev", "eth0", "down"); e != nil {
-			return e
-		}
-		if _, e = n.run(ctx, "ip", "link", "set", "dev", "eth0", "address", activeMAC); e != nil {
-			return e
-		}
-		if _, e = n.run(ctx, "ip", "link", "set", "dev", "eth0", "up"); e != nil {
+		if e = n.setMAC(ctx, activeMAC); e != nil {
 			return e
 		}
 	}
@@ -321,6 +317,24 @@ func (n *Native) applyManagement(ctx context.Context, before Snapshot, m Managem
 	}
 	if n.saveOutsideTransaction(ctx) != nil {
 		return ErrNative
+	}
+	return nil
+}
+
+// setMAC sets eth0's MAC address with the link down and brings it up again.
+// On the host (Host) that is one host unit (nativeprog.SetMACScript), which
+// brings the link up whatever happened to the other steps: a deadline that
+// runs out between the steps cannot leave eth0 down. Without Host the
+// agent runs on the host itself and runs the three steps.
+func (n *Native) setMAC(ctx context.Context, mac string) error {
+	if n.Run == nil && n.Host != nil {
+		_, e := n.run(ctx, "python3", "-c", nativeprog.SetMACScript, mac)
+		return e
+	}
+	for _, args := range [][]string{{"ip", "link", "set", "dev", "eth0", "down"}, {"ip", "link", "set", "dev", "eth0", "address", mac}, {"ip", "link", "set", "dev", "eth0", "up"}} {
+		if _, e := n.run(ctx, args...); e != nil {
+			return e
+		}
 	}
 	return nil
 }
@@ -408,10 +422,8 @@ func (n *Native) ApplyBootMAC(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
-	for _, args := range [][]string{{"ip", "link", "set", "dev", "eth0", "down"}, {"ip", "link", "set", "dev", "eth0", "address", mac}, {"ip", "link", "set", "dev", "eth0", "up"}} {
-		if _, e = n.run(ctx, args...); e != nil {
-			return e
-		}
+	if e = n.setMAC(ctx, mac); e != nil {
+		return e
 	}
 	// A raw link cycle removes SONiC's management-table routes without running
 	// ifupdown hooks. Rebuild only the declared management policy table.

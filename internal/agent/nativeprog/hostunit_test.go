@@ -325,3 +325,69 @@ func TestHostUnitChronydCheckThroughPipe(t *testing.T) {
 		t.Errorf("unit %s %v", u.Name, u.Props["PrivateNetwork"])
 	}
 }
+
+// A write waits only for earlier write units: a read unit of another
+// request (a slow sonic-cfggen, say) does not hold it up, so a deadline
+// does not run out between two writes of one change
+// (kubermatic-labs/sonic-operator#183).
+func TestHostUnitWriteDoesNotWaitForReads(t *testing.T) {
+	h, s, ctx := hostUnits(t, func(string, []string, []byte) ([]byte, int, string) { return nil, 0, "" })
+	s.SetRunning("sonic-operator-host-sonicfggen-2222222222222222.service", "sonic-operator-host-python3-3333333333333333.service")
+	short, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := h.Run(short, []string{"ip", "link", "set", "dev", "eth0", "up"}, nil, &bytes.Buffer{}); err != nil || time.Since(start) > time.Second {
+		t.Fatalf("write next to read units: %v after %v", err, time.Since(start))
+	}
+	write := s.Started()[len(s.Started())-1].Name
+	if !strings.HasPrefix(write, "sonic-operator-host-write-ip-") {
+		t.Errorf("write unit name %s", write)
+	}
+	// An earlier write unit, of this name or of an earlier agent version,
+	// is waited for.
+	for _, running := range []string{write, "sonic-operator-host-ip-4444444444444444.service"} {
+		s.SetRunning(running)
+		short, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		n := len(s.Started())
+		if err := h.Run(short, []string{"python3", "-c", nativeprog.SetMACScript, "02:00:00:00:00:99"}, nil, &bytes.Buffer{}); !errors.Is(err, context.DeadlineExceeded) || len(s.Started()) != n {
+			t.Errorf("write next to the write unit %s: %v", running, err)
+		}
+		cancel()
+	}
+	// A read does not wait at all.
+	s.SetRunning(write)
+	if err := h.Run(ctx, []string{"ntpq", "-pn"}, nil, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if read := s.Started()[len(s.Started())-1].Name; !strings.HasPrefix(read, "sonic-operator-host-ntpq-") {
+		t.Errorf("read unit name %s", read)
+	}
+}
+
+// The MAC change is one write unit: python3 with SetMACScript and a MAC
+// address, nothing else.
+func TestHostUnitSetMAC(t *testing.T) {
+	h, s, ctx := hostUnits(t, func(_ string, argv []string, _ []byte) ([]byte, int, string) {
+		if len(argv) != 4 || argv[0] != "/usr/bin/python3" || argv[2] != nativeprog.SetMACScript || argv[3] != "02:00:00:00:00:99" {
+			t.Errorf("argv %q", argv)
+		}
+		return nil, 0, ""
+	})
+	for _, args := range [][]string{
+		{"python3", "-c", nativeprog.SetMACScript},
+		{"python3", "-c", nativeprog.SetMACScript, "not-a-mac"},
+		{"python3", "-c", nativeprog.SetMACScript, "02:00:00:00:00:99", "eth1"},
+		{"python3", "-c", nativeprog.SetMACScript + " ", "02:00:00:00:00:99"},
+	} {
+		if err := h.Run(ctx, args, nil, &bytes.Buffer{}); !errors.Is(err, nativeprog.ErrNotAllowed) {
+			t.Errorf("%q: %v", args[3:], err)
+		}
+	}
+	if err := h.Run(ctx, []string{"python3", "-c", nativeprog.SetMACScript, "02:00:00:00:00:99"}, nil, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	u := s.Started()[0]
+	if !strings.HasPrefix(u.Name, "sonic-operator-host-write-python3-") || u.Props["PrivateNetwork"].Value() != false || u.Props["ProtectSystem"].Value() != "strict" {
+		t.Errorf("unit %s: %v", u.Name, u.Props)
+	}
+}

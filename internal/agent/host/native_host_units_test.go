@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/godbus/dbus/v5"
@@ -234,7 +235,7 @@ func TestHostWritePathStartsNoProgramInTheAgent(t *testing.T) {
 func TestRestoreManagementRefusedWithoutPrograms(t *testing.T) {
 	host := &missingHost{missing: []string{"ip"}}
 	locked := 0
-	n := &Native{Host: host, WithMutation: func(context.Context, func() error) error { locked++; return nil }}
+	n := &Native{Host: host, WithMutation: func(context.Context, func() error) error { locked++; return nil }, dirWritable: func(string) error { return nil }}
 	m := validManagement()
 	err := n.RestoreManagement(t.Context(), RecoveryScope{Before: Snapshot{Management: m, ActiveMAC: m.MAC}, Candidate: m})
 	if !errors.Is(err, ErrProgramsMissing) || !strings.Contains(err.Error(), "(ip)") {
@@ -253,7 +254,7 @@ func TestRestoreManagementRefusedWithoutPrograms(t *testing.T) {
 // Engine API: without container access an SNMP change is refused, and says
 // so.
 func TestSNMPNeedsContainerAccessWithHostUnits(t *testing.T) {
-	n := &Native{Host: &missingHost{}}
+	n := &Native{Host: &missingHost{}, dirWritable: func(string) error { return nil }}
 	err := n.missingPrograms(t.Context(), "System", &System{SNMP: &SNMP{}})
 	if !errors.Is(err, ErrProgramsMissing) || !strings.Contains(err.Error(), "-sonic-container-socket") {
 		t.Fatalf("without access: %v", err)
@@ -322,5 +323,221 @@ func TestSNMPRollbackDoesNotStopSnmpdWithoutEveryStep(t *testing.T) {
 	}
 	if _, ok := s.f.usm[user.Name]; ok {
 		t.Error("the rolled-back user is still loaded")
+	}
+}
+
+// readOnly is a dirWritable that refuses the directories in dirs, as a
+// read-only mount of the agent's container does.
+func readOnly(dirs ...string) func(string) error {
+	return func(dir string) error {
+		if slices.Contains(dirs, dir) {
+			return syscall.EROFS
+		}
+		return nil
+	}
+}
+
+// With Host, a management change and its restore are refused before the
+// CAS and every write when a directory they write a file into is read-only
+// or missing in the agent's container, with an error that names it: the
+// write would fail after the CAS, and the rollback the same way
+// (kubermatic-labs/sonic-operator#183).
+func TestManagementRefusedWhenADestinationIsNotWritable(t *testing.T) {
+	locked := 0
+	var checked []string
+	n := &Native{Host: &missingHost{}, WithMutation: func(context.Context, func() error) error { locked++; return nil }}
+	n.dirWritable = func(dir string) error {
+		checked = append(checked, dir)
+		return readOnly("/etc/sonic")(dir)
+	}
+	m := validManagement()
+	before := Snapshot{Management: m, ActiveMAC: m.MAC}
+	for name, change := range map[string]func() error{
+		"apply":   func() error { return n.ApplyManagement(t.Context(), before, m) },
+		"restore": func() error { return n.RestoreManagement(t.Context(), RecoveryScope{Before: before, Candidate: m}) },
+		"validate": func() error {
+			q := managementRequest()
+			q.Management = &m
+			return n.Validate(t.Context(), q)
+		},
+	} {
+		err := change()
+		if !errors.Is(err, ErrDestinationNotWritable) || !errors.Is(err, ErrNative) || !strings.Contains(err.Error(), "/etc/sonic: read-only file system") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if locked != 0 {
+		t.Error("a refused change went on to its writes")
+	}
+	for _, dir := range []string{"/etc/network", "/etc/sonic", "/etc/systemd/system/interfaces-config.service.d"} {
+		if !slices.Contains(checked, dir) {
+			t.Errorf("%s not checked: %v", dir, checked)
+		}
+	}
+	n.dirWritable = readOnly()
+	if err := n.RestoreManagement(t.Context(), RecoveryScope{Before: before, Candidate: m}); err != nil || locked != 1 {
+		t.Errorf("with writable directories: %v %d", err, locked)
+	}
+	// Without Host the agent runs on the host: nothing to check.
+	n.Host, n.dirWritable, n.Run = nil, readOnly("/etc/sonic"), func(context.Context, []string, []byte) ([]byte, error) { return nil, nil }
+	if err := n.missingPrograms(t.Context(), "Management", nil); err != nil {
+		t.Errorf("without Host: %v", err)
+	}
+}
+
+// The directories a system change writes into: the NTP backend's, the
+// chrony drop-in's when it has one, and /etc/sonic for SNMP's snmp.yml.
+func TestSystemDestinationDirectories(t *testing.T) {
+	f := newChronyFixture(t)
+	n := f.n
+	n.Host = &missingHost{}
+	n.ContainerAccess = func() bool { return true }
+	var checked []string
+	n.dirWritable = func(dir string) error { checked = append(checked, dir); return nil }
+	for _, tc := range []struct {
+		s    *System
+		want []string
+	}{
+		{&System{NTP: &NTP{Servers: []string{"192.0.2.1"}}}, []string{"/etc/chrony"}},
+		{&System{NTP: &NTP{Servers: []string{"192.0.2.1"}, MakeStep: &NTPMakeStep{ThresholdSeconds: 1, Limit: 3}}}, []string{"/etc/chrony", "/etc/chrony/conf.d"}},
+		{&System{SNMP: &SNMP{}}, []string{"/etc/sonic"}},
+	} {
+		checked = nil
+		if err := n.missingPrograms(t.Context(), "System", tc.s); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(checked, tc.want) {
+			t.Errorf("%+v: checked %v, want %v", tc.s, checked, tc.want)
+		}
+	}
+}
+
+// A system rollback whose snmp.yml goes back to a read-only /etc/sonic
+// stops before it writes anything, names the directory, and finishes once
+// the directory is writable (kubermatic-labs/sonic-operator#183).
+func TestSystemRollbackRefusedWhenADestinationIsNotWritable(t *testing.T) {
+	s := newSystemTransaction(t)
+	ctx := t.Context()
+	db, files := s.state()
+	q := s.f.request(SNMP{Location: "rack-7", Users: []SNMPUser{fixtureUSMUser(SNMPAuthPriv)}})
+	if r, err := s.engine.Apply(ctx, s.plan(1, q), "c1"); err != nil || r.Outcome != txn.OutcomeAwaitingConfirmation {
+		t.Fatalf("%+v %v", r, err)
+	}
+	applied, appliedFiles := s.state()
+	s.f.n.Host = &missingHost{}
+	s.f.n.ContainerAccess = func() bool { return true }
+	s.f.n.dirWritable = readOnly("/etc/sonic")
+
+	s.clock.seconds += txn.DefaultDeadline.Seconds()
+	done, err := s.engine.Expire(ctx)
+	if done || err == nil || !strings.Contains(err.Error(), "/etc/sonic: read-only file system") {
+		t.Fatalf("expire with a read-only /etc/sonic: %v %v", done, err)
+	}
+	after, afterFiles := s.state()
+	if !scopedEqual(applied, after, HostTables...) || !maps.EqualFunc(appliedFiles, afterFiles, bytes.Equal) {
+		t.Error("the refused restore wrote")
+	}
+
+	s.f.n.dirWritable = readOnly()
+	if done, err := s.engine.Expire(ctx); !done || err != nil {
+		t.Fatalf("expire with a writable /etc/sonic: %v %v", done, err)
+	}
+	after, afterFiles = s.state()
+	if !scopedEqual(db, after, HostTables...) || !bytes.Equal(files[snmpBootstrapPath], afterFiles[snmpBootstrapPath]) {
+		t.Error("not restored")
+	}
+}
+
+// The probe creates and removes a file; a missing or read-only directory
+// fails it.
+func TestWritableDirProbe(t *testing.T) {
+	dir := t.TempDir()
+	if err := writableDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("probe left %v", entries)
+	}
+	if err := writableDir(filepath.Join(dir, "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("missing: %v", err)
+	}
+	if os.Geteuid() != 0 {
+		ro := filepath.Join(dir, "ro")
+		if err := os.Mkdir(ro, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		if err := writableDir(ro); err == nil {
+			t.Error("read-only directory accepted")
+		}
+	}
+}
+
+// A write that fails names its file, and a directory it cannot write in is
+// ErrDestinationNotWritable, as the refusal before a change.
+func TestNativeWriteNamesTheDestination(t *testing.T) {
+	n := &Native{}
+	path := filepath.Join(t.TempDir(), "missing", "sonic-operator-management.json")
+	err := n.write(path, []byte("{}"), 0o600)
+	if !errors.Is(err, ErrNative) || !errors.Is(err, ErrDestinationNotWritable) || !strings.Contains(err.Error(), filepath.Dir(path)) {
+		t.Errorf("write: %v", err)
+	}
+}
+
+// On the host, a MAC change is one write unit that takes the link down,
+// sets the address and brings it up again, not three units with a gap in
+// which a deadline could leave eth0 down (kubermatic-labs/sonic-operator#183).
+func TestMACChangeIsOneHostUnit(t *testing.T) {
+	old := "02:00:00:00:00:99"
+	m := validManagement()
+	db := Database{"MGMT_INTERFACE": {"eth0|10.0.0.11/24": {"gwaddr": "10.0.0.1"}}}
+	n := &Native{Load: func(context.Context) (Database, error) { return db, nil }, CAS: func(_ context.Context, _, after Database) error { db = after; return nil }, Save: func(context.Context) error { return nil }, WriteFile: func(string, []byte, os.FileMode) error { return nil }}
+	var ran []string
+	output := func(args []string) []byte {
+		s := strings.Join(args, " ")
+		ran = append(ran, s)
+		switch {
+		case s == "sonic-cfggen -d --print-data":
+			return []byte(`{}`)
+		case strings.HasPrefix(s, "sonic-cfggen"):
+			return []byte("generated")
+		case strings.Contains(s, "-j address"):
+			return []byte(`[{"addr_info":[{"local":"10.0.0.11","prefixlen":24}]}]`)
+		case strings.Contains(s, "-j"):
+			return []byte(`[]`)
+		}
+		return nil
+	}
+	s, ctx := onTheHost(t, n, func(_ context.Context, args []string, _ []byte) ([]byte, error) { return output(args), nil })
+	// The reads are answered through netlink, as on the switch.
+	n.Programs = func(ctx context.Context, args []string, stdin []byte, stdout io.Writer) (bool, error) {
+		if args[0] != "systemctl" && !slices.Contains(args, "-j") {
+			return false, nil
+		}
+		_, _ = stdout.Write(output(args))
+		return true, nil
+	}
+	if err := n.applyManagement(ctx, Snapshot{Management: m, ActiveMAC: old}, m, m.MAC); err != nil {
+		t.Fatal(err)
+	}
+	var cycles []string
+	for _, u := range s.Started() {
+		path, argv, _ := nativeprog.ExecStartArgv(u.Props["ExecStart"])
+		if path == "/usr/bin/python3" && len(argv) == 4 && argv[2] == nativeprog.SetMACScript {
+			cycles = append(cycles, argv[3])
+			if !strings.HasPrefix(u.Name, "sonic-operator-host-write-") || u.Props["PrivateNetwork"].Value() != false {
+				t.Errorf("MAC unit %s: %v", u.Name, u.Props)
+			}
+		}
+	}
+	if !slices.Equal(cycles, []string{m.MAC}) {
+		t.Errorf("MAC units %v", cycles)
+	}
+	for _, c := range ran {
+		if strings.HasPrefix(c, "ip link set dev eth0 down") || strings.HasPrefix(c, "ip link set dev eth0 address") {
+			t.Errorf("ran %q as its own unit", c)
+		}
+	}
+	if need, _ := n.neededPrograms("Management", nil); !slices.Contains(need, "python3") {
+		t.Error("python3 not checked for a management change")
 	}
 }
