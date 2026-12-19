@@ -284,10 +284,10 @@ func TestBreakoutRedisRollbackInRequest(t *testing.T) {
 }
 
 // The agent stops after deleting the old ports and before adding the new
-// ones. Host recovery (and equally the next request) restores the previous
-// layout from the journal.
+// ones. The restarted agent (at start or with the next request) and host
+// recovery each restore the previous layout from the journal.
 func TestBreakoutRedisCrashRollback(t *testing.T) {
-	for _, via := range []string{"request", "host recovery"} {
+	for _, via := range []string{"request", "agent start", "host recovery"} {
 		t.Run(via, func(t *testing.T) {
 			m, rdb, _, _, saved := breakoutRedisFixture(t)
 			before := breakoutRedisDump(t, rdb)
@@ -324,6 +324,13 @@ func TestBreakoutRedisCrashRollback(t *testing.T) {
 				got, status := restarted.ReconcilePortBreakout(t.Context(), splitRequest())
 				if status == nil || !strings.Contains(status.Message, "rolled back") || got.Pending {
 					t.Fatalf("crash rollback: %+v %+v", got, status)
+				}
+			} else if via == "agent start" {
+				if rolledBack, err := restarted.RecoverBreakout(t.Context()); err != nil || !rolledBack {
+					t.Fatalf("recovery at start: %v %v", rolledBack, err)
+				}
+				if rolledBack, err := restarted.RecoverBreakout(t.Context()); err != nil || rolledBack {
+					t.Fatalf("second recovery: %v %v", rolledBack, err)
 				}
 			} else {
 				j, err := restarted.lockBreakoutJournal(t.Context())

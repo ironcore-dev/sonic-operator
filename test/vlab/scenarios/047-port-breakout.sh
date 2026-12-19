@@ -23,8 +23,8 @@
 # 3. With the port's IP removed, the agent is killed after it deleted the old
 #    PORT entry and before it added the new ones (swss is paused meanwhile, so
 #    the agent waits for orchagent). Restarted, the agent restores the
-#    previous layout and reports the rollback; the same request is not
-#    attempted again.
+#    previous layout when it starts and reports the rollback; the same
+#    request is not attempted again.
 # 4. A changed request splits the port; the default QoS row is created for
 #    every new port and the saved configuration holds the new layout.
 # 5. A merge restores the parent port.
@@ -347,6 +347,7 @@ vlab::wait_for 300 5 "${name} to report the rollback" says "rolled back" || {
   vlab::die "${name}: no rollback reported: $(message)"
 }
 vlab::log "${name}: $(message)"
+vlab::ssh "${ip}" "docker logs ${VLAB_AGENT_CONTAINER} 2>&1 | grep 'breakout recovery'" | tr -d '\r' || vlab::die "the agent did not log a breakout recovery at start"
 [[ "$(rows "${children[@]}")" == "${before}" ]] || {
   diff <(echo "${before}") <(rows "${children[@]}") >&2 || true
   vlab::die "the rollback did not restore the PORT entries"

@@ -145,7 +145,8 @@ If a step after the first write fails, or the agent stops before step 6, the
 agent restores the previous layout in the same order (delete what the
 transition added, wait for orchagent, add the previous entries back) and
 verifies it. This happens within the failed request, or, after a restart,
-with the next request or the agent's host recovery. Nothing is saved. The
+when the agent starts (an agent with breakout in its write ceiling and a
+breakout journal), with the next request, or in host recovery. Nothing is saved. The
 report says that the transition was rolled back, and the same request is not
 attempted again until it changes. A rollback that cannot finish within two
 minutes stops and reports what is left; the journal keeps the previous layout

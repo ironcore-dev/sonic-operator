@@ -450,3 +450,56 @@ func (m *SonicAgent) breakoutPersisted(p *breakoutPlatform, target vlanChangeDB)
 	saved, err := m.savedPortConfig()
 	return err == nil && breakoutConfigMatches(saved, p, target["BREAKOUT_CFG|"+p.Port]["brkout_mode"]) == nil && reflect.DeepEqual(breakoutTarget(saved, p), target)
 }
+
+// RecoverBreakout rolls back a breakout transition that was journaled but not
+// confirmed when the agent stopped. It runs at agent start, so the previous
+// layout returns without waiting for a request: the controller observes the
+// port before it sends one, and a half-applied layout is not observable. It
+// takes the locks of ReconcilePortBreakout. It reports whether it rolled a
+// transition back; an error means the record is still pending (for example
+// behind an open SwitchConfig transaction) and the call can be repeated.
+func (m *SonicAgent) RecoverBreakout(ctx context.Context) (bool, error) {
+	if m.breakoutJournalDir == "" {
+		return false, nil
+	}
+	m.configMutex.Lock()
+	defer m.configMutex.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
+	defer cancel()
+	if m.journalDir != "" {
+		vj, err := m.lockVLANAuthorityJournal(ctx)
+		if err != nil {
+			return false, err
+		}
+		defer vj.close()
+		if err := vj.checkPending(0); err != nil {
+			return false, err
+		}
+	}
+	j, err := m.lockBreakoutJournal(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer j.close()
+	record, err := loadBreakoutRecord(j)
+	if err != nil {
+		return false, err
+	}
+	if record == nil || !record.Pending || record.Version < breakoutRecordVersion || record.Phase == breakoutPhaseConfirmed {
+		return false, nil
+	}
+	ctx = context.WithValue(ctx, artifactRecoveryKey{}, true)
+	_, networkUnlock, err := m.guardNetworkWriteState(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer networkUnlock()
+	reason := "the agent stopped before the transition was confirmed"
+	if record.Failure != nil {
+		reason = record.Failure.Reason
+	}
+	if err := m.rollbackBreakout(ctx, j, record, reason); err != nil {
+		return false, err
+	}
+	return true, nil
+}
