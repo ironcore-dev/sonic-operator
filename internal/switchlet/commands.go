@@ -76,6 +76,10 @@ type commandRunner struct {
 	// record is the switch's durable record of the destructive requests
 	// it started; nil without Config.CommandRecordDir.
 	record *executedRecord
+	// release, when set, releases the claim on the record (see
+	// executedRecord.claim) that this process keeps while the result of the
+	// destructive request it handled is pending.
+	release func()
 
 	mu sync.Mutex
 	// pending is a finished request whose status could not be written
@@ -283,6 +287,11 @@ func (s *Switchlet) runCommands(ctx context.Context) {
 	wg.Add(1)
 	go func() { defer wg.Done(); r.informer.Run(ctx.Done()) }()
 	defer wg.Wait()
+	// The claim on the record (see keepClaim) goes with the command loop,
+	// as it goes with the process when the process ends: a result still
+	// pending is then judged as after a restart by whoever handles the
+	// request next.
+	defer r.dropClaim()
 	backoff := s.cfg.MinBackoff
 	timer := time.NewTimer(time.Hour)
 	timer.Stop()
@@ -361,7 +370,10 @@ func (s *Switchlet) currentCommand() *api.SwitchCommand {
 // or Config.RebootApplyHold passed.
 //
 // One switchlet serves a switch. A second switchlet process for the same
-// switch would take the first one's Running request for an interrupted one.
+// switch that shares the record directory leaves a destructive request alone
+// while the first one handles it (see executedRecord.claim); one that does
+// not share it would take the first one's Running request for an
+// interrupted one.
 func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 	if s.commands == nil {
 		return 0
@@ -379,6 +391,11 @@ func (s *Switchlet) SyncCommand(ctx context.Context) time.Duration {
 		s.finishStaleRunning(ctx, cmd, now)
 		return 0
 	}
+	unclaim, claimed := s.claimCommand(cmd)
+	if !claimed {
+		return retryBackoff
+	}
+	defer s.commands.keepClaim(unclaim)
 	if cmd.Status.RequestID == req.ID {
 		return s.reportFoundRunning(ctx, cmd, now)
 	}
@@ -1017,8 +1034,67 @@ func (s *Switchlet) flushPendingResult(ctx context.Context) (time.Duration, bool
 	if s.commands.pending == p {
 		s.commands.pending = nil
 	}
+	var release func()
+	if s.commands.pending == nil {
+		release, s.commands.release = s.commands.release, nil
+	}
 	s.commands.mu.Unlock()
+	if release != nil {
+		release()
+	}
 	return 0, true
+}
+
+// claimCommand takes the claim on the record (see executedRecord.claim) for
+// the destructive request of cmd that is not finished: another process that
+// shares the record may be handling it, and holds the claim until its result
+// is written; this process holds it likewise (see keepClaim). claimed is
+// false while another process holds it: the request and its status are left
+// alone and tried again. Without a destructive request, or when the claim
+// cannot be taken for another reason (the record's own checks then fail
+// closed), release does nothing.
+func (s *Switchlet) claimCommand(cmd *api.SwitchCommand) (release func(), claimed bool) {
+	req := cmd.Spec.Request
+	def, ok := switchcommand.Lookup(req.Command)
+	if !ok || def.Writes == "" || cmd.Status.RequestID == req.ID && api.SwitchCommandTerminal(cmd.Status.Phase) {
+		return func() {}, true
+	}
+	release, err := s.commands.record.claim()
+	switch {
+	case errors.Is(err, errClaimed):
+		s.cfg.Logf("SwitchCommand %s: not handling it now: %v; trying again", req.ID, err)
+		return nil, false
+	case err != nil:
+		s.cfg.Logf("SwitchCommand %s: %v", req.ID, err)
+		return func() {}, true
+	}
+	return release, true
+}
+
+// dropClaim releases a claim keepClaim kept for a pending result.
+func (r *commandRunner) dropClaim() {
+	r.mu.Lock()
+	release := r.release
+	r.release = nil
+	r.mu.Unlock()
+	if release != nil {
+		release()
+	}
+}
+
+// keepClaim releases the claim on the record once the request it was taken
+// for is finished: at once, or, while its result is pending, when that is
+// written or given up (see flushPendingResult).
+func (r *commandRunner) keepClaim(release func()) {
+	r.mu.Lock()
+	pending := r.pending != nil
+	if pending {
+		r.release = release
+	}
+	r.mu.Unlock()
+	if !pending {
+		release()
+	}
 }
 
 // resultFits checks that p may replace cur's status: the result of a
