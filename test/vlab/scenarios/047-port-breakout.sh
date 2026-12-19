@@ -112,6 +112,27 @@ EOF
   }
 }
 
+# recovery_journal [DIR] names the breakout journal in the host recovery
+# configuration (none without DIR): the agent refuses to start when the
+# configuration does not name exactly its journals.
+recovery_journal() {
+  vlab::ssh "${ip}" "sudo python3 - ${1:-}" <<'EOF'
+import json, os, sys
+path = "/etc/sonic/sonic-operator-host-recovery.json"
+if not os.path.exists(path):
+    sys.exit(0)
+cfg = json.load(open(path))
+if len(sys.argv) > 1:
+    cfg["breakoutJournalDir"] = sys.argv[1]
+else:
+    cfg.pop("breakoutJournalDir", None)
+tmp = path + ".tmp"
+with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+    json.dump(cfg, f, separators=(",", ":"))
+os.replace(tmp, path)
+EOF
+}
+
 cdb() { vlab::ssh "${ip}" "sonic-db-cli CONFIG_DB $*" | tr -d '\r'; }
 db() { vlab::ssh "${ip}" "sonic-db-cli $*" | tr -d '\r'; }
 field() { kubectl get switchportbreakout "${name}" -o jsonpath="$1" 2>/dev/null || true; }
@@ -226,7 +247,10 @@ cleanup() {
     restore "${snap}" "${patterns[@]}"
     vlab::ssh "${ip}" "sudo rm -f ${dev}/platform.json ${dev}/${hwsku}/hwsku.json ${snap}"
   fi
-  [[ -z "${restarted}" ]] || restart_agent "${agent_args[@]}"
+  if [[ -n "${restarted}" ]]; then
+    recovery_journal
+    restart_agent "${agent_args[@]}"
+  fi
   [[ -z "${installed}" ]] || vlab::ssh "${ip}" "sudo config save -y" >/dev/null 2>&1
 }
 trap cleanup EXIT
@@ -262,6 +286,7 @@ done
 vlab::log "${sw}: ${port} (lanes ${lanes}) offers ${one} and ${four}; default PORT_QOS_MAP on every port"
 
 restarted=yes
+recovery_journal "${journal}"
 restart_agent "${breakout_args[@]}"
 vlab::log "${sw}: agent restarted with ${breakout_args[*]}"
 before="$(rows "${children[@]}")"
