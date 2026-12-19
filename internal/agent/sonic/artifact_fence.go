@@ -10,12 +10,21 @@ import (
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 )
 
 // ArtifactWriterFence reuses the existing journal parsers, checksums and lock
 // order. Native platform activation cannot overlap typed network writers or
 // bypass their pending recovery. It does not open Redis or mutate CONFIG_DB.
-type ArtifactWriterFence struct{ agent *SonicAgent }
+//
+// It also refuses while a SwitchConfig transaction is in flight in the
+// agent's transaction journal (transactionDir, from the installed recovery
+// configuration): a reservation made between two entries of a generation
+// would refuse the next entry and roll the generation back.
+type ArtifactWriterFence struct {
+	agent          *SonicAgent
+	transactionDir string
+}
 
 func (f *ArtifactWriterFence) VerifyHostBootstrap(ctx context.Context) error {
 	n := &host.Native{}
@@ -76,10 +85,11 @@ func NewArtifactWriterFence() (*ArtifactWriterFence, error) {
 		if installed.NetworkJournalDir != "" {
 			cfg.NetworkJournalDir = installed.NetworkJournalDir
 		}
+		cfg.TransactionJournalDir = installed.TransactionJournalDir
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if err := host.ValidateJournalPaths(cfg.JournalDir, cfg.VLANJournalDir, cfg.BreakoutJournalDir, cfg.NetworkJournalDir, artifactstate.DefaultDir); err != nil {
+	if err := host.ValidateJournalPaths(cfg.JournalDir, cfg.VLANJournalDir, cfg.BreakoutJournalDir, cfg.NetworkJournalDir, cfg.TransactionJournalDir, artifactstate.DefaultDir); err != nil {
 		return nil, err
 	}
 	return newArtifactWriterFence(cfg)
@@ -103,7 +113,7 @@ func newArtifactWriterFence(cfg host.RecoveryConfig) (*ArtifactWriterFence, erro
 	if err := m.ConfigureNetworkJournal(cfg.NetworkJournalDir); err != nil {
 		return nil, err
 	}
-	return &ArtifactWriterFence{agent: m}, nil
+	return &ArtifactWriterFence{agent: m, transactionDir: cfg.TransactionJournalDir}, nil
 }
 func (f *ArtifactWriterFence) WithMutation(ctx context.Context, action func() error) error {
 	return f.withLocks(ctx, false, action)
@@ -170,6 +180,21 @@ func (f *ArtifactWriterFence) withLocks(ctx context.Context, dependency bool, ac
 	for _, record := range records.Records {
 		if record.Pending != nil && !dependency {
 			return fmt.Errorf("%w: network", artifactstate.ErrForeignPending)
+		}
+	}
+	// Checked under the network journal lock. The transaction's Snapshot
+	// checks the reservation under the same lock, and every entry checks it
+	// again before it writes. A reservation made in the short time between
+	// the snapshot and the journal entry still refuses the next entry; that
+	// entry fails as not ready (nothing of it is written) and the generation
+	// is rolled back without being latched.
+	if f.transactionDir != "" && !dependency {
+		entry, err := txn.InFlight(f.transactionDir)
+		if err != nil {
+			return fmt.Errorf("transaction journal: %w", err)
+		}
+		if entry != nil {
+			return fmt.Errorf("%w: SwitchConfig transaction %s for generation %s", artifactstate.ErrForeignPending, entry.ID, entry.Generation)
 		}
 	}
 	return action()

@@ -249,6 +249,16 @@ Apply and verify must finish within the deadline minus the confirm window
   request that contains every entry of the in-flight transaction unchanged
   confirms it, and its additional entries are then applied as a new
   transaction that needs its own confirmation.
+- **Confirm-only requests.** When the controller sends an entry of the
+  generation in flight again without repeating its own checks for it (for
+  example an MLAG entry whose peer's agent does not answer), it marks the
+  request `confirm_only`. Such a request only confirms the transaction in
+  flight that it matches or contains, and never starts one. When none is in
+  flight, for example because an agent restart rolled it back, the agent
+  answers `NOT_IN_FLIGHT` (307) and writes nothing; entries beyond the
+  confirmed transaction are not applied either. The agent reports
+  `confirm_only_supported`, and the controller sends such entries again only
+  to an agent that does.
 - **Rollback restores the saved configuration.** Restore puts back the
   CONFIG_DB fields the generation wrote and leaves `config_db.json` alone
   when it is unchanged since the snapshot. Only when it changed (the

@@ -228,6 +228,10 @@ func (m *SonicAgent) NetworkVLANs(ctx context.Context, requests []*agent.Network
 	defer cancel()
 	locks, unlock, err := m.lockNetworkVLANs(ctx, write)
 	if err != nil {
+		if networkNotReady(err) {
+			// Nothing was written: another writer was busy.
+			return fail(agenterrors.NOT_READY, err)
+		}
 		return fail(agenterrors.SERVER_ERROR, err)
 	}
 	defer unlock()

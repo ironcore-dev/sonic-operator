@@ -35,7 +35,10 @@ type txBackend struct {
 	saved   map[string]bool
 	ensured []string
 	failOwn string
-	guard   func(context.Context) error
+	// failCode is the status code of failOwn's failure; zero is
+	// ALREADY_EXISTS.
+	failCode uint32
+	guard    func(context.Context) error
 	// runtime overrides the runtime state of an owner's resource; it is in
 	// effect as soon as it is applied otherwise.
 	runtime map[string]func() (bool, *agent.Status)
@@ -71,6 +74,9 @@ func (b *txBackend) EnsureNetworkResource(ctx context.Context, r *agent.NetworkR
 	b.ensured = append(b.ensured, r.OwnerID)
 	if r.OwnerID == b.failOwn {
 		b.mu.Unlock()
+		if b.failCode != 0 {
+			return nil, agenterrors.NewErrorStatus(b.failCode, "not ready")
+		}
 		return &agent.NetworkResult{Message: "conflict"}, agenterrors.NewErrorStatus(agenterrors.ALREADY_EXISTS, "conflict")
 	}
 	b.applied[r.OwnerID] = true
@@ -668,5 +674,135 @@ func TestSwitchConfigRequireTransactionLatchedGenerationCompletesNothing(t *test
 	replacement.Generation++
 	if out, _ := s.ApplySwitchConfig(onConnection(t.Context(), "c2"), replacement); out.GetStatus().GetCode() != agenterrors.CONFIRMATION_REQUIRED || len(b.recovered) != 1 {
 		t.Fatalf("next generation: %+v recovered %v", out.GetStatus(), b.recovered)
+	}
+}
+
+// An entry that the switch was not ready for (a lock wait, an artifact
+// operation, an EVPN underlay that is down; #135, #145) rolls the
+// generation back without latching it: the same generation applies once
+// the switch is ready, and is confirmed as usual.
+func TestSwitchConfigTransactionNotReadyEntryDoesNotLatch(t *testing.T) {
+	s, b, _ := txServer(t)
+	b.failOwn, b.failCode = "b", agenterrors.NOT_READY
+	request := switchConfigRequest([2]string{"VRF", "a"}, [2]string{"VRF", "b"})
+	out, _ := s.ApplySwitchConfig(onConnection(t.Context(), "c1"), request)
+	if code := out.GetStatus().GetCode(); code == 0 || code == agenterrors.ROLLED_BACK || code == agenterrors.CONFIRMATION_REQUIRED {
+		t.Fatalf("not-ready generation: %+v", out.GetStatus())
+	}
+	if !strings.Contains(out.GetStatus().GetMessage(), "rolled back") || !strings.Contains(out.GetStatus().GetMessage(), "attempt 1 of") {
+		t.Fatalf("the rollback is not reported: %+v", out.GetStatus())
+	}
+	if b.applied["a"] || b.saved["a"] {
+		t.Fatal("entry a not rolled back, or saved")
+	}
+	if st, err := s.transactions.Status(t.Context()); err != nil || st.Failed != nil || st.Entry != nil {
+		t.Fatalf("latched: %+v %v", st, err)
+	}
+	b.failOwn = ""
+	out, _ = s.ApplySwitchConfig(onConnection(t.Context(), "c1"), request)
+	if out.GetStatus().GetCode() != agenterrors.CONFIRMATION_REQUIRED {
+		t.Fatalf("ready again: %+v", out.GetStatus())
+	}
+	if out, _ = s.ApplySwitchConfig(onConnection(t.Context(), "c2"), request); out.GetStatus().GetCode() != 0 {
+		t.Fatalf("confirm: %+v", out.GetStatus())
+	}
+	// Any other failed entry still latches.
+	b.failOwn, b.failCode = "c", 0
+	request = switchConfigRequest([2]string{"VRF", "a"}, [2]string{"VRF", "c"})
+	request.Generation = 9
+	if out, _ = s.ApplySwitchConfig(onConnection(t.Context(), "c3"), request); out.GetStatus().GetCode() != agenterrors.ROLLED_BACK {
+		t.Fatalf("a failed entry did not latch: %+v", out.GetStatus())
+	}
+}
+
+// The manager sends entries of a generation awaiting confirmation again,
+// without repeating its own checks for them (for MLAG, the peer's), in a
+// confirm-only request (#179). When the switch rolled that transaction back
+// meanwhile without latching it, here because the agent restarted, such a
+// request must not start a new transaction: it is answered NOT_IN_FLIGHT
+// and nothing is written. While the transaction is in flight it confirms
+// it, also when it carries more entries, which are then not applied.
+func TestSwitchConfigConfirmOnlyNeverStartsATransaction(t *testing.T) {
+	b := &txBackend{applied: map[string]bool{}, saved: map[string]bool{}}
+	dir := filepath.Join(t.TempDir(), "txn")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	clock := &txClock{sec: 10}
+	s := txServerAt(t, dir, b, clock)
+	mlag := switchConfigRequest([2]string{"VRF", "a"}, [2]string{"MLAG", "peer"})
+	out, _ := s.ApplySwitchConfig(onConnection(t.Context(), "c1"), mlag)
+	if out.GetStatus().GetCode() != agenterrors.CONFIRMATION_REQUIRED || !out.GetConfirmOnlySupported() {
+		t.Fatalf("apply: %+v", out)
+	}
+	// The agent restarts: recovery rolls the transaction back, unlatched.
+	s = txServerAt(t, dir, b, clock)
+	if b.applied["a"] || b.applied["peer"] {
+		t.Fatalf("not rolled back: %v", b.applied)
+	}
+	ensured := len(b.ensured)
+	resend := switchConfigRequest([2]string{"VRF", "a"}, [2]string{"MLAG", "peer"})
+	resend.ConfirmOnly = true
+	out, _ = s.ApplySwitchConfig(onConnection(t.Context(), "c2"), resend)
+	if out.GetStatus().GetCode() != agenterrors.NOT_IN_FLIGHT || !out.GetConfirmOnlySupported() {
+		t.Fatalf("confirm-only after a rollback: %+v", out.GetStatus())
+	}
+	for _, r := range out.GetResults() {
+		if r.GetAttempted() || r.GetStatus().GetCode() != agenterrors.NOT_IN_FLIGHT {
+			t.Fatalf("entry of a confirm-only request after a rollback: %+v", r)
+		}
+	}
+	if len(b.ensured) != ensured || b.applied["a"] || b.applied["peer"] {
+		t.Fatalf("confirm-only request wrote: ensured=%v applied=%v", b.ensured[ensured:], b.applied)
+	}
+	if st, err := s.transactions.Status(t.Context()); err != nil || st.Entry != nil || st.Applied != nil || st.Failed != nil {
+		t.Fatalf("confirm-only request changed the transaction state: %+v %v", st, err)
+	}
+
+	// While in flight, the same entries confirm the transaction.
+	if out, _ := s.ApplySwitchConfig(onConnection(t.Context(), "c3"), mlag); out.GetStatus().GetCode() != agenterrors.CONFIRMATION_REQUIRED {
+		t.Fatal(out.GetStatus())
+	}
+	ensured = len(b.ensured)
+	out, _ = s.ApplySwitchConfig(onConnection(t.Context(), "c4"), resend)
+	if out.GetStatus().GetCode() != 0 || len(b.ensured) != ensured || !b.saved["peer"] {
+		t.Fatalf("confirm-only confirmation: %+v ensured=%v saved=%v", out.GetStatus(), b.ensured[ensured:], b.saved)
+	}
+
+	// A confirm-only request with more entries confirms the transaction
+	// in flight, and applies nothing beyond it.
+	next := switchConfigRequest([2]string{"VRF", "a"})
+	next.Generation = 4
+	if out, _ := s.ApplySwitchConfig(onConnection(t.Context(), "c5"), next); out.GetStatus().GetCode() != agenterrors.CONFIRMATION_REQUIRED {
+		t.Fatal(out.GetStatus())
+	}
+	more := switchConfigRequest([2]string{"VRF", "a"}, [2]string{"VRF", "b"})
+	more.Generation, more.ConfirmOnly = 4, true
+	ensured = len(b.ensured)
+	out, _ = s.ApplySwitchConfig(onConnection(t.Context(), "c6"), more)
+	if out.GetStatus().GetCode() != agenterrors.NOT_IN_FLIGHT || len(b.ensured) != ensured || b.applied["b"] {
+		t.Fatalf("confirm-only superset: %+v ensured=%v applied=%v", out.GetStatus(), b.ensured[ensured:], b.applied)
+	}
+	if r := out.GetResults()[0]; !r.GetAttempted() || r.GetStatus().GetCode() != 0 {
+		t.Fatalf("confirmed entry: %+v", r)
+	}
+	if r := out.GetResults()[1]; r.GetAttempted() || r.GetStatus().GetCode() != agenterrors.NOT_IN_FLIGHT {
+		t.Fatalf("entry beyond the transaction: %+v", r)
+	}
+	if st, err := s.transactions.Status(t.Context()); err != nil || st.Entry != nil || st.Applied == nil || st.Applied.Number != 4 {
+		t.Fatalf("status: %+v %v", st, err)
+	}
+}
+
+// Without the transaction engine nothing is ever in flight: a confirm-only
+// request is answered NOT_IN_FLIGHT and writes nothing.
+func TestSwitchConfigConfirmOnlyWithoutTransactions(t *testing.T) {
+	b := &txBackend{applied: map[string]bool{}, saved: map[string]bool{}}
+	s := &proxyServer{SwitchAgent: b}
+	request := switchConfigRequest([2]string{"VRF", "a"})
+	request.ConfirmOnly = true
+	out, err := s.ApplySwitchConfig(t.Context(), request)
+	if err != nil || out.GetStatus().GetCode() != agenterrors.NOT_IN_FLIGHT || out.GetConfirmOnlySupported() || len(b.ensured) != 0 {
+		t.Fatalf("%+v %v ensured=%v", out, err, b.ensured)
 	}
 }

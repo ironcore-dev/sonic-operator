@@ -74,6 +74,7 @@ func planNetworkEVPNPolicyPeer(db vlanChangeDB, r *agent.NetworkRequest, s evpnP
 		return nil, fmt.Errorf("global advertisement must be staged before AF Up")
 	}
 	plan := &networkPlan{Identity: "EVPNPeer|default|" + s.Address, Desired: desired}
+	plan.Underlay = func(ctx context.Context) error { return evpnUnderlay(ctx, db, s.LocalAddress, s.Address) }
 	plan.Preflight = func(ctx context.Context, m *SonicAgent) error {
 		if err := evpnNative(ctx); err != nil {
 			return err
