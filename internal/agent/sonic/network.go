@@ -284,7 +284,7 @@ func bgpDefaultShutdownMigration(kind, key, field, old, value string) bool {
 //nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.
 func validateNetworkFields(kind string, desired vlanChangeDB) error {
 	allowed := map[string]map[string]string{
-		"Port":         {"PORT": "speed mtu fec"},
+		"Port":         {"PORT": "speed mtu fec admin_status"},
 		"FRRMigration": {"DEVICE_METADATA": "frr_mgmt_framework_config docker_routing_config_mode"},
 		"PortChannel":  {"PORTCHANNEL": "admin_status mtu min_links fast_rate", "PORTCHANNEL_MEMBER": "NULL"},
 		"VRF":          {"VRF": "NULL"},
@@ -739,7 +739,7 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	if record != nil {
 		for key, fields := range record.Fields {
 			for field := range fields {
-				if _, ok := p.Desired[key][field]; !ok {
+				if _, ok := p.Desired[key][field]; !ok && !portAdminField(r.Kind, field) {
 					return fail("network field removal is outside additive scope; orphan/manual cleanup required")
 				}
 			}
@@ -760,6 +760,14 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	if record != nil {
 		for key, fields := range record.Owned {
 			owned[key] = maps.Clone(fields)
+			if _, kept := p.Desired[key][portAdminStatus]; r.Kind == "Port" && !kept {
+				// A port whose admin state is no longer managed keeps it;
+				// it is foreign from now on.
+				delete(owned[key], portAdminStatus)
+				if len(owned[key]) == 0 {
+					delete(owned, key)
+				}
+			}
 		}
 	}
 	// Only this migration may replace mode scalars. Approval,
@@ -779,7 +787,7 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 			old, exists := db[key][field]
 			portRepair := r.Kind == "Port" && record != nil && record.Fields[key][field] == value
 			traditionalRepair := r.Kind == "BGP" && traditionalPlan(p) && record != nil && record.Fields[key][field] == value
-			if previous, ours := owned[key][field]; exists && ours && previous != old && !portRepair && !traditionalRepair && !(bufferRepair && previous == value) {
+			if previous, ours := owned[key][field]; exists && ours && previous != old && !portRepair && !portAdminField(r.Kind, field) && !traditionalRepair && !(bufferRepair && previous == value) {
 				return fail("owned network field drifted; inspect before reconciliation")
 			}
 			if exists && old != value {
@@ -792,8 +800,10 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 				evpnAdmin := r.Kind == "EVPNPeer" && strings.HasPrefix(key, "BGP_NEIGHBOR_AF|default|") && strings.HasSuffix(key, "|l2vpn_evpn") && field == "admin_status" && (old == "up" || old == "down") && (value == "up" || value == "down")
 				globalEVPNAdmin := r.Kind == "EVPN" && key == evpnGlobalKey && field == "advertise-all-vni" && (old == "true" || old == "false") && (value == "true" || value == "false")
 				relayServers := r.Kind == "DHCPRelay" && routingRelayMutableField(key, field)
+				// The managed admin state of a port is set, not adopted.
+				portAdmin := portAdminField(r.Kind, field) && (old == "up" || old == "down") && (value == "up" || value == "down")
 				modeUpdate := migrationUpdate && frrMigrationModeUpdate(key, field, old, value) && (record == nil || (ours && previous == old))
-				if !portRepair && !traditionalRepair && !modeUpdate && !(bufferRepair && ours && previous == value) && (!ours || previous != old || (!peerAdmin && !evpnAdmin && !globalEVPNAdmin && !relayServers && !bgpDefaultShutdown)) {
+				if !portRepair && !portAdmin && !traditionalRepair && !modeUpdate && !(bufferRepair && ours && previous == value) && (!ours || previous != old || (!peerAdmin && !evpnAdmin && !globalEVPNAdmin && !relayServers && !bgpDefaultShutdown)) {
 					return fail(ConflictingFieldMessage + "; only qualified owned-field updates, approved mode changes, recorded Port/Traditional BGP repairs or qualified buffer restoration are allowed")
 				}
 			}

@@ -27,6 +27,14 @@ import (
 //nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.
 func (r *NetworkReconciler) recoverNetwork(ctx context.Context, obj client.Object) (retErr error) {
 	_, _, common := networkFields(obj)
+	recordedAdmin := r.Kind == "Port" && recordedManagedAdminState(obj.GetAnnotations()[networkRequestAnnotation])
+	if recordedAdmin {
+		// The recorded request manages the port's admin state, whatever
+		// the object's managementPolicy (withManagedAdminState).
+		manage := *common
+		manage.ManagementPolicy = api.NetworkManagementPolicyManage
+		common = &manage
+	}
 	if r.networkWritesDisabled(common) {
 		return fmt.Errorf("network recovery requires all manager and resource write gates; retaining finalizer")
 	}
@@ -39,6 +47,10 @@ func (r *NetworkReconciler) recoverNetwork(ctx context.Context, obj client.Objec
 		return fmt.Errorf("missing recorded network request; retaining finalizer")
 	}
 	saved.SetUID(obj.GetUID())
+	if recordedAdmin {
+		// The recorded request may manage only the admin state.
+		saved.SetAnnotations(map[string]string{interfaceManageAdminAnnotation: "true"})
+	}
 	spec, _, _ := networkFields(saved)
 	if err := json.Unmarshal([]byte(raw), spec); err != nil {
 		return fmt.Errorf("invalid recorded request: %w", err)
@@ -48,6 +60,11 @@ func (r *NetworkReconciler) recoverNetwork(ctx context.Context, obj client.Objec
 	request, target, err := networkDesired(r.Kind, saved)
 	if err != nil {
 		return fmt.Errorf("invalid recorded request: %w", err)
+	}
+	if recordedAdmin {
+		// The API type has no managedAdminState: recover the recorded
+		// request as it was sent.
+		request.Spec = json.RawMessage(raw)
 	}
 	if r.Kind == "EVPNPeer" || r.Kind == "EVPN" {
 		// Preserve the originally resolved mapping snapshot. Recovery must not
@@ -263,4 +280,15 @@ func (r *NetworkReconciler) networkRecoveryFailed(ctx context.Context, obj clien
 		meta.SetStatusCondition(&status.Conditions, metav1.Condition{Type: name, Status: metav1.ConditionUnknown, Reason: "RecoveryBlocked", Message: cause.Error(), ObservedGeneration: obj.GetGeneration()})
 	}
 	return errors.Join(cause, r.Status().Patch(ctx, obj, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})))
+}
+
+// recordedManagedAdminState reports whether a recorded Port request carries a
+// managed admin state.
+func recordedManagedAdminState(raw string) bool {
+	var recorded map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &recorded) != nil {
+		return false
+	}
+	_, ok := recorded["managedAdminState"]
+	return ok
 }

@@ -249,7 +249,9 @@ Notes:
 
 `SwitchInterface.spec.managementPolicy` controls the optional `speed`, `mtu`
 and `fec` fields. It defaults to `Observe`. Physical admin state is managed
-separately through its own annotation. Results are reported in
+separately through its own annotation; with `--deliver-switchconfig` it is
+written with the port's SwitchConfig entry whatever the `managementPolicy`
+(see the agent documentation). Results are reported in
 `status.portConfiguration`, independent of inventory and carrier state.
 
 ```yaml

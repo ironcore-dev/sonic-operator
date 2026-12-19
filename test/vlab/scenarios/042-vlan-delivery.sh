@@ -8,7 +8,9 @@
 # member, adds a member of its own, drops it again, and leaves the foreign
 # member alone. The dropped port then becomes the untagged member of another
 # VLAN. With vlanmgrd halted, a removal never takes effect: the generation is
-# rolled back, reported in status.failedGeneration and not saved. Deleting the
+# rolled back, reported in status.failedGeneration and not saved. The port
+# then moves back, untagged, by one change to both SwitchVLANs: the removal
+# takes effect before the addition and no generation is latched. Deleting the
 # SwitchVLAN keeps the VLAN.
 #
 # Needs what 040-brownfield-adoption needs.
@@ -188,10 +190,28 @@ generation="$(sc_field '{.metadata.generation}')"
 vlan 1 "${V1}" "$(member "${b}" tagged)"
 wait_applied "${generation}" "the next generation after the rollback"
 
-# 6. Deleting the SwitchVLAN keeps the VLAN.
+# 6. Move the untagged port from one VLAN to the other by one change to both
+# SwitchVLANs (#139). The removal takes effect before the addition, and no
+# generation is latched as failed.
+generation="$(sc_field '{.metadata.generation}')"
+vlan 2 "${V2}" ""
+vlan 1 "${V1}" "$(member "${b}" tagged), $(member "${a}" untagged)"
+moved() { configured "${V1}" "${a}" untagged && absent "${V2}" "${a}" && applied_after "${generation}"; }
+if ! vlab::wait_for "${VLAB_CONVERGE_TIMEOUT}" 5 "${a} to move from Vlan${V2} to Vlan${V1}" moved; then
+  kubectl get switchconfig -n "${SC_NAMESPACE}" "${sw}" -o yaml >&2 || true
+  kubectl get switchvlan "${P}-1" "${P}-2" -o yaml >&2 || true
+  vlab::die "${a} did not move from Vlan${V2} to Vlan${V1}"
+fi
+latched="$(sc_field '{.status.failedGeneration}')"
+((${latched:-0} <= generation)) || vlab::die "moving ${a} latched generation ${latched} as failed"
+in_effect "${V1}" "${a}" && ! in_effect "${V2}" "${a}" || vlab::die "the move of ${a} is not in effect"
+saved "${V1}" "${a}" && ! saved "${V2}" "${a}" || vlab::die "the move of ${a} is not saved"
+vlab::log "${a} moved from Vlan${V2} to Vlan${V1} untagged; generation $(sc_field '{.metadata.generation}') applied"
+
+# 7. Deleting the SwitchVLAN keeps the VLAN.
 generation="$(sc_field '{.metadata.generation}')"
 kubectl delete switchvlan "${P}-1" "${P}-2" >/dev/null
 wait_applied "${generation}" "delete the SwitchVLANs"
-configured "${V1}" "${b}" tagged && configured "${V1}" "${foreign}" tagged && configured "${V2}" "${a}" untagged ||
+configured "${V1}" "${b}" tagged && configured "${V1}" "${foreign}" tagged && configured "${V1}" "${a}" untagged ||
   vlab::die "deleting a SwitchVLAN removed a member"
 vlab::log "${sw}: owned members were added, removed and rolled back; the foreign member stayed"

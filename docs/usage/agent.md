@@ -387,8 +387,8 @@ watchdog complete or roll back those writes:
   `ROLLED_BACK` before pending records are looked at: no record is completed
   for it.
 
-What stays on its own write path (FRRMigration, the admin state of a
-`SwitchInterface`, authoritative VLANs and breakout) and every per-kind
+What stays on its own write path (FRRMigration, authoritative VLANs and
+breakout) and every per-kind
 `Ensure` write keep controller-driven recovery, finalizers and their own
 journals.
 
@@ -430,6 +430,11 @@ the transaction until its own recovery has finished.
 - **An unreachable MLAG peer** does not hold back a switch whose own MLAG
   configuration is applied and saved. It shows on the `SwitchMLAG`
   (`PeerNotReady`).
-- **Port admin state** is written by the `SwitchInterface` reconciler, not by
-  the generation, so a rollback does not restore it. The generation counts as
-  applied once both the port fields and the admin state are saved.
+- **Port admin state** of a `SwitchInterface` with the annotation
+  `sonic.k8c.io/manage-admin-state: "true"` is part of its Port entry
+  (`managedAdminState`), so it is verified, rolled back and staged with the
+  generation and saved only after confirmation. It is set, not adopted: any
+  value `up` or `down` may be replaced. Removing the annotation leaves the port
+  as it is. An agent without this support refuses the entry instead of
+  ignoring it. The `SwitchInterface` reconciler then only observes the port and
+  reports `AdminPersistenceReady=Unknown`, reason `DeliveredThroughSwitchConfig`.

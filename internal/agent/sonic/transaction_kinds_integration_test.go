@@ -291,3 +291,55 @@ func TestNetworkTransactionPort(t *testing.T) {
 		t.Fatalf("the port stays claimed: %v %v", claims, err)
 	}
 }
+
+// The managed admin state of a port is written inside the generation: it is
+// rolled back with it and saved only once the generation is confirmed. A
+// generation that no longer manages it leaves the port as it is (#146).
+func TestNetworkTransactionPortAdminState(t *testing.T) {
+	ctx := t.Context()
+	k := newKindTransaction(t, vlanChangeDB{"PORT|Ethernet0": {"lanes": "0", "mtu": "9100", "admin_status": "up", "description": "foreign"}})
+	down := portTestRequest(`{"nativeName":"Ethernet0","handle":"Ethernet0","adminState":"Down","managedAdminState":"down"}`)
+	before := k.config(t)
+	if r, err := k.engine.Apply(ctx, k.plan(1, k.ensure(down)), "c1"); err != nil || r.Outcome != txn.OutcomeAwaitingConfirmation {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if got := k.config(t)["PORT|Ethernet0"]["admin_status"]; got != "down" {
+		t.Fatalf("admin_status = %q in the generation, want down", got)
+	}
+	k.clock.seconds += txn.DefaultDeadline.Seconds()
+	if done, err := k.engine.Expire(ctx); !done || err != nil {
+		t.Fatalf("expire: %v %v", done, err)
+	}
+	if after := k.config(t); !reflect.DeepEqual(before, after) {
+		t.Fatalf("admin state not rolled back:\n%v\n%v", before, after)
+	}
+	if *k.saves != 0 {
+		t.Fatalf("an unconfirmed admin state was saved %d times", *k.saves)
+	}
+
+	for _, connection := range []string{"c1", "c2"} {
+		if r, err := k.engine.Apply(ctx, k.plan(2, k.ensure(down)), connection); err != nil || (connection == "c2") != (r.Outcome == txn.OutcomeApplied) {
+			t.Fatalf("%s: %+v %v", connection, r, err)
+		}
+	}
+	if got := k.config(t)["PORT|Ethernet0"]["admin_status"]; got != "down" || *k.saves != 1 {
+		t.Fatalf("admin_status = %q after %d saves, want down after one", got, *k.saves)
+	}
+
+	// Up again, then no longer managed: the port keeps its state.
+	up := portTestRequest(`{"nativeName":"Ethernet0","handle":"Ethernet0","adminState":"Up","managedAdminState":"up","mtu":9100}`)
+	for _, connection := range []string{"c1", "c2"} {
+		if r, err := k.engine.Apply(ctx, k.plan(3, k.ensure(up)), connection); err != nil || (connection == "c2") != (r.Outcome == txn.OutcomeApplied) {
+			t.Fatalf("%s: %+v %v", connection, r, err)
+		}
+	}
+	unmanaged := portTestRequest(`{"nativeName":"Ethernet0","handle":"Ethernet0","adminState":"Down","mtu":9100}`)
+	for _, connection := range []string{"c1", "c2"} {
+		if r, err := k.engine.Apply(ctx, k.plan(4, k.ensure(unmanaged)), connection); err != nil || (connection == "c2") != (r.Outcome == txn.OutcomeApplied) {
+			t.Fatalf("%s: %+v %v", connection, r, err)
+		}
+	}
+	if got := k.config(t)["PORT|Ethernet0"]["admin_status"]; got != "up" {
+		t.Fatalf("admin_status = %q after the admin state was no longer managed, want up", got)
+	}
+}

@@ -55,8 +55,13 @@ data:
 
 Set `--ztp-mode=generated` to render the entire ZTP script from the matching
 `Switch` object. No ConfigMap script is read in this mode. The generated script
-configures the hostname, saves SONiC configuration, writes any requested global
-credential, and starts declared Docker containers.
+configures the hostname, writes any requested global credential, and starts
+declared Docker containers. It saves only the hostname to
+`/etc/sonic/config_db.json`, and leaves the file alone when the hostname is
+already saved. It never runs `config save`: when the script runs again on an
+enrolled switch, a SwitchConfig generation may be applied but not confirmed,
+and saving the whole running configuration would make it survive its rollback
+after a reboot.
 
 ```yaml
 apiVersion: sonic.k8c.io/v1alpha1

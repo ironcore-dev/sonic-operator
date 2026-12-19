@@ -38,10 +38,12 @@ import (
 // same list to decide which pending network operations a delivery may
 // complete.
 //
+// The admin state of a SwitchInterface with the manage-admin-state
+// annotation is part of its Port entry (withManagedAdminState), so it is
+// verified, rolled back and staged with the generation; the SwitchInterface
+// reconciler then only observes it.
+//
 // What stays on its own write path:
-//   - the admin state of a SwitchInterface: the SwitchInterface reconciler
-//     writes it. Only speed, MTU and FEC are delivered, and the object is
-//     applied when both are (adminPending).
 //   - FRRMigration: the write is approved against an observation taken in the
 //     same reconcile.
 //   - an authoritative VLAN and PortBreakout: they use their own agent RPCs,
@@ -668,7 +670,6 @@ func (d *SwitchConfigDelivery) deliverGated(ctx context.Context, sc *api.SwitchC
 	staged = d.recheck(ctx, staged, report)
 	staged = d.restageInFlight(ctx, sc, sources, staged, report)
 	staged = d.limitEVPNEntries(staged, report)
-	report.waitForAdmin(sources)
 	if len(staged) > 0 && sc.Status.FailedGeneration == sc.Generation {
 		// The switch latched this generation; it is not sent again until
 		// the generation changes.
@@ -696,7 +697,6 @@ func (d *SwitchConfigDelivery) deliverGated(ctx context.Context, sc *api.SwitchC
 			// did not answer changes nothing on the switch.
 			report.resendFailed, report.round = report.round, nil
 		}
-		report.waitForAdmin(sources)
 	}
 	if report.round == nil && report.resendFailed == nil && !report.pending() && d.sendOwnershipOnly(sc) {
 		// The switch has not accepted this generation's ownership, so it
@@ -1379,40 +1379,15 @@ func networkApply(st api.NetworkResourceStatus, runtimeManaged bool) sourceApply
 }
 
 // deliversSource reports whether the delivery writes the object: its kind is
-// delivered and, for a SwitchInterface, it manages speed, MTU or FEC.
+// delivered and, for a SwitchInterface, it manages speed, MTU or FEC, or its
+// admin state.
 func deliversSource(s compileSource) bool {
 	port, ok := s.Obj.(*api.SwitchInterface)
-	return switchConfigDelivers(s.Kind) && (!ok || (port.Spec.ManagementPolicy == api.NetworkManagementPolicyManage && managesPortFields(port)))
+	return switchConfigDelivers(s.Kind) && (!ok || (port.Spec.ManagementPolicy == api.NetworkManagementPolicyManage && managesPortFields(port)) || portAdminManaged(port))
 }
 
 func managesPortFields(port *api.SwitchInterface) bool {
 	return port.Spec.Speed != nil || port.Spec.MTU != nil || port.Spec.FEC != ""
-}
-
-// waitForAdmin holds back every port whose delivered fields are applied but
-// whose admin state its own reconciler has not confirmed yet.
-func (r *deliveryReport) waitForAdmin(sources []compileSource) {
-	for _, s := range sources {
-		id := sourceID(s.Kind, s.Obj.GetName())
-		if !r.sources[id].applied {
-			continue
-		}
-		if message := adminPending(s.Obj); message != "" {
-			r.sources[id] = pendingApply(message)
-		}
-	}
-}
-
-// adminPending returns what a SwitchInterface with a managed admin state
-// waits for, or "".
-func adminPending(obj client.Object) string {
-	if _, ok := obj.(*api.SwitchInterface); !ok || obj.GetAnnotations()[interfaceManageAdminAnnotation] != "true" {
-		return ""
-	}
-	if ok, message := readyAt("Port", obj, "AdminPersistenceReady"); !ok {
-		return message
-	}
-	return ""
 }
 
 // readyAt reports whether the object's own reconciler reports the condition
@@ -1452,9 +1427,6 @@ func perKindApply(s compileSource) sourceApply {
 		if !state.applied {
 			return pendingApply(fmt.Sprintf("Waiting for the %s reconciler: %s", s.Kind, state.message))
 		}
-	}
-	if message := adminPending(obj); message != "" {
-		return pendingApply(message)
 	}
 	return state
 }

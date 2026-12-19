@@ -36,6 +36,10 @@ const networkKindVLAN = "VLAN"
 // CONFIG_DB between the snapshot and the write.
 const networkVLANWriteAttempts = 3
 
+// networkVLANMoveWait bounds the wait for SONiC to take a port out of the VLAN
+// it is untagged in before the port is added untagged to another VLAN.
+var networkVLANMoveWait = 15 * time.Second
+
 type networkVLANPlan struct {
 	identity string
 	id       uint32
@@ -85,7 +89,12 @@ type networkVLANMembers struct {
 	// removes stay in it: SONiC handles the removal and the addition of an
 	// untagged port in an order that can leave the port without its PVID, so
 	// a port moves to another VLAN only after the removal took effect.
-	modes    map[string]map[string]string
+	modes map[string]map[string]string
+	// leaving holds the VLAN_MEMBER rows that the same write removes. An
+	// untagged member that leaves its VLAN does not keep the port from
+	// joining another VLAN untagged: the write removes it first and adds the
+	// port only once the removal took effect (see untaggedMoves).
+	leaving  vlanChangeDB
 	inLAG    map[string]bool
 	selector bool             // a legacy member list, which can name ports by alias or range
 	safe     map[string]error // per port
@@ -137,7 +146,7 @@ func (x *networkVLANMembers) check(p *networkVLANPlan) error {
 			if vlan == p.vlan() && mode != m.TaggingMode {
 				return fmt.Errorf("%s is already a member of %s with tagging mode %q; remove it before adding it as %s", m.InterfaceName, vlan, mode, m.TaggingMode)
 			}
-			if vlan != p.vlan() && mode == "untagged" && m.TaggingMode == "untagged" {
+			if vlan != p.vlan() && mode == "untagged" && m.TaggingMode == "untagged" && x.leaving["VLAN_MEMBER|"+vlan+"|"+m.InterfaceName] == nil {
 				return fmt.Errorf("%s is already an untagged member of %s", m.InterfaceName, vlan)
 			}
 		}
@@ -339,13 +348,19 @@ func (m *SonicAgent) writeNetworkVLANs(ctx context.Context, j *vlanAuthorityJour
 			return -1, fmt.Errorf("network operation %s is pending", id)
 		}
 	}
-	for range networkVLANWriteAttempts {
+	// One more attempt for a port that moves: its removal is written first.
+	for range networkVLANWriteAttempts + 1 {
 		db, raw, err := m.vlanChangeSnapshot(ctx)
 		if err != nil {
 			return -1, err
 		}
 		next := &networkJournalState{Version: state.Version, Records: maps.Clone(state.Records)}
 		index := newNetworkVLANMembers(db)
+		index.leaving = vlanChangeDB{}
+		for i, p := range plans {
+			_, removed := p.record(db, requests[i].OwnerID, state.Records[p.identity])
+			maps.Copy(index.leaving, removed)
+		}
 		from, to, after := vlanChangeDB{}, vlanChangeDB{}, maps.Clone(db)
 		for i, p := range plans {
 			if err := index.check(p); err != nil {
@@ -391,15 +406,139 @@ func (m *SonicAgent) writeNetworkVLANs(ctx context.Context, j *vlanAuthorityJour
 			return -1, nil
 		}
 		m.configDirty = true
-		applied, err := m.casVLANChange(ctx, raw, from, to)
+		// The rows the records owned before cover a move whose removal was
+		// written in an earlier attempt.
+		covered := vlanChangeDB{}
+		for _, p := range plans {
+			if r := state.Records[p.identity]; r != nil {
+				maps.Copy(covered, r.Owned)
+			}
+		}
+		applied, done, err := m.casVLANChangeOrdered(ctx, raw, from, to, covered)
 		if err != nil {
 			return -1, fmt.Errorf("the CONFIG_DB change failed or its outcome is unknown: %w", err)
 		}
-		if applied {
+		if applied && done {
 			return -1, nil
 		}
 	}
-	return -1, fmt.Errorf("CONFIG_DB kept changing while the VLANs were written; nothing was written")
+	return -1, fmt.Errorf("CONFIG_DB kept changing while the VLANs were written; the transaction's rollback puts back what was written")
+}
+
+// casVLANChangeOrdered is casVLANChange for a change that may move a port
+// from the VLAN it is untagged in to another VLAN. SONiC must take the port
+// out of its old VLAN before it joins the new one untagged, or the port can
+// be left without its PVID; writing both at once is not enough. Such a change
+// is written in two steps: the removals first, alone. Then done is false and
+// the caller computes the rest again from a new snapshot. Before every write
+// that adds an untagged member, it waits until SONiC took the port out of
+// every other VLAN in which CONFIG_DB no longer lists it, if covered (the
+// rows the change may have removed, also in an earlier step) holds the port's
+// membership of such a VLAN.
+func (m *SonicAgent) casVLANChangeOrdered(ctx context.Context, raw string, from, to, covered vlanChangeDB) (applied, done bool, err error) {
+	if firstFrom, firstTo := untaggedMoves(from, to); len(firstFrom) > 0 {
+		applied, err := m.casVLANChange(ctx, raw, firstFrom, firstTo)
+		return applied, false, err
+	}
+	if err := m.waitUntaggedLeft(ctx, from, to, covered); err != nil {
+		return false, false, err
+	}
+	applied, err = m.casVLANChange(ctx, raw, from, to)
+	return applied, true, err
+}
+
+// vlanMemberRow splits a VLAN_MEMBER key into its VLAN and port.
+func vlanMemberRow(key string) (vlan, port string, ok bool) {
+	table, row, _ := strings.Cut(key, "|")
+	if table != "VLAN_MEMBER" {
+		return "", "", false
+	}
+	return strings.Cut(row, "|")
+}
+
+// untaggedMoves returns the part of a change from→to that takes a port out
+// of a VLAN in which it is untagged, while the same change makes the port an
+// untagged member of another VLAN.
+func untaggedMoves(from, to vlanChangeDB) (vlanChangeDB, vlanChangeDB) {
+	joins := map[string]string{}
+	for key, fields := range to {
+		if vlan, port, ok := vlanMemberRow(key); ok && fields["tagging_mode"] == "untagged" && from[key]["tagging_mode"] != "untagged" {
+			joins[port] = vlan
+		}
+	}
+	firstFrom, firstTo := vlanChangeDB{}, vlanChangeDB{}
+	for key, fields := range from {
+		vlan, port, ok := vlanMemberRow(key)
+		if !ok || fields["tagging_mode"] != "untagged" || to[key]["tagging_mode"] == "untagged" {
+			continue
+		}
+		if other, moves := joins[port]; moves && other != vlan {
+			firstFrom[key] = fields
+			if to[key] != nil {
+				firstTo[key] = to[key]
+			}
+		}
+	}
+	return firstFrom, firstTo
+}
+
+// waitUntaggedLeft waits until no port that the change from→to adds untagged
+// to a VLAN is still untagged, in APPL_DB, in a VLAN in which CONFIG_DB no
+// longer lists it untagged. Only ports that leave such a VLAN by an untagged
+// row of covered are looked at.
+func (m *SonicAgent) waitUntaggedLeft(ctx context.Context, from, to, covered vlanChangeDB) error {
+	leaves := map[string]bool{}
+	for key, fields := range covered {
+		if vlan, port, ok := vlanMemberRow(key); ok && fields["tagging_mode"] == "untagged" && to[key]["tagging_mode"] != "untagged" {
+			leaves[vlan+"|"+port] = true
+		}
+	}
+	joins := map[string]string{}
+	for key, fields := range to {
+		vlan, port, ok := vlanMemberRow(key)
+		if !ok || fields["tagging_mode"] != "untagged" || from[key]["tagging_mode"] == "untagged" {
+			continue
+		}
+		for left := range leaves {
+			if other, p, _ := strings.Cut(left, "|"); p == port && other != vlan {
+				joins[port] = vlan
+			}
+		}
+	}
+	if len(joins) == 0 {
+		return nil
+	}
+	deadline := time.Now().Add(networkVLANMoveWait)
+	for {
+		db, _, err := m.vlanChangeSnapshot(ctx)
+		if err != nil {
+			return err
+		}
+		appl, err := m.networkVLANRuntime(ctx)
+		if err != nil {
+			return err
+		}
+		var pending []string
+		for _, vlan := range slices.Sorted(maps.Keys(appl)) {
+			for _, port := range slices.Sorted(maps.Keys(appl[vlan])) {
+				target, joining := joins[port]
+				if joining && target != vlan && appl[vlan][port] == "untagged" && db["VLAN_MEMBER|"+vlan+"|"+port]["tagging_mode"] != "untagged" {
+					pending = append(pending, port+" in "+vlan)
+				}
+			}
+		}
+		if len(pending) == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("SONiC did not take %s out of the VLAN within %s; the port is not added untagged to another VLAN before that", strings.Join(pending, ", "), networkVLANMoveWait)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 }
 
 // observeNetworkVLANs fills in results and statuses for the plans that are
