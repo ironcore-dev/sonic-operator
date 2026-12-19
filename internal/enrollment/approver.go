@@ -130,6 +130,29 @@ func RequestedSwitchName(pemData []byte) string {
 	return ""
 }
 
+// RequestedSwitchIdentities returns every switch identity
+// switch:<name>:<tag>:<generation> that a PEM PKCS#10 request asks for in a
+// common name. A request that does not parse asks for none.
+func RequestedSwitchIdentities(pemData []byte) []SwitchIdentity {
+	block, _ := pem.Decode(pemData)
+	if block == nil {
+		return nil
+	}
+	req, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		return nil
+	}
+	var ids []SwitchIdentity
+	for _, n := range req.Subject.Names {
+		if v, ok := n.Value.(string); ok && n.Type.Equal(oidCommonName) {
+			if id, ok := ParseSwitchUsername(v); ok {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids
+}
+
 // switchGroupPrefix is the prefix of every group the operator issues
 // certificates for (sonic-operator:switches, and the planned
 // sonic-operator:switch-containers).
