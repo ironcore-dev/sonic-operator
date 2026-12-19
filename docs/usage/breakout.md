@@ -196,10 +196,9 @@ orchagent does not remove and roll back.
   also accepts modes on part of the lanes, such as `1x100G(4)` on an 8-lane
   port.
 - The agent waits for orchagent through APPL_DB, STATE_DB and the kernel
-  netdev in addition to ASIC_DB, and verifies the result before it saves. A
-  port added again under the same name before its old netdev is gone gets no
-  host interface, and orchagent aborts when it later removes it (seen on
-  SONiC-VS 202511).
+  netdev in addition to ASIC_DB, and verifies the result before it saves, so
+  a port is not added again under a name whose old host interface still
+  exists.
 - The agent does not start while orchagent still uses the ports (see above);
   the CLI deletes the ports and then fails after its 60-second wait.
 

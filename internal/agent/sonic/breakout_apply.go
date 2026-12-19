@@ -232,10 +232,10 @@ func (m *SonicAgent) breakoutPortsRemoved(ctx context.Context, names []string, o
 		if n != 0 {
 			return false, fmt.Errorf("APPL_DB still has PORT_TABLE:%s", name)
 		}
-		// The host interface goes after the port object. A port of the same
-		// name added before its netdev is gone gets no host interface, and
-		// orchagent aborts when it later removes that port (seen on SONiC-VS
-		// 202511: "Remove hostif for the port failed").
+		// The host interface goes after the port object. A port added again
+		// under the same name must not meet the old netdev: orchagent cannot
+		// create its host interface then, and aborts when it later removes a
+		// port without one ("Remove hostif for the port failed").
 		n, err = m.breakoutDB("STATE_DB").Exists(ctx, "PORT_TABLE|"+name).Result()
 		if err != nil {
 			return false, err

@@ -30,14 +30,14 @@
 #    every new port and the saved configuration holds the new layout.
 # 5. The agent wrote the PORT entries `config interface breakout` writes for
 #    the same mode, as the switch's portconfig.get_child_ports computes them
-#    (config/main.py writes these). The CLI itself is not run: SONiC-VS
-#    cannot remove a port it added again under the same name (see heal_vs),
-#    and the CLI adds ports the same way.
+#    (config/main.py writes these). The CLI itself is not run, so that a
+#    SONiC-VS port without a host interface (see heal_vs) cannot abort
+#    orchagent once more.
 # 6. A merge restores the parent port.
 #
 # After a transition that left a port of the parent without a host
 # interface, a SONiC-VS limitation, the scenario restarts swss before going
-# on.
+# on. It picks a port whose VM NIC exists.
 #
 # Needs the manager with --allow-breakout and the agent with a write ceiling;
 # the scenario restarts the agent with breakout added to it, a breakout
@@ -214,11 +214,8 @@ hostif_failures() {
 failure_count() { hostif_failures | wc -l | tr -d " "; }
 # heal_vs restarts swss when orchagent could not create the host interface
 # of a port of the parent since the last call (heal_mark counts the
-# failures seen). SONiC-VS 202511 on KVM binds
-# each port's host interface to the VM NIC of its lanes, and a port added
-# again under a removed name gets none; orchagent then aborts when it
-# removes that port ("Remove hostif for the port failed"). The agent is not
-# involved: config interface breakout adds the port the same way.
+# failures seen): orchagent would abort when it removes that port. The
+# agent is not involved: config interface breakout adds ports the same way.
 heal_vs() {
   local hit
   hit="$(hostif_failures | tail -n +"$((heal_mark + 1))")"
@@ -284,8 +281,25 @@ for key, fields in kept.items():
 EOF
 }
 
-port="$(cdb KEYS "'PORT|Ethernet*'" | sed 's/^PORT|//' | sort -V | tail -1)"
-[[ -n "${port}" ]] || vlab::die "${sw}: no front-panel port"
+# The last routed port without a lab link (no LLDP neighbour) that has a
+# host interface. SONiC-VS binds the host interface of EthernetN to the VM
+# NIC eth(N/4+1); a port whose NIC is missing has none (orchagent logs
+# "Failed to create host interface") and orchagent aborts when the port is
+# removed, by the agent or by the CLI ("Remove hostif for the port failed").
+port="$(vlab::ssh "${ip}" "bash -s" <<'EOF' | tr -d '\r'
+bad=$(sudo grep -ohE 'Failed to create host interface for port Ethernet[0-9]+$' /var/log/syslog | awk '{print $NF}' | sort -u)
+for p in $(sonic-db-cli CONFIG_DB KEYS 'PORT|Ethernet*' | sed 's/^PORT|//' | sort -rV); do
+  n=${p#Ethernet}
+  grep -qx "$p" <<<"$bad" && continue
+  ip link show "eth$((n / 4 + 1))" >/dev/null 2>&1 && ip link show "$p" >/dev/null 2>&1 || continue
+  [ -n "$(sonic-db-cli CONFIG_DB KEYS "INTERFACE|$p|*")" ] || continue
+  [ "$(sonic-db-cli APPL_DB EXISTS "LLDP_ENTRY_TABLE:$p")" = 0 ] || continue
+  echo "$p"
+  break
+done
+EOF
+)"
+[[ -n "${port}" ]] || vlab::skip "${sw}: no routed front-panel port with a host interface"
 n="${port#Ethernet}"
 lanes="$(cdb HGET "'PORT|${port}'" lanes)"
 alias="$(cdb HGET "'PORT|${port}'" alias)"
