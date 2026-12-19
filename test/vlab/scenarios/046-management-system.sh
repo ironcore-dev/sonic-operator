@@ -357,10 +357,12 @@ if ((host_units)); then
   ((host != last)) || host=$((base + 2))
   cut_addr="${peer%.*}.${host}/30"
   generation="$(sc_field '{.metadata.generation}')"
+  # The cut goes first in the stream: the compiler can split the two objects
+  # into two generations, and once the cut is in, every later generation
+  # holds it too. So the new server is only ever sent together with the cut,
+  # and the generation that holds both is the one checked below.
   {
-    system_object "${NTP_SERVER_2}"
     cat <<EOF
----
 apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchL3Interface
 metadata:
@@ -371,11 +373,20 @@ spec:
   managementPolicy: Manage
   name: ${port}
   addresses: ["${cut_addr}"]
+---
 EOF
+    system_object "${NTP_SERVER_2}"
   } | kubectl apply -f - >/dev/null
   vlab::log "${sw}: NTP server ${NTP_SERVER_2} and ${cut_addr} on ${port} (cuts the management path) in one generation"
-  vlab::wait_for 300 5 "the generation to be rolled back" generation_after failedGeneration "${generation}" ||
-    { dump; agent_log; vlab::die "the unconfirmed generation was not rolled back"; }
+  # both_rolled_back: the current generation holds the cut and the new
+  # server, and the switch rolled it back.
+  both_rolled_back() {
+    generation_after failedGeneration "${generation}" &&
+      [[ "$(sc_field '{.spec.system.ntp.servers[*]}')" == "${NTP_SERVER_2}" ]] &&
+      [[ "$(sc_field "{.spec.l3Interfaces[?(@.name==\"${port}\")].addresses[*]}")" == *"${cut_addr}"* ]]
+  }
+  vlab::wait_for 420 5 "the generation with the cut and ${NTP_SERVER_2} to be rolled back" both_rolled_back ||
+    { dump; agent_log; vlab::die "the unconfirmed generation with the cut and ${NTP_SERVER_2} was not rolled back"; }
   vlab::wait_for 120 2 "the agent on ${sw}" vlab::agent_tls_ok "${ip}" || vlab::die "the agent on ${sw} is not reachable after the rollback"
   vlab::log "${sw}: $(vlab::ssh "${ip}" "docker logs ${VLAB_AGENT_CONTAINER} 2>&1 | grep -E 'rolling back:|rolled back' | tail -2" | tr -d '\r' | tr '\n' ';')"
   where="$(ntp_server_in "${NTP_SERVER}")"
