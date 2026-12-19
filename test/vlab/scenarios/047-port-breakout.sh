@@ -206,18 +206,23 @@ for name, fields in sorted(get_child_ports(port, mode, platform_json).items()):
         print(name, k, v)
 EOF
 }
-# now prints the switch's local time for journalctl --since.
-now() { vlab::ssh "${ip}" "date '+%Y-%m-%d %H:%M:%S'" | tr -d '\r'; }
+# hostif_failures prints the syslog lines in which orchagent created no
+# host interface for a port of the parent.
+hostif_failures() {
+  vlab::ssh "${ip}" "sudo grep -hE 'Failed to create host interface for port ($(IFS='|'; echo "${children[*]}"))\$' /var/log/syslog" | tr -d '\r' || true
+}
+failure_count() { hostif_failures | wc -l | tr -d " "; }
 # heal_vs restarts swss when orchagent could not create the host interface
-# of a port of the parent since the last call. SONiC-VS 202511 on KVM binds
+# of a port of the parent since the last call (heal_mark counts the
+# failures seen). SONiC-VS 202511 on KVM binds
 # each port's host interface to the VM NIC of its lanes, and a port added
 # again under a removed name gets none; orchagent then aborts when it
 # removes that port ("Remove hostif for the port failed"). The agent is not
 # involved: config interface breakout adds the port the same way.
 heal_vs() {
   local hit
-  hit="$(vlab::ssh "${ip}" "sudo journalctl -q --since $(printf '%q' "${heal_mark}") 2>/dev/null | grep -E 'Failed to create host interface for port ($(IFS='|'; echo "${children[*]}"))\$' | tail -3" | tr -d '\r')"
-  heal_mark="$(now)"
+  hit="$(hostif_failures | tail -n +"$((heal_mark + 1))")"
+  heal_mark="$(failure_count)"
   [[ -n "${hit}" ]] || return 0
   vlab::log "${sw}: SONiC-VS created no host interface for a port of ${port}; restarting swss:"$'\n'"${hit}"
   vlab::ssh "${ip}" "sudo systemctl restart swss" >/dev/null
@@ -225,7 +230,7 @@ heal_vs() {
     dump
     vlab::die "swss did not bring the ports of ${port} back"
   }
-  heal_mark="$(now)"
+  heal_mark="$(failure_count)"
 }
 # ports_up succeeds when every configured port of the parent is in APPL_DB,
 # STATE_DB and the kernel after port initialisation.
@@ -365,7 +370,7 @@ for p in $(cdb KEYS "'PORT|Ethernet*'" | sed 's/^PORT|//'); do
 done
 vlab::log "${sw}: ${port} (lanes ${lanes}) offers ${one} and ${four}; default PORT_QOS_MAP on every port"
 
-heal_mark="$(now)"
+heal_mark="$(failure_count)"
 restarted=yes
 recovery_journal "${journal}"
 restart_agent "${breakout_args[@]}"
