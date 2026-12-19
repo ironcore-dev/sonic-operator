@@ -88,7 +88,7 @@ func hostChanges(before, after host.Database) (vlanChangeDB, vlanChangeDB, error
 // NewHostNative reuses the existing full-snapshot CAS and writer lock order,
 // while the host protocol itself exposes only typed management/system settings.
 func (m *SonicAgent) NewHostNative() *host.Native {
-	return &host.Native{
+	n := &host.Native{
 		BaseMAC: func(ctx context.Context) (string, error) {
 			db, _, err := m.vlanChangeSnapshot(ctx)
 			if err != nil {
@@ -141,10 +141,15 @@ func (m *SonicAgent) NewHostNative() *host.Native {
 		BeforePublication:    func(context.Context) error { return artifactstate.CheckPending(m.artifactStateDir) },
 		// Host writes save the whole CONFIG_DB, which would persist an
 		// unconfirmed transaction.
-		BeforeChange:   m.checkTransactionGuard,
-		BeforeRecovery: m.recoverHostDependencies,
-		Programs:       m.hostPrograms,
+		BeforeChange:    m.checkTransactionGuard,
+		BeforeRecovery:  m.recoverHostDependencies,
+		Programs:        m.hostPrograms,
+		ContainerAccess: m.ContainerAccess,
 	}
+	if m.hostUnits != nil {
+		n.Host = m.hostUnits
+	}
+	return n
 }
 func (m *SonicAgent) withHostMutation(ctx context.Context, fn func() error) error {
 	return m.withHostWriterLocks(ctx, func(locks hostWriterLocks) error {

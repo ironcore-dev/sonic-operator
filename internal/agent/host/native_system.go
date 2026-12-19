@@ -190,7 +190,7 @@ func (n *Native) ApplySystem(ctx context.Context, q Request) error {
 	if ValidateRequest(q) != nil || q.System == nil {
 		return ErrInvalid
 	}
-	if err := n.missingPrograms("System", q.System); err != nil {
+	if err := n.missingPrograms(ctx, "System", q.System); err != nil {
 		return err
 	}
 	s := *q.System

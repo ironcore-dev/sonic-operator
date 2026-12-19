@@ -100,7 +100,7 @@ func (n *Native) ApplyManagement(ctx context.Context, before Snapshot, m Managem
 	if ValidateManagement(m) != nil {
 		return ErrInvalid
 	}
-	if err := n.missingPrograms("Management", nil); err != nil {
+	if err := n.missingPrograms(ctx, "Management", nil); err != nil {
 		return err
 	}
 	return n.mutate(ctx, func() error {
@@ -116,6 +116,11 @@ func (n *Native) RestoreManagement(ctx context.Context, scope RecoveryScope) err
 	owned := scope.MACOwned == nil || *scope.MACOwned
 	if validateRecoveryScope(scope) != nil {
 		return ErrInvalid
+	}
+	// A restore that would stop at its first program after the CAS and the
+	// file writes is refused before either.
+	if err := n.missingPrograms(ctx, "Management", nil); err != nil {
+		return err
 	}
 	return n.mutate(ctx, func() error {
 		current, e := n.Snapshot(ctx)
