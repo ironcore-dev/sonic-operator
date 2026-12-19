@@ -165,12 +165,45 @@ reports `Ready=False`, reason `RequiresSwitchConfigDelivery`.
   still untagged in its old VLAN on the switch, the observation of the new
   `SwitchVLAN` reports the conflict and it is not staged; it is then written
   with the generation after the removal.
-- `deletionPolicy: Delete` is not available; deleting the `SwitchVLAN` leaves the
-  VLAN and its members on the switch.
+- With `deletionPolicy: Orphan` (the default), deleting the `SwitchVLAN` leaves
+  the VLAN and its members on the switch.
+- With `deletionPolicy: Delete`, deleting the `SwitchVLAN` removes the members
+  and the VLAN that the operator added. See
+  [Deleting the VLAN](#deleting-the-vlan-deletionpolicy-delete).
 - A `SwitchVLAN` that is deleted and created again has a new UID, and the agent
   refuses it while its journal names the old one. With
   `--switchconfig-ownership` on the manager and `--switchconfig-ownership-file`
   on the agent, the old claim is released with the next generation.
+
+### Deleting the VLAN: `deletionPolicy: Delete`
+
+`Owned` with `deletionPolicy: Delete` also needs ownership: the manager flag
+`--switchconfig-ownership` and the agent flag `--switchconfig-ownership-file`.
+Without it, the `SwitchVLAN` is not written (`Applied=False`, reason
+`RequiresSwitchConfigOwnership`), because otherwise the VLAN would silently stay
+on the switch.
+
+When the `SwitchVLAN` is deleted, the next generation of the switch drops its
+claim, and the switch removes, in that generation's transaction:
+
+- each member that the operator added for this `SwitchVLAN` and that is still
+  on the switch with the tagging mode it was added with;
+- the VLAN itself, if the operator created it, its row holds nothing but its
+  `vlanid`, no member is left in it, and nothing else uses it (a VLAN
+  interface, an L2VNI mapping, a DHCP relay, a field of someone else).
+
+Everything else stays as foreign configuration: a VLAN that was there before,
+members that were there before or that someone else added or changed, and a
+VLAN that still has other members or is still used. The agent removes the
+members first and deletes the VLAN only after SONiC took them out (APPL_DB). If
+SONiC does not within 15 seconds, the generation fails and is rolled back, and
+the next generation tries again. A rollback puts back everything the delete
+removed. The switch's `SwitchConfig` reports deleted and blocked claims in its
+status.
+
+The `SwitchVLAN` itself is gone at once (it has no finalizer for this); the
+switch removes the VLAN with the generation after that. With `Additive`,
+`deletionPolicy: Delete` has no effect.
 
 An `Authoritative` `SwitchVLAN` is not delivered, and stays separate from the
 SwitchConfig generation by design: schema version 1 cannot express "remove every
@@ -186,7 +219,11 @@ journal, save and recovery. So:
   back the switch (Switch `status.pendingSwitchConfig`): the `SwitchVLAN`
   reports `Ready=False`, reason `RolloutHeld`, and writes once the switch's batch
   is released. This also holds a deletion with `deletionPolicy: Delete`; a
-  release (`Orphan`) changes no configuration and is not held.
+  release (`Orphan`) changes no configuration and is not held. The manager
+  reads the hold again right before each write. The hold only delays the
+  write: once the batch is released, the write is still made and saved outside
+  the generation. If the rollout halts for good, a held deletion waits until
+  the rollout is resumed, or until `deletionPolicy` is set to `Orphan`.
 
 To get a generation's rollback for a VLAN, use `Owned` instead. Changing a
 delivered `SwitchVLAN` to `Authoritative` in place hands the VLAN over on the
