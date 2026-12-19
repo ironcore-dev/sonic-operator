@@ -56,6 +56,36 @@ func TestVLANIsDeliveredWithTheGeneration(t *testing.T) {
 	}
 }
 
+// deletionPolicy Delete under Owned goes to the switch, which removes what
+// the operator added when a generation drops the claim (#138). It is not
+// sent for Orphan or Additive, so that an older agent takes those as before.
+func TestVLANDeliveryCarriesTheDeletionPolicy(t *testing.T) {
+	t.Parallel()
+	for name, tt := range map[string]struct {
+		reconcile api.VLANReconcilePolicy
+		deletion  api.VLANDeletionPolicy
+		want      string
+	}{
+		"owned delete":    {api.VLANReconcilePolicyOwned, api.VLANDeletionPolicyDelete, `{"vlanID":100,"reconcilePolicy":"Owned","deletionPolicy":"Delete","members":[{"interfaceName":"Ethernet0","taggingMode":"untagged"}]}`},
+		"owned orphan":    {api.VLANReconcilePolicyOwned, api.VLANDeletionPolicyOrphan, `{"vlanID":100,"reconcilePolicy":"Owned","members":[{"interfaceName":"Ethernet0","taggingMode":"untagged"}]}`},
+		"additive delete": {api.VLANReconcilePolicyAdditive, api.VLANDeletionPolicyDelete, `{"vlanID":100,"reconcilePolicy":"Additive","members":[{"interfaceName":"Ethernet0","taggingMode":"untagged"}]}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			d, a, c, v, result := vlanDeliveryFixture(t, func(v *api.SwitchVLAN) {
+				v.Spec.ReconcilePolicy, v.Spec.DeletionPolicy = tt.reconcile, tt.deletion
+			})
+			d.Ownership = true
+			if _, err := deliverRound(t, d, a, c, []compileSource{{Kind: compileKindVLAN, Obj: v}}, result); err != nil {
+				t.Fatal(err)
+			}
+			if e := a.deliveries[0].Entries; len(e) != 1 || string(e[0].Network.Spec) != tt.want {
+				t.Fatalf("entries %+v, want spec %s", e, tt.want)
+			}
+		})
+	}
+}
+
 func TestVLANDeliveryRefusals(t *testing.T) {
 	t.Parallel()
 	other := &api.SwitchVLAN{ObjectMeta: metav1.ObjectMeta{Name: "other", UID: "other"}, Spec: api.SwitchVLANSpec{SwitchRef: api.SwitchVLANReference{Name: "leaf"}, VLANID: 100}}
@@ -69,6 +99,9 @@ func TestVLANDeliveryRefusals(t *testing.T) {
 		"authority leftovers": {change: func(v *api.SwitchVLAN) { v.Status.OwnerID = "vlan-uid" }, reason: "AuthorityHeld"},
 		"writes disabled":     {prepare: func(d *SwitchConfigDelivery) { d.Network.AllowNetworkConfig = false }, reason: "WritesDisabled"},
 		"observe only":        {prepare: func(d *SwitchConfigDelivery) { d.Network.ObserveOnly = true }, reason: "WritesDisabled"},
+		"delete without ownership": {change: func(v *api.SwitchVLAN) {
+			v.Spec.DeletionPolicy = api.VLANDeletionPolicyDelete
+		}, reason: vlanReasonRequiresOwnership},
 		"invalid member": {change: func(v *api.SwitchVLAN) {
 			v.Spec.Members = append(v.Spec.Members, v.Spec.Members[0])
 		}, reason: "InvalidConfiguration"},
