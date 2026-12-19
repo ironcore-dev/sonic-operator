@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"maps"
@@ -464,6 +465,7 @@ func (m *SonicAgent) restoreNetworkFields(ctx context.Context, db vlanChangeDB, 
 	for _, r := range current.Records {
 		maps.Copy(covered, r.Owned)
 	}
+	var written []string
 	for step := 0; ; step++ {
 		from := touched.restrict(db)
 		if reflect.DeepEqual(from, to) {
@@ -473,7 +475,13 @@ func (m *SonicAgent) restoreNetworkFields(ctx context.Context, db vlanChangeDB, 
 			return fmt.Errorf("CONFIG_DB changed during network restore; retrying")
 		}
 		m.configDirty = true
+		first, _ := untaggedMoves(from, to)
 		applied, done, err := m.casVLANChangeOrdered(ctx, raw, from, to, covered)
+		var wait *vlanMoveWaitError
+		if errors.As(err, &wait) {
+			// The step wrote nothing: what is written is known.
+			return fmt.Errorf("network restore stopped before its next write, which wrote nothing: %w; written by this restore: %s; not written yet: %s; the rollback resumes from here on retry", err, restoreKeys(written), restoreKeys(changedKeys(from, to)))
+		}
 		if err != nil {
 			return fmt.Errorf("network restore write outcome uncertain: %w", err)
 		}
@@ -483,10 +491,38 @@ func (m *SonicAgent) restoreNetworkFields(ctx context.Context, db vlanChangeDB, 
 		if done {
 			return nil
 		}
+		// The first of two steps: the port left its VLAN, alone.
+		written = append(written, slices.Sorted(maps.Keys(first))...)
 		if db, raw, err = m.vlanChangeSnapshot(ctx); err != nil {
 			return err
 		}
 	}
+}
+
+// changedKeys returns the sorted keys whose rows differ between from and to.
+func changedKeys(from, to vlanChangeDB) []string {
+	keys := map[string]bool{}
+	for key := range from {
+		keys[key] = true
+	}
+	for key := range to {
+		keys[key] = true
+	}
+	var out []string
+	for key := range keys {
+		if !maps.Equal(from[key], to[key]) {
+			out = append(out, key)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func restoreKeys(keys []string) string {
+	if len(keys) == 0 {
+		return "nothing"
+	}
+	return strings.Join(keys, ", ")
 }
 
 // savedRowsDiffer returns the touched keys whose rows differ between two

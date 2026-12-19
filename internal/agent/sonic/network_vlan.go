@@ -441,11 +441,19 @@ func (m *SonicAgent) casVLANChangeOrdered(ctx context.Context, raw string, from,
 		return applied, false, err
 	}
 	if err := m.waitUntaggedLeft(ctx, from, to, covered); err != nil {
-		return false, false, err
+		return false, false, &vlanMoveWaitError{err: err}
 	}
 	applied, err = m.casVLANChange(ctx, raw, from, to)
 	return applied, true, err
 }
+
+// vlanMoveWaitError is casVLANChangeOrdered's wait for SONiC to take a port
+// out of its old VLAN that failed (timed out, or could not read): the step
+// wrote nothing, so its outcome is known.
+type vlanMoveWaitError struct{ err error }
+
+func (e *vlanMoveWaitError) Error() string { return e.err.Error() }
+func (e *vlanMoveWaitError) Unwrap() error { return e.err }
 
 // vlanMemberRow splits a VLAN_MEMBER key into its VLAN and port.
 func vlanMemberRow(key string) (vlan, port string, ok bool) {
