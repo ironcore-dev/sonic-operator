@@ -48,6 +48,8 @@ func frrMigrationCommandReason(command frrMigrationCommand) frrMigrationDiagnost
 		return "ContainerReadFailed"
 	case frrMigrationRestart:
 		return "RestartFailedOrTimedOut"
+	case frrMigrationStartLimitProbe:
+		return "ServiceReadFailed"
 	default:
 		return "UnsupportedProbe"
 	}

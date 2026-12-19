@@ -35,6 +35,7 @@ const (
 	frrMigrationContainer
 	frrMigrationSeparatedCandidate
 	frrMigrationAddresses
+	frrMigrationStartLimitProbe
 )
 
 // Fixed commands only. No spec field, approval, hostname or DB content is ever
@@ -72,6 +73,8 @@ func runFRRMigration(ctx context.Context, command frrMigrationCommand) ([]byte, 
 		argv = []string{"docker", "exec", "bgp", "python3", "-c", frrMigrationStartupScript}
 	case frrMigrationRestart:
 		argv = []string{"systemctl", "restart", "bgp.service"}
+	case frrMigrationStartLimitProbe:
+		argv = []string{"systemctl", "show", "bgp.service", "-p", "Result", "-p", "StartLimitBurst", "-p", "StartLimitIntervalUSec"}
 	case frrMigrationContainer:
 		argv = []string{"docker", "inspect", "--format", `{"id":{{json .Id}},"running":{{json .State.Running}},"startedAt":{{json .State.StartedAt}}}`, "bgp"}
 	default:
@@ -81,6 +84,7 @@ func runFRRMigration(ctx context.Context, command frrMigrationCommand) ([]byte, 
 	if command == frrMigrationRestart {
 		timeout = 60 * time.Second
 	}
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var output []byte
@@ -104,6 +108,13 @@ func runFRRMigration(ctx context.Context, command frrMigrationCommand) ([]byte, 
 		return nil, fmt.Errorf("%w: %w", frrMigrationCommandReason(command), ErrContainerAccessOff)
 	}
 	if err != nil || ctx.Err() != nil || len(output) > 4<<20 {
+		// A restart that systemd refused for bgp.service's start limit
+		// says so, with when another start is allowed.
+		if command == frrMigrationRestart && parent.Err() == nil {
+			if limit := frrMigrationStartLimit(parent); limit != nil {
+				return nil, limit
+			}
+		}
 		return nil, frrMigrationCommandReason(command)
 	}
 	return output, nil
@@ -356,6 +367,11 @@ func inspectFRRMigration(ctx context.Context, db vlanChangeDB, modes ...string) 
 	}
 	evidence.StartHash, err = frrMigrationStart(service)
 	if err != nil {
+		// bgp.service stopped by its start limit (an earlier restart was
+		// refused) is reported as such, not as a service that is not ready.
+		if limit := frrMigrationStartLimit(ctx); limit != nil {
+			return evidence, limit
+		}
 		return evidence, err
 	}
 	stage = "ContainerNotReady"
