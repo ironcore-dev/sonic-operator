@@ -10,8 +10,10 @@
 # VLAN. With vlanmgrd halted, a removal never takes effect: the generation is
 # rolled back, reported in status.failedGeneration and not saved. The port
 # then moves back, untagged, by one change to both SwitchVLANs: the removal
-# takes effect before the addition and no generation is latched. Deleting the
-# SwitchVLAN keeps the VLAN.
+# takes effect before the addition and no generation is latched. Deleting a
+# SwitchVLAN with deletionPolicy Orphan keeps its VLAN; with Delete (#138) the
+# members the operator added go, and the VLAN too when the operator created it
+# and nothing else is left in it.
 #
 # Needs what 040-brownfield-adoption needs.
 
@@ -27,6 +29,7 @@ SC_NAMESPACE="sonic-switches"
 P="vlab-042"
 V1=742
 V2=743
+V3=744
 
 grep -q -- '--switchconfig-ownership' <<<"${VLAB_MANAGER_ARGS}" ||
   vlab::skip "needs VLAB_MANAGER_ARGS with --enable-switchconfig-compiler --deliver-switchconfig --switchconfig-ownership --observe-only=false --allow-network-config"
@@ -67,7 +70,7 @@ wait_applied() { # GEN WHAT
   fi
   vlab::log "$2: generation $(sc_field '{.metadata.generation}') applied"
 }
-vlan() { # NAME ID MEMBERS (a JSON list body)
+vlan() { # NAME ID MEMBERS (a JSON list body) [DELETION POLICY]
   kubectl apply -f - >/dev/null <<EOF
 apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchVLAN
@@ -79,6 +82,7 @@ spec:
   vlanID: $2
   managementPolicy: Manage
   reconcilePolicy: Owned
+  deletionPolicy: ${4:-Orphan}
   members: [$3]
 EOF
 }
@@ -90,14 +94,14 @@ seeded=0
 cleanup() {
   set +e
   vlab::ssh "${ip}" "sudo pkill -CONT -x vlanmgrd"
-  kubectl delete switchvlan "${P}-1" "${P}-2" --ignore-not-found >/dev/null 2>&1
+  kubectl delete switchvlan "${P}-1" "${P}-2" "${P}-3" --ignore-not-found >/dev/null 2>&1
   if ((seeded)); then
     sleep 20
-    for v in "${V1}" "${V2}"; do
+    for v in "${V1}" "${V2}" "${V3}"; do
       for p in "${ports[@]}"; do cdb DEL "'VLAN_MEMBER|Vlan${v}|${p}'" >/dev/null; done
     done
     sleep 5
-    cdb DEL "'VLAN|Vlan${V1}'" "'VLAN|Vlan${V2}'" >/dev/null
+    cdb DEL "'VLAN|Vlan${V1}'" "'VLAN|Vlan${V2}'" "'VLAN|Vlan${V3}'" >/dev/null
     sleep 5
     # The routed-port configuration of the lab that the scenario took away.
     while read -r key; do
@@ -116,7 +120,7 @@ kubectl get namespace "${SC_NAMESPACE}" >/dev/null 2>&1 || kubectl create namesp
 mapfile -t ports < <(cdb KEYS "'PORT|Ethernet*'" | sed 's/^PORT|//' | sort -V | tail -3)
 ((${#ports[@]} == 3)) || vlab::die "${sw}: fewer than three front-panel ports"
 foreign="${ports[0]}" a="${ports[1]}" b="${ports[2]}"
-for v in "${V1}" "${V2}"; do
+for v in "${V1}" "${V2}" "${V3}"; do
   [[ "$(cdb EXISTS "'VLAN|Vlan${v}'")" == "0" ]] || vlab::die "${sw}: Vlan${v} exists before the scenario"
 done
 for p in "${ports[@]}"; do
@@ -208,10 +212,27 @@ in_effect "${V1}" "${a}" && ! in_effect "${V2}" "${a}" || vlab::die "the move of
 saved "${V1}" "${a}" && ! saved "${V2}" "${a}" || vlab::die "the move of ${a} is not saved"
 vlab::log "${a} moved from Vlan${V2} to Vlan${V1} untagged; generation $(sc_field '{.metadata.generation}') applied"
 
-# 7. Deleting the SwitchVLAN keeps the VLAN.
+# 7. Deleting the SwitchVLANs (#138). Vlan${V1} (adopted, with the foreign
+# member) and Vlan${V3} (created by the operator) have deletionPolicy Delete,
+# Vlan${V2} (created by the operator, now empty) keeps Orphan.
 generation="$(sc_field '{.metadata.generation}')"
-kubectl delete switchvlan "${P}-1" "${P}-2" >/dev/null
+vlan 1 "${V1}" "$(member "${b}" tagged), $(member "${a}" untagged)" Delete
+vlan 3 "${V3}" "$(member "${b}" tagged)" Delete
+wait_applied "${generation}" "Vlan${V3} with ${b} tagged, deletionPolicy Delete"
+configured "${V3}" "${b}" tagged && in_effect "${V3}" "${b}" || vlab::die "${b} is not in Vlan${V3}"
+generation="$(sc_field '{.metadata.generation}')"
+kubectl delete switchvlan "${P}-1" "${P}-2" "${P}-3" >/dev/null
 wait_applied "${generation}" "delete the SwitchVLANs"
-configured "${V1}" "${b}" tagged && configured "${V1}" "${foreign}" tagged && configured "${V1}" "${a}" untagged ||
-  vlab::die "deleting a SwitchVLAN removed a member"
-vlab::log "${sw}: owned members were added, removed and rolled back; the foreign member stayed"
+vlan_absent() { [[ "$(cdb EXISTS "'VLAN|Vlan$1'")" == "0" ]]; }
+vlan_gone() { [[ "$(vlab::ssh "${ip}" "sonic-db-cli APPL_DB EXISTS 'VLAN_TABLE:Vlan$1'" | tr -d '\r')" == "0" ]]; }
+vlan_saved() { # VLAN: the VLAN is in config_db.json
+  vlab::ssh "${ip}" "sudo python3 -c 'import json, sys; sys.exit(0 if \"Vlan$1\" in json.load(open(\"/etc/sonic/config_db.json\")).get(\"VLAN\", {}) else 1)'"
+}
+absent "${V1}" "${a}" && absent "${V1}" "${b}" || vlab::die "the members the operator added to Vlan${V1} are still there"
+configured "${V1}" "${foreign}" tagged && in_effect "${V1}" "${foreign}" || vlab::die "deleting ${P}-1 removed the foreign member ${foreign}"
+! vlan_absent "${V1}" || vlab::die "deleting ${P}-1 removed Vlan${V1}, which was there before"
+vlan_absent "${V3}" && absent "${V3}" "${b}" || vlab::die "deleting ${P}-3 left Vlan${V3}, which the operator created"
+vlab::wait_for 60 2 "Vlan${V3} to leave APPL_DB" vlan_gone "${V3}" || vlab::die "Vlan${V3} is still in effect"
+! vlan_saved "${V3}" && ! saved "${V1}" "${a}" || vlab::die "the deletes are not saved"
+! vlan_absent "${V2}" || vlab::die "deleting ${P}-2 with deletionPolicy Orphan removed Vlan${V2}"
+vlab::log "${sw}: owned members were added, removed and rolled back; deleting removed only what the operator added; the foreign member stayed"

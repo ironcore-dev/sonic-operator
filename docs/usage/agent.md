@@ -263,8 +263,11 @@ operator's confirmation.
   dropped claim is reported as blocked and stays. MLAG, EVPN, EVPNPeer and
   FRRMigration configuration is not deleted either; the manager does not ask
   for it, so the configuration of a deleted object stays without a report. The
-  same holds for management and system configuration. A dropped Port or VLAN claim only removes the agent's record; the
-  port or VLAN stays as it is.
+  same holds for management and system configuration. A dropped Port claim only removes the agent's record; the
+  port stays as it is. So does a dropped VLAN claim, unless its `SwitchVLAN`
+  had `reconcilePolicy: Owned` with `deletionPolicy: Delete`: then the members
+  and the VLAN that the operator added are removed, and a VLAN that still has
+  other members or is still used stays (see [VLANs](vlans.md#deleting-the-vlan-deletionpolicy-delete)).
 - **OwnershipUnknown.** A switch that starts without an ownership file and
   holds no network records starts with an empty record. If the file is
   missing or unusable on a switch that holds network records, the agent

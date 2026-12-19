@@ -46,11 +46,14 @@ func IsDeleteBlocked(err error) bool {
 //     pre-existing values owned, so a delete could remove foreign buffers.
 //   - BGP: the traditional mode keeps FRR state that CONFIG_DB does not undo.
 //   - DHCPRelay: its runtime activation is not undone by CONFIG_DB.
-//   - VLAN: the VLAN and its members stay on the switch; only the record
-//     goes. Members are removed by a request that no longer lists them.
 //   - MLAG, EVPN, EVPNPeer and FRRMigration: their writes are bound to
 //     peer, mapping or migration state outside the record.
-var networkDeleteOrder = []string{"ACLBinding", "QoSBinding", "ACLPolicy", "Scheduler", "QoSMap", "VLANVNI", "VXLANTunnel", "BGPPeer", "StaticRoute", "L3Interface", "PortChannel", "VRF"}
+//
+// VLAN is listed for its deletionPolicy Delete: after the L2VNI mappings and
+// VLAN interfaces that use the VLAN, before the port channels that are its
+// members. With deletionPolicy Orphan the VLAN and its members stay on the
+// switch; only the record goes.
+var networkDeleteOrder = []string{"ACLBinding", "QoSBinding", "ACLPolicy", "Scheduler", "QoSMap", "VLANVNI", "VXLANTunnel", "BGPPeer", "StaticRoute", "L3Interface", networkKindVLAN, "PortChannel", "VRF"}
 
 // NetworkDeleteRank orders claims for deletion: dependents first. Kinds the
 // switch does not delete rank last.
@@ -197,6 +200,9 @@ func (m *SonicAgent) DeleteNetworkClaim(ctx context.Context, kind, ownerID strin
 		return nil
 	}
 	sort.Strings(identities)
+	if kind == networkKindVLAN && slices.ContainsFunc(identities, func(id string) bool { return state.Records[id].DeletionPolicy == networkVLANDeletionDelete }) {
+		return m.deleteNetworkVLANClaim(ctx, j, state, identities)
+	}
 	if kind == networkKindVLAN || kind == "Port" {
 		// A SwitchVLAN leaves its VLAN on the switch (deletionPolicy Orphan),
 		// and a SwitchInterface its port: they become foreign configuration.
