@@ -192,7 +192,7 @@ func networkDesired(kind string, obj client.Object) (*agent.NetworkRequest, stri
 	target := ""
 	switch s := spec.(type) {
 	case *api.SwitchInterfaceSpec:
-		if len(s.NativeName) > 32 || !networkEthernet.MatchString(s.NativeName) || (s.Speed == nil && s.MTU == nil && s.FEC == "") {
+		if len(s.NativeName) > 32 || !networkEthernet.MatchString(s.NativeName) || (s.Speed == nil && s.MTU == nil && s.FEC == "" && !portAdminManaged(obj)) {
 			return nil, "", fmt.Errorf("port configuration requires canonical Ethernet name and at least one field")
 		}
 		if s.Speed != nil && *s.Speed != 1000 && *s.Speed != 10000 && *s.Speed != 25000 && *s.Speed != 100000 {

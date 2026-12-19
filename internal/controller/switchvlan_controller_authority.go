@@ -35,7 +35,27 @@ const (
 	// switch that is now delivered by its switchlet, which the manager
 	// never dials.
 	vlanReasonSwitchletAuthorityPending = "SwitchletAuthorityPending"
+	// vlanReasonRolloutHeld: the staged rollout of the switch's Fabric holds
+	// back the switch, so an authoritative write waits as well.
+	vlanReasonRolloutHeld = "RolloutHeld"
 )
+
+// vlanAuthorityRolloutHeld returns why an authoritative write to the switch
+// must wait, or "". An authoritative VLAN is not part of the SwitchConfig
+// generation (#141): it is written by its own agent RPC and journal, outside
+// the generation's verification and rollback. While the staged rollout of
+// the switch's Fabric holds back a SwitchConfig revision of the switch, no
+// authoritative write is made either, so that a change does not reach a
+// switch that the rollout has not released yet. A release (Orphan deletion)
+// changes no configuration and is not held.
+func vlanAuthorityRolloutHeld(s *api.Switch) string {
+	p := s.Status.PendingSwitchConfig
+	if p == nil {
+		return ""
+	}
+	return fmt.Sprintf("The staged rollout of Fabric %s holds back SwitchConfig revision %s of Switch %s since %s; authoritative VLAN writes to the switch wait until its batch is released",
+		p.Fabric, p.Revision, s.Name, p.Since.UTC().Format(time.RFC3339))
+}
 
 var vlanAuthorityDigest = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
@@ -185,6 +205,10 @@ func (r *SwitchVLANReconciler) reconcileVLANAuthority(ctx context.Context, req c
 				return result, err
 			}
 			if v.Spec.DeletionPolicy == api.VLANDeletionPolicyDelete {
+				if held := vlanAuthorityRolloutHeld(s); held != "" {
+					reason, message = vlanReasonRolloutHeld, held
+					return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+				}
 				response, err := vc.ReconcileVLANAuthority(ctx, &agent.VLANAuthorityRequest{OwnerID: owner, VLAN: &agent.VLAN{ID: v.Spec.VLANID}, Delete: true})
 				if agenterrors.IsSwitchletRefusal(err) {
 					// Nothing was written: the observation stands.
@@ -267,6 +291,12 @@ func (r *SwitchVLANReconciler) reconcileVLANAuthority(ctx context.Context, req c
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	v.Status.TargetIdentity = identity
+	if held := vlanAuthorityRolloutHeld(s); held != "" {
+		reason, message = vlanReasonRolloutHeld, held
+		// Nothing to write is nothing to hold back.
+		synced = match && snapshot.OwnerID == owner && snapshot.PersistenceVerified
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	}
 	if err := r.checkVLANAuthorityCurrent(ctx, v, s); err != nil {
 		return result, err
 	}

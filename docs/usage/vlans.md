@@ -154,10 +154,17 @@ reports `Ready=False`, reason `RequiresSwitchConfigDelivery`.
   Members added before the switch to delivery count as already there.
 - A member whose tagging mode someone changed on the switch is no longer the
   operator's and stays.
-- To change a tagging mode, or to move an untagged port to another VLAN, first
-  remove the member, wait for `Ready=True`, then add it again. SONiC does not
-  change the mode of an existing member, and adding a port to its new VLAN before
-  it left the old one is refused.
+- To change a tagging mode, first remove the member, wait for `Ready=True`,
+  then add it again. SONiC does not change the mode of an existing member.
+- To move an untagged port to another VLAN, drop it from one `Owned`
+  `SwitchVLAN` and add it untagged to the other. A generation that carries both
+  changes is applied in order: the agent writes the removal first and adds the
+  port to its new VLAN only once SONiC took it out of the old one (APPL_DB), and
+  a rollback moves it back in the same order. If SONiC does not take it out
+  within 15 seconds, the generation fails and is rolled back. While the port is
+  still untagged in its old VLAN on the switch, the observation of the new
+  `SwitchVLAN` reports the conflict and it is not staged; it is then written
+  with the generation after the removal.
 - `deletionPolicy: Delete` is not available; deleting the `SwitchVLAN` leaves the
   VLAN and its members on the switch.
 - A `SwitchVLAN` that is deleted and created again has a new UID, and the agent
@@ -165,9 +172,25 @@ reports `Ready=False`, reason `RequiresSwitchConfigDelivery`.
   `--switchconfig-ownership` on the manager and `--switchconfig-ownership-file`
   on the agent, the old claim is released with the next generation.
 
-An `Authoritative` `SwitchVLAN` is not delivered: it keeps its own write path and
-is not staged. Changing a delivered `SwitchVLAN` to `Authoritative` in place hands
-the VLAN over on the agent.
+An `Authoritative` `SwitchVLAN` is not delivered, and stays separate from the
+SwitchConfig generation by design: schema version 1 cannot express "remove every
+member the spec does not list", and the authoritative path has its own agent RPC,
+journal, save and recovery. So:
+
+- its write is not part of a generation's verification, confirmation or
+  rollback. The agent writes it and saves it at once, and confirms the save
+  itself;
+- the agent refuses it while a SwitchConfig generation is in flight, so a
+  rollback can neither undo it nor be undone by it;
+- the manager holds it while the staged rollout of the switch's Fabric holds
+  back the switch (Switch `status.pendingSwitchConfig`): the `SwitchVLAN`
+  reports `Ready=False`, reason `RolloutHeld`, and writes once the switch's batch
+  is released. This also holds a deletion with `deletionPolicy: Delete`; a
+  release (`Orphan`) changes no configuration and is not held.
+
+To get a generation's rollback for a VLAN, use `Owned` instead. Changing a
+delivered `SwitchVLAN` to `Authoritative` in place hands the VLAN over on the
+agent.
 
 ## Ownership and migration
 

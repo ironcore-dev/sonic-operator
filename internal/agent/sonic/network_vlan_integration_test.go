@@ -394,3 +394,146 @@ func TestNetworkVLANManyVLANsFitTheBudget(t *testing.T) {
 		t.Fatalf("apply and verify take %s; a switch is several times slower than this machine and has 45s", applied+verified)
 	}
 }
+
+// networkVLANWrite writes the VLANs of one generation.
+func networkVLANWrite(ctx context.Context, m *SonicAgent, requests ...*agent.NetworkRequest) error {
+	_, statuses := m.NetworkVLANs(ctx, requests, true)
+	var errs []error
+	for _, st := range statuses {
+		if st != nil {
+			errs = append(errs, errors.New(st.Message))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// An untagged port that one VLAN drops and another adds in the same
+// generation moves: the removal is written first, and the port is added to
+// its new VLAN only after SONiC took it out of the old one (#139).
+func TestNetworkVLANMovesAnUntaggedPortInOneGeneration(t *testing.T) {
+	b, m, appl := networkVLANFixture(t, nil)
+	ctx := txn.Within(t.Context())
+	if err := networkVLANEnsure(ctx, m, networkVLANRequest(10, "Owned", "Ethernet0=untagged", "Ethernet4=tagged")); err != nil {
+		t.Fatal(err)
+	}
+	// SONiC has the port untagged in Vlan10 until the test takes it out.
+	if err := appl.HSet(ctx, "VLAN_TABLE:Vlan10", "admin_status", "up").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := appl.HSet(ctx, "VLAN_MEMBER_TABLE:Vlan10:Ethernet0", "tagging_mode", "untagged").Err(); err != nil {
+		t.Fatal(err)
+	}
+	removed := make(chan struct{})
+	addedEarly := make(chan bool, 1)
+	go func() {
+		defer close(removed)
+		// Wait until CONFIG_DB no longer lists the port in Vlan10.
+		for b.has("VLAN_MEMBER|Vlan10|Ethernet0") {
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(300 * time.Millisecond)
+		addedEarly <- b.has("VLAN_MEMBER|Vlan20|Ethernet0")
+		_ = appl.Del(context.Background(), "VLAN_MEMBER_TABLE:Vlan10:Ethernet0").Err()
+	}()
+	if err := networkVLANWrite(ctx, m,
+		networkVLANRequest(10, "Owned", "Ethernet4=tagged"),
+		networkVLANRequest(20, "Owned", "Ethernet0=untagged"),
+	); err != nil {
+		t.Fatal(err)
+	}
+	<-removed
+	if <-addedEarly {
+		t.Error("the port was added to Vlan20 before SONiC took it out of Vlan10")
+	}
+	if len(b.row(t, "VLAN_MEMBER|Vlan10|Ethernet0")) != 0 || b.row(t, "VLAN_MEMBER|Vlan20|Ethernet0")["tagging_mode"] != "untagged" {
+		t.Fatalf("running configuration: %v", mustRunning(t, b))
+	}
+	if b.row(t, "VLAN_MEMBER|Vlan10|Ethernet4")["tagging_mode"] != "tagged" {
+		t.Fatal("the other member of Vlan10 was touched")
+	}
+}
+
+// When SONiC does not take the port out of its old VLAN in time, the port is
+// not added to the new one. The removal stays for the rollback to put back.
+func TestNetworkVLANMoveStopsWhenTheRemovalTakesNoEffect(t *testing.T) {
+	b, m, appl := networkVLANFixture(t, nil)
+	ctx := txn.Within(t.Context())
+	if err := networkVLANEnsure(ctx, m, networkVLANRequest(10, "Owned", "Ethernet0=untagged")); err != nil {
+		t.Fatal(err)
+	}
+	if err := appl.HSet(ctx, "VLAN_TABLE:Vlan10", "admin_status", "up").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := appl.HSet(ctx, "VLAN_MEMBER_TABLE:Vlan10:Ethernet0", "tagging_mode", "untagged").Err(); err != nil {
+		t.Fatal(err)
+	}
+	wait := networkVLANMoveWait
+	networkVLANMoveWait = 500 * time.Millisecond
+	t.Cleanup(func() { networkVLANMoveWait = wait })
+	err := networkVLANWrite(ctx, m, networkVLANRequest(10, "Owned"), networkVLANRequest(20, "Owned", "Ethernet0=untagged"))
+	if err == nil || !strings.Contains(err.Error(), "did not take Ethernet0 in Vlan10 out") {
+		t.Fatalf("got %v, want the move to stop", err)
+	}
+	if len(b.row(t, "VLAN_MEMBER|Vlan20|Ethernet0")) != 0 {
+		t.Fatal("the port was added to Vlan20 although it is still untagged in Vlan10")
+	}
+}
+
+// The rollback of a move moves the port back in the same order (#139).
+func TestNetworkVLANRollbackOfAMoveIsOrdered(t *testing.T) {
+	b, m, appl := networkVLANFixture(t, nil)
+	ctx := txn.Within(t.Context())
+	if err := networkVLANEnsure(ctx, m, networkVLANRequest(10, "Owned", "Ethernet0=untagged")); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := mustRunning(t, b)
+	g, err := m.NetworkTransactionGroup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := g.Snapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := networkVLANWrite(ctx, m, networkVLANRequest(10, "Owned"), networkVLANRequest(20, "Owned", "Ethernet0=untagged")); err != nil {
+		t.Fatal(err)
+	}
+	// SONiC has the port untagged in Vlan20 until the test takes it out.
+	if err := appl.HSet(ctx, "VLAN_TABLE:Vlan20", "admin_status", "up").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := appl.HSet(ctx, "VLAN_MEMBER_TABLE:Vlan20:Ethernet0", "tagging_mode", "untagged").Err(); err != nil {
+		t.Fatal(err)
+	}
+	addedEarly := make(chan bool, 1)
+	go func() {
+		for b.has("VLAN_MEMBER|Vlan20|Ethernet0") {
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(300 * time.Millisecond)
+		addedEarly <- b.has("VLAN_MEMBER|Vlan10|Ethernet0")
+		_ = appl.Del(context.Background(), "VLAN_MEMBER_TABLE:Vlan20:Ethernet0").Err()
+	}()
+	if err := g.Restore(t.Context(), snap); err != nil {
+		t.Fatal(err)
+	}
+	if <-addedEarly {
+		t.Error("the rollback put the port back into Vlan10 before SONiC took it out of Vlan20")
+	}
+	after := mustRunning(t, b)
+	for _, key := range []string{"VLAN|Vlan10", "VLAN_MEMBER|Vlan10|Ethernet0", "VLAN_MEMBER|Vlan20|Ethernet0"} {
+		if !maps.Equal(before[key], after[key]) {
+			t.Errorf("%s = %v after the rollback, want %v", key, after[key], before[key])
+		}
+	}
+}
+
+// has reports whether CONFIG_DB has the row; for use outside the test's
+// goroutine.
+func (b *suiteBackend) has(key string) bool {
+	n, err := b.db.Exists(context.Background(), key).Result()
+	return err != nil || n == 1
+}

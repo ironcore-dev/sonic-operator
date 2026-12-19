@@ -984,13 +984,16 @@ func TestPerKindApply(t *testing.T) {
 		t.Fatal("verified MLAG not applied")
 	}
 
+	// A managed admin state is delivered with the generation, not written
+	// by the SwitchInterface reconciler (#146).
 	port := &api.SwitchInterface{ObjectMeta: metav1.ObjectMeta{Name: "p", Generation: 1, Annotations: map[string]string{interfaceManageAdminAnnotation: "true"}}}
-	if perKindApply(compileSource{Kind: "Port", Obj: port}).applied {
-		t.Fatal("admin state without persistence evidence applied")
+	if !deliversSource(compileSource{Kind: "Port", Obj: port}) {
+		t.Fatal("a managed admin state is not delivered")
 	}
-	port.Status.Conditions = []metav1.Condition{{Type: "AdminPersistenceReady", Status: metav1.ConditionTrue, ObservedGeneration: 1}}
-	if !perKindApply(compileSource{Kind: "Port", Obj: port}).applied {
-		t.Fatal("persisted admin state not applied")
+	port.Annotations = nil
+	port.Spec.MTU = ptrTo(uint32(9100))
+	if deliversSource(compileSource{Kind: "Port", Obj: port}) {
+		t.Fatal("an observed port without a managed admin state is delivered")
 	}
 }
 
