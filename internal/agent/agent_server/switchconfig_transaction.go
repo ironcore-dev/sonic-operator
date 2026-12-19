@@ -141,6 +141,8 @@ func (s *proxyServer) switchConfigPlan(request *pb.ApplySwitchConfigRequest, dig
 		Generation: txn.Generation{UID: request.GetSwitchConfigUid(), Number: request.GetGeneration(), Digest: digest},
 		Groups:     planGroups(request),
 		Apply: func(ctx context.Context) error {
+			began := time.Now()
+			ctx, meter := txn.WithWaitMeter(ctx)
 			s.baselines.set(digest, s.observeBaseline(ctx, request))
 			// Dropped claims are deleted first, so that their fields are
 			// free for the entries of this generation.
@@ -150,15 +152,25 @@ func (s *proxyServer) switchConfigPlan(request *pb.ApplySwitchConfigRequest, dig
 				}
 			}
 			*applied = s.dispatchSwitchConfig(ctx, request)
+			generation := txn.Generation{UID: request.GetSwitchConfigUid(), Number: request.GetGeneration()}
 			if (*applied).GetStatus().GetCode() != 0 {
+				message := (*applied).GetStatus().GetMessage()
 				if switchConfigNotReady(*applied) {
+					elapsed := time.Since(began)
+					if !switchConfigTooSlow(ctx, elapsed, meter.Waited()) {
+						s.tooSlow.reset()
+					} else if s.tooSlow.count(generation) >= switchConfigMaxTooSlow {
+						return fmt.Errorf("the generation does not fit into the transaction's apply time (%s, of which %s waiting for other writers; %d applies in a row): %s", elapsed.Round(time.Second), meter.Waited().Round(time.Second), switchConfigMaxTooSlow, message)
+					}
 					// Rolled back like any failed apply, but not latched
 					// (up to a bound): the generation is applied again
 					// once the switch is ready.
-					return fmt.Errorf("%w: %s", txn.ErrNotReady, (*applied).GetStatus().GetMessage())
+					return fmt.Errorf("%w: %s", txn.ErrNotReady, message)
 				}
-				return errors.New((*applied).GetStatus().GetMessage())
+				s.tooSlow.reset()
+				return errors.New(message)
 			}
+			s.tooSlow.reset()
 			return nil
 		},
 		Verify: func(ctx context.Context) error {
@@ -186,6 +198,52 @@ func switchConfigNotReady(out *pb.ApplySwitchConfigResponse) bool {
 		failed++
 	}
 	return failed > 0
+}
+
+// switchConfigMaxTooSlow is how many applies of one generation in a row may
+// run out their apply time by their own work before it is latched.
+const switchConfigMaxTooSlow = 2
+
+// switchConfigTooSlow reports whether a generation whose failed entries were
+// all answered NOT_READY ran out of its apply time by itself rather than
+// because the switch was busy (#180): the apply time ended, and less than
+// half of it was spent waiting for locks that other writers held or for a
+// dependency to become ready (txn.WaitMeter, over every entry, the baseline
+// and the deletion of dropped claims, whether the entry succeeded or not).
+// A generation whose own work took most of the time does not fit into the
+// transaction's time; once that happened switchConfigMaxTooSlow times in a
+// row it is latched like any other failure, instead of being applied again
+// up to the not-ready bound. A single such apply is not proof: the switch
+// may have been slow for another reason.
+func switchConfigTooSlow(ctx context.Context, elapsed, waited time.Duration) bool {
+	return ctx.Err() != nil && waited < elapsed/2
+}
+
+// tooSlowCounter counts consecutive too-slow applies per generation number.
+// It is kept in memory only: after a restart the not-ready bound of the
+// transaction engine still holds.
+type tooSlowCounter struct {
+	mu         sync.Mutex
+	generation txn.Generation
+	n          int
+}
+
+// count records one more too-slow apply of generation and returns the
+// number in a row.
+func (c *tooSlowCounter) count(generation txn.Generation) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.generation.SameNumber(generation) {
+		c.generation, c.n = generation, 0
+	}
+	c.n++
+	return c.n
+}
+
+func (c *tooSlowCounter) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.generation, c.n = txn.Generation{}, 0
 }
 
 // applySwitchConfigTransaction applies a validated generation through the

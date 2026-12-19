@@ -9,6 +9,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 )
 
 // ErrBusy means no host lock was acquired. A caller holding writer locks must
@@ -23,10 +25,8 @@ func syncDirectory(f *os.File, syncFn func(*os.File) error) error {
 }
 func lockMutex(ctx context.Context, mu *sync.Mutex) error {
 	for !mu.TryLock() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(5 * time.Millisecond):
+		if err := txn.Backoff(ctx, 5*time.Millisecond); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -120,11 +120,9 @@ func lockRecordMode(ctx context.Context, dir string, syncFn func(*os.File) error
 			unlock()
 			return nil, nil, ErrBusy
 		}
-		select {
-		case <-ctx.Done():
+		if e = txn.Backoff(ctx, 5*time.Millisecond); e != nil {
 			unlock()
-			return nil, nil, ctx.Err()
-		case <-time.After(5 * time.Millisecond):
+			return nil, nil, e
 		}
 	}
 	d, e := root.Open(".")
