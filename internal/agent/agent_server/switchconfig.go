@@ -19,7 +19,7 @@ import (
 // switchConfigDeliveryFromProto converts the wire request. It does not
 // validate; ValidateSwitchConfigDelivery does.
 func switchConfigDeliveryFromProto(request *pb.ApplySwitchConfigRequest) *agent.SwitchConfigDelivery {
-	d := &agent.SwitchConfigDelivery{SwitchConfigUID: request.GetSwitchConfigUid(), Generation: request.GetGeneration(), Ownership: client.SwitchConfigOwnershipFromProto(request.GetOwnership()), RequireTransaction: request.GetRequireTransaction()}
+	d := &agent.SwitchConfigDelivery{SwitchConfigUID: request.GetSwitchConfigUid(), Generation: request.GetGeneration(), Ownership: client.SwitchConfigOwnershipFromProto(request.GetOwnership()), RequireTransaction: request.GetRequireTransaction(), ConfirmOnly: request.GetConfirmOnly()}
 	for _, e := range request.GetEntries() {
 		entry := agent.SwitchConfigEntry{Source: e.GetSource()}
 		if n := e.GetNetwork(); n != nil {
@@ -56,18 +56,20 @@ func (s *proxyServer) ApplySwitchConfig(ctx context.Context, request *pb.ApplySw
 		latched, err := s.transactions.Latched(ctx, txn.Generation{UID: request.GetSwitchConfigUid(), Number: request.GetGeneration()})
 		if err != nil {
 			out := switchConfigNotAttempted(request, "transaction: "+err.Error())
-			out.Transactional = true
+			out.Transactional, out.ConfirmOnlySupported = true, true
 			return out, nil
 		}
-		if request.GetRequireTransaction() && latched == nil {
+		// A confirm-only request writes nothing but the confirmation, so
+		// it completes no pending record either.
+		if request.GetRequireTransaction() && latched == nil && !request.GetConfirmOnly() {
 			if message := s.completePendingNetwork(ctx, request); message != "" {
 				out := switchConfigOperationPending(request, message)
-				out.Transactional = true
+				out.Transactional, out.ConfirmOnlySupported = true, true
 				return out, nil
 			}
 		}
 		out := s.applySwitchConfigTransaction(ctx, request)
-		out.Transactional = true
+		out.Transactional, out.ConfirmOnlySupported = true, true
 		return out, nil
 	}
 	if request.GetRequireTransaction() {
@@ -80,6 +82,10 @@ func (s *proxyServer) ApplySwitchConfig(ctx context.Context, request *pb.ApplySw
 			out.Results = append(out.Results, &pb.SwitchConfigEntryResult{Source: entry.GetSource(), Status: &pb.Status{Code: agenterrors.TRANSACTION_REQUIRED, Message: "not attempted: " + message}})
 		}
 		return out, nil
+	}
+	if request.GetConfirmOnly() {
+		// Without the engine no transaction is ever in flight.
+		return switchConfigNotInFlight(request, "the agent runs without --switchconfig-transactions, so no transaction is in flight to confirm"), nil
 	}
 	return s.dispatchSwitchConfig(ctx, request), nil
 }

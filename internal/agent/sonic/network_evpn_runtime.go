@@ -118,6 +118,18 @@ func evpnNative(ctx context.Context) error {
 	return nil
 }
 
+// networkNotReadyError is a failed check of a runtime state that recovers by
+// itself: the error is errNetworkNotReady too, with its own message.
+type networkNotReadyError struct{ error }
+
+func (e networkNotReadyError) Is(target error) bool { return target == errNetworkNotReady }
+func (e networkNotReadyError) Unwrap() error        { return e.error }
+
+// evpnUnderlay checks that the EVPN underlay is operational from source to
+// peer (or to every BGP neighbor of source's family). Configuration errors
+// fail it as they are; a link, route or carrier that is down fails it as
+// errNetworkNotReady, which a transaction does not latch.
+//
 //nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.
 func evpnUnderlay(ctx context.Context, db vlanChangeDB, source, peer string) error {
 	a, err := netip.ParseAddr(source)
@@ -137,8 +149,11 @@ func evpnUnderlay(ctx context.Context, db vlanChangeDB, source, peer string) err
 		return err
 	}
 	state, err := kernelLinkOf(link)
-	if err != nil || state.Name != iface || state.Master != 0 || !state.Up {
+	if err != nil || state.Name != iface || state.Master != 0 {
 		return fmt.Errorf("source interface is not operational in default VRF")
+	}
+	if !state.Up {
+		return networkNotReadyError{fmt.Errorf("source interface is not operational in default VRF")}
 	}
 	found := false
 	for _, address := range addresses {
@@ -177,10 +192,14 @@ func evpnUnderlay(ctx context.Context, db vlanChangeDB, source, peer string) err
 		}
 		r, err := kernelRouteFrom(ctx, target, a)
 		if err != nil {
-			return fmt.Errorf("source-specific route evidence unavailable: %w", err)
+			// No route to the peer: the underlay is down, or not up yet.
+			return networkNotReadyError{fmt.Errorf("source-specific route evidence unavailable: %w", err)}
 		}
 		if !evpnInterface.MatchString(r.Dev) || strings.HasPrefix(r.Dev, "Loopback") || !r.Unicast || r.LinkDown {
-			return fmt.Errorf("underlay must use an operational data-plane route from the configured source")
+			// While the underlay is down the route to the peer may be
+			// missing, use the management default route or a link that is
+			// down.
+			return networkNotReadyError{fmt.Errorf("underlay must use an operational data-plane route from the configured source")}
 		}
 		table := "INTERFACE|"
 		base := "PORT|"
@@ -193,7 +212,7 @@ func evpnUnderlay(ctx context.Context, db vlanChangeDB, source, peer string) err
 		}
 		egress, err := kernelLinkState(ctx, r.Dev)
 		if err != nil || egress.OperState != "UP" || !egress.LowerUp {
-			return fmt.Errorf("underlay egress has no actual carrier")
+			return networkNotReadyError{fmt.Errorf("underlay egress has no actual carrier")}
 		}
 	}
 	return nil

@@ -90,6 +90,21 @@ const (
 	switchConfigDeliveryRetry    = 15 * time.Second
 	switchConfigDeliveryMaxRetry = 5 * time.Minute
 
+	// switchConfigMaxEVPNEntries bounds the EVPN entries (switchConfigEVPNKinds)
+	// that one delivery sends; the entries after the limit wait for the next
+	// round (#142). The switch checks and writes them one at a time, and
+	// each runs about 16 container commands (docker exec into bgp and swss)
+	// besides its CONFIG_DB reads: 200 VLANVNI entries took 38 s to apply
+	// and verify against a local Redis with commands that cost nothing
+	// (TestNetworkVLANVNIManyEntriesBudget). A transaction has 45 s for
+	// apply and verify. At up to 0.25 s per command and a switch CPU four
+	// times slower, 8 entries take about 38 s.
+	switchConfigMaxEVPNEntries = 8
+	// switchConfigContinueRetry is the wait before the round that sends the
+	// entries a round deferred because of switchConfigMaxEVPNEntries, once
+	// that round applied what it sent.
+	switchConfigContinueRetry = 2 * time.Second
+
 	// switchConfigConfirmInterval is the wait before each confirmation of
 	// a transactional generation. The agent refuses a confirmation that
 	// arrives within its settle time after verification
@@ -189,6 +204,9 @@ type SwitchConfigDelivery struct {
 	ConfirmInterval time.Duration
 	ConfirmTimeout  time.Duration
 
+	// MaxEVPNEntries overrides switchConfigMaxEVPNEntries.
+	MaxEVPNEntries int
+
 	// Ownership sends the generation's ownership with every delivery: the
 	// claims of every existing object of a delivered kind, the observed
 	// and shared keys of spec.ownership and an operator's confirmation
@@ -212,6 +230,21 @@ type SwitchConfigDelivery struct {
 	// agent applied a delivery without its transaction engine although
 	// Network.RecoveryOnSwitch required it.
 	notTransactional map[string]types.UID
+	// inflight holds, per switch name, the entries of the last send that
+	// the switch applied and verified and that awaits its confirmation
+	// (restageInFlight).
+	inflight map[string]inflightDelivery
+}
+
+// inflightDelivery is a generation the switch applied and verified, and
+// rolls back unless the same entries arrive again before its deadline.
+type inflightDelivery struct {
+	uid        types.UID
+	generation int64
+	entries    map[string]*stagedEntry
+	// until bounds how long the entries are kept; the switch's deadline
+	// ends the transaction earlier.
+	until time.Time
 }
 
 // ownershipSent is the generation and confirmation an agent accepted.
@@ -394,11 +427,22 @@ type unappliedRounds struct {
 // kept across rounds: a later round that the agent accepts, or that fails
 // otherwise, retries with the ordinary backoff.
 func (d *SwitchConfigDelivery) retryAfter(switchName string, generation int64, applied, switchletRefused bool) time.Duration {
+	return d.retryAfterRound(switchName, generation, applied, switchletRefused, false)
+}
+
+// retryAfterRound is retryAfter for a round that may continue: a round that
+// applied part of the generation and deferred the rest (deliveryReport.
+// continues) is followed by the next one after switchConfigContinueRetry,
+// and does not count as an unapplied round.
+func (d *SwitchConfigDelivery) retryAfterRound(switchName string, generation int64, applied, switchletRefused, continues bool) time.Duration {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if applied {
 		delete(d.unapplied, switchName)
 		return 0
+	}
+	if continues && !switchletRefused {
+		return switchConfigContinueRetry
 	}
 	if d.unapplied == nil {
 		d.unapplied = map[string]unappliedRounds{}
@@ -428,6 +472,7 @@ func (d *SwitchConfigDelivery) forget(switchName string) {
 	delete(d.unapplied, switchName)
 	delete(d.ownershipSent, switchName)
 	delete(d.switchReports, switchName)
+	delete(d.inflight, switchName)
 }
 
 // sourceApply is the delivery state of one compiled source object.
@@ -437,6 +482,11 @@ type sourceApply struct {
 	status  metav1.ConditionStatus
 	reason  string
 	message string
+	// onSwitch: staging failed with an error, but the switch reported the
+	// object's configuration in place (configurationVerified) when it was
+	// observed for the staging. Only a generation awaiting confirmation
+	// uses it (restageInFlight); it is not reported.
+	onSwitch bool
 }
 
 func (s sourceApply) condition() *metav1.Condition {
@@ -503,6 +553,13 @@ type deliveryReport struct {
 	// (answered without a generation error and did not report its ownership
 	// record lost). It is recorded in status.ownershipAcceptedGeneration.
 	ownershipAccepted bool
+	// deferred: entries were left for the next round because one
+	// delivery carries at most switchConfigMaxEVPNEntries EVPN entries.
+	deferred bool
+	// restaged holds the IDs of the entries restageInFlight sent again
+	// without this round's checks; a delivery that carries one is
+	// confirm-only (confirmOnly).
+	restaged map[string]bool
 	// resendFailed is set, instead of round, when a delivery of the
 	// ownership only that resent the claims of a generation already
 	// applied, whose ownership the switch accepted
@@ -518,6 +575,25 @@ type deliveryReport struct {
 // generation: it is applied and no resend of its ownership is outstanding.
 func (r *deliveryReport) settled() bool {
 	return r.applied && r.resendFailed == nil
+}
+
+// continues reports whether the round sent part of the generation, the
+// switch answered it without a failure of the round, and the rest was
+// deferred to the next round (limitEVPNEntries).
+func (r *deliveryReport) continues() bool {
+	return r != nil && r.deferred && r.round == nil
+}
+
+// confirmOnly reports whether a delivery of staged must be confirm-only: it
+// carries an entry that restageInFlight sent again without this round's
+// checks.
+func (r *deliveryReport) confirmOnly(staged []*stagedEntry) bool {
+	for _, e := range staged {
+		if r.restaged[e.id] {
+			return true
+		}
+	}
+	return false
 }
 
 // failRound records the outcome of the round as a whole and the same state
@@ -592,6 +668,8 @@ func (d *SwitchConfigDelivery) deliverGated(ctx context.Context, sc *api.SwitchC
 		}
 	}
 	staged = d.recheck(ctx, staged, report)
+	staged = d.restageInFlight(ctx, sc, sources, staged, report)
+	staged = d.limitEVPNEntries(staged, report)
 	if len(staged) > 0 && sc.Status.FailedGeneration == sc.Generation {
 		// The switch latched this generation; it is not sent again until
 		// the generation changes.
@@ -675,6 +753,152 @@ func recordSend(st *api.SwitchConfigStatus, generation int64) {
 	}
 }
 
+// rememberInFlight keeps the entries of a send that the switch applied and
+// verified and that still awaits its confirmation, or forgets them once
+// the switch answered anything else for the switch. They are kept only when
+// the agent honours confirm-only requests (report.ConfirmOnlySupported):
+// restageInFlight sends them again only in such a request.
+func (d *SwitchConfigDelivery) rememberInFlight(sc *api.SwitchConfig, staged []*stagedEntry, results []agent.SwitchConfigEntryResult, report *agent.SwitchConfigReport, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	switch {
+	case results != nil && agentclient.SwitchConfigStatusCode(err) == agenterrors.CONFIRMATION_REQUIRED && len(staged) > 0 && report != nil && report.ConfirmOnlySupported:
+		if d.inflight == nil {
+			d.inflight = map[string]inflightDelivery{}
+		}
+		entries := make(map[string]*stagedEntry, len(staged))
+		for _, e := range staged {
+			entries[e.id] = e
+		}
+		d.inflight[sc.Name] = inflightDelivery{uid: sc.UID, generation: sc.Generation, entries: entries, until: time.Now().Add(switchConfigConfirmTimeout)}
+	case results != nil:
+		delete(d.inflight, sc.Name)
+	}
+}
+
+// restageInFlight puts back into the round the entries of the generation
+// that awaits its confirmation on the switch and that could not be staged
+// again in this round (#144).
+//
+// The switch confirms a generation only when it receives every entry it
+// applied, unchanged. When the confirmation was lost, the next round stages
+// the objects again; if one of them fails to stage for a reason outside the
+// switch, such as an MLAG peer whose agent does not answer, the round would
+// leave it out, and the switch would roll the whole generation back at its
+// deadline and latch it. Such an entry is sent again as it was sent before,
+// so that the round confirms the generation, only when all of this holds:
+//
+//   - it is of the same SwitchConfig UID and generation, its object is the
+//     same revision as the one in this round, and the remembered send is
+//     recent;
+//   - its staging failed with an error (an object that changed, is in sync
+//     or is pending is not sent again) and the switch reported its
+//     configuration in place when it was observed in this round, so that
+//     the entry rewrites nothing if the transaction is no longer in flight;
+//   - the checks that guard any write pass again: claims, target, and the
+//     objects it depends on (for MLAG, the peer's objects) are unchanged
+//     since the send. A peer whose objects changed still prevents it.
+//
+// The local and peer checks that this round's staging failed are not
+// repeated, and the observation may be stale: the switch can have rolled
+// the transaction back since, for example after an agent restart. So a
+// round that carries such an entry is sent confirm-only (#179): the switch
+// confirms the transaction still in flight and never starts a new one from
+// it; it answers NOT_IN_FLIGHT, with nothing written, when there is none.
+func (d *SwitchConfigDelivery) restageInFlight(ctx context.Context, sc *api.SwitchConfig, sources []compileSource, staged []*stagedEntry, report *deliveryReport) []*stagedEntry {
+	d.mu.Lock()
+	prior, ok := d.inflight[sc.Name]
+	d.mu.Unlock()
+	if !ok || prior.uid != sc.UID || prior.generation != sc.Generation || time.Now().After(prior.until) {
+		return staged
+	}
+	have := make(map[string]*stagedEntry, len(staged))
+	for _, e := range staged {
+		have[e.id] = e
+	}
+	restaged := false
+	var target *api.Switch
+	if len(staged) > 0 {
+		target = staged[0].sw
+	}
+	out := make([]*stagedEntry, 0, len(staged)+len(prior.entries))
+	for _, s := range sources {
+		id := sourceID(s.Kind, s.Obj.GetName())
+		if e := have[id]; e != nil {
+			out = append(out, e)
+			delete(have, id)
+			continue
+		}
+		e := prior.entries[id]
+		state, observed := report.sources[id]
+		if e == nil || !observed || state.status != metav1.ConditionFalse || !state.onSwitch || e.obj.GetUID() != s.Obj.GetUID() || e.obj.GetGeneration() != s.Obj.GetGeneration() {
+			continue
+		}
+		if _, err := d.recheckEntry(ctx, e); err != nil {
+			continue
+		}
+		if e.fresh != nil && e.fresh() != nil {
+			continue
+		}
+		if target != nil && !sameSwitchTarget(target, e.sw) {
+			continue
+		}
+		target = e.sw
+		report.sources[id] = pendingApply(fmt.Sprintf("Sent again unchanged to confirm generation %d, which the switch applied and verified; staging it again failed: %s", sc.Generation, state.message))
+		out = append(out, e)
+		restaged = true
+		if report.restaged == nil {
+			report.restaged = map[string]bool{}
+		}
+		report.restaged[id] = true
+	}
+	if !restaged {
+		return staged
+	}
+	// Entries whose source is not in this round's list keep their place
+	// after the others.
+	for _, e := range staged {
+		if have[e.id] != nil {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// switchConfigEVPNKinds are the kinds whose entries the switch checks with
+// container commands (FRR and swss) one at a time; see
+// switchConfigMaxEVPNEntries.
+var switchConfigEVPNKinds = map[string]bool{"VXLANTunnel": true, "VLANVNI": true, "EVPN": true, "EVPNPeer": true}
+
+// limitEVPNEntries keeps the staged entries up to and including the last
+// EVPN entry within the limit, in their order, and defers the rest to the
+// next round, so that the switch can apply and verify the generation's
+// transaction within its deadline (#142). Everything after the cut is
+// deferred, not only EVPN entries: a later entry may depend on a deferred
+// one. A generation awaiting its confirmation was cut the same way, so its
+// entries stay within the limit.
+func (d *SwitchConfigDelivery) limitEVPNEntries(staged []*stagedEntry, report *deliveryReport) []*stagedEntry {
+	limit := d.MaxEVPNEntries
+	if limit <= 0 {
+		limit = switchConfigMaxEVPNEntries
+	}
+	n := 0
+	for i, e := range staged {
+		if !switchConfigEVPNKinds[e.kind] {
+			continue
+		}
+		if n++; n <= limit {
+			continue
+		}
+		for _, later := range staged[i:] {
+			report.sources[later.id] = pendingApply(fmt.Sprintf("Deferred to the next round: one SwitchConfig transaction carries at most %d EVPN entries, because the switch checks them one at a time within the transaction's deadline", limit))
+		}
+		report.deferred = true
+		return staged[:i]
+	}
+	return staged
+}
+
 // stage runs the full per-kind check sequence for one object. If every check
 // passes, the request is returned for the generation instead of being written.
 func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, s compileSource, id string) (sourceApply, *stagedEntry) {
@@ -714,7 +938,9 @@ func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, 
 		if reason == "" {
 			reason = appliedReasonFailed
 		}
-		return failedApply(reason, err.Error()), nil
+		state := failedApply(reason, err.Error())
+		state.onSwitch = out.Status.Exists && out.Status.ConfigurationVerified
+		return state, nil
 	case entry != nil:
 		return pendingApply("Staged for the SwitchConfig generation"), entry
 	case out.Reason == "WritesDisabled":
@@ -954,7 +1180,7 @@ func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, s
 	if err := d.writeStatus(ctx, sc, func(st *api.SwitchConfigStatus) { recordSend(st, sc.Generation) }); err != nil {
 		return err
 	}
-	delivery := &agent.SwitchConfigDelivery{SwitchConfigUID: string(sc.UID), Generation: sc.Generation, Ownership: ownership, RequireTransaction: d.recoveryOnSwitch()}
+	delivery := &agent.SwitchConfigDelivery{SwitchConfigUID: string(sc.UID), Generation: sc.Generation, Ownership: ownership, RequireTransaction: d.recoveryOnSwitch(), ConfirmOnly: report.confirmOnly(staged)}
 	for _, e := range staged {
 		delivery.Entries = append(delivery.Entries, agent.SwitchConfigEntry{Source: e.id, Network: e.request})
 	}
@@ -974,6 +1200,7 @@ func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, s
 		return nil
 	}
 	results, switchReport, problem, err = d.confirm(ctx, connect, delivery, results, switchReport, err)
+	d.rememberInFlight(sc, staged, results, switchReport, err)
 	if refused, ok := switchletRefused(sw.Name, err); ok {
 		// Refused before any handler ran: the outcome is known, nothing
 		// was written. The round fails as a whole, also a delivery of the
@@ -1031,6 +1258,13 @@ func recordAnswer(staged []*stagedEntry, results []agent.SwitchConfigEntryResult
 		return
 	case agenterrors.CONFIRMATION_REQUIRED:
 		report.failRound(staged, pendingApply(fmt.Sprintf("Applied by the switch, not confirmed: %v", err)))
+		return
+	case agenterrors.NOT_IN_FLIGHT:
+		// A confirm-only send found no transaction to confirm, or carried
+		// entries beyond it: nothing more was written. The generation in
+		// flight is forgotten (rememberInFlight), so the next round sends
+		// only what it can check again.
+		report.failRound(staged, pendingApply(fmt.Sprintf("Sent only to confirm the transaction in flight: %v", err)))
 		return
 	case agenterrors.ROLLED_BACK:
 		report.rolledBack = true

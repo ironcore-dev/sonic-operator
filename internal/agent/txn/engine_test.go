@@ -1085,3 +1085,91 @@ func TestJournalWriteErrorAfterRenameDoesNotBlock(t *testing.T) {
 		})
 	}
 }
+
+// An apply that fails because the switch is not ready yet (#135, #145) is
+// rolled back like any failed apply, but the generation is not latched
+// until it has failed that way MaxNotReady times. Nothing is persisted.
+func TestNotReadyApplyIsRolledBackWithoutLatch(t *testing.T) {
+	f := newFixture(t)
+	f.e = f.open(t, Options{MaxNotReady: 3})
+	p := f.plan(1, "a")
+	apply := p.Apply
+	p.Apply = func(c context.Context) error {
+		_ = apply(c)
+		return fmt.Errorf("entry refused: %w", ErrNotReady)
+	}
+	for attempt := 1; attempt <= 3; attempt++ {
+		r, err := f.e.Apply(t.Context(), p, "c1")
+		if _, ok := f.dev.get("VRF"); ok {
+			t.Fatalf("attempt %d: not rolled back", attempt)
+		}
+		if f.group.persists != 0 || f.dev.savedValue("VRF") != "" {
+			t.Fatalf("attempt %d: an unconfirmed change was persisted", attempt)
+		}
+		s := f.status(t)
+		if s.Entry != nil {
+			t.Fatalf("attempt %d: entry left: %+v", attempt, s.Entry)
+		}
+		if attempt < 3 {
+			if err == nil || r.Outcome != "" || s.Failed != nil || !strings.Contains(err.Error(), fmt.Sprintf("attempt %d of 3", attempt)) {
+				t.Fatalf("attempt %d latched or unreported: %+v %v %+v", attempt, r, err, s)
+			}
+			continue
+		}
+		if r.Outcome != OutcomeRolledBack || s.Failed == nil || !strings.Contains(s.Failed.Reason, "attempt 3 of 3") {
+			t.Fatalf("not latched at the bound: %+v %v %+v", r, err, s)
+		}
+	}
+	// Any other apply failure still latches at once.
+	q := f.plan(2, "b")
+	q.Apply = func(context.Context) error { return errors.New("invalid entry") }
+	if r, _ := f.e.Apply(t.Context(), q, "c1"); r.Outcome != OutcomeRolledBack {
+		t.Fatalf("a failed apply was not latched: %+v", r)
+	}
+}
+
+// A generation that the switch was not ready for applies once the switch
+// is, and is confirmed as usual.
+func TestNotReadyApplySucceedsLater(t *testing.T) {
+	f := newFixture(t)
+	p := f.plan(1, "a")
+	apply := p.Apply
+	ready := false
+	p.Apply = func(c context.Context) error {
+		if !ready {
+			return ErrNotReady
+		}
+		return apply(c)
+	}
+	if _, err := f.e.Apply(t.Context(), p, "c1"); err == nil {
+		t.Fatal("not-ready apply succeeded")
+	}
+	ready = true
+	if r, err := f.e.Apply(t.Context(), p, "c1"); err != nil || r.Outcome != OutcomeAwaitingConfirmation {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if r, err := f.e.Apply(t.Context(), p, "c2"); err != nil || r.Outcome != OutcomeApplied {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if s := f.status(t); s.Applied == nil || s.Failed != nil {
+		t.Fatalf("%+v", s)
+	}
+}
+
+func TestInFlightReadsTheJournalWithoutItsLock(t *testing.T) {
+	f := newFixture(t)
+	if ent, err := InFlight(f.dir); err != nil || ent != nil {
+		t.Fatalf("%+v %v", ent, err)
+	}
+	p := f.plan(1, "a")
+	if _, err := f.e.Apply(t.Context(), p, "c1"); err != nil {
+		t.Fatal(err)
+	}
+	ent, err := InFlight(f.dir)
+	if err != nil || ent == nil || !ent.Generation.Same(p.Generation) {
+		t.Fatalf("%+v %v", ent, err)
+	}
+	if _, err := InFlight(filepath.Join(f.dir, "missing")); err == nil {
+		t.Fatal("a missing journal directory was accepted")
+	}
+}

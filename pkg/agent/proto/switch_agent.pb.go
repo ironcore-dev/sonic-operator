@@ -2342,8 +2342,17 @@ type ApplySwitchConfigRequest struct {
 	// longer drives recovery of the delivered kinds
 	// (--switchconfig-recovery-on-switch).
 	RequireTransaction bool `protobuf:"varint,5,opt,name=require_transaction,json=requireTransaction,proto3" json:"require_transaction,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// ConfirmOnly asks the agent only to confirm the transaction of this
+	// generation that is in flight and whose entries the request carries
+	// unchanged. The agent never starts a transaction for such a request and
+	// writes nothing else: when no such transaction is in flight, for example
+	// because it was rolled back after an agent restart, it answers
+	// NOT_IN_FLIGHT and nothing is written. The manager sets it when it sends
+	// again entries that it could not check again in this round, and only to
+	// an agent that reported confirm_only_supported.
+	ConfirmOnly   bool `protobuf:"varint,6,opt,name=confirm_only,json=confirmOnly,proto3" json:"confirm_only,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ApplySwitchConfigRequest) Reset() {
@@ -2407,6 +2416,13 @@ func (x *ApplySwitchConfigRequest) GetOwnership() *SwitchConfigOwnership {
 func (x *ApplySwitchConfigRequest) GetRequireTransaction() bool {
 	if x != nil {
 		return x.RequireTransaction
+	}
+	return false
+}
+
+func (x *ApplySwitchConfigRequest) GetConfirmOnly() bool {
+	if x != nil {
+		return x.ConfirmOnly
 	}
 	return false
 }
@@ -2695,8 +2711,12 @@ type ApplySwitchConfigResponse struct {
 	// Transactional is set when the generation went through the agent's
 	// transaction engine, which completes or rolls back its own journal.
 	Transactional bool `protobuf:"varint,7,opt,name=transactional,proto3" json:"transactional,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// ConfirmOnlySupported is set by an agent that honours confirm_only. An
+	// agent that does not set it ignores the field and would apply such a
+	// request as a new transaction.
+	ConfirmOnlySupported bool `protobuf:"varint,8,opt,name=confirm_only_supported,json=confirmOnlySupported,proto3" json:"confirm_only_supported,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *ApplySwitchConfigResponse) Reset() {
@@ -2774,6 +2794,13 @@ func (x *ApplySwitchConfigResponse) GetDeleteBlocked() []string {
 func (x *ApplySwitchConfigResponse) GetTransactional() bool {
 	if x != nil {
 		return x.Transactional
+	}
+	return false
+}
+
+func (x *ApplySwitchConfigResponse) GetConfirmOnlySupported() bool {
+	if x != nil {
+		return x.ConfirmOnlySupported
 	}
 	return false
 }
@@ -2937,7 +2964,7 @@ const file_pkg_agent_proto_switch_agent_proto_rawDesc = "" +
 	"\x06result\x18\x02 \x01(\v2\x1d.switchagent.v1.NetworkResultR\x06result\"e\n" +
 	"\x11SwitchConfigEntry\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x128\n" +
-	"\anetwork\x18\x02 \x01(\v2\x1e.switchagent.v1.NetworkRequestR\anetwork\"\x99\x02\n" +
+	"\anetwork\x18\x02 \x01(\v2\x1e.switchagent.v1.NetworkRequestR\anetwork\"\xbc\x02\n" +
 	"\x18ApplySwitchConfigRequest\x12*\n" +
 	"\x11switch_config_uid\x18\x01 \x01(\tR\x0fswitchConfigUid\x12\x1e\n" +
 	"\n" +
@@ -2945,7 +2972,8 @@ const file_pkg_agent_proto_switch_agent_proto_rawDesc = "" +
 	"generation\x12;\n" +
 	"\aentries\x18\x03 \x03(\v2!.switchagent.v1.SwitchConfigEntryR\aentries\x12C\n" +
 	"\townership\x18\x04 \x01(\v2%.switchagent.v1.SwitchConfigOwnershipR\townership\x12/\n" +
-	"\x13require_transaction\x18\x05 \x01(\bR\x12requireTransaction\"\xe8\x01\n" +
+	"\x13require_transaction\x18\x05 \x01(\bR\x12requireTransaction\x12!\n" +
+	"\fconfirm_only\x18\x06 \x01(\bR\vconfirmOnly\"\xe8\x01\n" +
 	"\x15SwitchConfigOwnership\x12\x16\n" +
 	"\x06claims\x18\x01 \x03(\tR\x06claims\x12E\n" +
 	"\bobserved\x18\x02 \x03(\v2).switchagent.v1.SwitchConfigObservedTableR\bobserved\x12=\n" +
@@ -2963,7 +2991,7 @@ const file_pkg_agent_proto_switch_agent_proto_rawDesc = "" +
 	"\x06status\x18\x02 \x01(\v2\x16.switchagent.v1.StatusR\x06status\x127\n" +
 	"\anetwork\x18\x03 \x01(\v2\x1d.switchagent.v1.NetworkResultR\anetwork\x12\x1c\n" +
 	"\tattempted\x18\x04 \x01(\bR\tattempted\x12\x16\n" +
-	"\x06reason\x18\x05 \x01(\tR\x06reason\"\xb3\x02\n" +
+	"\x06reason\x18\x05 \x01(\tR\x06reason\"\xe9\x02\n" +
 	"\x19ApplySwitchConfigResponse\x12.\n" +
 	"\x06status\x18\x01 \x01(\v2\x16.switchagent.v1.StatusR\x06status\x12\x1e\n" +
 	"\n" +
@@ -2973,7 +3001,8 @@ const file_pkg_agent_proto_switch_agent_proto_rawDesc = "" +
 	"\townership\x18\x04 \x01(\tR\townership\x12\x18\n" +
 	"\adeleted\x18\x05 \x03(\tR\adeleted\x12%\n" +
 	"\x0edelete_blocked\x18\x06 \x03(\tR\rdeleteBlocked\x12$\n" +
-	"\rtransactional\x18\a \x01(\bR\rtransactional2\xd4\x0e\n" +
+	"\rtransactional\x18\a \x01(\bR\rtransactional\x124\n" +
+	"\x16confirm_only_supported\x18\b \x01(\bR\x14confirmOnlySupported2\xd4\x0e\n" +
 	"\x12SwitchAgentService\x12\\\n" +
 	"\rGetDeviceInfo\x12$.switchagent.v1.GetDeviceInfoRequest\x1a%.switchagent.v1.GetDeviceInfoResponse\x12_\n" +
 	"\x0eListInterfaces\x12%.switchagent.v1.ListInterfacesRequest\x1a&.switchagent.v1.ListInterfacesResponse\x12z\n" +
