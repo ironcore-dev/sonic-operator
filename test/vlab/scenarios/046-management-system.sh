@@ -220,12 +220,14 @@ profile_installed=0
 ntp_applied=0
 cleanup() {
   set +e
+  # The system object goes first: without the cut, its NTP server would be
+  # applied in a generation of its own.
+  kubectl delete switchsystem "${system}" --ignore-not-found --wait=false >/dev/null 2>&1
   kubectl delete switchl3interface "${cut}" --ignore-not-found --wait=false >/dev/null 2>&1
   if ((agent_restarted)); then
     restart_agent "${agent_args[@]}"
   fi
   kubectl delete switchmanagement "${mgmt}" --ignore-not-found --wait=false >/dev/null 2>&1
-  kubectl delete switchsystem "${system}" --ignore-not-found --wait=false >/dev/null 2>&1
   if ((ntp_applied)); then
     # Deleting the object leaves the server on the switch; the lab has none.
     sleep 20
@@ -314,7 +316,7 @@ EOF
 # agent_log shows the agent's log, its mounts and what systemd logged of the
 # host units (their names and results; the agent logs no arguments).
 agent_log() {
-  vlab::ssh "${ip}" "docker logs --tail 80 ${VLAB_AGENT_CONTAINER} 2>&1 | grep -v 'GetDeviceInfo called'
+  vlab::ssh "${ip}" "docker logs --tail 200 ${VLAB_AGENT_CONTAINER} 2>&1 | grep -v 'GetDeviceInfo called'
 docker inspect -f '{{range .Mounts}}{{.Source}}:{{.Destination}}:{{.RW}} {{end}}' ${VLAB_AGENT_CONTAINER}
 sudo journalctl --no-pager --since '-10min' -u 'sonic-operator-host-*' | grep -v ' Started \| Finished \|Deactivated successfully' | tail -40
 sudo ls -la /var/lib/sonic-operator-host-units" >&2 || true
@@ -375,15 +377,17 @@ EOF
   vlab::wait_for 300 5 "the generation to be rolled back" generation_after failedGeneration "${generation}" ||
     { dump; agent_log; vlab::die "the unconfirmed generation was not rolled back"; }
   vlab::wait_for 120 2 "the agent on ${sw}" vlab::agent_tls_ok "${ip}" || vlab::die "the agent on ${sw} is not reachable after the rollback"
-  has_reason switchsystem "${system}" RolledBack ||
-    { dump; vlab::die "${system} was not rolled back with the generation (Applied reason $(reason switchsystem "${system}"))"; }
   vlab::log "${sw}: $(vlab::ssh "${ip}" "docker logs ${VLAB_AGENT_CONTAINER} 2>&1 | grep -E 'rolling back:|rolled back' | tail -2" | tr -d '\r' | tr '\n' ';')"
   where="$(ntp_server_in "${NTP_SERVER}")"
-  [[ "${where}" == "db conf daemon saved" ]] || vlab::die "${sw}: after the rollback NTP server ${NTP_SERVER} is only in: ${where}"
+  [[ "${where}" == "db conf daemon saved" ]] ||
+    { dump; agent_log; vlab::die "${sw}: after the rollback NTP server ${NTP_SERVER} is only in: ${where}"; }
   where="$(ntp_server_in "${NTP_SERVER_2}")"
-  [[ "${where}" == "- - - -" ]] || vlab::die "${sw}: the rolled-back NTP server ${NTP_SERVER_2} is in: ${where}"
-  check_running_config || vlab::die "the rollback did not restore CONFIG_DB"
-  vlab::check_saved_config "${ip}" "${saved}" || vlab::die "the rolled-back generation changed the saved configuration"
+  [[ "${where}" == "- - - -" ]] ||
+    { dump; agent_log; vlab::die "${sw}: the rolled-back NTP server ${NTP_SERVER_2} is in: ${where}"; }
+  check_running_config || { agent_log; vlab::die "the rollback did not restore CONFIG_DB"; }
+  vlab::check_saved_config "${ip}" "${saved}" || { agent_log; vlab::die "the rolled-back generation changed the saved configuration"; }
+  has_reason switchsystem "${system}" RolledBack ||
+    { dump; agent_log; vlab::die "${system} was not rolled back with the generation (Applied reason $(reason switchsystem "${system}"))"; }
   vlab::log "${sw}: the generation with ${NTP_SERVER_2} was rolled back: ${NTP_SERVER} is back in CONFIG_DB, chrony.conf and chronyd"
 
   # The first server again, without the cut, applies.
