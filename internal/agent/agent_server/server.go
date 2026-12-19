@@ -184,6 +184,7 @@ func (s *proxyServer) GetDeviceInfo(ctx context.Context, request *pb.GetDeviceIn
 		SonicOsVersion:  device.SonicOSVersion,
 		AsicType:        device.AsicType,
 		Readiness:       device.Readiness,
+		PushDelivery:    !s.switchlet,
 	}, nil
 }
 

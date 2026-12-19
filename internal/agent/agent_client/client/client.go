@@ -152,6 +152,7 @@ func (c *defaultSwitchAgentClient) GetDeviceInfo(ctx context.Context) (*agent.Sw
 		SonicOSVersion:  resp.GetSonicOsVersion(),
 		AsicType:        resp.GetAsicType(),
 		Readiness:       resp.GetReadiness(),
+		PushDelivery:    resp.GetPushDelivery(),
 		Status:          agent.ProtoStatusToStatus(resp.GetStatus()),
 	}
 

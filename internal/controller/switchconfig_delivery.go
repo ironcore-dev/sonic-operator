@@ -78,6 +78,11 @@ const (
 	networkReasonSwitchConfigStaged  = "SwitchConfigStaged"
 	networkReasonSwitchConfigPending = "SwitchConfigPending"
 
+	// switchConfigReasonAgentAcceptsPush replaces a recorded refusal as
+	// switchlet (SwitchletRefusesPush) once the switch's agent answered as a
+	// push agent (#120); see clearStaleRefusal.
+	switchConfigReasonAgentAcceptsPush = "AgentAcceptsPush"
+
 	switchConfigReasonApplied = "Applied"
 	switchConfigReasonPending = "Pending"
 	switchConfigReasonFailed  = "Failed"
@@ -268,6 +273,9 @@ type SwitchConfigDelivery struct {
 	// the switch applied and verified and that awaits its confirmation
 	// (restageInFlight).
 	inflight map[string]inflightDelivery
+	// refusalProbed holds, per switch name, when clearStaleRefusal last
+	// asked the switch's agent.
+	refusalProbed map[string]time.Time
 }
 
 // inflightDelivery is a generation the switch applied and verified, and
@@ -503,6 +511,7 @@ func (d *SwitchConfigDelivery) retryAfterRound(switchName string, generation int
 func (d *SwitchConfigDelivery) forget(switchName string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	delete(d.refusalProbed, switchName)
 	delete(d.unapplied, switchName)
 	delete(d.ownershipSent, switchName)
 	delete(d.switchReports, switchName)
@@ -1098,6 +1107,71 @@ func probeAgent(ctx context.Context, a agentclient.SwitchAgentClient) error {
 		return err
 	}
 	return nil
+}
+
+// clearStaleRefusal asks the agent of a push switch whose SwitchConfig
+// records a refusal as switchlet (SwitchletRefusesPush) with the read-only
+// GetDeviceInfo whether it serves push delivery now (#120). The refusal is
+// recorded by a delivery round and kept until the next one; while the
+// compiler holds the written generation, for example for a newer change the
+// staged rollout has not released, no round runs, and the rollout keeps
+// treating the switch as one whose switchlet may apply its SwitchConfig on
+// its own. When the agent answers that it serves push delivery, the
+// refusal's conditions are replaced with reason AgentAcceptsPush, which the
+// rollout takes as evidence that the switch applies nothing on its own.
+//
+// It reads and writes nothing on the switch. An agent that does not answer,
+// answers without the field (it predates it) or runs as switchlet leaves the
+// refusal in place. The agent is asked at most every
+// switchConfigDeliveryRetry per switch.
+func (d *SwitchConfigDelivery) clearStaleRefusal(ctx context.Context, sw *api.Switch, sc *api.SwitchConfig) error {
+	if sc == nil || d.Network.APIReader == nil || switchutil.DeliveredBySwitchlet(sw) || !refusesPush(sc) {
+		return nil
+	}
+	d.mu.Lock()
+	if last, ok := d.refusalProbed[sw.Name]; ok && time.Since(last) < switchConfigDeliveryRetry {
+		d.mu.Unlock()
+		return nil
+	}
+	if d.refusalProbed == nil {
+		d.refusalProbed = map[string]time.Time{}
+	}
+	d.refusalProbed[sw.Name] = time.Now()
+	d.mu.Unlock()
+	factory := d.Network.NewAgentClient
+	if factory == nil {
+		factory = switchutil.NewAgentClientFromSwitchRef
+	}
+	a, err := factory(ctx, networkBoundReader{Reader: d.Network.APIReader, target: sw}, &corev1.LocalObjectReference{Name: sw.Name}, "")
+	if err != nil {
+		return fmt.Errorf("connect to the agent: %w", err)
+	}
+	if a == nil || (reflect.ValueOf(a).Kind() == reflect.Pointer && reflect.ValueOf(a).IsNil()) {
+		return nil
+	}
+	defer func() {
+		if err := closeAgentClient(a); err != nil {
+			ctrl.LoggerFrom(ctx).Error(err, "close agent client")
+		}
+	}()
+	// Shorter than the probe before a send: it runs in a reconcile that
+	// sends nothing.
+	probeCtx, cancel := context.WithTimeout(ctx, switchConfigProbeTimeout/3)
+	defer cancel()
+	device, err := a.GetDeviceInfo(probeCtx)
+	if err != nil || device == nil || !device.PushDelivery {
+		return nil
+	}
+	return d.writeStatus(ctx, sc, func(st *api.SwitchConfigStatus) {
+		for _, t := range []string{api.SwitchConfigConditionConfigured, api.SwitchConfigConditionRunning, api.SwitchConfigConditionPersisted} {
+			c := meta.FindStatusCondition(st.Conditions, t)
+			if c == nil || c.Reason != networkReasonSwitchletRefusesPush {
+				continue
+			}
+			c.Reason = switchConfigReasonAgentAcceptsPush
+			c.Message = truncateMessage(fmt.Sprintf("The switch's agent answered as a push agent, so its earlier refusal as switchlet (%s) is stale; generation %d is sent once the rollout releases it", networkReasonSwitchletRefusesPush, sc.Generation))
+		}
+	})
 }
 
 // sendUnanswered reports whether err, returned by a send without any result,

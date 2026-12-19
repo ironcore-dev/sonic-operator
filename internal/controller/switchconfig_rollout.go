@@ -254,6 +254,14 @@ func (r *SwitchConfigReconciler) holdBack(ctx context.Context, sw *api.Switch, s
 		pending.Since = p.Since
 	}
 	held := rolloutSummary(fabric, revision)
+	if r.Delivery != nil {
+		// No delivery round runs while the generation is held, so a refusal
+		// as switchlet that a round recorded stays; it is cleared once the
+		// agent answers as a push agent (#120).
+		if err := r.Delivery.clearStaleRefusal(ctx, sw, current); err != nil {
+			ctrl.LoggerFrom(ctx).Info("could not ask the agent whether its refusal as switchlet is stale", "switch", sw.Name, "error", err.Error())
+		}
+	}
 	errs := []error{
 		r.setSwitchRollout(ctx, sw, fabric, switchConfigRevision(&current.Spec), inputs, pending),
 		r.setSwitchCompiled(ctx, sw, metav1.ConditionTrue, compiledReasonRolloutPending,
