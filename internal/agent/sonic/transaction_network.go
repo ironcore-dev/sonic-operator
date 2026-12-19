@@ -142,10 +142,8 @@ func (g *networkGroup) Deadline() time.Duration { return 0 }
 func (g *networkGroup) lock(ctx context.Context) (hostWriterLocks, func(), error) {
 	m := g.m
 	for !m.configMutex.TryLock() {
-		select {
-		case <-ctx.Done():
-			return hostWriterLocks{}, nil, ctx.Err()
-		case <-time.After(5 * time.Millisecond):
+		if err := txn.Backoff(ctx, 5*time.Millisecond); err != nil {
+			return hostWriterLocks{}, nil, err
 		}
 	}
 	var locks hostWriterLocks

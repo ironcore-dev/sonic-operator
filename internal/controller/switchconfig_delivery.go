@@ -78,6 +78,11 @@ const (
 	networkReasonSwitchConfigStaged  = "SwitchConfigStaged"
 	networkReasonSwitchConfigPending = "SwitchConfigPending"
 
+	// switchConfigReasonAgentAcceptsPush replaces a recorded refusal as
+	// switchlet (SwitchletRefusesPush) once the switch's agent answered as a
+	// push agent (#120); see clearStaleRefusal.
+	switchConfigReasonAgentAcceptsPush = "AgentAcceptsPush"
+
 	switchConfigReasonApplied = "Applied"
 	switchConfigReasonPending = "Pending"
 	switchConfigReasonFailed  = "Failed"
@@ -126,6 +131,16 @@ const (
 // repeated after an interval, over a new connection each time. A non-empty
 // problem means the confirmation could not be sent; results and err are
 // always those of the last send.
+//
+// Confirm-only (#194): once the agent reported that it honours confirm-only
+// requests, every re-send is confirm-only, so that a re-send that reaches an
+// agent which lost the transaction (it restarted and rolled back) never
+// starts a new one: it is answered NOT_IN_FLIGHT, and the next round checks
+// the entries again before it sends them. A confirm-only send that the agent
+// answers CONFIRMATION_REQUIRED without reporting confirm-only support was
+// applied as a new transaction by an agent that ignores the flag (for
+// example an older build after a downgrade): it is never confirmed, and the
+// switch rolls it back at its deadline.
 func (d *SwitchConfigDelivery) confirm(ctx context.Context, connect func() (agentclient.SwitchConfigClient, string), delivery *agent.SwitchConfigDelivery, results []agent.SwitchConfigEntryResult, report *agent.SwitchConfigReport, err error) ([]agent.SwitchConfigEntryResult, *agent.SwitchConfigReport, string, error) {
 	interval, timeout := d.ConfirmInterval, d.ConfirmTimeout
 	if interval <= 0 {
@@ -133,6 +148,15 @@ func (d *SwitchConfigDelivery) confirm(ctx context.Context, connect func() (agen
 	}
 	if timeout <= 0 {
 		timeout = switchConfigConfirmTimeout
+	}
+	if confirmOnlyIgnored(delivery, results, report, err) {
+		return results, report, confirmOnlyIgnoredProblem, err
+	}
+	resend := delivery
+	if report != nil && report.ConfirmOnlySupported && !delivery.ConfirmOnly {
+		only := *delivery
+		only.ConfirmOnly = true
+		resend = &only
 	}
 	for stop := time.Now().Add(timeout); results != nil && agentclient.SwitchConfigStatusCode(err) == agenterrors.CONFIRMATION_REQUIRED && time.Now().Before(stop); {
 		select {
@@ -145,7 +169,7 @@ func (d *SwitchConfigDelivery) confirm(ctx context.Context, connect func() (agen
 			return results, report, fmt.Sprintf("a new connection failed (%s)", problem), err
 		}
 		var confirmed *agent.SwitchConfigReport
-		results, confirmed, err = applySwitchConfig(ctx, deliverer, delivery)
+		results, confirmed, err = applySwitchConfig(ctx, deliverer, resend)
 		if confirmed != nil {
 			// The confirmation does not apply again; keep what the apply
 			// deleted, and take the ownership state of the confirmation.
@@ -153,8 +177,23 @@ func (d *SwitchConfigDelivery) confirm(ctx context.Context, connect func() (agen
 			confirmed.DeleteBlocked = append(confirmed.DeleteBlocked, report.GetDeleteBlocked()...)
 			report = confirmed
 		}
+		if confirmOnlyIgnored(resend, results, confirmed, err) {
+			return results, report, confirmOnlyIgnoredProblem, err
+		}
 	}
 	return results, report, "", err
+}
+
+// confirmOnlyIgnoredProblem is the problem confirm reports when the agent
+// ignored a confirm-only send.
+const confirmOnlyIgnoredProblem = "the agent does not honour confirm-only requests (it answered one without confirm_only_supported, so it may have applied it as a new transaction); it is not confirmed"
+
+// confirmOnlyIgnored reports whether the agent answered a confirm-only send
+// with CONFIRMATION_REQUIRED without reporting confirm-only support: an agent
+// that does not know the flag applied it as a new transaction, which must not
+// be confirmed (#194).
+func confirmOnlyIgnored(sent *agent.SwitchConfigDelivery, results []agent.SwitchConfigEntryResult, report *agent.SwitchConfigReport, err error) bool {
+	return sent.ConfirmOnly && results != nil && agentclient.SwitchConfigStatusCode(err) == agenterrors.CONFIRMATION_REQUIRED && (report == nil || !report.ConfirmOnlySupported)
 }
 
 // applySwitchConfig sends one delivery and returns the agent's
@@ -234,6 +273,9 @@ type SwitchConfigDelivery struct {
 	// the switch applied and verified and that awaits its confirmation
 	// (restageInFlight).
 	inflight map[string]inflightDelivery
+	// refusalProbed holds, per switch name, when clearStaleRefusal last
+	// asked the switch's agent.
+	refusalProbed map[string]time.Time
 }
 
 // inflightDelivery is a generation the switch applied and verified, and
@@ -469,6 +511,7 @@ func (d *SwitchConfigDelivery) retryAfterRound(switchName string, generation int
 func (d *SwitchConfigDelivery) forget(switchName string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	delete(d.refusalProbed, switchName)
 	delete(d.unapplied, switchName)
 	delete(d.ownershipSent, switchName)
 	delete(d.switchReports, switchName)
@@ -487,6 +530,9 @@ type sourceApply struct {
 	// observed for the staging. Only a generation awaiting confirmation
 	// uses it (restageInFlight); it is not reported.
 	onSwitch bool
+	// perKind: the object is not delivered through SwitchConfig
+	// (deliversSource); the per-kind reconciler writes it.
+	perKind bool
 }
 
 func (s sourceApply) condition() *metav1.Condition {
@@ -658,10 +704,12 @@ func (d *SwitchConfigDelivery) deliverGated(ctx context.Context, sc *api.SwitchC
 			continue
 		}
 		if !deliversSource(s) {
-			report.sources[id] = perKindApply(s)
+			state := perKindApply(s)
+			state.perKind = true
+			report.sources[id] = state
 			continue
 		}
-		state, entry := d.stage(ctx, sc, s, id)
+		state, entry := d.stage(ctx, sc, s, id, selectedMappings(sources, outcome.Mappings))
 		report.sources[id] = state
 		if entry != nil {
 			staged = append(staged, entry)
@@ -669,7 +717,7 @@ func (d *SwitchConfigDelivery) deliverGated(ctx context.Context, sc *api.SwitchC
 	}
 	staged = d.recheck(ctx, staged, report)
 	staged = d.restageInFlight(ctx, sc, sources, staged, report)
-	staged = d.limitEVPNEntries(staged, report)
+	staged = d.limitEVPNEntries(sc, staged, report)
 	if len(staged) > 0 && sc.Status.FailedGeneration == sc.Generation {
 		// The switch latched this generation; it is not sent again until
 		// the generation changes.
@@ -875,33 +923,88 @@ var switchConfigEVPNKinds = map[string]bool{"VXLANTunnel": true, "VLANVNI": true
 // next round, so that the switch can apply and verify the generation's
 // transaction within its deadline (#142). Everything after the cut is
 // deferred, not only EVPN entries: a later entry may depend on a deferred
-// one. A generation awaiting its confirmation was cut the same way, so its
-// entries stay within the limit.
-func (d *SwitchConfigDelivery) limitEVPNEntries(staged []*stagedEntry, report *deliveryReport) []*stagedEntry {
+// one.
+//
+// The entries of the generation awaiting its confirmation on the switch
+// (inflightIDs) are never deferred (#180): the switch confirms the
+// transaction only when it receives every one of them unchanged, and an
+// entry earlier in compile order that has become stageable since must not
+// push one of them past the cut. They were cut by the same limit when they
+// were sent, so they fit; the limit applies to the other entries with what
+// is left of it.
+func (d *SwitchConfigDelivery) limitEVPNEntries(sc *api.SwitchConfig, staged []*stagedEntry, report *deliveryReport) []*stagedEntry {
 	limit := d.MaxEVPNEntries
 	if limit <= 0 {
 		limit = switchConfigMaxEVPNEntries
 	}
-	n := 0
-	for i, e := range staged {
-		if !switchConfigEVPNKinds[e.kind] {
-			continue
+	inflight := d.inflightIDs(sc)
+	left := limit
+	for _, e := range staged {
+		if inflight[e.id] && switchConfigEVPNKinds[e.kind] {
+			left--
 		}
-		if n++; n <= limit {
-			continue
-		}
-		for _, later := range staged[i:] {
-			report.sources[later.id] = pendingApply(fmt.Sprintf("Deferred to the next round: one SwitchConfig transaction carries at most %d EVPN entries, because the switch checks them one at a time within the transaction's deadline", limit))
-		}
-		report.deferred = true
-		return staged[:i]
 	}
-	return staged
+	n, cut := 0, false
+	kept := make([]*stagedEntry, 0, len(staged))
+	for _, e := range staged {
+		if inflight[e.id] {
+			kept = append(kept, e)
+			continue
+		}
+		if !cut && switchConfigEVPNKinds[e.kind] {
+			n++
+			cut = n > left
+		}
+		if cut {
+			report.sources[e.id] = pendingApply(fmt.Sprintf("Deferred to the next round: one SwitchConfig transaction carries at most %d EVPN entries, because the switch checks them one at a time within the transaction's deadline", limit))
+			report.deferred = true
+			continue
+		}
+		kept = append(kept, e)
+	}
+	return kept
+}
+
+// inflightIDs returns the IDs of the entries of sc's generation that await
+// their confirmation on the switch (rememberInFlight), or nil.
+func (d *SwitchConfigDelivery) inflightIDs(sc *api.SwitchConfig) map[string]bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	prior, ok := d.inflight[sc.Name]
+	if !ok || prior.uid != sc.UID || prior.generation != sc.Generation || time.Now().After(prior.until) {
+		return nil
+	}
+	ids := make(map[string]bool, len(prior.entries))
+	for id := range prior.entries {
+		ids[id] = true
+	}
+	return ids
 }
 
 // stage runs the full per-kind check sequence for one object. If every check
 // passes, the request is returned for the generation instead of being written.
-func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, s compileSource, id string) (sourceApply, *stagedEntry) {
+// selectedMappings returns the SwitchVLANVNIs named in names as the compiler
+// saw them in sources: name, UID and generation. A name without a source is
+// returned without UID, which no live object matches.
+func selectedMappings(sources []compileSource, names []string) []selectedMapping {
+	out := make([]selectedMapping, 0, len(names))
+	for _, name := range names {
+		m := selectedMapping{Name: name}
+		for _, s := range sources {
+			if s.Kind == "VLANVNI" && s.Obj.GetName() == name {
+				m.UID, m.Generation = s.Obj.GetUID(), s.Obj.GetGeneration()
+				break
+			}
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// mappings are the mappings that the object's mappingSelector selected into
+// the generation (compileOutcome.Mappings), for a SwitchEVPN or
+// SwitchEVPNPeer.
+func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, s compileSource, id string, mappings []selectedMapping) (sourceApply, *stagedEntry) {
 	if s.Kind == compileKindVLAN {
 		return d.stageVLAN(ctx, sc, s, id)
 	}
@@ -909,6 +1012,9 @@ func (d *SwitchConfigDelivery) stage(ctx context.Context, sc *api.SwitchConfig, 
 		return d.stageHost(ctx, sc, s, id)
 	}
 	nr := d.network(s.Kind)
+	if s.Kind == "EVPN" || s.Kind == "EVPNPeer" {
+		nr.evpnSelection = append([]selectedMapping{}, mappings...)
+	}
 	var entry *stagedEntry
 	stage := &networkStage{bind: true}
 	stage.run = func(obj client.Object, sw *api.Switch, target string, desired *agent.NetworkRequest, fresh func() error) (string, string) {
@@ -1030,6 +1136,71 @@ func probeAgent(ctx context.Context, a agentclient.SwitchAgentClient) error {
 		return err
 	}
 	return nil
+}
+
+// clearStaleRefusal asks the agent of a push switch whose SwitchConfig
+// records a refusal as switchlet (SwitchletRefusesPush) with the read-only
+// GetDeviceInfo whether it serves push delivery now (#120). The refusal is
+// recorded by a delivery round and kept until the next one; while the
+// compiler holds the written generation, for example for a newer change the
+// staged rollout has not released, no round runs, and the rollout keeps
+// treating the switch as one whose switchlet may apply its SwitchConfig on
+// its own. When the agent answers that it serves push delivery, the
+// refusal's conditions are replaced with reason AgentAcceptsPush, which the
+// rollout takes as evidence that the switch applies nothing on its own.
+//
+// It reads and writes nothing on the switch. An agent that does not answer,
+// answers without the field (it predates it) or runs as switchlet leaves the
+// refusal in place. The agent is asked at most every
+// switchConfigDeliveryRetry per switch.
+func (d *SwitchConfigDelivery) clearStaleRefusal(ctx context.Context, sw *api.Switch, sc *api.SwitchConfig) error {
+	if sc == nil || d.Network.APIReader == nil || switchutil.DeliveredBySwitchlet(sw) || !refusesPush(sc) {
+		return nil
+	}
+	d.mu.Lock()
+	if last, ok := d.refusalProbed[sw.Name]; ok && time.Since(last) < switchConfigDeliveryRetry {
+		d.mu.Unlock()
+		return nil
+	}
+	if d.refusalProbed == nil {
+		d.refusalProbed = map[string]time.Time{}
+	}
+	d.refusalProbed[sw.Name] = time.Now()
+	d.mu.Unlock()
+	factory := d.Network.NewAgentClient
+	if factory == nil {
+		factory = switchutil.NewAgentClientFromSwitchRef
+	}
+	a, err := factory(ctx, networkBoundReader{Reader: d.Network.APIReader, target: sw}, &corev1.LocalObjectReference{Name: sw.Name}, "")
+	if err != nil {
+		return fmt.Errorf("connect to the agent: %w", err)
+	}
+	if a == nil || (reflect.ValueOf(a).Kind() == reflect.Pointer && reflect.ValueOf(a).IsNil()) {
+		return nil
+	}
+	defer func() {
+		if err := closeAgentClient(a); err != nil {
+			ctrl.LoggerFrom(ctx).Error(err, "close agent client")
+		}
+	}()
+	// Shorter than the probe before a send: it runs in a reconcile that
+	// sends nothing.
+	probeCtx, cancel := context.WithTimeout(ctx, switchConfigProbeTimeout/3)
+	defer cancel()
+	device, err := a.GetDeviceInfo(probeCtx)
+	if err != nil || device == nil || !device.PushDelivery {
+		return nil
+	}
+	return d.writeStatus(ctx, sc, func(st *api.SwitchConfigStatus) {
+		for _, t := range []string{api.SwitchConfigConditionConfigured, api.SwitchConfigConditionRunning, api.SwitchConfigConditionPersisted} {
+			c := meta.FindStatusCondition(st.Conditions, t)
+			if c == nil || c.Reason != networkReasonSwitchletRefusesPush {
+				continue
+			}
+			c.Reason = switchConfigReasonAgentAcceptsPush
+			c.Message = truncateMessage(fmt.Sprintf("The switch's agent answered as a push agent, so its earlier refusal as switchlet (%s) is stale; generation %d is sent once the rollout releases it", networkReasonSwitchletRefusesPush, sc.Generation))
+		}
+	})
 }
 
 // sendUnanswered reports whether err, returned by a send without any result,
@@ -1495,6 +1666,9 @@ func (r *deliveryReport) summarize(generation int64, st *api.SwitchConfigStatus)
 	case len(blocking) > 0:
 		reason, message = switchConfigReasonPending, fmt.Sprintf("Generation %d: waiting for %s", generation, summarizeIDs(blocking))
 	}
+	if st.FailedGeneration == generation {
+		message += stayedApplied(ids, r.sources)
+	}
 	if f := r.resendFailed; f != nil {
 		message = fmt.Sprintf("%s; resending the generation's ownership claims after a manager restart got no answer (%s: %s), retried", message, f.reason, f.message)
 	}
@@ -1517,6 +1691,26 @@ func (r *deliveryReport) summarize(generation int64, st *api.SwitchConfigStatus)
 		// an earlier round of the generation does not replace it.
 		r.summarizeOwnership(generation, st)
 	}
+}
+
+// stayedApplied names the objects that stay applied on the switch after it
+// rolled back a generation (#180): a generation sent in parts
+// (limitEVPNEntries), or with only the entries not in sync yet, is rolled back
+// only in the part the switch failed, and the objects that an earlier part
+// or generation applied stay in place. It is empty when there are none.
+func stayedApplied(ids []string, sources map[string]sourceApply) string {
+	var stay []string
+	for _, id := range ids {
+		// Only what a SwitchConfig transaction applied; objects that the
+		// per-kind reconciler writes are not the rollback's business.
+		if s := sources[id]; s.applied && !s.perKind {
+			stay = append(stay, id)
+		}
+	}
+	if len(stay) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("; the rollback undid only the entries of the part sent last: %d objects of the generation that an earlier part or generation applied stay in place (%s)", len(stay), summarizeIDs(stay))
 }
 
 // recordGenerations records the round's outcome in the generation fields:

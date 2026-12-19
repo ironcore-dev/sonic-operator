@@ -88,7 +88,18 @@ func (r *NetworkReconciler) checkEVPNNeighborClaims(ctx context.Context, obj cli
 			// Up is not safe merely because the AF is staged. Native per-peer
 			// export restrictions and activation ownership are not yet supported.
 			if b.AdminState != api.AdminStateDown && ((len(e.MappingRefs) == 0 && e.Role != "Transit") || evpn.Spec.ManagementPolicy != api.NetworkManagementPolicyManage) {
-				return fmt.Errorf("shared BGP neighbor requires managed explicit EVPN policy before activation")
+				// With SwitchConfig delivery a mappingSelector is a policy
+				// too, as in the compiler, once it selects a mapping (#147).
+				selects := false
+				if r.DeliverThroughSwitchConfig && len(e.MappingRefs) == 0 && e.Role != "Transit" && evpn.Spec.ManagementPolicy == api.NetworkManagementPolicyManage {
+					var err error
+					if selects, err = r.selectsVerifiedMapping(ctx, evpn.Spec.SwitchRef.Name, e.MappingSelector); err != nil {
+						return err
+					}
+				}
+				if !selects {
+					return fmt.Errorf("shared BGP neighbor requires managed explicit EVPN policy before activation")
+				}
 			}
 		}
 	}
