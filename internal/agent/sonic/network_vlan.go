@@ -96,6 +96,14 @@ func decodeNetworkVLAN(r *agent.NetworkRequest) (*networkVLANPlan, error) {
 
 func (p *networkVLANPlan) vlan() string { return fmt.Sprintf("Vlan%d", p.id) }
 
+// deletionPolicy is the deletion policy the plan records.
+func (p *networkVLANPlan) deletionPolicy() string {
+	if p.deleteOnDrop {
+		return networkVLANDeletionDelete
+	}
+	return ""
+}
+
 // networkVLANMembers answers whether a port may join a VLAN, from one pass
 // over CONFIG_DB.
 type networkVLANMembers struct {
@@ -184,10 +192,7 @@ func (x *networkVLANMembers) port(name string) error {
 
 // record returns the record after the write and the rows the write removes.
 func (p *networkVLANPlan) record(db vlanChangeDB, ownerID string, old *networkRecord) (*networkRecord, vlanChangeDB) {
-	out := &networkRecord{Kind: networkKindVLAN, OwnerID: ownerID, Fields: p.desired, Owned: vlanChangeDB{}}
-	if p.deleteOnDrop {
-		out.DeletionPolicy = networkVLANDeletionDelete
-	}
+	out := &networkRecord{Kind: networkKindVLAN, OwnerID: ownerID, Fields: p.desired, Owned: vlanChangeDB{}, DeletionPolicy: p.deletionPolicy()}
 	removed := vlanChangeDB{}
 	for key, fields := range p.desired {
 		for field, value := range fields {
@@ -595,7 +600,10 @@ func (m *SonicAgent) observeNetworkVLANs(ctx context.Context, state *networkJour
 		out := &agent.NetworkResult{Exists: db["VLAN|"+p.vlan()] != nil, ConfigurationVerified: networkSubset(db, p.desired)}
 		out.Observed, _ = json.Marshal(networkTarget(db, p.desired))
 		r := state.Records[p.identity]
-		out.PersistenceVerified = out.ConfigurationVerified && !unsaved && r != nil && r.Pending == nil && r.Fingerprint == hash && reflect.DeepEqual(r.Fields, p.desired)
+		// A record with another deletionPolicy is written again, even when
+		// CONFIG_DB already matches: the policy is part of the record.
+		out.PersistenceVerified = out.ConfigurationVerified && !unsaved && r != nil && r.Pending == nil && r.Fingerprint == hash && reflect.DeepEqual(r.Fields, p.desired) &&
+			r.DeletionPolicy == p.deletionPolicy()
 		if runtimeErr != nil {
 			out.Message = "runtime observation failed: " + runtimeErr.Error()
 			statuses[i] = agenterrors.NewErrorStatus(agenterrors.SERVER_ERROR, out.Message)

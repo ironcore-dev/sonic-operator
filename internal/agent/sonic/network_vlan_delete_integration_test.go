@@ -202,3 +202,41 @@ func TestNetworkVLANDeletePolicyRequiresOwned(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A change of the deletion policy alone is written: the observation does
+// not report the VLAN persisted while its record has another policy.
+func TestNetworkVLANDeletePolicyChangeIsWritten(t *testing.T) {
+	b, m, _ := networkVLANFixture(t, nil)
+	ctx := txn.Within(t.Context())
+	orphan := networkVLANRequest(10, "Owned", "Ethernet0=untagged")
+	if err := networkVLANEnsure(ctx, m, orphan); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.save(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	persisted := func(r *agent.NetworkRequest) bool {
+		t.Helper()
+		results, statuses := m.NetworkVLANs(t.Context(), []*agent.NetworkRequest{r}, false)
+		if statuses[0] != nil {
+			t.Fatal(statuses[0].Message)
+		}
+		return results[0].PersistenceVerified
+	}
+	remove := networkVLANDeleteRequest(10, "Ethernet0=untagged")
+	if !persisted(orphan) || persisted(remove) {
+		t.Fatal("the deletion policy is not part of the observation")
+	}
+	if err := networkVLANEnsure(ctx, m, remove); err != nil {
+		t.Fatal(err)
+	}
+	if !persisted(remove) {
+		t.Fatal("the new deletion policy is not recorded")
+	}
+	if err := m.DeleteNetworkClaim(ctx, networkKindVLAN, remove.OwnerID); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.row(t, "VLAN|Vlan10")) != 0 {
+		t.Fatal("the VLAN stayed after its policy changed to Delete")
+	}
+}
