@@ -2085,6 +2085,11 @@ func (r *SubnetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	owner := intentOwner{kind: intentKindSubnet, obj: subnet, status: subnet.Status.IntentStatus.DeepCopy(),
 		recordRelease: r.recordRelease(subnet), recorded: recordedVLANMembers(subnet), recordCreation: r.creationRecorder(subnet, &subnet.Status.IntentStatus)}
 	if !subnet.DeletionTimestamp.IsZero() {
+		if wait, err := r.drainSubnetVLANs(ctx, owner, subnet); err != nil {
+			return ctrl.Result{}, err
+		} else if wait {
+			return ctrl.Result{RequeueAfter: intentDrainRetry}, nil
+		}
 		return ctrl.Result{}, r.finalizeSubnet(ctx, owner, subnet)
 	}
 	// The cluster-wide reads from the API server that several checks of this

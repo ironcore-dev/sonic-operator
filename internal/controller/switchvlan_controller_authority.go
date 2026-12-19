@@ -53,8 +53,21 @@ func vlanAuthorityRolloutHeld(s *api.Switch) string {
 	if p == nil {
 		return ""
 	}
-	return fmt.Sprintf("The staged rollout of Fabric %s holds back SwitchConfig revision %s of Switch %s since %s; authoritative VLAN writes to the switch wait until its batch is released",
+	return fmt.Sprintf("The staged rollout of Fabric %s holds back SwitchConfig revision %s of Switch %s since %s; authoritative VLAN writes to the switch wait until its batch is released. "+
+		"If the rollout halted, resume it; a deleted SwitchVLAN can also be released without deleting the VLAN (deletionPolicy Orphan), which is not held",
 		p.Fabric, p.Revision, s.Name, p.Since.UTC().Format(time.RFC3339))
+}
+
+// vlanAuthorityRolloutHeldNow is vlanAuthorityRolloutHeld on the Switch as
+// the API server has it now. The remaining window, between this read and the
+// agent's write, is one RPC: an authoritative write is not part of the
+// generation (#177).
+func (r *SwitchVLANReconciler) vlanAuthorityRolloutHeldNow(ctx context.Context, s *api.Switch) (string, error) {
+	current := &api.Switch{}
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(s), current); err != nil {
+		return "", err
+	}
+	return vlanAuthorityRolloutHeld(current), nil
 }
 
 var vlanAuthorityDigest = regexp.MustCompile(`^[a-f0-9]{64}$`)
@@ -205,9 +218,11 @@ func (r *SwitchVLANReconciler) reconcileVLANAuthority(ctx context.Context, req c
 				return result, err
 			}
 			if v.Spec.DeletionPolicy == api.VLANDeletionPolicyDelete {
-				if held := vlanAuthorityRolloutHeld(s); held != "" {
+				// Read again right before the write: a hold set during the
+				// agent reads above is not missed (#177).
+				if held, err := r.vlanAuthorityRolloutHeldNow(ctx, s); err != nil || held != "" {
 					reason, message = vlanReasonRolloutHeld, held
-					return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+					return ctrl.Result{RequeueAfter: 30 * time.Second}, err
 				}
 				response, err := vc.ReconcileVLANAuthority(ctx, &agent.VLANAuthorityRequest{OwnerID: owner, VLAN: &agent.VLAN{ID: v.Spec.VLANID}, Delete: true})
 				if agenterrors.IsSwitchletRefusal(err) {
@@ -299,6 +314,13 @@ func (r *SwitchVLANReconciler) reconcileVLANAuthority(ctx context.Context, req c
 	}
 	if err := r.checkVLANAuthorityCurrent(ctx, v, s); err != nil {
 		return result, err
+	}
+	// Read again right before the write: a hold set during the agent reads
+	// above is not missed (#177).
+	if held, err := r.vlanAuthorityRolloutHeldNow(ctx, s); err != nil || held != "" {
+		reason, message = vlanReasonRolloutHeld, held
+		synced = match && snapshot.OwnerID == owner && snapshot.PersistenceVerified
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, err
 	}
 	response, err := vc.ReconcileVLANAuthority(ctx, &agent.VLANAuthorityRequest{OwnerID: owner, VLAN: desired, AdoptionDigest: v.Spec.AdoptionDigest})
 	if agenterrors.IsSwitchletRefusal(err) {

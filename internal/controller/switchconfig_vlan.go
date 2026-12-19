@@ -26,6 +26,16 @@ import (
 // only the SwitchConfig delivery can do with a rollback.
 const vlanReasonRequiresDelivery = "RequiresSwitchConfigDelivery"
 
+// vlanReasonRequiresOwnership: deletionPolicy Delete under Owned is carried
+// out by the switch when a generation drops the claim, which needs ownership.
+const vlanReasonRequiresOwnership = "RequiresSwitchConfigOwnership"
+
+// vlanDeletesThroughOwnership reports whether the switch removes what the
+// operator added to the VLAN once the SwitchVLAN is gone (#138).
+func vlanDeletesThroughOwnership(v *api.SwitchVLAN) bool {
+	return v.Spec.ReconcilePolicy == api.VLANReconcilePolicyOwned && v.Spec.DeletionPolicy == api.VLANDeletionPolicyDelete
+}
+
 // vlanHoldsAuthority reports whether the SwitchVLAN is, or still holds on
 // the switch what it got as, an authoritative one. Such a VLAN is written by
 // the authoritative reconciler only.
@@ -47,11 +57,19 @@ func vlanNetworkRequest(v *api.SwitchVLAN) (*agent.NetworkRequest, error) {
 	if members == nil {
 		members = []api.SwitchVLANMember{}
 	}
+	// deletionPolicy is sent only for Delete under Owned, the only case in
+	// which the switch acts on it, so that an agent that predates it still
+	// takes every other SwitchVLAN.
+	var deletion api.VLANDeletionPolicy
+	if policy == api.VLANReconcilePolicyOwned && v.Spec.DeletionPolicy == api.VLANDeletionPolicyDelete {
+		deletion = api.VLANDeletionPolicyDelete
+	}
 	spec, err := json.Marshal(struct {
 		VLANID          uint32                  `json:"vlanID"`
 		ReconcilePolicy api.VLANReconcilePolicy `json:"reconcilePolicy"`
+		DeletionPolicy  api.VLANDeletionPolicy  `json:"deletionPolicy,omitempty"`
 		Members         []api.SwitchVLANMember  `json:"members"`
-	}{v.Spec.VLANID, policy, members})
+	}{v.Spec.VLANID, policy, deletion, members})
 	if err != nil {
 		return nil, err
 	}
@@ -94,6 +112,12 @@ func (d *SwitchConfigDelivery) stageVLAN(ctx context.Context, sc *api.SwitchConf
 	request, err := vlanNetworkRequest(v)
 	if err != nil {
 		return failedApply("InvalidConfiguration", err.Error()), nil
+	}
+	if vlanDeletesThroughOwnership(v) && !d.Ownership {
+		// Without ownership no generation ever drops the claim, and the
+		// VLAN would silently stay on the switch.
+		return failedApply(vlanReasonRequiresOwnership, "deletionPolicy Delete with reconcilePolicy Owned needs the manager flag --switchconfig-ownership "+
+			"(and --switchconfig-ownership-file on the agent): the switch removes the VLAN when a generation drops its claim. Set deletionPolicy Orphan, or enable ownership"), nil
 	}
 	sw := &api.Switch{}
 	if err := nr.APIReader.Get(ctx, client.ObjectKey{Name: sc.Name}, sw); err != nil {
