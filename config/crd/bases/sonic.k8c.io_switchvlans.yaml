@@ -82,8 +82,14 @@ spec:
               deletionPolicy:
                 default: Orphan
                 description: |-
-                  DeletionPolicy defaults to Orphan. Delete applies only to agent-confirmed
-                  ownership by this CR UID, with all authoritative write gates enabled.
+                  DeletionPolicy defaults to Orphan, which leaves the VLAN and its members
+                  on the switch. Delete under Authoritative deletes the VLAN, and applies
+                  only to agent-confirmed ownership by this CR UID, with all authoritative
+                  write gates enabled. Delete under Owned removes the members and the VLAN
+                  that the operator added, once the SwitchVLAN is gone, and keeps a VLAN
+                  that still has other members or is still used; it needs the manager
+                  flags --deliver-switchconfig and --switchconfig-ownership. Under
+                  Additive it has no effect.
                 enum:
                 - Orphan
                 - Delete
@@ -166,10 +172,6 @@ spec:
             - switchRef
             - vlanID
             type: object
-            x-kubernetes-validations:
-            - message: deletionPolicy Delete requires reconcilePolicy Authoritative
-              rule: '!has(self.reconcilePolicy) || self.reconcilePolicy != ''Owned''
-                || !has(self.deletionPolicy) || self.deletionPolicy != ''Delete'''
           status:
             description: SwitchVLANStatus reports configuration, not dataplane or
               forwarding health.

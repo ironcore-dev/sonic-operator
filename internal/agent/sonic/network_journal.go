@@ -35,6 +35,10 @@ type networkRecord struct {
 	// Fixed port layout at adoption; a breakout cannot authorize restoring a
 	// previously qualified speed/FEC on a different set of physical lanes.
 	PortLayout string `json:"port_layout,omitempty"`
+	// DeletionPolicy "Delete" on a VLAN record: when a generation drops the
+	// claim, the switch removes the members and the VLAN that the record
+	// owns (see DeleteNetworkClaim). Empty: the configuration stays.
+	DeletionPolicy string `json:"deletion_policy,omitempty"`
 }
 
 type networkPending struct {
@@ -153,6 +157,9 @@ func loadNetworkJournal(j *vlanAuthorityJournal) (*networkJournalState, error) {
 	for identity, r := range state.Records {
 		if identity == "" || len(identity) > 1024 || r == nil || r.OwnerID == "" || len(r.OwnerID) > 256 {
 			return nil, fmt.Errorf("invalid network journal identity")
+		}
+		if r.DeletionPolicy != "" && (r.DeletionPolicy != networkVLANDeletionDelete || r.Kind != networkKindVLAN) {
+			return nil, fmt.Errorf("invalid network journal deletion policy")
 		}
 		if r.PortLayout != "" && (r.Kind != "Port" || !vlanAuthorityDigestValid(r.PortLayout)) {
 			return nil, fmt.Errorf("invalid port layout journal")
