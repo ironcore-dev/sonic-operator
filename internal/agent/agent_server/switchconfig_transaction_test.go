@@ -748,7 +748,7 @@ func TestSwitchConfigTransactionTooSlowGenerationLatches(t *testing.T) {
 		s := &proxyServer{SwitchAgent: b, transactions: e}
 		b.wait = map[string]func(context.Context) *agent.Status{
 			// a: the generation's own work.
-			"a": func(context.Context) *agent.Status { time.Sleep(work); return nil },
+			"a": func(context.Context) *agent.Status { time.Sleep(work); return nil }, //nolint:unparam // the hook type returns a status; a writes successfully
 			// b: a lock wait that runs out the apply time.
 			"b": func(ctx context.Context) *agent.Status {
 				<-ctx.Done()
