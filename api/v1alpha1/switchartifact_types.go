@@ -164,6 +164,11 @@ type SwitchArtifactStatus struct {
 	// confirmed. A later generation with identical content (for example only a
 	// managementPolicy change) is converged without staging again.
 	ConfirmedGeneration int64 `json:"confirmedGeneration,omitempty"`
+	// RolledBackGeneration is the generation whose declaration the switch
+	// last rolled back: it reported phase RolledBack for exactly the
+	// identity of that generation. The controller does not stage it again.
+	// +optional
+	RolledBackGeneration int64 `json:"rolledBackGeneration,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`

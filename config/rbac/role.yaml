@@ -44,7 +44,7 @@ rules:
   resources:
   - externals
   - fabrics
-  - switchartifacts
+  - switchartifactrollouts
   - switchconfigs
   - vpcpeerings
   - vpcs
@@ -72,6 +72,7 @@ rules:
   - subnets/status
   - switchaclbindings/status
   - switchaclpolicies/status
+  - switchartifactrollouts/status
   - switchartifacts/status
   - switchbgppeers/status
   - switchbgps/status
@@ -191,6 +192,16 @@ rules:
   verbs:
   - patch
   - update
+- apiGroups:
+  - sonic.k8c.io
+  resources:
+  - switchartifacts
+  verbs:
+  - create
+  - get
+  - list
+  - update
+  - watch
 - apiGroups:
   - sonic.k8c.io
   resources:

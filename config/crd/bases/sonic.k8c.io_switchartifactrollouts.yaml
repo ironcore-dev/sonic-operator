@@ -1,0 +1,896 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.21.0
+  name: switchartifactrollouts.sonic.k8c.io
+spec:
+  group: sonic.k8c.io
+  names:
+    kind: SwitchArtifactRollout
+    listKind: SwitchArtifactRolloutList
+    plural: switchartifactrollouts
+    singular: switchartifactrollout
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.reason
+      name: Reason
+      type: string
+    - jsonPath: .status.batchNumber
+      name: Batch
+      type: integer
+    - jsonPath: .status.pendingSwitches
+      name: Pending
+      type: integer
+    - jsonPath: .status.updatedSwitches
+      name: Updated
+      type: integer
+    - jsonPath: .status.revision
+      name: Revision
+      priority: 1
+      type: string
+    - jsonPath: .status.message
+      name: Message
+      priority: 1
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          SwitchArtifactRollout releases one SwitchArtifact declaration to many
+          switches in batches. It writes one SwitchArtifact per switch, labelled
+          sonic.k8c.io/artifact-rollout, and never deletes one.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              SwitchArtifactRolloutSpec releases one artifact declaration to the
+              switches a label selector selects, in batches, and pauses when a switch
+              rolls the declaration back.
+            properties:
+              abort:
+                description: |-
+                  Abort stops the rollout when it is set to a new value. Until it is
+                  resumed no batch is released. Switches already released keep their
+                  declaration.
+                maxLength: 63
+                type: string
+              batchSize:
+                default: 1
+                description: BatchSize is the largest number of switches released
+                  together.
+                format: int32
+                maximum: 500
+                minimum: 1
+                type: integer
+              pauseOnFailure:
+                default: true
+                description: |-
+                  PauseOnFailure pauses the rollout when a switch rolls back the
+                  declaration it was released with, or its SwitchArtifact cannot be
+                  written. Without it the failure is recorded and the rollout continues.
+                type: boolean
+              paused:
+                description: |-
+                  Paused stops the release of further batches while it is true. A batch
+                  that is already released still converges.
+                type: boolean
+              progressDeadlineSeconds:
+                default: 900
+                description: |-
+                  ProgressDeadlineSeconds is how long a batch may take to be confirmed.
+                  The switch-local supervisor rolls an unconfirmed candidate back five
+                  minutes after it was staged, so the default leaves room for that.
+                format: int32
+                maximum: 86400
+                minimum: 60
+                type: integer
+              resume:
+                description: |-
+                  Resume continues a rollout paused by a failure or the progress
+                  deadline, and ends an abort, when it is set to a new value.
+                maxLength: 63
+                type: string
+              retainSlots:
+                description: |-
+                  RetainSlots are taken from each switch's existing SwitchArtifact
+                  instead of the template, for per-switch content such as the agent's
+                  TLS pair. A switch without a SwitchArtifact that declares every
+                  retained slot is held back.
+                items:
+                  enum:
+                  - AgentCertificate
+                  - AgentKey
+                  - AgentCA
+                  type: string
+                maxItems: 3
+                type: array
+                x-kubernetes-list-type: set
+              selector:
+                description: Selector selects the Switches the rollout manages by
+                  label.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
+              spineSelector:
+                description: |-
+                  SpineSelector selects the spines. At most one spine is released per
+                  batch, and none while another spine has not settled. The two members
+                  of an MLAG pair (from SwitchMLAG objects) are handled the same way.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
+              stages:
+                description: |-
+                  Stages orders the rollout. Every switch of a stage is updated before
+                  any switch of a later stage; switches no stage selects come last.
+                  Within a stage, switches are released in name order.
+                items:
+                  description: SwitchArtifactRolloutStage selects the switches of
+                    one rollout stage.
+                  properties:
+                    name:
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    selector:
+                      description: |-
+                        Selector selects the switches of this stage by label. A switch belongs
+                        to the first stage whose selector matches it.
+                      properties:
+                        matchExpressions:
+                          description: matchExpressions is a list of label selector
+                            requirements. The requirements are ANDed.
+                          items:
+                            description: |-
+                              A label selector requirement is a selector that contains values, a key, and an operator that
+                              relates the key and values.
+                            properties:
+                              key:
+                                description: key is the label key that the selector
+                                  applies to.
+                                type: string
+                              operator:
+                                description: |-
+                                  operator represents a key's relationship to a set of values.
+                                  Valid operators are In, NotIn, Exists and DoesNotExist.
+                                type: string
+                              values:
+                                description: |-
+                                  values is an array of string values. If the operator is In or NotIn,
+                                  the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                  the values array must be empty. This array is replaced during a strategic
+                                  merge patch.
+                                items:
+                                  type: string
+                                type: array
+                                x-kubernetes-list-type: atomic
+                            required:
+                            - key
+                            - operator
+                            type: object
+                          type: array
+                          x-kubernetes-list-type: atomic
+                        matchLabels:
+                          additionalProperties:
+                            type: string
+                          description: |-
+                            matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                            map is equivalent to an element of matchExpressions, whose key field is "key", the
+                            operator is "In", and the values array contains only "value". The requirements are ANDed.
+                          type: object
+                      type: object
+                      x-kubernetes-map-type: atomic
+                  required:
+                  - name
+                  - selector
+                  type: object
+                maxItems: 16
+                type: array
+                x-kubernetes-list-type: atomic
+              template:
+                description: Template is the SwitchArtifact spec released to each
+                  switch.
+                properties:
+                  activation:
+                    default: AgentRestart
+                    enum:
+                    - AgentRestart
+                    - PlatformNextBoot
+                    type: string
+                  agent:
+                    description: |-
+                      ArtifactAgentOptions is rendered into a fixed unit; unit text and arbitrary
+                      flags cannot be supplied as artifact content.
+                    properties:
+                      artifacts:
+                        type: boolean
+                      bindAddress:
+                        type: string
+                      breakout:
+                        type: boolean
+                      frrMigration:
+                        type: boolean
+                      hostConfig:
+                        type: boolean
+                      hostGuard:
+                        type: boolean
+                      network:
+                        type: boolean
+                      port:
+                        maximum: 65535
+                        minimum: 1
+                        type: integer
+                      readOnly:
+                        type: boolean
+                      redundancy:
+                        type: boolean
+                      trafficPolicy:
+                        type: boolean
+                      vlanAuthority:
+                        type: boolean
+                    required:
+                    - bindAddress
+                    - port
+                    type: object
+                  baseline:
+                    minLength: 1
+                    type: string
+                  bootstrap:
+                    description: |-
+                      ArtifactBootstrapSpec declares the immutable recovery baseline. The main
+                      agent independently enforces it so recovery never depends on replacing itself.
+                      Changes are governed by SwitchArtifactSpec.BootstrapMigrationFrom.
+                    properties:
+                      hostRecovery:
+                        description: |-
+                          ArtifactHostRecoverySpec selects the finite FleetHostV1 suite. No executable
+                          arguments, destination paths or generated unit text are accepted.
+                        properties:
+                          binaryChunks:
+                            items:
+                              description: |-
+                                ArtifactContentRef pins an immutable object, including its UID, so deleting
+                                and recreating an identically named source cannot replace approved bytes.
+                              properties:
+                                key:
+                                  minLength: 1
+                                  type: string
+                                kind:
+                                  enum:
+                                  - ConfigMap
+                                  - Secret
+                                  type: string
+                                name:
+                                  minLength: 1
+                                  type: string
+                                uid:
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - key
+                              - kind
+                              - name
+                              - uid
+                              type: object
+                            maxItems: 256
+                            minItems: 1
+                            type: array
+                          binarySHA256:
+                            pattern: ^[a-f0-9]{64}$
+                            type: string
+                          configSHA256:
+                            pattern: ^[a-f0-9]{64}$
+                            type: string
+                          journalLayout:
+                            enum:
+                            - FleetHostV1
+                            type: string
+                          macHooks:
+                            items:
+                              properties:
+                                helperRef:
+                                  description: |-
+                                    ArtifactContentRef pins an immutable object, including its UID, so deleting
+                                    and recreating an identically named source cannot replace approved bytes.
+                                  properties:
+                                    key:
+                                      minLength: 1
+                                      type: string
+                                    kind:
+                                      enum:
+                                      - ConfigMap
+                                      - Secret
+                                      type: string
+                                    name:
+                                      minLength: 1
+                                      type: string
+                                    uid:
+                                      minLength: 1
+                                      type: string
+                                  required:
+                                  - key
+                                  - kind
+                                  - name
+                                  - uid
+                                  type: object
+                                helperSHA256:
+                                  pattern: ^[a-f0-9]{64}$
+                                  type: string
+                                kind:
+                                  description: |-
+                                    dc-management-only and set-management are deprecated legacy names for the
+                                    same helpers, accepted for hooks installed by earlier releases.
+                                  enum:
+                                  - management-mac-python
+                                  - management-mac-shell
+                                  - dc-management-only
+                                  - set-management
+                                  type: string
+                                sourceHookRef:
+                                  description: |-
+                                    ArtifactContentRef pins an immutable object, including its UID, so deleting
+                                    and recreating an identically named source cannot replace approved bytes.
+                                  properties:
+                                    key:
+                                      minLength: 1
+                                      type: string
+                                    kind:
+                                      enum:
+                                      - ConfigMap
+                                      - Secret
+                                      type: string
+                                    name:
+                                      minLength: 1
+                                      type: string
+                                    uid:
+                                      minLength: 1
+                                      type: string
+                                  required:
+                                  - key
+                                  - kind
+                                  - name
+                                  - uid
+                                  type: object
+                                sourceHookSHA256:
+                                  pattern: ^[a-f0-9]{64}$
+                                  type: string
+                              required:
+                              - helperRef
+                              - helperSHA256
+                              - kind
+                              - sourceHookRef
+                              - sourceHookSHA256
+                              type: object
+                              x-kubernetes-validations:
+                              - message: MAC imports require immutable ConfigMap references
+                                rule: self.sourceHookRef.kind == 'ConfigMap' && self.helperRef.kind
+                                  == 'ConfigMap'
+                            maxItems: 2
+                            type: array
+                            x-kubernetes-list-map-keys:
+                            - kind
+                            x-kubernetes-list-type: map
+                          profileRef:
+                            description: |-
+                              ArtifactContentRef pins an immutable object, including its UID, so deleting
+                              and recreating an identically named source cannot replace approved bytes.
+                            properties:
+                              key:
+                                minLength: 1
+                                type: string
+                              kind:
+                                enum:
+                                - ConfigMap
+                                - Secret
+                                type: string
+                              name:
+                                minLength: 1
+                                type: string
+                              uid:
+                                minLength: 1
+                                type: string
+                            required:
+                            - key
+                            - kind
+                            - name
+                            - uid
+                            type: object
+                          profileSHA256:
+                            pattern: ^[a-f0-9]{64}$
+                            type: string
+                          serviceSHA256:
+                            pattern: ^[a-f0-9]{64}$
+                            type: string
+                          timerSHA256:
+                            pattern: ^[a-f0-9]{64}$
+                            type: string
+                        required:
+                        - binaryChunks
+                        - binarySHA256
+                        - configSHA256
+                        - journalLayout
+                        - profileRef
+                        - profileSHA256
+                        - serviceSHA256
+                        - timerSHA256
+                        type: object
+                        x-kubernetes-validations:
+                        - message: host inputs require immutable ConfigMap references
+                          rule: self.binaryChunks.all(c, c.kind == 'ConfigMap') &&
+                            self.profileRef.kind == 'ConfigMap'
+                      policyRef:
+                        description: |-
+                          ArtifactContentRef pins an immutable object, including its UID, so deleting
+                          and recreating an identically named source cannot replace approved bytes.
+                        properties:
+                          key:
+                            minLength: 1
+                            type: string
+                          kind:
+                            enum:
+                            - ConfigMap
+                            - Secret
+                            type: string
+                          name:
+                            minLength: 1
+                            type: string
+                          uid:
+                            minLength: 1
+                            type: string
+                        required:
+                        - key
+                        - kind
+                        - name
+                        - uid
+                        type: object
+                      policySHA256:
+                        pattern: ^[a-f0-9]{64}$
+                        type: string
+                      supervisorChunks:
+                        items:
+                          description: |-
+                            ArtifactContentRef pins an immutable object, including its UID, so deleting
+                            and recreating an identically named source cannot replace approved bytes.
+                          properties:
+                            key:
+                              minLength: 1
+                              type: string
+                            kind:
+                              enum:
+                              - ConfigMap
+                              - Secret
+                              type: string
+                            name:
+                              minLength: 1
+                              type: string
+                            uid:
+                              minLength: 1
+                              type: string
+                          required:
+                          - key
+                          - kind
+                          - name
+                          - uid
+                          type: object
+                        maxItems: 256
+                        minItems: 1
+                        type: array
+                      supervisorSHA256:
+                        pattern: ^[a-f0-9]{64}$
+                        type: string
+                      unitSHA256:
+                        description: SHA of the fixed unit generated by the agent
+                          protocol version.
+                        pattern: ^[a-f0-9]{64}$
+                        type: string
+                    required:
+                    - policyRef
+                    - policySHA256
+                    - supervisorChunks
+                    - supervisorSHA256
+                    - unitSHA256
+                    type: object
+                    x-kubernetes-validations:
+                    - message: bootstrap inputs require immutable ConfigMap references
+                      rule: self.supervisorChunks.all(c, c.kind == 'ConfigMap') &&
+                        self.policyRef.kind == 'ConfigMap'
+                  bootstrapMigrationFrom:
+                    description: |-
+                      BootstrapMigrationFrom is written to each SwitchArtifact as
+                      spec.bootstrapMigrationFrom. The SwitchArtifact's own rules apply: a
+                      SwitchArtifact whose bootstrap would change without it is refused by the
+                      API server, and the rollout records that switch as failed.
+                    pattern: ^[a-f0-9]{64}$
+                    type: string
+                  files:
+                    items:
+                      properties:
+                        chunks:
+                          description: Chunks permit binaries larger than the Kubernetes
+                            single-object limit.
+                          items:
+                            description: |-
+                              ArtifactContentRef pins an immutable object, including its UID, so deleting
+                              and recreating an identically named source cannot replace approved bytes.
+                            properties:
+                              key:
+                                minLength: 1
+                                type: string
+                              kind:
+                                enum:
+                                - ConfigMap
+                                - Secret
+                                type: string
+                              name:
+                                minLength: 1
+                                type: string
+                              uid:
+                                minLength: 1
+                                type: string
+                            required:
+                            - key
+                            - kind
+                            - name
+                            - uid
+                            type: object
+                          maxItems: 256
+                          minItems: 1
+                          type: array
+                        sha256:
+                          description: SHA256 is over the concatenation of the referenced
+                            chunks in order.
+                          pattern: ^[a-f0-9]{64}$
+                          type: string
+                        slot:
+                          enum:
+                          - AgentBinary
+                          - AgentCertificate
+                          - AgentKey
+                          - AgentCA
+                          - PlatformJSON
+                          - HWSKUJSON
+                          - PortConfig
+                          - SAIProfile
+                          - BroadcomConfig
+                          - PlatformWheel
+                          - PlatformInit
+                          - PlatformChassis
+                          - PlatformSFP
+                          - PlatformEEPROM
+                          - PlatformPSU
+                          - PlatformFan
+                          - PlatformThermal
+                          - PlatformAPI
+                          - PlatformComponent
+                          - PlatformFanDrawer
+                          type: string
+                      required:
+                      - chunks
+                      - sha256
+                      - slot
+                      type: object
+                      x-kubernetes-validations:
+                      - message: certificate slots require Secret references; software
+                          slots require ConfigMap references
+                        rule: 'self.slot in [''AgentKey'', ''AgentCertificate'', ''AgentCA'']
+                          ? self.chunks.all(c, c.kind == ''Secret'') : self.chunks.all(c,
+                          c.kind == ''ConfigMap'')'
+                    maxItems: 64
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - slot
+                    x-kubernetes-list-type: map
+                  managementPolicy:
+                    default: Observe
+                    enum:
+                    - Observe
+                    - Manage
+                    type: string
+                  retireLegacyHook:
+                    type: boolean
+                required:
+                - baseline
+                - files
+                type: object
+                x-kubernetes-validations:
+                - message: Manage requires a declared immutable bootstrap baseline
+                  rule: '!has(self.managementPolicy) || self.managementPolicy != ''Manage''
+                    || has(self.bootstrap)'
+                - message: HostConfig requires a complete host baseline and HostGuard
+                  rule: '!has(self.agent) || !has(self.agent.hostConfig) || !self.agent.hostConfig
+                    || (has(self.bootstrap) && has(self.bootstrap.hostRecovery) &&
+                    has(self.agent.hostGuard) && self.agent.hostGuard)'
+                - message: host bootstrap requires retained HostGuard
+                  rule: '!has(self.bootstrap) || !has(self.bootstrap.hostRecovery)
+                    || (has(self.agent) && has(self.agent.hostGuard) && self.agent.hostGuard)'
+            required:
+            - selector
+            - template
+            type: object
+            x-kubernetes-validations:
+            - message: a retained slot cannot be declared in the template
+              rule: '!has(self.retainSlots) || self.template.files.all(f, !(f.slot
+                in self.retainSlots))'
+          status:
+            properties:
+              aborted:
+                type: boolean
+              batch:
+                description: |-
+                  Batch lists the switches of the current batch. A switch leaves it when
+                  its SwitchArtifact is confirmed, rolled back, or the progress deadline
+                  passes.
+                items:
+                  description: SwitchArtifactRolloutRelease is a switch released with
+                    a revision.
+                  properties:
+                    artifact:
+                      description: Artifact is the name of the switch's SwitchArtifact.
+                      maxLength: 253
+                      type: string
+                    identity:
+                      description: |-
+                        Identity is, for a failure, the artifact identity the switch rolled
+                        back (SwitchArtifact status.identity).
+                      maxLength: 64
+                      type: string
+                    message:
+                      description: Message is, for a failure, what the API server
+                        or the switch reported.
+                      maxLength: 1024
+                      type: string
+                    reason:
+                      description: Reason is, for a failure, RolledBack or Rejected.
+                      maxLength: 64
+                      type: string
+                    revision:
+                      maxLength: 64
+                      type: string
+                    switch:
+                      maxLength: 253
+                      type: string
+                  required:
+                  - artifact
+                  - revision
+                  - switch
+                  type: object
+                maxItems: 500
+                type: array
+                x-kubernetes-list-type: atomic
+              batchNumber:
+                format: int64
+                type: integer
+              batchStartedAt:
+                format: date-time
+                type: string
+              failed:
+                description: |-
+                  Failed lists switches that rolled back the revision they were released
+                  with, or whose SwitchArtifact could not be written. It is also the
+                  record of failures already reported: a failure listed here does not
+                  pause the rollout again.
+                items:
+                  description: SwitchArtifactRolloutRelease is a switch released with
+                    a revision.
+                  properties:
+                    artifact:
+                      description: Artifact is the name of the switch's SwitchArtifact.
+                      maxLength: 253
+                      type: string
+                    identity:
+                      description: |-
+                        Identity is, for a failure, the artifact identity the switch rolled
+                        back (SwitchArtifact status.identity).
+                      maxLength: 64
+                      type: string
+                    message:
+                      description: Message is, for a failure, what the API server
+                        or the switch reported.
+                      maxLength: 1024
+                      type: string
+                    reason:
+                      description: Reason is, for a failure, RolledBack or Rejected.
+                      maxLength: 64
+                      type: string
+                    revision:
+                      maxLength: 64
+                      type: string
+                    switch:
+                      maxLength: 253
+                      type: string
+                  required:
+                  - artifact
+                  - revision
+                  - switch
+                  type: object
+                maxItems: 500
+                type: array
+                x-kubernetes-list-type: atomic
+              message:
+                type: string
+              observedAbort:
+                type: string
+              observedGeneration:
+                format: int64
+                type: integer
+              observedResume:
+                type: string
+              pendingSwitches:
+                description: |-
+                  PendingSwitches counts the selected switches whose SwitchArtifact does
+                  not declare the current revision yet.
+                format: int32
+                type: integer
+              phase:
+                description: Phase is Progressing, Paused, Aborted, Degraded or Complete.
+                type: string
+              reason:
+                type: string
+              revision:
+                description: Revision is a digest of spec.template.
+                type: string
+              stalled:
+                description: |-
+                  Stalled lists released switches the rollout no longer waits for (past
+                  the progress deadline, or taken out of the batch by a resume or an
+                  abort) until they are confirmed or roll back.
+                items:
+                  description: SwitchArtifactRolloutRelease is a switch released with
+                    a revision.
+                  properties:
+                    artifact:
+                      description: Artifact is the name of the switch's SwitchArtifact.
+                      maxLength: 253
+                      type: string
+                    identity:
+                      description: |-
+                        Identity is, for a failure, the artifact identity the switch rolled
+                        back (SwitchArtifact status.identity).
+                      maxLength: 64
+                      type: string
+                    message:
+                      description: Message is, for a failure, what the API server
+                        or the switch reported.
+                      maxLength: 1024
+                      type: string
+                    reason:
+                      description: Reason is, for a failure, RolledBack or Rejected.
+                      maxLength: 64
+                      type: string
+                    revision:
+                      maxLength: 64
+                      type: string
+                    switch:
+                      maxLength: 253
+                      type: string
+                  required:
+                  - artifact
+                  - revision
+                  - switch
+                  type: object
+                maxItems: 500
+                type: array
+                x-kubernetes-list-type: atomic
+              updatedSwitches:
+                description: |-
+                  UpdatedSwitches counts the selected switches that confirmed the current
+                  revision.
+                format: int32
+                type: integer
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

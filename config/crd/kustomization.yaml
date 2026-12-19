@@ -5,6 +5,7 @@ resources:
 - bases/sonic.k8c.io_switchmanagements.yaml
 - bases/sonic.k8c.io_switchsystems.yaml
 - bases/sonic.k8c.io_switchartifacts.yaml
+- bases/sonic.k8c.io_switchartifactrollouts.yaml
 - bases/sonic.k8c.io_switchbufferpools.yaml
 - bases/sonic.k8c.io_switchbufferprofiles.yaml
 - bases/sonic.k8c.io_switchbufferpgs.yaml

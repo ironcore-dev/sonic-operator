@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: Apache-2.0
+package v1alpha1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+)
+
+// Labels and annotations of the SwitchArtifacts a SwitchArtifactRollout writes.
+const (
+	// SwitchArtifactRolloutLabel names the SwitchArtifactRollout, in the same
+	// namespace, that owns a SwitchArtifact. Setting it on an existing
+	// SwitchArtifact hands that SwitchArtifact over to the rollout, which
+	// keeps its UID and with it the owner binding the switch recorded.
+	SwitchArtifactRolloutLabel = "sonic.k8c.io/artifact-rollout"
+	// SwitchArtifactRolloutRevisionAnnotation is the rollout revision a
+	// SwitchArtifact was last written with.
+	SwitchArtifactRolloutRevisionAnnotation = "sonic.k8c.io/artifact-rollout-revision"
+)
+
+// Phases of a SwitchArtifactRollout.
+const (
+	ArtifactRolloutProgressing = "Progressing"
+	ArtifactRolloutPaused      = "Paused"
+	ArtifactRolloutAborted     = "Aborted"
+	ArtifactRolloutDegraded    = "Degraded"
+	ArtifactRolloutComplete    = "Complete"
+)
+
+// Reasons of a SwitchArtifactRollout phase.
+const (
+	ArtifactRolloutReasonBatchReleased    = "BatchReleased"
+	ArtifactRolloutReasonFailed           = "Failed"
+	ArtifactRolloutReasonDeadlineExceeded = "ProgressDeadlineExceeded"
+	ArtifactRolloutReasonManual           = "Manual"
+	ArtifactRolloutReasonAborted          = "Aborted"
+	ArtifactRolloutReasonBlocked          = "Blocked"
+	ArtifactRolloutReasonHeld             = "Held"
+	ArtifactRolloutReasonUnconverged      = "Unconverged"
+	ArtifactRolloutReasonComplete         = "Complete"
+	// ArtifactRolloutFailureRolledBack is the reason of a failure whose
+	// switch rolled back the declaration it was released with.
+	ArtifactRolloutFailureRolledBack = "RolledBack"
+	// ArtifactRolloutFailureRejected is the reason of a failure whose
+	// SwitchArtifact the API server refused to write.
+	ArtifactRolloutFailureRejected = "Rejected"
+)
+
+// SwitchArtifactTemplateSpec is a SwitchArtifact spec without the switch.
+// The rollout writes it, with spec.switchName set, to the SwitchArtifact of
+// each switch it releases.
+// +kubebuilder:validation:XValidation:rule="!has(self.managementPolicy) || self.managementPolicy != 'Manage' || has(self.bootstrap)",message="Manage requires a declared immutable bootstrap baseline"
+// +kubebuilder:validation:XValidation:rule="!has(self.agent) || !has(self.agent.hostConfig) || !self.agent.hostConfig || (has(self.bootstrap) && has(self.bootstrap.hostRecovery) && has(self.agent.hostGuard) && self.agent.hostGuard)",message="HostConfig requires a complete host baseline and HostGuard"
+// +kubebuilder:validation:XValidation:rule="!has(self.bootstrap) || !has(self.bootstrap.hostRecovery) || (has(self.agent) && has(self.agent.hostGuard) && self.agent.hostGuard)",message="host bootstrap requires retained HostGuard"
+type SwitchArtifactTemplateSpec struct {
+	// +optional
+	Bootstrap *ArtifactBootstrapSpec `json:"bootstrap,omitempty"`
+	// BootstrapMigrationFrom is written to each SwitchArtifact as
+	// spec.bootstrapMigrationFrom. The SwitchArtifact's own rules apply: a
+	// SwitchArtifact whose bootstrap would change without it is refused by the
+	// API server, and the rollout records that switch as failed.
+	// +kubebuilder:validation:Pattern=`^[a-f0-9]{64}$`
+	// +optional
+	BootstrapMigrationFrom string `json:"bootstrapMigrationFrom,omitempty"`
+	// +optional
+	RetireLegacyHook bool `json:"retireLegacyHook,omitempty"`
+	// +kubebuilder:default=AgentRestart
+	// +kubebuilder:validation:Enum=AgentRestart;PlatformNextBoot
+	Activation string `json:"activation,omitempty"`
+	// +kubebuilder:validation:MinLength=1
+	Baseline string `json:"baseline"`
+	// +kubebuilder:default=Observe
+	// +kubebuilder:validation:Enum=Observe;Manage
+	ManagementPolicy string `json:"managementPolicy,omitempty"`
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	// +listType=map
+	// +listMapKey=slot
+	Files []ArtifactFile `json:"files"`
+	// +optional
+	Agent *ArtifactAgentOptions `json:"agent,omitempty"`
+}
+
+// SwitchArtifactRolloutStage selects the switches of one rollout stage.
+type SwitchArtifactRolloutStage struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Name string `json:"name"`
+	// Selector selects the switches of this stage by label. A switch belongs
+	// to the first stage whose selector matches it.
+	Selector metav1.LabelSelector `json:"selector"`
+}
+
+// SwitchArtifactRolloutSpec releases one artifact declaration to the
+// switches a label selector selects, in batches, and pauses when a switch
+// rolls the declaration back.
+// +kubebuilder:validation:XValidation:rule="!has(self.retainSlots) || self.template.files.all(f, !(f.slot in self.retainSlots))",message="a retained slot cannot be declared in the template"
+type SwitchArtifactRolloutSpec struct {
+	// Selector selects the Switches the rollout manages by label.
+	Selector metav1.LabelSelector `json:"selector"`
+	// Template is the SwitchArtifact spec released to each switch.
+	Template SwitchArtifactTemplateSpec `json:"template"`
+	// RetainSlots are taken from each switch's existing SwitchArtifact
+	// instead of the template, for per-switch content such as the agent's
+	// TLS pair. A switch without a SwitchArtifact that declares every
+	// retained slot is held back.
+	// +kubebuilder:validation:MaxItems=3
+	// +kubebuilder:validation:items:Enum=AgentCertificate;AgentKey;AgentCA
+	// +listType=set
+	// +optional
+	RetainSlots []string `json:"retainSlots,omitempty"`
+	// BatchSize is the largest number of switches released together.
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=500
+	// +optional
+	BatchSize int32 `json:"batchSize,omitempty"`
+	// Stages orders the rollout. Every switch of a stage is updated before
+	// any switch of a later stage; switches no stage selects come last.
+	// Within a stage, switches are released in name order.
+	// +kubebuilder:validation:MaxItems=16
+	// +listType=atomic
+	// +optional
+	Stages []SwitchArtifactRolloutStage `json:"stages,omitempty"`
+	// SpineSelector selects the spines. At most one spine is released per
+	// batch, and none while another spine has not settled. The two members
+	// of an MLAG pair (from SwitchMLAG objects) are handled the same way.
+	// +optional
+	SpineSelector *metav1.LabelSelector `json:"spineSelector,omitempty"`
+	// PauseOnFailure pauses the rollout when a switch rolls back the
+	// declaration it was released with, or its SwitchArtifact cannot be
+	// written. Without it the failure is recorded and the rollout continues.
+	// +kubebuilder:default=true
+	// +optional
+	PauseOnFailure *bool `json:"pauseOnFailure,omitempty"`
+	// ProgressDeadlineSeconds is how long a batch may take to be confirmed.
+	// The switch-local supervisor rolls an unconfirmed candidate back five
+	// minutes after it was staged, so the default leaves room for that.
+	// +kubebuilder:default=900
+	// +kubebuilder:validation:Minimum=60
+	// +kubebuilder:validation:Maximum=86400
+	// +optional
+	ProgressDeadlineSeconds int32 `json:"progressDeadlineSeconds,omitempty"`
+	// Paused stops the release of further batches while it is true. A batch
+	// that is already released still converges.
+	// +optional
+	Paused bool `json:"paused,omitempty"`
+	// Resume continues a rollout paused by a failure or the progress
+	// deadline, and ends an abort, when it is set to a new value.
+	// +kubebuilder:validation:MaxLength=63
+	// +optional
+	Resume string `json:"resume,omitempty"`
+	// Abort stops the rollout when it is set to a new value. Until it is
+	// resumed no batch is released. Switches already released keep their
+	// declaration.
+	// +kubebuilder:validation:MaxLength=63
+	// +optional
+	Abort string `json:"abort,omitempty"`
+}
+
+// SwitchArtifactRolloutRelease is a switch released with a revision.
+type SwitchArtifactRolloutRelease struct {
+	// +kubebuilder:validation:MaxLength=253
+	Switch string `json:"switch"`
+	// Artifact is the name of the switch's SwitchArtifact.
+	// +kubebuilder:validation:MaxLength=253
+	Artifact string `json:"artifact"`
+	// +kubebuilder:validation:MaxLength=64
+	Revision string `json:"revision"`
+	// Identity is, for a failure, the artifact identity the switch rolled
+	// back (SwitchArtifact status.identity).
+	// +kubebuilder:validation:MaxLength=64
+	// +optional
+	Identity string `json:"identity,omitempty"`
+	// Reason is, for a failure, RolledBack or Rejected.
+	// +kubebuilder:validation:MaxLength=64
+	// +optional
+	Reason string `json:"reason,omitempty"`
+	// Message is, for a failure, what the API server or the switch reported.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
+type SwitchArtifactRolloutStatus struct {
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	// Revision is a digest of spec.template.
+	// +optional
+	Revision string `json:"revision,omitempty"`
+	// Phase is Progressing, Paused, Aborted, Degraded or Complete.
+	// +optional
+	Phase string `json:"phase,omitempty"`
+	// +optional
+	Reason string `json:"reason,omitempty"`
+	// +optional
+	Message string `json:"message,omitempty"`
+	// Batch lists the switches of the current batch. A switch leaves it when
+	// its SwitchArtifact is confirmed, rolled back, or the progress deadline
+	// passes.
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=500
+	// +optional
+	Batch []SwitchArtifactRolloutRelease `json:"batch,omitempty"`
+	// +optional
+	BatchNumber int64 `json:"batchNumber,omitempty"`
+	// +optional
+	BatchStartedAt *metav1.Time `json:"batchStartedAt,omitempty"`
+	// PendingSwitches counts the selected switches whose SwitchArtifact does
+	// not declare the current revision yet.
+	// +optional
+	PendingSwitches int32 `json:"pendingSwitches,omitempty"`
+	// UpdatedSwitches counts the selected switches that confirmed the current
+	// revision.
+	// +optional
+	UpdatedSwitches int32 `json:"updatedSwitches,omitempty"`
+	// Failed lists switches that rolled back the revision they were released
+	// with, or whose SwitchArtifact could not be written. It is also the
+	// record of failures already reported: a failure listed here does not
+	// pause the rollout again.
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=500
+	// +optional
+	Failed []SwitchArtifactRolloutRelease `json:"failed,omitempty"`
+	// Stalled lists released switches the rollout no longer waits for (past
+	// the progress deadline, or taken out of the batch by a resume or an
+	// abort) until they are confirmed or roll back.
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=500
+	// +optional
+	Stalled []SwitchArtifactRolloutRelease `json:"stalled,omitempty"`
+	// +optional
+	Aborted bool `json:"aborted,omitempty"`
+	// +optional
+	ObservedResume string `json:"observedResume,omitempty"`
+	// +optional
+	ObservedAbort string `json:"observedAbort,omitempty"`
+}
+
+// SwitchArtifactRollout releases one SwitchArtifact declaration to many
+// switches in batches. It writes one SwitchArtifact per switch, labelled
+// sonic.k8c.io/artifact-rollout, and never deletes one.
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Namespaced
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.reason`
+// +kubebuilder:printcolumn:name="Batch",type=integer,JSONPath=`.status.batchNumber`
+// +kubebuilder:printcolumn:name="Pending",type=integer,JSONPath=`.status.pendingSwitches`
+// +kubebuilder:printcolumn:name="Updated",type=integer,JSONPath=`.status.updatedSwitches`
+// +kubebuilder:printcolumn:name="Revision",type=string,JSONPath=`.status.revision`,priority=1
+// +kubebuilder:printcolumn:name="Message",type=string,JSONPath=`.status.message`,priority=1
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+type SwitchArtifactRollout struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+	Spec              SwitchArtifactRolloutSpec `json:"spec"`
+	// +optional
+	Status SwitchArtifactRolloutStatus `json:"status,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+type SwitchArtifactRolloutList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []SwitchArtifactRollout `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(func(s *runtime.Scheme) error {
+		s.AddKnownTypes(GroupVersion, &SwitchArtifactRollout{}, &SwitchArtifactRolloutList{})
+		return nil
+	})
+}

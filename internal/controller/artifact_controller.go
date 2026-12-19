@@ -188,6 +188,11 @@ func (r *ArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 		return result, fmt.Errorf("missing artifact observation")
 	}
 	artifactStatus(obj, current)
+	if current.Phase == "RolledBack" && current.Identity == bundle.Identity() {
+		// The switch rolled back exactly this declaration (the identity binds
+		// the generation). A SwitchArtifactRollout pauses on it.
+		obj.Status.RolledBackGeneration = obj.Generation
+	}
 	if previous, ok := confirmedEarlierGeneration(obj, bundle, current); ok {
 		// The switch already confirmed exactly this declaration under an earlier
 		// generation (e.g. only managementPolicy changed). Staging it again would

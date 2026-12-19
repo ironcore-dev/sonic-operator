@@ -250,8 +250,59 @@ Configuration, native runtime, durable persistence and recovery phase are report
 - Reconciliation is blocked by: source deletion, source UID replacement, changes to the switch UID, endpoint or credential reference, and another bundle owner.
 - Deleting a resource orphans the confirmed content and durable owner identity. It does not remove the working agent or transfer ownership to a recreated resource. Pending updates are still recovered independently.
 - Status carries bounded, non-secret recovery reason codes.
+- `status.rolledBackGeneration` is the generation whose declaration the switch rolled back; the controller does not stage it again.
 
 Certificate rotation must keep a trust overlap that lets the controller connect with the new material. Otherwise the supervisor restores the previous working material.
+
+## Fleet rollout
+
+A `SwitchArtifactRollout` releases one declaration to many switches in batches and pauses when a switch rolls it back. It does not talk to a switch: it writes the `SwitchArtifact` of each switch it releases, and the artifact controller and the switch-local supervisor do the rest as for a single `SwitchArtifact`. An unconfirmed candidate is still rolled back by the supervisor at its deadline, whatever the rollout does.
+
+The controller runs when the manager has `--allow-artifacts` and `--observe-only=false`.
+
+```yaml
+apiVersion: sonic.k8c.io/v1alpha1
+kind: SwitchArtifactRollout
+metadata:
+  name: agents
+  namespace: fleet
+spec:
+  selector:
+    matchLabels:
+      role: leaf
+  stages:
+  - name: canary
+    selector:
+      matchLabels:
+        rollout.example.com/canary: "true"
+  spineSelector:
+    matchLabels:
+      role: spine
+  batchSize: 4
+  pauseOnFailure: true          # default
+  progressDeadlineSeconds: 900  # default
+  retainSlots: [AgentCertificate, AgentKey, AgentCA]
+  template:                     # a SwitchArtifact spec without switchName
+    managementPolicy: Manage
+    baseline: site-a
+    bootstrap: {...}
+    agent: {...}
+    files:
+    - slot: AgentBinary
+      sha256: ...
+      chunks: [...]
+```
+
+- **SwitchArtifacts.** The rollout writes `<rollout>-<switch>` in its own namespace, labelled `sonic.k8c.io/artifact-rollout=<rollout>` and annotated with the revision (`sonic.k8c.io/artifact-rollout-revision`, a digest of the template). It never deletes one, also not when the rollout is deleted or a switch leaves the selection: the `SwitchArtifact`'s UID is the owner the switch recorded (see [Status and ownership](#status-and-ownership)).
+- **Taking over an existing SwitchArtifact.** Label it `sonic.k8c.io/artifact-rollout=<rollout>`. The rollout then writes that object, so the switch keeps its owner. A switch that any other `SwitchArtifact` declares (in any namespace) is held back: phase `Paused`, reason `Held`, and the message names that object.
+- **Per-switch content.** `retainSlots` (only the TLS slots) are taken from the switch's existing `SwitchArtifact` instead of the template. A switch without a `SwitchArtifact` that declares every retained slot is held back.
+- **Order.** Every switch of a stage is released before any switch of a later stage; switches no stage selects come last; within a stage, name order. A switch that is held back holds back the later stages, but not the other switches of its stage. At most one spine, and one member of each MLAG pair (from `SwitchMLAG`), is released per batch, and none while another spine, or its MLAG peer, has not been confirmed or rolled back (phase `Paused`, reason `Blocked`).
+- **A batch completes** when the `SwitchArtifact` of each switch in it reports, for its current generation, phase `Confirmed` with configuration, runtime and persistence verified. Only then is the next batch released.
+- **A switch rolls back** its candidate (`status.rolledBackGeneration` of the `SwitchArtifact` equals its generation): the switch is listed in `status.failed` with the revision and the artifact identity it rolled back, and with `pauseOnFailure` the rollout pauses with reason `Failed`; the message names the switch and the identity. No further batch is released until `spec.resume` is set to a new value. A failure resumed past does not pause the rollout again. A `SwitchArtifact` the API server refuses to write (for example a bootstrap change without `bootstrapMigrationFrom`) is recorded the same way, with reason `Rejected`.
+- **The progress deadline** passes before a batch completes (default 900 seconds, longer than the supervisor's five-minute deadline): the switches move to `status.stalled` and the rollout pauses with reason `ProgressDeadlineExceeded`. A stalled switch that later rolls back is recorded as a failure.
+- **Resume** (`spec.resume` set to a new value) continues without waiting for failed or stalled switches and ends an abort. **Abort** (`spec.abort` set to a new value) releases nothing until the next resume; switches already released keep their declaration. **`spec.paused: true`** stops new batches; a released batch still completes.
+- **A new template** starts again from the first stage. A paused rollout stays paused until it is resumed: fix the template and resume in one edit.
+- `kubectl get switchartifactrollouts` shows the phase, reason, batch number and the pending and updated switch counts; `-o wide` adds the revision and the message.
 
 ## Recovery and safety guarantees
 
