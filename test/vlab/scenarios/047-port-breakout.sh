@@ -288,15 +288,22 @@ EOF
 # removed, by the agent or by the CLI ("Remove hostif for the port failed").
 port="$(vlab::ssh "${ip}" "bash -s" <<'EOF' | tr -d '\r'
 bad=$(sudo grep -ohE 'Failed to create host interface for port Ethernet[0-9]+$' /var/log/syslog | awk '{print $NF}' | sort -u)
+usable=()
 for p in $(sonic-db-cli CONFIG_DB KEYS 'PORT|Ethernet*' | sed 's/^PORT|//' | sort -rV); do
   n=${p#Ethernet}
   grep -qx "$p" <<<"$bad" && continue
   ip link show "eth$((n / 4 + 1))" >/dev/null 2>&1 && ip link show "$p" >/dev/null 2>&1 || continue
   [ -n "$(sonic-db-cli CONFIG_DB KEYS "INTERFACE|$p|*")" ] || continue
   [ "$(sonic-db-cli APPL_DB EXISTS "LLDP_ENTRY_TABLE:$p")" = 0 ] || continue
-  echo "$p"
-  break
+  usable+=("$p")
 done
+# A port without a link first, so the lab's links stay up.
+for p in "${usable[@]}"; do
+  [ "$(sonic-db-cli APPL_DB HGET "PORT_TABLE:$p" oper_status)" = up ] && continue
+  echo "$p"
+  exit 0
+done
+[ "${#usable[@]}" = 0 ] || echo "${usable[0]}"
 EOF
 )"
 [[ -n "${port}" ]] || vlab::skip "${sw}: no routed front-panel port with a host interface"
@@ -512,6 +519,8 @@ saved_layout "${four}" "${children[@]}" || vlab::die "the saved configuration do
 want_rows="$(cli_rows "${four}")"
 [[ -n "${want_rows}" ]] || vlab::die "portconfig.get_child_ports returned nothing for ${four}"
 got_rows="$(grep -E " ($(awk '{print $2}' <<<"${want_rows}" | sort -u | paste -sd'|')) " <<<"${agent_full}" || true)"
+got_rows="$(sort <<<"${got_rows}")"
+want_rows="$(sort <<<"${want_rows}")"
 [[ "${got_rows}" == "${want_rows}" ]] || {
   diff <(echo "${want_rows}") <(echo "${got_rows}") >&2 || true
   vlab::die "the agent's PORT entries differ from those config interface breakout writes"
