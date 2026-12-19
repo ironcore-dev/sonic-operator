@@ -28,9 +28,16 @@
 #    request is not attempted again.
 # 4. A changed request splits the port; the default QoS row is created for
 #    every new port and the saved configuration holds the new layout.
-# 5. A merge restores the parent port.
-# 6. `config interface breakout` writes the same PORT entries (alias, lanes,
-#    speed, index, subport, fec) as the agent did for the same mode.
+# 5. The agent wrote the PORT entries `config interface breakout` writes for
+#    the same mode, as the switch's portconfig.get_child_ports computes them
+#    (config/main.py writes these). The CLI itself is not run: SONiC-VS
+#    cannot remove a port it added again under the same name (see heal_vs),
+#    and the CLI adds ports the same way.
+# 6. A merge restores the parent port.
+#
+# After a transition that left a port of the parent without a host
+# interface, a SONiC-VS limitation, the scenario restarts swss before going
+# on.
 #
 # Needs the manager with --allow-breakout and the agent with a write ceiling;
 # the scenario restarts the agent with breakout added to it, a breakout
@@ -186,6 +193,51 @@ EOF
 }
 # native ROWS keeps the fields the platform defines.
 native() { grep -E ' (alias|lanes|speed|index|subport|fec) ' <<<"$1" || true; }
+# cli_rows MODE prints, in the format of rows, the PORT entries that
+# `config interface breakout` writes for MODE: config/main.py takes them
+# from portconfig.get_child_ports with the platform.json of the switch.
+cli_rows() {
+  vlab::ssh "${ip}" "sudo python3 - $(printf '%q ' "${dev}/platform.json" "${port}" "$1")" <<'EOF'
+import sys
+from portconfig import get_child_ports
+platform_json, port, mode = sys.argv[1:4]
+for name, fields in sorted(get_child_ports(port, mode, platform_json).items()):
+    for k, v in sorted(fields.items()):
+        print(name, k, v)
+EOF
+}
+# now prints the switch's local time for journalctl --since.
+now() { vlab::ssh "${ip}" "date '+%Y-%m-%d %H:%M:%S'" | tr -d '\r'; }
+# heal_vs restarts swss when orchagent could not create the host interface
+# of a port of the parent since the last call. SONiC-VS 202511 on KVM binds
+# each port's host interface to the VM NIC of its lanes, and a port added
+# again under a removed name gets none; orchagent then aborts when it
+# removes that port ("Remove hostif for the port failed"). The agent is not
+# involved: config interface breakout adds the port the same way.
+heal_vs() {
+  local hit
+  hit="$(vlab::ssh "${ip}" "sudo journalctl -q --since $(printf '%q' "${heal_mark}") 2>/dev/null | grep -E 'Failed to create host interface for port ($(IFS='|'; echo "${children[*]}"))\$' | tail -3" | tr -d '\r')"
+  heal_mark="$(now)"
+  [[ -n "${hit}" ]] || return 0
+  vlab::log "${sw}: SONiC-VS created no host interface for a port of ${port}; restarting swss:"$'\n'"${hit}"
+  vlab::ssh "${ip}" "sudo systemctl restart swss" >/dev/null
+  vlab::wait_for 420 10 "swss on ${sw} to bring the ports of ${port} back" ports_up || {
+    dump
+    vlab::die "swss did not bring the ports of ${port} back"
+  }
+  heal_mark="$(now)"
+}
+# ports_up succeeds when every configured port of the parent is in APPL_DB,
+# STATE_DB and the kernel after port initialisation.
+ports_up() {
+  local c
+  [[ "$(db APPL_DB EXISTS PORT_TABLE:PortInitDone)" == 1 ]] || return 1
+  for c in "${children[@]}"; do
+    [[ "$(cdb EXISTS "'PORT|${c}'")" == 1 ]] || continue
+    [[ "$(db APPL_DB EXISTS "'PORT_TABLE:${c}'")" == 1 && "$(db STATE_DB EXISTS "'PORT_TABLE|${c}'")" == 1 ]] || return 1
+    vlab::ssh "${ip}" "ip link show ${c}" >/dev/null 2>&1 || return 1
+  done
+}
 
 # snapshot FILE PATTERN... keeps the CONFIG_DB entries matching the patterns
 # on the switch; restore FILE PATTERN... deletes what matches them now and
@@ -274,6 +326,7 @@ cleanup() {
     for c in "${children[@]:1}"; do cdb DEL "'PORT|${c}'" >/dev/null; done
     sleep 5
     restore "${snap}" "${patterns[@]}"
+    [[ -z "${heal_mark:-}" ]] || { sleep 10; heal_vs; }
     vlab::ssh "${ip}" "sudo rm -f ${dev}/platform.json ${dev}/${hwsku}/hwsku.json ${snap}"
   fi
   if [[ -n "${restarted}" ]]; then
@@ -312,6 +365,7 @@ for p in $(cdb KEYS "'PORT|Ethernet*'" | sed 's/^PORT|//'); do
 done
 vlab::log "${sw}: ${port} (lanes ${lanes}) offers ${one} and ${four}; default PORT_QOS_MAP on every port"
 
+heal_mark="$(now)"
 restarted=yes
 recovery_journal "${journal}"
 restart_agent "${breakout_args[@]}"
@@ -409,6 +463,8 @@ sleep 30
 says "not attempted again" && [[ "$(rows "${children[@]}")" == "${before}" ]] ||
   vlab::die "${name}: the rolled-back request was attempted again: $(message)"
 
+heal_vs
+
 # 4. Split.
 kubectl patch switchportbreakout "${name}" --type merge -p '{"spec":{"childAdminState":"Up"}}' >/dev/null
 split_done() {
@@ -425,14 +481,26 @@ if ! ready "${four}"; then
   [[ "$(native "$(rows "${children[@]}")")" == "$(native "${before}")" ]] || vlab::die "the in-request rollback did not restore ${port}"
   vlab::die "${name}: split rolled back: $(message)"
 fi
-agent_rows="$(native "$(rows "${children[@]}")")"
+agent_full="$(rows "${children[@]}")"
+agent_rows="$(native "${agent_full}")"
 vlab::log "${name}: split; the agent wrote:"$'\n'"${agent_rows}"
 for c in "${children[@]}"; do
   [[ "$(cdb HGET "'PORT_QOS_MAP|${c}'" tc_to_queue_map)" == VLAB047 ]] || vlab::die "no default PORT_QOS_MAP for ${c}"
 done
 saved_layout "${four}" "${children[@]}" || vlab::die "the saved configuration does not hold the split"
+# 5. The entries config interface breakout writes for the same mode, for
+# every field it writes.
+want_rows="$(cli_rows "${four}")"
+[[ -n "${want_rows}" ]] || vlab::die "portconfig.get_child_ports returned nothing for ${four}"
+got_rows="$(grep -E " ($(awk '{print $2}' <<<"${want_rows}" | sort -u | paste -sd'|')) " <<<"${agent_full}" || true)"
+[[ "${got_rows}" == "${want_rows}" ]] || {
+  diff <(echo "${want_rows}") <(echo "${got_rows}") >&2 || true
+  vlab::die "the agent's PORT entries differ from those config interface breakout writes"
+}
+vlab::log "${sw}: the agent's PORT entries for ${four} equal those config interface breakout writes (portconfig.get_child_ports)"
+heal_vs
 
-# 5. Merge.
+# 6. Merge.
 kubectl patch switchportbreakout "${name}" --type merge -p "{\"spec\":{\"mode\":\"${one}\"}}" >/dev/null
 vlab::wait_for 300 5 "${name} to merge ${port} to ${one}" ready "${one}" || {
   dump
@@ -441,20 +509,4 @@ vlab::wait_for 300 5 "${name} to merge ${port} to ${one}" ready "${one}" || {
 [[ "$(native "$(rows "${children[@]}")")" == "$(native "${before}")" ]] || vlab::die "the merge did not restore ${port}"
 vlab::log "${name}: merged back"
 
-# 6. The same split with the config CLI. The claim goes first, so the
-# controller does not merge the port back meanwhile. The CLI refuses ports
-# with dependencies, so the port's default QoS row goes too.
-kubectl delete switchportbreakout "${name}" --wait=true >/dev/null
-cdb DEL "'PORT_QOS_MAP|${port}'" >/dev/null
-out="$(vlab::ssh "${ip}" "sudo config interface breakout ${port} '${four}' -y" 2>&1)" || {
-  printf '%s\n' "${out}" | tail -20 >&2
-  vlab::die "config interface breakout ${port} ${four} failed"
-}
-cli_rows="$(native "$(rows "${children[@]}")")"
-vlab::log "config interface breakout wrote:"$'\n'"${cli_rows}"
-vlab::ssh "${ip}" "sudo config interface breakout ${port} '${one}' -y" >/dev/null 2>&1 || vlab::log "config interface breakout ${port} ${one} failed; the cleanup restores ${port}"
-[[ "${agent_rows}" == "${cli_rows}" ]] || {
-  diff <(echo "${agent_rows}") <(echo "${cli_rows}") >&2 || true
-  vlab::die "the agent's PORT entries differ from those of config interface breakout"
-}
-vlab::log "${sw}: the agent's PORT entries for ${four} equal those of config interface breakout"
+heal_vs
