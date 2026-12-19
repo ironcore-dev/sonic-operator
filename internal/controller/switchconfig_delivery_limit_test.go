@@ -116,6 +116,8 @@ func TestSwitchConfigDeliveryRollbackOfAPartNamesWhatStays(t *testing.T) {
 	report := &deliveryReport{sources: map[string]sourceApply{
 		"VLANVNI/v1": {applied: true, configured: true, running: true, persisted: true},
 		"VLANVNI/v9": failedApply(appliedReasonRolledBack, "generation 2 rolled back: verification failed"),
+		// Written by the per-kind reconciler, not by a SwitchConfig part.
+		"Breakout/Ethernet0": {applied: true, configured: true, running: true, persisted: true, perKind: true},
 	}, rolledBack: true}
 	report.failRound(nil, failedApply(appliedReasonRolledBack, "generation 2 rolled back: verification failed"))
 	st := &api.SwitchConfigStatus{AppliedGeneration: 1}

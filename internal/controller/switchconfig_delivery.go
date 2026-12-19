@@ -530,6 +530,9 @@ type sourceApply struct {
 	// observed for the staging. Only a generation awaiting confirmation
 	// uses it (restageInFlight); it is not reported.
 	onSwitch bool
+	// perKind: the object is not delivered through SwitchConfig
+	// (deliversSource); the per-kind reconciler writes it.
+	perKind bool
 }
 
 func (s sourceApply) condition() *metav1.Condition {
@@ -701,7 +704,9 @@ func (d *SwitchConfigDelivery) deliverGated(ctx context.Context, sc *api.SwitchC
 			continue
 		}
 		if !deliversSource(s) {
-			report.sources[id] = perKindApply(s)
+			state := perKindApply(s)
+			state.perKind = true
+			report.sources[id] = state
 			continue
 		}
 		state, entry := d.stage(ctx, sc, s, id, selectedMappings(sources, outcome.Mappings))
@@ -1696,7 +1701,9 @@ func (r *deliveryReport) summarize(generation int64, st *api.SwitchConfigStatus)
 func stayedApplied(ids []string, sources map[string]sourceApply) string {
 	var stay []string
 	for _, id := range ids {
-		if sources[id].applied {
+		// Only what a SwitchConfig transaction applied; objects that the
+		// per-kind reconciler writes are not the rollback's business.
+		if s := sources[id]; s.applied && !s.perKind {
 			stay = append(stay, id)
 		}
 	}
