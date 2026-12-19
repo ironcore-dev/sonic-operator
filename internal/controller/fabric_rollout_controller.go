@@ -255,18 +255,6 @@ func refusesPush(sc *api.SwitchConfig) bool {
 	return false
 }
 
-// pushAgentConfirmed reports whether the manager found the switch's agent
-// answering as a push agent while a refusal as switchlet was recorded
-// (reason AgentAcceptsPush, see SwitchConfigDelivery.clearStaleRefusal): the
-// refusal was stale, and the agent applies nothing on its own.
-func pushAgentConfirmed(sc *api.SwitchConfig) bool {
-	if sc == nil {
-		return false
-	}
-	c := meta.FindStatusCondition(sc.Status.Conditions, api.SwitchConfigConditionConfigured)
-	return c != nil && c.Reason == switchConfigReasonAgentAcceptsPush
-}
-
 // switchletApplies reports whether a switchlet may apply whatever the
 // switch's SwitchConfig carries: the manager delivers it by switchlet, or
 // its agent runs as switchlet although spec.configDelivery says Push (see
@@ -1166,14 +1154,12 @@ func (in *rolloutInput) evaluateBatch(st *api.FabricRolloutStatus) ([]string, []
 		// Remembered until the switch leaves the batch: its switchlet may
 		// apply the released generation from now on. An agent that refused
 		// a push as switchlet does the same, whatever the spec says.
+		// The flag stays set when the agent answers as a push agent again
+		// (reason AgentAcceptsPush, #120): the delivery then pushes again,
+		// but the agent's current mode does not prove that its switchlet
+		// never applied the released revision, so the release is still
+		// treated as possibly applied until its deadline.
 		r.Switchlet = r.Switchlet || sw.UsesSwitchlet() || refusesPush(in.configs[r.Switch])
-		if r.Switchlet && in.pushes(sw) && !sw.UsesSwitchlet() && pushAgentConfirmed(in.configs[r.Switch]) {
-			// The switch's agent answered as a push agent since (#120): it
-			// applies nothing on its own, so the release is delivered by
-			// push again, and a written revision that was never sent is
-			// superseded below instead of waited for until the deadline.
-			r.Switchlet = false
-		}
 		state := releaseState(sw, in.configs[r.Switch], r.Revision, in.fabric)
 		if state == memberWaiting && in.pushes(sw) && supersededWritten(sw, in.configs[r.Switch], r.Revision, in.fabric) {
 			switch {
