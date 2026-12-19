@@ -8,6 +8,8 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
+	"encoding/pem"
 	"strings"
 	"testing"
 	"time"
@@ -367,5 +369,45 @@ func TestEnrollmentAndRenewalNamesNeverOverlap(t *testing.T) {
 	}
 	if strings.HasPrefix(EnrollmentCSRPrefix, RenewalCSRPrefix) || strings.HasPrefix(RenewalCSRPrefix, EnrollmentCSRPrefix) {
 		t.Fatalf("prefixes %q and %q overlap", EnrollmentCSRPrefix, RenewalCSRPrefix)
+	}
+}
+
+// kubermatic-labs/sonic-operator#196, item 2: kube-apiserver takes the user
+// name from Subject.CommonName alone, so a request with several CNs asks for
+// the identity in that field and for no other.
+func TestRequestedSwitchIdentitiesOnlyTheCommonName(t *testing.T) {
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	a1 := api.SwitchIdentityUsername("a", "uid-a", 1)
+	a2 := api.SwitchIdentityUsername("a", "uid-a", 2)
+	// pkix.Name writes a single CN; the raw subject carries two.
+	raw, err := asn1.Marshal(pkix.RDNSequence{
+		{{Type: oidCommonName, Value: a1}},
+		{{Type: oidCommonName, Value: a2}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := csrPEM(t, key, &x509.CertificateRequest{RawSubject: raw})
+	block, _ := pem.Decode([]byte(req))
+	parsed, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, ok := ParseSwitchUsername(parsed.Subject.CommonName)
+	if !ok {
+		t.Fatalf("the parsed common name %q is no switch identity", parsed.Subject.CommonName)
+	}
+	got := RequestedSwitchIdentities([]byte(req))
+	if len(got) != 1 || got[0] != want {
+		t.Errorf("RequestedSwitchIdentities = %+v, want only %+v (the common name kube-apiserver uses)", got, want)
+	}
+
+	single := csrPEM(t, key, &x509.CertificateRequest{Subject: pkix.Name{CommonName: a1}})
+	if got := RequestedSwitchIdentities([]byte(single)); len(got) != 1 || got[0].Username() != a1 {
+		t.Errorf("RequestedSwitchIdentities = %+v, want %s", got, a1)
+	}
+	other := csrPEM(t, key, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "alice"}})
+	if got := RequestedSwitchIdentities([]byte(other)); len(got) != 0 {
+		t.Errorf("RequestedSwitchIdentities = %+v, want none", got)
 	}
 }
