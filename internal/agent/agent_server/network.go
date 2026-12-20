@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	pb "github.com/kubermatic-labs/sonic-operator/pkg/agent/proto"
@@ -122,7 +123,10 @@ func (s *proxyServer) batchHandler(ctx context.Context, kind, operation string) 
 // not handled). It is asked when the group is handled, after every entry
 // before the group: whether an entry is refused can depend on them (the
 // planned keys of a VLANVNI need its VLAN).
-func (s *proxyServer) generationResources(ctx context.Context, request *pb.ApplySwitchConfigRequest, operation string, groups []entryGroup, keep func(int) bool) func(int) (*pb.NetworkResponse, error) {
+//
+// handled reports whether the entry was handled with its group already, so
+// that its result is known without running anything more.
+func (s *proxyServer) generationResources(ctx context.Context, request *pb.ApplySwitchConfigRequest, operation string, groups []entryGroup, keep func(int) bool) (resource func(int) (*pb.NetworkResponse, error), handled func(int) bool) {
 	type batch struct {
 		group    entryGroup
 		handle   func(context.Context, []*agent.NetworkRequest, bool) ([]*agent.NetworkResult, []*agent.Status)
@@ -141,7 +145,11 @@ func (s *proxyServer) generationResources(ctx context.Context, request *pb.Apply
 			member[i] = b
 		}
 	}
-	return func(i int) (*pb.NetworkResponse, error) {
+	handled = func(i int) bool {
+		b := member[i]
+		return b != nil && b.done && slices.Contains(b.group.entries, i)
+	}
+	resource = func(i int) (*pb.NetworkResponse, error) {
 		if network := request.GetEntries()[i].GetNetwork(); agent.HostKind(network.GetKind()) {
 			return s.hostResource(ctx, network, operation)
 		}
@@ -163,11 +171,13 @@ func (s *proxyServer) generationResources(ctx context.Context, request *pb.Apply
 		}
 		n := slices.Index(b.group.entries, i)
 		if n < 0 {
-			// Left out of its group when the group was handled.
-			return s.networkResource(ctx, request.GetEntries()[i].GetNetwork(), operation)
+			// Left out of its group when the group was handled (refused):
+			// it is not written on its own after the others.
+			return &pb.NetworkResponse{Status: &pb.Status{Code: agenterrors.SERVER_ERROR, Message: "not written: the entry was left out of its group when the group was handled"}}, nil
 		}
 		return networkResponse(b.results[n], b.statuses[n])
 	}
+	return resource, handled
 }
 
 // networkWrite reports whether operation writes (ensure) rather than

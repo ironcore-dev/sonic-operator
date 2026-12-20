@@ -100,3 +100,61 @@ func TestApplySwitchConfigLeavesRefusedVLANVNIsOut(t *testing.T) {
 		t.Fatalf("results: %+v", out.GetResults())
 	}
 }
+
+// cancellingVNIBackend ends the generation's context while it writes a
+// VLANVNI run.
+type cancellingVNIBackend struct {
+	vlanVNIBatchBackend
+	cancel context.CancelFunc
+}
+
+func (b *cancellingVNIBackend) NetworkVLANVNIs(ctx context.Context, requests []*agent.NetworkRequest, write bool) ([]*agent.NetworkResult, []*agent.Status) {
+	defer b.cancel()
+	return b.vlanVNIBatchBackend.NetworkVLANVNIs(ctx, requests, write)
+}
+
+// The members of a run that was written before the generation was
+// interrupted are reported with the run's results, not as not attempted;
+// only the entries after the run were not attempted.
+func TestApplySwitchConfigReportsWrittenRunAfterInterruption(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(txn.Within(t.Context()))
+	defer cancel()
+	b := &cancellingVNIBackend{cancel: cancel}
+	request := switchConfigRequest([2]string{"VLANVNI", "n1"}, [2]string{"VLANVNI", "n2"}, [2]string{"VLANVNI", "n3"}, [2]string{"EVPN", "e"})
+	out := NewProxyServer(b).(*proxyServer).dispatchSwitchConfig(ctx, request)
+	if want := []string{"vni:n1+n2+n3"}; !slices.Equal(b.ensured, want) {
+		t.Fatalf("writes %v, want %v", b.ensured, want)
+	}
+	for i, r := range out.GetResults()[:3] {
+		if !r.GetAttempted() || r.GetStatus().GetCode() != 0 || r.GetNetwork().GetMessage() != request.GetEntries()[i].GetNetwork().GetOwnerId() {
+			t.Fatalf("written entry %d reported as %+v", i, r)
+		}
+	}
+	if last := out.GetResults()[3]; last.GetAttempted() || !strings.Contains(last.GetStatus().GetMessage(), "not attempted") {
+		t.Fatalf("entry after the interruption: %+v", last)
+	}
+}
+
+// An entry left out of its group when the group was handled is not written
+// on its own afterwards.
+func TestGenerationResourcesDoesNotWriteEntryLeftOutOfItsGroup(t *testing.T) {
+	t.Parallel()
+	b := &vlanVNIBatchBackend{}
+	s := NewProxyServer(b).(*proxyServer)
+	request := switchConfigRequest([2]string{"VLANVNI", "n1"}, [2]string{"VLANVNI", "n2"})
+	resource, handled := s.generationResources(txn.Within(t.Context()), request, "ensure", generationGroups(request), func(i int) bool { return i != 1 })
+	if response, err := resource(0); err != nil || response.GetStatus().GetCode() != 0 {
+		t.Fatalf("n1: %+v %v", response, err)
+	}
+	response, err := resource(1)
+	if err != nil || response.GetStatus().GetCode() == 0 || !strings.Contains(response.GetStatus().GetMessage(), "left out of its group") {
+		t.Fatalf("n2: %+v %v", response, err)
+	}
+	if want := []string{"vni:n1"}; !slices.Equal(b.ensured, want) {
+		t.Fatalf("writes %v, want %v", b.ensured, want)
+	}
+	if !handled(0) || handled(1) {
+		t.Fatalf("handled: %v %v", handled(0), handled(1))
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -55,6 +56,18 @@ type vlanVNIBatchError struct {
 
 func (e *vlanVNIBatchError) Error() string { return e.err.Error() }
 func (e *vlanVNIBatchError) Unwrap() error { return e.err }
+
+// vlanVNIWriteError is an error from the batch's CONFIG_DB write on: its
+// outcome may be unknown, so it is never NOT_READY ("nothing was
+// written"), whatever it was caused by (a deadline, a reservation). It does
+// not unwrap for that reason; its text names the cause.
+type vlanVNIWriteError struct{ message string }
+
+func (e *vlanVNIWriteError) Error() string { return e.message }
+
+func vlanVNIWriteFailed(format string, args ...any) *vlanVNIWriteError {
+	return &vlanVNIWriteError{message: fmt.Sprintf(format, args...)}
+}
 
 func vlanVNIRefused(index int, code uint32, format string, args ...any) *vlanVNIBatchError {
 	return &vlanVNIBatchError{index: index, code: code, err: fmt.Errorf(format, args...)}
@@ -111,9 +124,11 @@ func (m *SonicAgent) NetworkVLANVNIs(ctx context.Context, requests []*agent.Netw
 	writes, err := m.writeNetworkVLANVNIs(ctx, locks.network, state, requests)
 	if err != nil {
 		code := uint32(agenterrors.SERVER_ERROR)
-		if networkNotReady(err) {
-			// Nothing was written: a runtime precondition such as the
-			// underlay, or another writer, was not ready.
+		var written *vlanVNIWriteError
+		if !errors.As(err, &written) && networkNotReady(err) {
+			// Failed before the write, so nothing was written: a runtime
+			// precondition such as the underlay, or another writer, was
+			// not ready.
 			code = agenterrors.NOT_READY
 		}
 		var e *vlanVNIBatchError
@@ -391,19 +406,19 @@ func (m *SonicAgent) writeNetworkVLANVNIs(ctx context.Context, j *vlanAuthorityJ
 		m.configDirty = true
 		applied, err := vlanVNIChange(ctx, m, raw, from, to)
 		if err != nil {
-			return nil, fmt.Errorf("the CONFIG_DB change failed or its outcome is unknown; the transaction's rollback puts back every VLANVNI entry: %w", err)
+			return nil, vlanVNIWriteFailed("the CONFIG_DB change failed or its outcome is unknown; the transaction's rollback puts back every VLANVNI entry: %v", err)
 		}
 		if !applied {
 			// Redis wrote nothing: put the journal back and try again
 			// from a new snapshot.
 			if err := storeNetworkJournal(j, state); err != nil {
-				return nil, fmt.Errorf("CONFIG_DB changed before the VLANVNI write, which wrote nothing; the journal could not be put back, the transaction's rollback does: %w", err)
+				return nil, vlanVNIWriteFailed("CONFIG_DB changed before the VLANVNI write, which wrote nothing; the journal could not be put back (%v), so it still records these keys, which the transaction's rollback resets to their values before the transaction: %s", err, restoreKeys(slices.Sorted(maps.Keys(to))))
 			}
 			continue
 		}
 		db, _, err = m.vlanChangeSnapshot(ctx)
 		if err != nil || vlanAuthorityHash(db) != hash {
-			return nil, fmt.Errorf("the VLANVNI write is not verified in CONFIG_DB; the transaction's rollback puts back every VLANVNI entry")
+			return nil, vlanVNIWriteFailed("the VLANVNI write is not verified in CONFIG_DB; the transaction's rollback puts back every VLANVNI entry")
 		}
 		return writes, nil
 	}
@@ -472,12 +487,17 @@ func (m *SonicAgent) observeNetworkVLANVNIs(ctx context.Context, state *networkJ
 			})
 		}
 		out.RuntimeVerified = verified && err == nil
-		if len(observed) != 0 && json.Valid(observed) {
-			out.Observed = observed
-		}
 		if err != nil {
 			out.Message = "runtime observation failed: " + err.Error()
 			probes[i] = err
+		}
+		if len(observed) != 0 && json.Valid(observed) {
+			out.Observed = observed
+		} else if len(observed) != 0 {
+			// As observeNetwork: evidence that cannot be read verifies
+			// nothing.
+			out.RuntimeVerified = false
+			probes[i] = fmt.Errorf("invalid runtime observation JSON")
 		}
 		if _, known := underlay[v.source]; !known {
 			underlay[v.source] = evpnUnderlay(ctx, db, v.source, "")

@@ -341,3 +341,50 @@ func TestNetworkVLANVNIBatchPartialWriteRollsBackEveryVNI(t *testing.T) {
 		t.Fatalf("again: %+v", statuses)
 	}
 }
+
+// A write whose outcome is unknown is never answered NOT_READY ("nothing
+// was written"), also when its cause is a deadline that runs out during
+// the CONFIG_DB change: the transaction must not treat it as not ready.
+func TestNetworkVLANVNIBatchUnknownWriteIsNotNotReady(t *testing.T) {
+	m, db := evpnRedisFixture(t)
+	reqs := vlanVNIRequests(t, db, 500, 3)
+	change := vlanVNIChange
+	t.Cleanup(func() { vlanVNIChange = change })
+	vlanVNIChange = func(context.Context, *SonicAgent, string, vlanChangeDB, vlanChangeDB) (bool, error) {
+		return false, fmt.Errorf("eval: %w", context.DeadlineExceeded)
+	}
+	ctx, _ := vlanVNICommands(t, m)
+	_, statuses := m.NetworkVLANVNIs(ctx, reqs, true)
+	for i, st := range statuses {
+		if st == nil || st.Code != agenterrors.SERVER_ERROR || !strings.Contains(st.Message, "outcome is unknown") || !strings.Contains(st.Message, "deadline exceeded") {
+			t.Fatalf("%s: %+v", reqs[i].OwnerID, st)
+		}
+	}
+}
+
+// A rejected write whose journal cannot be put back names the keys that the
+// journal still records, which the rollback resets.
+func TestNetworkVLANVNIBatchPutBackFailureNamesKeys(t *testing.T) {
+	m, db := evpnRedisFixture(t)
+	reqs := vlanVNIRequests(t, db, 600, 2)
+	change := vlanVNIChange
+	t.Cleanup(func() {
+		vlanVNIChange = change
+		_ = os.Chmod(m.networkJournalDir, 0o700)
+	})
+	vlanVNIChange = func(context.Context, *SonicAgent, string, vlanChangeDB, vlanChangeDB) (bool, error) {
+		// The write is rejected, and the journal can no longer be stored.
+		if err := os.Chmod(m.networkJournalDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		return false, nil
+	}
+	ctx, _ := vlanVNICommands(t, m)
+	_, statuses := m.NetworkVLANVNIs(ctx, reqs, true)
+	for i, st := range statuses {
+		if st == nil || st.Code != agenterrors.SERVER_ERROR || !strings.Contains(st.Message, "could not be put back") ||
+			!strings.Contains(st.Message, "VXLAN_TUNNEL_MAP|vtep1|map_10600_Vlan600") || !strings.Contains(st.Message, "BGP_GLOBALS_EVPN_VNI|default|l2vpn_evpn|10601") {
+			t.Fatalf("%s: %+v", reqs[i].OwnerID, st)
+		}
+	}
+}
