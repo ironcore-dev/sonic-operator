@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
@@ -576,7 +575,7 @@ func (m *SonicAgent) waitUntaggedLeft(ctx context.Context, from, to, covered vla
 
 // observeNetworkVLANs fills in results and statuses for the plans that are
 // not nil. With the network journal j, it also forgets the ownership of the
-// rows it keeps seeing missing (forgetMissingVLANRows).
+// rows it sees missing (forgetMissingVLANRows).
 func (m *SonicAgent) observeNetworkVLANs(ctx context.Context, j *vlanAuthorityJournal, state *networkJournalState, plans []*networkVLANPlan, results []*agent.NetworkResult, statuses []*agent.Status) {
 	db, raw, err := m.vlanChangeSnapshot(ctx)
 	var appl networkVLANRuntime
@@ -1011,43 +1010,29 @@ func (a networkVLANRuntime) settled(db vlanChangeDB, vlans vlanChangeDB) error {
 	return nil
 }
 
-// networkVLANForgetAfter is how long a row that a VLAN record owns must be
-// seen missing, by at least two observations, before its ownership ends.
-var networkVLANForgetAfter = 5 * time.Second
-
-// networkVLANMissing records, per network journal directory, since when an
-// owned field (identity, key and field) has been seen missing.
-var networkVLANMissing = struct {
-	sync.Mutex
-	since map[string]map[string]time.Time
-}{since: map[string]map[string]time.Time{}}
-
 // forgetMissingVLANRows drops from the Owned of every VLAN record the
-// fields that the observations keep seeing missing: a row the agent has seen
-// missing is no longer the operator's, even when someone creates it again
-// in the same form, so a later delete leaves it (#204). A record whose
-// request still lists the row owns it again when it writes it.
+// fields that db does not have: a row the agent has seen missing is no
+// longer the operator's, even when someone creates it again in the same
+// form, so a later delete leaves it (#204). A record whose request still
+// lists the row owns it again when it writes it.
 //
 // It only shrinks Owned, and only when it cannot get in the way of a
 // rollback or a reload:
 //   - never while a transaction may hold unsaved writes (inside one, or one
 //     in flight): Restore takes every field of a record that differs from
 //     its snapshot as touched by the transaction, and would write it back;
-//   - never while CONFIG_DB is not initialized (a config reload empties it);
-//   - only for a field that two observations at least networkVLANForgetAfter
-//     apart have seen missing, and every observation in between.
+//   - never while CONFIG_DB is not initialized: a config reload flushes it
+//     and sets CONFIG_DB_INITIALIZED to 1 only once it is loaded again, and
+//     db is one atomic snapshot, so a half-loaded CONFIG_DB is never taken
+//     for missing rows.
 //
 // It is best effort: a journal it cannot store (for example while an
-// artifact operation holds its reservation) is logged and tried again.
+// artifact operation holds its reservation) is logged and tried again with
+// the next observation.
 func (m *SonicAgent) forgetMissingVLANRows(ctx context.Context, j *vlanAuthorityJournal, state *networkJournalState, db vlanChangeDB) {
-	networkVLANMissing.Lock()
-	defer networkVLANMissing.Unlock()
-	dir := m.networkJournalDir
 	if m.transactionUnsaved(ctx) || db["CONFIG_DB_INITIALIZED"]["__sonic_string__"] != "1" {
-		delete(networkVLANMissing.since, dir)
 		return
 	}
-	now, seen, next := time.Now(), networkVLANMissing.since[dir], map[string]time.Time{}
 	records := maps.Clone(state.Records)
 	changed := false
 	for identity, r := range state.Records {
@@ -1058,15 +1043,7 @@ func (m *SonicAgent) forgetMissingVLANRows(ctx context.Context, j *vlanAuthority
 		for key, fields := range r.Owned {
 			for field, value := range fields {
 				if _, ok := db[key][field]; !ok {
-					id := identity + "\x00" + key + "\x00" + field
-					first, before := seen[id]
-					if !before {
-						first = now
-					}
-					next[id] = first
-					if before && now.Sub(first) >= networkVLANForgetAfter {
-						continue
-					}
+					continue
 				}
 				if owned[key] == nil {
 					owned[key] = map[string]string{}
@@ -1081,7 +1058,6 @@ func (m *SonicAgent) forgetMissingVLANRows(ctx context.Context, j *vlanAuthority
 			changed = true
 		}
 	}
-	networkVLANMissing.since[dir] = next
 	if !changed {
 		return
 	}

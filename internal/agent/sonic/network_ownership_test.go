@@ -70,7 +70,15 @@ func TestVLANMentions(t *testing.T) {
 		"VENDOR|x1":         {"if": "vlan.10"},
 		"VENDOR|x2":         {"if": "vlan:10"},
 		"VENDOR|x3":         {"match": "vlan=10"},
-		"VLAN10_VENDOR|x":   {"a": "b"},
+		"VENDOR|x4":         {"if": "vlan:10:20"},
+		// A name followed by a smaller number: no range, but still a name.
+		"VENDOR|s1":       {"if": "Vlan10-2"},
+		"VENDOR|s2":       {"if": "Vlan10:1"},
+		"VENDOR|s3":       {"note": "Vlan10 - 3rd floor"},
+		"VENDOR|s4":       {"if": "Vlan10-Vlan5"},
+		"VENDOR|s5":       {"vlans": "10:5"},
+		"VENDOR|s6":       {"vlans": "10-5"},
+		"VLAN10_VENDOR|x": {"a": "b"},
 		// Ranges.
 		"VENDOR|r1": {"vlans": "Vlan5-Vlan20"},
 		"VENDOR|r2": {"vlans": "Vlan5-20"},
@@ -89,13 +97,15 @@ func TestVLANMentions(t *testing.T) {
 		"VENDOR|n1":                         {"vlans": "Vlan11-Vlan20"},
 		"VENDOR|n2":                         {"port": "Ethernet0.10", "count": "10"},
 		"PORT|Ethernet20":                   {"pvid": "110"},
+		"VLAN|Vlan30":                       {"vlanid": "30", "mtu": "10", "admin_status": "up"},
 	}
 	want := []string{
 		"ACL_RULE|DATAACL|RULE_1", "ACL_TABLE|DATAACL", "DHCP_RELAY|Vlan10", "MSTP_INST|1", "MSTP_INST|2",
 		"PORT|Ethernet12", "STP_VLAN_PORT|Vlan10|Ethernet0",
 		"VENDOR_L2|vlan-10", "VENDOR_PORT|Ethernet16",
 		"VENDOR|intfVlan10", "VENDOR|r1", "VENDOR|r2", "VENDOR|r3", "VENDOR|r4", "VENDOR|r5", "VENDOR|r6",
-		"VENDOR|x1", "VENDOR|x2", "VENDOR|x3",
+		"VENDOR|s1", "VENDOR|s2", "VENDOR|s3", "VENDOR|s4", "VENDOR|s5", "VENDOR|s6",
+		"VENDOR|x1", "VENDOR|x2", "VENDOR|x3", "VENDOR|x4",
 		"VLAN10_VENDOR|x", "VLAN_INTERFACE|Vlan10|10.0.0.1/24", "VLAN_MEMBER|Vlan10|Ethernet0",
 		"VLAN_STACKING|Ethernet4|10", "VLAN_TRANSLATION|Ethernet8", "VLAN|Vlan10", "VXLAN_TUNNEL_MAP|vtep|map_1010_Vlan10",
 	}
@@ -118,6 +128,16 @@ func TestKeyReferencesVLANInterfaceParents(t *testing.T) {
 	delete(db, "VLAN_INTERFACE|Vlan10|10.0.0.1/24")
 	if got := keyReferences(db, "VLAN_INTERFACE|Vlan10"); got != "" {
 		t.Errorf("the VLAN keeps its VLAN interface: %q", got)
+	}
+	db["VLAN|Vlan10"] = map[string]string{"vlanid": "10", "mtu": "9100", "admin_status": "up", "description": "x", "members@": "Ethernet0"}
+	if got := keyReferences(db, "VLAN_INTERFACE|Vlan10"); got != "" {
+		t.Errorf("a VLAN with layer-2 fields keeps its VLAN interface: %q", got)
+	}
+	for _, field := range []string{"dhcp_servers@", "dhcpv6_servers@", "proxy_arp"} {
+		db["VLAN|Vlan10"] = map[string]string{"vlanid": "10", field: "x"}
+		if got := keyReferences(db, "VLAN_INTERFACE|Vlan10"); got != "VLAN|Vlan10" {
+			t.Errorf("a VLAN with %s does not keep its VLAN interface: %q", field, got)
+		}
 	}
 	if got := keyReferences(vlanChangeDB{"VLAN_INTERFACE|Vlan10": {"NULL": "NULL"}}, "VLAN|Vlan10"); got != "VLAN_INTERFACE|Vlan10" {
 		t.Errorf("the VLAN interface does not keep its VLAN: %q", got)

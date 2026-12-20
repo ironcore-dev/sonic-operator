@@ -300,28 +300,20 @@ func TestNetworkVLANClaimDeletionLockTimeoutIsNotReady(t *testing.T) {
 	}
 }
 
-// networkVLANForgetFixture makes ownership end after two observations
-// 50ms apart, on an initialized CONFIG_DB.
+// networkVLANForgetFixture marks CONFIG_DB initialized, so that an
+// observation forgets the ownership of rows it sees missing.
 func networkVLANForgetFixture(t *testing.T, b *suiteBackend) {
 	t.Helper()
-	after := networkVLANForgetAfter
-	networkVLANForgetAfter = 50 * time.Millisecond
-	t.Cleanup(func() { networkVLANForgetAfter = after })
 	if err := b.db.Set(t.Context(), "CONFIG_DB_INITIALIZED", "1", 0).Err(); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// networkVLANObserve observes r twice, networkVLANForgetAfter apart.
+// networkVLANObserve observes r once.
 func networkVLANObserve(t *testing.T, ctx context.Context, m *SonicAgent, r *agent.NetworkRequest) {
 	t.Helper()
-	for i := range 2 {
-		if i > 0 {
-			time.Sleep(networkVLANForgetAfter + 10*time.Millisecond)
-		}
-		if _, statuses := m.NetworkVLANs(ctx, []*agent.NetworkRequest{r}, false); statuses[0] != nil {
-			t.Fatal(statuses[0].Message)
-		}
+	if _, statuses := m.NetworkVLANs(ctx, []*agent.NetworkRequest{r}, false); statuses[0] != nil {
+		t.Fatal(statuses[0].Message)
 	}
 }
 
@@ -374,19 +366,17 @@ func TestNetworkVLANClaimDeletionLeavesAVLANAnAdminRecreated(t *testing.T) {
 	}
 }
 
-// Ownership ends only on what two observations a while apart saw, on an
-// initialized CONFIG_DB, outside a transaction.
+// Ownership ends on what an observation saw, on an initialized CONFIG_DB,
+// outside a transaction.
 func TestNetworkVLANOwnershipIsForgottenOnlyWhenSafe(t *testing.T) {
 	const member = "VLAN_MEMBER|Vlan10|Ethernet0"
 	for name, tt := range map[string]struct {
 		uninitialized bool
 		inFlight      bool
 		within        bool
-		once          bool
 		forgotten     bool
 	}{
-		"two observations":          {forgotten: true},
-		"one observation":           {once: true},
+		"an observation":            {forgotten: true},
 		"CONFIG_DB not initialized": {uninitialized: true},
 		"a transaction in flight":   {inFlight: true},
 		"inside a transaction":      {within: true},
@@ -413,13 +403,7 @@ func TestNetworkVLANOwnershipIsForgottenOnlyWhenSafe(t *testing.T) {
 			if tt.within {
 				ctx = txn.Within(ctx)
 			}
-			if tt.once {
-				if _, statuses := m.NetworkVLANs(ctx, []*agent.NetworkRequest{r}, false); statuses[0] != nil {
-					t.Fatal(statuses[0].Message)
-				}
-			} else {
-				networkVLANObserve(t, ctx, m, r)
-			}
+			networkVLANObserve(t, ctx, m, r)
 			if owned := networkVLANOwns(t, m, r, member); owned == tt.forgotten {
 				t.Fatalf("owned %v, want forgotten %v", owned, tt.forgotten)
 			}

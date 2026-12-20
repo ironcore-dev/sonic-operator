@@ -199,7 +199,9 @@ end of a range (`Vlan50-Vlan200`, `Vlan50-200`). It looks for the bare number,
 alone, in a list or in a range (`100`, `10,100`, `[1-200]`, `1..200`, `1:200`,
 `1 - 200`), in fields such as MSTP's `vlan@`, an ACL rule's `VLAN_ID`, `pvid`
 or `vid`, and in the key and every value of a table whose name contains `VLAN`.
-IP and MAC addresses are not read as numbers. It errs on the side of finding
+IP and MAC addresses are not read as numbers, nor are fields such as `mtu` or
+`admin_status` of those tables. A name followed by a smaller number
+(`Vlan100-2`, `Vlan100 - 3rd floor`) still counts. It errs on the side of finding
 too much. If any such row is not one of the members the delete removes, or
 someone changed the VLAN's row or a member's tagging mode, the delete is
 blocked. It fails closed: nothing is written, the claim stays, and the
@@ -209,7 +211,10 @@ The rest of the generation is applied as usual.
 - A row of another claim of the operator (for example the VLAN interface of an
   `L3Interface`) blocks the delete until that claim is gone. When both objects
   are deleted together, the generation deletes the VLAN interface first and the
-  VLAN after it.
+  VLAN after it. The VLAN interface is not deleted while the VLAN's row holds
+  layer-3 settings of someone else (for example `dhcp_servers`,
+  `dhcpv6_servers` or `proxy_arp`): only `vlanid`, `mtu`, `admin_status`,
+  `description` and `members@` do not depend on it.
 - For any other row (a member someone else added, a VLAN interface, an L2VNI
   mapping, a DHCP relay, an MSTP instance, an ACL rule), remove the reference,
   or delete the VLAN by hand.
@@ -249,15 +254,15 @@ the switch:
    data plane of the whole switch** until the service is back, and restarts the
    services that depend on it.
 
-Ownership of a row ends once the agent has seen it missing: on two
-observations at least five seconds apart (and on every one in between), outside
-a transaction in flight, and while CONFIG_DB is initialized
-(`CONFIG_DB_INITIALIZED` is `1`, so a config reload does not end it). If someone
-deletes the VLAN or one of the operator's members and creates it again, and the
-agent saw it missing that way in between, the row is theirs: a later delete
-leaves it. If the `SwitchVLAN` still lists it, the next generation that writes
-it owns it again. A row deleted and created again between observations stays
-the operator's.
+Ownership of a row ends once the agent has seen it missing, in an observation
+outside a transaction in flight, while CONFIG_DB is initialized
+(`CONFIG_DB_INITIALIZED` is `1`: a config reload sets it only once CONFIG_DB is
+loaded again, so a reload does not end ownership). If someone deletes the VLAN
+or one of the operator's members and creates it again, and the agent saw it
+missing that way in between, the row is theirs: a later delete leaves it. If
+the `SwitchVLAN` still lists it, the next generation that writes it owns it
+again. A row deleted and created again between two observations stays the
+operator's.
 
 The `SwitchVLAN` itself is gone at once (it has no finalizer for this); the
 switch removes the VLAN with the generation after that. With `Additive`,
