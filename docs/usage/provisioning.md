@@ -623,12 +623,24 @@ well, in any state: kube-apiserver sets its requester from the switch's
 client certificate, so it shows that a certificate of the generation is in
 use even after kube's CSR cleaner removed the issued enrollment request (an
 hour after issuing), as after an outage of the approver of more than an
-hour. If the cleaner removed the renewal request too, nothing shows the
+hour. This relies on only the switch's client certificate (or a cluster
+admin impersonating it) being able to authenticate as a user `switch:*`
+in the group `sonic-operator:switches`. An OIDC or webhook authenticator
+configured without a username prefix could issue such a user name to
+someone else, whose renewal request would then keep a withdrawn generation
+enrolled; prefix the user names of such authenticators. If the cleaner
+removed the renewal request too, nothing shows the
 certificate any more and the generation is taken back: the switch's
 certificate loses its access until the switch enrolls again. A request can also be approved and issued between that check
 and the status write that takes the generation back: the approver checks
 again after the write and, before it removes any access, records the
-generation again if such a request shows up. One approved after the second
+generation again if such a request shows up, raising an
+`EnrollmentGrantRestored` event. If this second check fails (kube-apiserver
+unavailable, for example), it is retried for a few seconds; if it still
+fails, the withdrawal stands and an `EnrollmentGrantRecheckFailed` warning
+says so: if the switch uses a certificate of that generation, reopen its
+enrollment window (`spec.enrollment.reopenWindow`) so that it enrolls
+again. One approved after the second
 check is granted by its own reconcile, which records the generation and
 writes the access again; the switch access controller may remove the access
 for that moment in between. The opposite case is kept on purpose: when

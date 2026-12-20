@@ -17,6 +17,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -650,7 +651,11 @@ func (r *CSRApproverReconciler) otherRequestMayBeIssued(ctx context.Context, sw 
 // status patch. So withdrawGrant lists again after the patch and, before it
 // removes any access, restores the generation if such a request now shows
 // up, or leaves it if someone recorded it again meanwhile
-// (restoreWithdrawnGrant, kubermatic-labs/sonic-operator#208). One issued
+// (restoreWithdrawnGrant, kubermatic-labs/sonic-operator#208). The re-check
+// is retried inline with a short backoff, since a retry of the reconcile
+// finds no marker and would not check again; if it still fails, the
+// withdrawal stands and an EnrollmentGrantRecheckFailed warning names the
+// manual step. One issued
 // after this second list is still granted by its own reconcile, which
 // records the generation and writes the access again.
 func (r *CSRApproverReconciler) withdrawGrant(ctx context.Context, sw *api.Switch, csr *certificatesv1.CertificateSigningRequest) error {
@@ -691,9 +696,20 @@ func (r *CSRApproverReconciler) withdrawGrant(ctx context.Context, sw *api.Switc
 	if withdrawn == nil {
 		return nil
 	}
-	kept, err := r.restoreWithdrawnGrant(ctx, sw, csr, withdrawn)
-	if err != nil {
-		return fmt.Errorf("checking again whether the enrolled generation of switch %q taken back for request %s is in use: %w", sw.Name, csr.Name, err)
+	// The withdrawal is written and the marker gone: a retry of this
+	// reconcile would not check again, so the re-check is retried here.
+	var kept bool
+	var recheckErr error
+	_ = wait.ExponentialBackoffWithContext(ctx, restoreRecheckBackoff, func(ctx context.Context) (bool, error) {
+		kept, recheckErr = r.restoreWithdrawnGrant(ctx, sw, csr, withdrawn)
+		return recheckErr == nil, nil
+	})
+	if recheckErr != nil {
+		logf.FromContext(ctx).Error(recheckErr, "Checking again whether a withdrawn enrolled generation is in use failed; the withdrawal stands",
+			"csr", csr.Name, "switch", sw.Name, "provisioningGeneration", withdrawn.ProvisioningGeneration)
+		r.event(sw, corev1.EventTypeWarning, "EnrollmentGrantRecheckFailed",
+			"Provisioning generation %d, recorded for CertificateSigningRequest %s, was taken back, and the check whether another request of the generation got a certificate meanwhile failed: %v. If the switch uses a certificate of generation %d, its access is removed; reopen its enrollment window (spec.enrollment.reopenWindow) so that it enrolls again",
+			withdrawn.ProvisioningGeneration, csr.Name, recheckErr, withdrawn.ProvisioningGeneration)
 	}
 	if kept {
 		return nil
@@ -708,6 +724,10 @@ func (r *CSRApproverReconciler) withdrawGrant(ctx context.Context, sw *api.Switc
 	}
 	return nil
 }
+
+// restoreRecheckBackoff spaces the attempts of withdrawGrant's re-check
+// (restoreWithdrawnGrant): five within about three seconds.
+var restoreRecheckBackoff = wait.Backoff{Duration: 200 * time.Millisecond, Factor: 2, Steps: 5}
 
 // restoreWithdrawnGrant runs after withdrawGrant set the enrolled generation
 // w.ProvisioningGeneration of Switch sw back for request csr, and before it
@@ -730,7 +750,7 @@ func (r *CSRApproverReconciler) restoreWithdrawnGrant(ctx context.Context, sw *a
 		if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(sw), current); err != nil {
 			return client.IgnoreNotFound(err)
 		}
-		if current.UID != sw.UID || current.Spec.ProvisioningGeneration != w.ProvisioningGeneration {
+		if current.UID != sw.UID || !current.DeletionTimestamp.IsZero() || current.Spec.ProvisioningGeneration != w.ProvisioningGeneration {
 			return nil
 		}
 		switch current.Status.EnrolledProvisioningGeneration {
@@ -760,6 +780,9 @@ func (r *CSRApproverReconciler) restoreWithdrawnGrant(ctx context.Context, sw *a
 	if restored {
 		logf.FromContext(ctx).Info("Restored the enrolled generation taken back for a request that got no certificate: another request of the generation got one meanwhile",
 			"csr", csr.Name, "other", other, "switch", sw.Name, "provisioningGeneration", w.ProvisioningGeneration)
+		r.event(sw, corev1.EventTypeNormal, "EnrollmentGrantRestored",
+			"Provisioning generation %d was taken back for CertificateSigningRequest %s, which got no certificate, and is recorded again: %s shows that a certificate of the generation was or may still be issued. Its access stays",
+			w.ProvisioningGeneration, csr.Name, other)
 	}
 	return kept, nil
 }

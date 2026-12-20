@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -1579,6 +1580,74 @@ var _ = Describe("Switch API access", Ordered, func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(conditionTypes(getCSR(r0))).To(ConsistOf(certificatesv1.CertificateDenied))
 		keepsGrant(s, s.name)
+		Expect(recorder.has(s.name, "EnrollmentGrantRestored")).To(BeTrue())
+	})
+
+	// kubermatic-labs/sonic-operator#208 (review of PR 216): once the
+	// withdrawal is written the marker is gone, so a retry of the reconcile
+	// would not check again. The re-check is retried inline; if it keeps
+	// failing, the withdrawal stands and a warning names the manual step.
+	It("retries the re-check after a withdrawal inline, and reports it when it keeps failing", func() {
+		for _, c := range []struct {
+			name, addr string
+			// failures is how many re-check lists fail; -1 for all.
+			failures int32
+		}{
+			{"access-recheck-retried", "198.51.100.138", 2},
+			{"access-recheck-failed", "198.51.100.139", -1},
+		} {
+			s := newSwitch(c.name, c.addr, "")
+			r0 := grantedNotApproved(s)
+			reopen(s.name, "again")
+			r1 := enroll(s)
+			Expect(r1).NotTo(Equal(r0), c.name)
+
+			checking := *approver
+			var withdrawn atomic.Bool
+			var failed atomic.Int32
+			checking.Client = interceptor.NewClient(approverClient, interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					if err := cl.SubResource(sub).Patch(ctx, obj, patch, opts...); err != nil {
+						return err
+					}
+					if sw, ok := obj.(*api.Switch); ok && sub == "status" && sw.Name == s.name && sw.Status.EnrolledProvisioningGeneration == 0 &&
+						withdrawn.CompareAndSwap(false, true) {
+						// R1 is issued between the list and the patch.
+						decide(r1, certificatesv1.CertificateApproved)
+						issue(r1)
+					}
+					return nil
+				},
+			})
+			checking.APIReader = interceptor.NewClient(approverClient, interceptor.Funcs{
+				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*certificatesv1.CertificateSigningRequestList); ok && withdrawn.Load() &&
+						(c.failures < 0 || failed.Load() < c.failures) {
+						failed.Add(1)
+						return apierrors.NewServiceUnavailable("kube-apiserver is unavailable")
+					}
+					return cl.List(ctx, list, opts...)
+				},
+			})
+			reopen(s.name, "once-more")
+			_, err := checking.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: r0}})
+			Expect(err).NotTo(HaveOccurred(), c.name)
+			Expect(conditionTypes(getCSR(r0))).To(ConsistOf(certificatesv1.CertificateDenied), c.name)
+			if c.failures >= 0 {
+				Expect(failed.Load()).To(Equal(c.failures), c.name)
+				keepsGrant(s, c.name)
+				Expect(recorder.has(s.name, "EnrollmentGrantRestored")).To(BeTrue(), c.name)
+				Expect(recorder.has(s.name, "EnrollmentGrantRecheckFailed")).To(BeFalse(), c.name)
+				continue
+			}
+			Expect(failed.Load()).To(BeNumerically(">", 1), c.name)
+			sw := getSwitch(s.name)
+			Expect(sw.Status.EnrolledProvisioningGeneration).To(BeZero(), c.name)
+			Expect(sw.Status.PendingEnrollmentGrant).To(BeNil(), c.name)
+			Expect(recorder.has(s.name, "EnrollmentGrantRecheckFailed")).To(BeTrue(), c.name)
+			Expect(recorder.notes(s.name, "EnrollmentGrantRecheckFailed")).To(ContainElement(ContainSubstring("spec.enrollment.reopenWindow")), c.name)
+			Expect(recorder.has(s.name, "EnrollmentGrantWithdrawn")).To(BeTrue(), c.name)
+		}
 	})
 
 	// kubermatic-labs/sonic-operator#196, item 1: a marked request that was
