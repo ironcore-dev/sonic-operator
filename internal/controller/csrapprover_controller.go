@@ -584,11 +584,21 @@ func (r *CSRApproverReconciler) reconcileDeleted(ctx context.Context, name strin
 	return errors.Join(errs...)
 }
 
-// otherRequestMayBeIssued returns the name of an enrollment request of
-// Switch sw other than the one with UID except that asks for sw's identity at
-// generation gen and for which a certificate was or may still be issued
-// (certificateMayBeIssued), or "". It lists uncached: an approval or a
-// certificate may be newer than the cache.
+// otherRequestMayBeIssued returns the name of a request other than the one
+// with UID except that shows a certificate of Switch sw's identity at
+// generation gen was or may still be issued, or "":
+//   - an enrollment request of sw that asks for that identity and for which
+//     a certificate was or may still be issued (certificateMayBeIssued);
+//   - sw's renewal request (RenewalCSRName) from that identity, in any state.
+//     kube-apiserver sets its spec.username from the requester's
+//     credentials, so the switch holds a certificate of the identity, even
+//     when the enrollment request it was issued for is gone: kube's CSR
+//     cleaner removes an issued request after an hour, so after a long
+//     outage of the approver only the renewal shows it
+//     (kubermatic-labs/sonic-operator#208).
+//
+// It reads uncached: an approval, a certificate or a renewal may be newer
+// than the cache.
 func (r *CSRApproverReconciler) otherRequestMayBeIssued(ctx context.Context, sw *api.Switch, gen int64, except types.UID) (string, error) {
 	csrs := &certificatesv1.CertificateSigningRequestList{}
 	if err := r.APIReader.List(ctx, csrs, client.MatchingLabels{enrollment.CSRLabelEnrollment: "true"}); err != nil {
@@ -603,6 +613,19 @@ func (r *CSRApproverReconciler) otherRequestMayBeIssued(ctx context.Context, sw 
 		if certificateMayBeIssued(c) && asksForGeneration(enrollment.RequestedSwitchIdentities(c.Spec.Request), sw, gen) {
 			return c.Name, nil
 		}
+	}
+	renewal := &certificatesv1.CertificateSigningRequest{}
+	if err := r.APIReader.Get(ctx, client.ObjectKey{Name: enrollment.RenewalCSRName(sw.Name)}, renewal); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("reading the renewal request of switch %q: %w", sw.Name, err)
+	}
+	if renewal.UID == except || enrollment.ClassifyCSR(renewal, r.EnrollmentRequester) != enrollment.CSRRenewal {
+		return "", nil
+	}
+	if id, ok := enrollment.ParseSwitchUsername(renewal.Spec.Username); ok && id.Of(sw, gen) {
+		return renewal.Name, nil
 	}
 	return "", nil
 }
@@ -622,6 +645,14 @@ func (r *CSRApproverReconciler) otherRequestMayBeIssued(ctx context.Context, sw 
 // another request of the switch's identity at that generation still exists
 // and has, or may still get, a certificate (otherRequestMayBeIssued): then
 // only the marker is removed.
+//
+// A request can be approved and issued between that uncached list and the
+// status patch. So withdrawGrant lists again after the patch and, before it
+// removes any access, restores the generation if such a request now shows
+// up, or leaves it if someone recorded it again meanwhile
+// (restoreWithdrawnGrant, kubermatic-labs/sonic-operator#208). One issued
+// after this second list is still granted by its own reconcile, which
+// records the generation and writes the access again.
 func (r *CSRApproverReconciler) withdrawGrant(ctx context.Context, sw *api.Switch, csr *certificatesv1.CertificateSigningRequest) error {
 	if sw == nil {
 		return nil
@@ -660,6 +691,13 @@ func (r *CSRApproverReconciler) withdrawGrant(ctx context.Context, sw *api.Switc
 	if withdrawn == nil {
 		return nil
 	}
+	kept, err := r.restoreWithdrawnGrant(ctx, sw, csr, withdrawn)
+	if err != nil {
+		return fmt.Errorf("checking again whether the enrolled generation of switch %q taken back for request %s is in use: %w", sw.Name, csr.Name, err)
+	}
+	if kept {
+		return nil
+	}
 	logf.FromContext(ctx).Info("Took back the enrolled generation recorded for an enrollment request that was denied, failed or deleted before a certificate was issued for it",
 		"csr", csr.Name, "switch", sw.Name, "provisioningGeneration", withdrawn.ProvisioningGeneration, "enrolledProvisioningGeneration", withdrawn.PreviousEnrolledProvisioningGeneration)
 	r.event(sw, corev1.EventTypeWarning, "EnrollmentGrantWithdrawn",
@@ -669,6 +707,61 @@ func (r *CSRApproverReconciler) withdrawGrant(ctx context.Context, sw *api.Switc
 		return fmt.Errorf("removing the access of switch %q granted for request %s: %w", sw.Name, csr.Name, err)
 	}
 	return nil
+}
+
+// restoreWithdrawnGrant runs after withdrawGrant set the enrolled generation
+// w.ProvisioningGeneration of Switch sw back for request csr, and before it
+// removes the access. It lists again (otherRequestMayBeIssued); if another
+// request now shows that a certificate of the generation was or may still be
+// issued, and the Switch is still as the withdrawal left it (same object, at
+// that generation, the previous generation enrolled, no marker), it records
+// the generation again. kept reports that the Switch is enrolled at the
+// generation again, restored here or by a grant meanwhile: its access stays.
+// Otherwise the withdrawal stands.
+func (r *CSRApproverReconciler) restoreWithdrawnGrant(ctx context.Context, sw *api.Switch, csr *certificatesv1.CertificateSigningRequest, w *api.PendingEnrollmentGrant) (kept bool, err error) {
+	other, err := r.otherRequestMayBeIssued(ctx, sw, w.ProvisioningGeneration, csr.UID)
+	if err != nil {
+		return false, err
+	}
+	var restored bool
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		kept, restored = false, false
+		current := &api.Switch{}
+		if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(sw), current); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if current.UID != sw.UID || current.Spec.ProvisioningGeneration != w.ProvisioningGeneration {
+			return nil
+		}
+		switch current.Status.EnrolledProvisioningGeneration {
+		case w.ProvisioningGeneration:
+			// A grant of the generation recorded it again meanwhile, and
+			// wrote its access.
+			kept = true
+			return nil
+		case w.PreviousEnrolledProvisioningGeneration:
+		default:
+			return nil
+		}
+		if other == "" || current.Status.PendingEnrollmentGrant != nil {
+			return nil
+		}
+		original := current.DeepCopy()
+		current.Status.EnrolledProvisioningGeneration = w.ProvisioningGeneration
+		if err := r.Status().Patch(ctx, current, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
+			return err
+		}
+		kept, restored = true, true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	if restored {
+		logf.FromContext(ctx).Info("Restored the enrolled generation taken back for a request that got no certificate: another request of the generation got one meanwhile",
+			"csr", csr.Name, "other", other, "switch", sw.Name, "provisioningGeneration", w.ProvisioningGeneration)
+	}
+	return kept, nil
 }
 
 // grant records the enrolled generation on the Switch and writes its RBAC.
