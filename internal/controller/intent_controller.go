@@ -3020,6 +3020,15 @@ func (u *portUse) routes(ext *api.External, sw, port string) bool {
 // attachment a Subnet can never get (its VPC does not select the switch)
 // blocks nobody.
 //
+// A member of a hold (a released SwitchVLAN in Observe policy without a
+// controller, such as the placeholder of a deleted Subnet) does not refuse a
+// port to a Subnet whose VPC already has it: another Subnet of the same VPC
+// records the port on the switch (recordedInVPC). The hold still lists the
+// port, so the release group removes it from the held VLAN; it only stops
+// refusing it to the VPC that is in that VLAN with it anyway
+// (kubermatic-labs/sonic-operator#132). An untagged member still refuses an
+// untagged claim, and every other VPC is refused as before.
+//
 //nolint:gocyclo // One case per kind of use.
 func (u *portUse) conflict(claim portClaim, sw, port string) string {
 	owner := claim.owner.GetUID()
@@ -3042,11 +3051,14 @@ func (u *portUse) conflict(claim portClaim, sw, port string) string {
 			continue
 		}
 		o, intent := u.index.owner(v)
+		held := isHold(v)
 		for _, m := range v.Spec.Members {
 			if m.InterfaceName != port {
 				continue
 			}
 			switch {
+			case held && !claim.routed && !(claim.untagged && m.TaggingMode == "untagged") && u.recordedInVPC(claim.vpc, owner, sw, port):
+				continue
 			case claim.routed:
 				return fmt.Sprintf("%s is a member of VLAN %d (SwitchVLAN %s)", port, v.Spec.VLANID, v.Name)
 			case !intent || o.kind != intentKindSubnet:
@@ -3098,6 +3110,28 @@ func (u *portUse) conflict(claim portClaim, sw, port string) string {
 		}
 	}
 	return ""
+}
+
+// isHold reports whether v is a hold: a released SwitchVLAN (it carries a
+// release annotation) in Observe policy and without a controller.
+func isHold(v *api.SwitchVLAN) bool {
+	return releaseMarked(v) && metav1.GetControllerOf(v) == nil && v.Spec.ManagementPolicy == api.VLANManagementPolicyObserve
+}
+
+// recordedInVPC reports whether a Subnet of VPC vpc other than owner records
+// port on switch sw in its member record.
+func (u *portUse) recordedInVPC(vpc string, owner types.UID, sw, port string) bool {
+	for _, rec := range u.records {
+		if rec.subnet == owner || rec.sw != sw || u.vpcOf[rec.subnet] != vpc {
+			continue
+		}
+		for _, m := range rec.members {
+			if m.InterfaceName == port {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // memberDecision is what checkMembers decided for the Subnet's SwitchVLANs.

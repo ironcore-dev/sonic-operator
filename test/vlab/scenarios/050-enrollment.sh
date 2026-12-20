@@ -48,6 +48,25 @@ vlab::log "${SL_SW} (${SL_IP}): enrolling from first boot; ${SL_OTHERS[*]} stay 
 sl::first_boot
 identity="$(sl::identity)"
 
+# The approver counts an enrollment request as used only once the signer
+# issued its certificate (kubermatic-labs/sonic-operator#196). With the real
+# signer of the lab: the switch's enrollment request of this generation
+# carries a certificate for exactly its identity (the common name), the grant
+# marker is gone, and nothing was taken back.
+csr_json="$(kubectl get csr -l sonic.k8c.io/enrollment=true -o json)"
+issued="$(jq -r --arg sw "${SL_SW}" '[.items[] | select(.metadata.annotations["sonic.k8c.io/switch"] == $sw)
+  | select(.status.certificate != null and .status.certificate != "") | .metadata.name] | length' <<<"${csr_json}")"
+[[ "${issued}" -ge 1 ]] || vlab::die "${SL_SW}: no enrollment request of the switch carries an issued certificate"
+cn="$(jq -r --arg sw "${SL_SW}" '[.items[] | select(.metadata.annotations["sonic.k8c.io/switch"] == $sw)
+  | select(.status.certificate != null and .status.certificate != "")] | sort_by(.metadata.creationTimestamp) | last | .status.certificate' <<<"${csr_json}" |
+  base64 -d | openssl x509 -noout -subject -nameopt multiline | awk -F' = ' '/commonName/ {print $2}')"
+[[ "${cn}" == "${identity}" ]] || vlab::die "${SL_SW}: the issued enrollment certificate is for '${cn}', want ${identity}"
+pending="$(sl::switch_field "${SL_SW}" '{.status.pendingEnrollmentGrant}')"
+[[ -z "${pending}" ]] || vlab::die "${SL_SW}: the grant marker stays after the certificate was issued: ${pending}"
+withdrawn="$(kubectl get events -A --field-selector "involvedObject.name=${SL_SW},reason=EnrollmentGrantWithdrawn" -o name 2>/dev/null | wc -l)"
+[[ "${withdrawn}" -eq 0 ]] || vlab::die "${SL_SW}: the approver took back the grant of an issued enrollment certificate"
+vlab::log "${SL_SW}: the enrollment certificate for ${identity} was issued, its grant marker is cleared, and nothing was taken back"
+
 # The switchlet, not the manager, reports the SwitchConfig now.
 gen="$(sl::sc_generation "${SL_SW}")"
 sl::vrf "${SL_SW}" "${P}" "${VRF}"

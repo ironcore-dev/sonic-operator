@@ -849,6 +849,16 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	// a link or neighbor is down would roll back and latch the generation.
 	resave := txn.IsWithin(ctx) && record != nil && p.Activate == nil && p.BufferProof == nil && !reapply &&
 		reflect.DeepEqual(record.Fields, p.Desired) && networkSubset(db, p.Desired)
+	// A kind whose checks need a SONiC container is refused before anything
+	// is written when container access is off: written without them it
+	// would be confirmed and saved unverified (a StaticRoute, a BGPPeer
+	// created down, BGP fields already in CONFIG_DB) or fail only at its
+	// activation (DHCPRelay). Recovery and a resave write nothing new. The
+	// other container kinds are refused by their own preflight, which needs
+	// the container. A planner of a test (planNetwork) fakes the checks.
+	if needs := ContainerKinds[r.Kind]; needs != "" && uncheckedWithoutContainer[r.Kind] && m.planNetwork == nil && !resave && !containerChecksOn(ctx) {
+		return fail("network preflight failed: nothing written: " + r.Kind + " is checked through " + needs + ", which " + ErrContainerAccessOff.Error())
+	}
 	if record == nil && p.AdoptNeedsContainer && !containerAccessOn(ctx) {
 		return fail("network preflight failed: adopting the existing " + p.Identity + " needs teamd's min_links: " + ErrContainerAccessOff.Error())
 	}

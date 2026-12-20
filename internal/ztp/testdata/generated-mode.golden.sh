@@ -41,13 +41,40 @@ systemctl enable --now sonic-operator-onie-install.service
 config hostname 'switch-1.lab.example'
 # Persist only the hostname. Saving the whole running configuration would also
 # write a SwitchConfig generation that is applied but not confirmed yet, and a
-# rollback would then not undo it after a reboot.
-python3 - 'switch-1.lab.example' <<'EOF'
-import json, os, sys
+# rollback would then not undo it after a reboot. A running agent saves the
+# running configuration only while it holds the save lock in its host
+# unit directory; the script holds it too, so neither puts back what the other
+# just saved.
+python3 - 'switch-1.lab.example' '/var/lib/sonic-operator-host-units/.config-save.lock' <<'EOF'
+import fcntl, json, os, sys, time
 path, hostname = "/etc/sonic/config_db.json", sys.argv[1]
-with open(path) as f:
+lock = sys.argv[2] if len(sys.argv) > 2 else ""
+def fail(message):
+    sys.exit("sonic-operator: " + message + "; the hostname is not saved and enrollment does not start; run the script again once fixed")
+# Without the directory no agent that takes the lock has run.
+if lock and os.path.isdir(os.path.dirname(lock)):
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    deadline = time.monotonic() + 120
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() > deadline:
+                fail("the agent's save lock " + lock + " is still held after 120s")
+            time.sleep(0.05)
+try:
+    f = open(path)
+except FileNotFoundError:
+    fail(path + " does not exist: the switch has no saved configuration to add the hostname to (restore it, for example by saving the running configuration while no sonic-operator change is pending)")
+with f:
     before = os.fstat(f.fileno())
-    data = json.load(f)
+    try:
+        data = json.load(f)
+    except ValueError:
+        data = None
+if not isinstance(data, dict):
+    fail(path + " is not a saved configuration (not a JSON object)")
 meta = data.setdefault("DEVICE_METADATA", {}).setdefault("localhost", {})
 if meta.get("hostname") == hostname:
     sys.exit(0)

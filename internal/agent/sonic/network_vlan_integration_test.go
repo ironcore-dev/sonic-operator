@@ -537,3 +537,75 @@ func (b *suiteBackend) has(key string) bool {
 	n, err := b.db.Exists(context.Background(), key).Result()
 	return err != nil || n == 1
 }
+
+// A rollback of a move whose wait for SONiC times out after it took the port
+// out of the new VLAN says exactly what it wrote and what it did not, not
+// that its outcome is uncertain, and finishes on retry
+// (kubermatic-labs/sonic-operator#178).
+func TestNetworkVLANRollbackOfAMoveReportsAWaitTimeout(t *testing.T) {
+	b, m, appl := networkVLANFixture(t, nil)
+	ctx := txn.Within(t.Context())
+	if err := networkVLANEnsure(ctx, m, networkVLANRequest(10, "Owned", "Ethernet0=untagged")); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := mustRunning(t, b)
+	g, err := m.NetworkTransactionGroup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := g.Snapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := networkVLANWrite(ctx, m, networkVLANRequest(10, "Owned"), networkVLANRequest(20, "Owned", "Ethernet0=untagged")); err != nil {
+		t.Fatal(err)
+	}
+	// SONiC keeps the port untagged in Vlan20.
+	if err := appl.HSet(ctx, "VLAN_TABLE:Vlan20", "admin_status", "up").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := appl.HSet(ctx, "VLAN_MEMBER_TABLE:Vlan20:Ethernet0", "tagging_mode", "untagged").Err(); err != nil {
+		t.Fatal(err)
+	}
+	wait := networkVLANMoveWait
+	networkVLANMoveWait = 500 * time.Millisecond
+	t.Cleanup(func() { networkVLANMoveWait = wait })
+	err = g.Restore(t.Context(), snap)
+	if err == nil {
+		t.Fatal("the restore finished although SONiC kept the port in Vlan20")
+	}
+	for _, want := range []string{
+		"did not take Ethernet0 in Vlan20 out",
+		"wrote nothing",
+		"written by this restore: VLAN_MEMBER|Vlan20|Ethernet0",
+		"not written yet: ",
+		"VLAN_MEMBER|Vlan10|Ethernet0",
+		"resumes from here on retry",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q lacks %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "uncertain") {
+		t.Errorf("error %q calls a known outcome uncertain", err)
+	}
+	if b.has("VLAN_MEMBER|Vlan20|Ethernet0") || b.has("VLAN_MEMBER|Vlan10|Ethernet0") {
+		t.Fatalf("running configuration: %v", mustRunning(t, b))
+	}
+	// Once SONiC took the port out, the retried restore finishes.
+	if err := appl.Del(ctx, "VLAN_MEMBER_TABLE:Vlan20:Ethernet0").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Restore(t.Context(), snap); err != nil {
+		t.Fatal(err)
+	}
+	after := mustRunning(t, b)
+	for _, key := range []string{"VLAN|Vlan10", "VLAN_MEMBER|Vlan10|Ethernet0", "VLAN_MEMBER|Vlan20|Ethernet0"} {
+		if !maps.Equal(before[key], after[key]) {
+			t.Errorf("%s = %v after the rollback, want %v", key, after[key], before[key])
+		}
+	}
+}

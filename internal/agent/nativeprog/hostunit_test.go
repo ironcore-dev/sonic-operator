@@ -368,6 +368,9 @@ func TestHostUnitWriteDoesNotWaitForReads(t *testing.T) {
 // address, nothing else.
 func TestHostUnitSetMAC(t *testing.T) {
 	h, s, ctx := hostUnits(t, func(_ string, argv []string, _ []byte) ([]byte, int, string) {
+		if len(argv) > 0 && argv[0] == "/bin/ip" {
+			return nil, 0, ""
+		}
 		if len(argv) != 4 || argv[0] != "/usr/bin/python3" || argv[2] != nativeprog.SetMACScript || argv[3] != "02:00:00:00:00:99" {
 			t.Errorf("argv %q", argv)
 		}
@@ -389,5 +392,129 @@ func TestHostUnitSetMAC(t *testing.T) {
 	u := s.Started()[0]
 	if !strings.HasPrefix(u.Name, "sonic-operator-host-write-python3-") || u.Props["PrivateNetwork"].Value() != false || u.Props["ProtectSystem"].Value() != "strict" {
 		t.Errorf("unit %s: %v", u.Name, u.Props)
+	}
+	// It ignores SIGTERM until its three 5 s steps ended: its own stop
+	// timeout, not the host's default, bounds when systemd sends SIGKILL.
+	if got := u.Props["TimeoutStopUSec"].Value(); got != uint64(20e6) {
+		t.Errorf("TimeoutStopUSec %v, want 20 s", got)
+	}
+	if err := h.Run(ctx, []string{"ip", "link", "set", "dev", "eth0", "up"}, nil, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := s.Started()[1].Props["TimeoutStopUSec"]; ok {
+		t.Errorf("ip unit has TimeoutStopUSec %v", v)
+	}
+}
+
+// The host unit directory is the agent's own: a shared directory is refused,
+// and an existing directory is never made private when it holds files or
+// has a sticky bit, so a misconfigured flag cannot change /tmp or /var/lib.
+func TestHostUnitDirectoryMustBeTheAgents(t *testing.T) {
+	for _, p := range []string{"/tmp", "/var/lib", "/var/tmp", "/etc/sonic", "/run"} {
+		if _, err := nativeprog.NewHostUnits(nativeprog.HostDir{Container: p, Host: p}); err == nil || !strings.Contains(err.Error(), "shared system directory") {
+			t.Errorf("%s: %v", p, err)
+		}
+		if _, err := nativeprog.NewHostUnits(nativeprog.HostDir{Container: "/var/lib/sonic-operator-host-units-test-nonexistent/x", Host: p}); err == nil {
+			t.Errorf("host %s accepted", p)
+		}
+	}
+
+	base := t.TempDir()
+	// A shared directory: other files, mode 0755. Refused and unchanged.
+	shared := filepath.Join(base, "shared")
+	if err := os.Mkdir(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	foreign := filepath.Join(shared, "sonic-operator-host-foreign")
+	if err := os.WriteFile(foreign, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nativeprog.NewHostUnits(nativeprog.HostDir{Container: shared, Host: shared}); err == nil || !strings.Contains(err.Error(), "not empty") {
+		t.Errorf("shared directory: %v", err)
+	}
+	if info, _ := os.Stat(shared); info.Mode().Perm() != 0o755 {
+		t.Errorf("shared directory mode changed to %s", info.Mode())
+	}
+	if _, err := os.Stat(foreign); err != nil {
+		t.Errorf("foreign file: %v", err)
+	}
+
+	// A sticky directory (as /tmp), even empty: refused and unchanged.
+	sticky := filepath.Join(base, "sticky")
+	if err := os.Mkdir(sticky, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sticky, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nativeprog.NewHostUnits(nativeprog.HostDir{Container: sticky, Host: sticky}); err == nil {
+		t.Errorf("sticky directory accepted")
+	}
+	if info, _ := os.Stat(sticky); info.Mode()&os.ModeSticky == 0 {
+		t.Errorf("sticky bit removed: %s", info.Mode())
+	}
+
+	// A link to a directory: refused.
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(shared, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nativeprog.NewHostUnits(nativeprog.HostDir{Container: link, Host: link}); err == nil {
+		t.Errorf("link accepted")
+	}
+
+	// An empty directory a container runtime created (0755): made private.
+	fresh := filepath.Join(base, "fresh")
+	if err := os.Mkdir(fresh, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(fresh, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nativeprog.NewHostUnits(nativeprog.HostDir{Container: fresh, Host: fresh}); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := os.Stat(fresh); info.Mode().Perm() != 0o700 {
+		t.Errorf("fresh directory mode %s", info.Mode())
+	}
+	// The agent's own directory, 0700 with files: used as it is.
+	if err := os.WriteFile(filepath.Join(fresh, ".input-1"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nativeprog.NewHostUnits(nativeprog.HostDir{Container: fresh, Host: fresh}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// sonic-cfggen renders, as root, only a template of the host or a file
+// InputFile wrote: not another unit's stdin or output in the directory.
+func TestHostUnitTemplateIsAnInputFile(t *testing.T) {
+	h, s, ctx := hostUnits(t, func(string, []string, []byte) ([]byte, int, string) { return nil, 0, "" })
+	dir := h.Dir().Container
+	unitDir := filepath.Join(dir, "sonic-operator-host-python3-0000000000000000.service")
+	if err := os.Mkdir(unitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{
+		filepath.Join(unitDir, "stdin"),
+		filepath.Join(unitDir, ".input-1"),
+		filepath.Join(dir, "stdin"),
+		filepath.Join(dir, "x.input-1"),
+		dir + "/./.input-1",
+		dir + "/.input-1/../stdin",
+		dir,
+	} {
+		if err := h.Run(ctx, []string{"sonic-cfggen", "-j", "/dev/stdin", "-t", p}, nil, &bytes.Buffer{}); !errors.Is(err, nativeprog.ErrNotAllowed) {
+			t.Errorf("template %s: %v", p, err)
+		}
+	}
+	if len(s.Started()) != 0 {
+		t.Errorf("started %v", s.Started())
+	}
+	if !h.Allowed([]string{"sonic-cfggen", "-j", "/dev/stdin", "-t", filepath.Join(dir, ".input-1")}) {
+		t.Errorf("input file refused")
 	}
 }

@@ -10,8 +10,10 @@
 #                          the numeric prefix and .sh, or the full file name)
 #
 # A scenario exits 0 on pass, 77 on skip and anything else on failure. The
-# run fails if any scenario fails. A summary is printed and, inside GitHub
-# Actions, appended to the job summary.
+# run fails if any scenario fails. Every scenario runs under a timeout of
+# VLAB_SCENARIO_TIMEOUT seconds, or longer if the scenario asks for more with
+# a line "# vlab-scenario-timeout: SECONDS". A summary is printed and, inside
+# GitHub Actions, appended to the job summary.
 
 set -euo pipefail
 
@@ -60,9 +62,11 @@ for f in "${selected[@]}"; do
   name="$(scenario_name "${f}")"
   log="${VLAB_ARTIFACTS_DIR}/scenarios/${name}.log"
   vlab::log "=== scenario ${name}"
+  limit="$(sed -n 's/^# vlab-scenario-timeout: \([0-9][0-9]*\)$/\1/p' "${f}" | head -n 1)"
+  ((${limit:-0} > VLAB_SCENARIO_TIMEOUT)) || limit="${VLAB_SCENARIO_TIMEOUT}"
   start=${SECONDS}
   set +e
-  timeout --foreground "${VLAB_SCENARIO_TIMEOUT}" bash "${f}" 2>&1 | tee "${log}"
+  timeout --foreground "${limit}" bash "${f}" 2>&1 | tee "${log}"
   rc=${PIPESTATUS[0]}
   set -e
   duration=$((SECONDS - start))

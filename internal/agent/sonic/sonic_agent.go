@@ -407,6 +407,12 @@ func (m *SonicAgent) saveConfigLocked(ctx context.Context) *agent.Status {
 	if err := ctx.Err(); err != nil {
 		return errors.NewErrorStatus(errors.SERVER_ERROR, err.Error())
 	}
+	// Nothing is saved while the ZTP script rewrites the saved file.
+	unlock, err := m.lockConfigSave(ctx)
+	if err != nil {
+		return errors.NewErrorStatus(errors.SERVER_ERROR, "config not saved: "+err.Error())
+	}
+	defer unlock()
 	if m.saveConfig != nil {
 		return m.saveConfig(ctx)
 	}

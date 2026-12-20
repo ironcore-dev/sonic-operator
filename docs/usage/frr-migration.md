@@ -149,6 +149,12 @@ To migrate forward again, edit the same resource to `mode: Unified`, remove the 
 - After metadata has changed, the original preflight digest may no longer match current state. Recovery of the original journal entry does not need fresh approval and does not replace the recorded digest with a newly edited one.
 - Recovery still requires all write gates, including `--allow-frr-migration`, and `managementPolicy: Manage`. Disabling a gate blocks recovery and keeps the finalizer.
 
+### The bgp.service start limit
+
+SONiC lets systemd start `bgp.service` at most 3 times in 20 minutes. Each transition restarts it once, and so does each recovery, so a forward and a reverse migration within 20 minutes, together with any other restart of `bgp` in that window, can exhaust the limit. systemd then refuses the start and `bgp.service` stays stopped.
+
+The agent reports this as `BGPServiceStartLimitHit` (in the activation or recovery error, and as `preflightReason` when a preflight finds `bgp.service` stopped by the limit), with the limit and the latest time systemd allows another start. Recovery stays blocked until then. The agent does not reset the host's limit itself; run `systemctl reset-failed bgp` on the switch to allow a start at once. systemd does not expose how many starts are left, so the agent cannot refuse a migration up front for the limit. Leave 20 minutes between transitions to be safe.
+
 ### Deletion
 
 Deleting the resource orphans the device configuration after any pending recovery completes. It does not revert the framework. Do not remove the finalizer to bypass an uncertain restart or save.

@@ -528,13 +528,14 @@ spec:
                   recorded for an enrollment certificate request that is not approved
                   yet: the approver records it, and writes the identity's access, just
                   before it approves the request. If the request is denied, fails or is
-                  deleted instead without having been approved (the approver restarted
-                  in between and the request no longer passes its checks, or someone
-                  else denied or deleted it), enrolledProvisioningGeneration is set back,
-                  so that it never names a generation for which no certificate was
-                  issued. It is removed once the request is approved, denied, failed or
-                  deleted; a request approved by anyone keeps the generation. It is
-                  written only while the CSR approver is enabled.
+                  deleted before a certificate was issued for it (the approver restarted
+                  in between and the request no longer passes its checks, someone else
+                  denied or deleted it, or the signer failed it after its approval),
+                  enrolledProvisioningGeneration is set back, so that it never names a
+                  generation for which no certificate was issued. It is removed once the
+                  request is approved, denied, failed or deleted; a request for which a
+                  certificate was issued keeps the generation. It is written only while
+                  the CSR approver is enabled.
                 properties:
                   certificateSigningRequest:
                     description: CertificateSigningRequest is the name of the request.

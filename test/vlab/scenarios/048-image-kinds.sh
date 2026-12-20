@@ -16,6 +16,12 @@
 # what they created; the lab's interface configuration of the member port is
 # restored.
 #
+# A SwitchStaticRoute, whose checks need the bgp container (FRR's route
+# state) but whose preflight does not, is refused before anything is written:
+# its generation fails (the manager's observation already needs the
+# container; the agent refuses the write itself as well), and STATIC_ROUTE
+# never gets the route (kubermatic-labs/sonic-operator#159).
+#
 # MLAG needs two leaves and EVPN needs FRR in unified mode (frrcfgd) and
 # container access; the small topology has one leaf and the lab runs FRR in
 # separated mode, so neither is covered here.
@@ -35,6 +41,8 @@ P="vlab-045"
 LAG="PortChannel45"
 LO="Loopback45"
 LO_ADDR="198.51.100.45/32"
+ROUTE="203.0.113.48/32"
+ROUTE_VIA="198.51.100.48"
 
 grep -q -- '--switchconfig-ownership' <<<"${VLAB_MANAGER_ARGS}" ||
   vlab::skip "needs VLAB_MANAGER_ARGS with --enable-switchconfig-compiler --deliver-switchconfig --switchconfig-ownership --observe-only=false --allow-network-config"
@@ -66,6 +74,7 @@ dump() {
   kubectl get switchconfig -n "${SC_NAMESPACE}" "${sw}" -o yaml >&2 || true
   kubectl get switchportchannel "${P}-lag" -o yaml >&2 || true
   kubectl get switchl3interface "${P}-lo" -o yaml >&2 || true
+  kubectl get switchstaticroute "${P}-route" -o yaml >&2 || true
   vlab::ssh "${ip}" "docker logs --tail 40 ${VLAB_AGENT_CONTAINER}" >&2 || true
 }
 wait_applied() { # GEN WHAT
@@ -80,8 +89,14 @@ key_exists() { [[ "$(cdb EXISTS "'$1'")" == "1" ]]; }
 work="$(mktemp -d)"
 seeded=0
 created=0
+route_created=0
 cleanup() {
   set +e
+  if ((route_created)); then
+    kubectl delete switchstaticroute "${P}-route" --ignore-not-found >/dev/null 2>&1
+    sleep 20
+    cdb DEL "'STATIC_ROUTE|default|${ROUTE}'" >/dev/null
+  fi
   if ((created)); then
     kubectl delete switchportchannel "${P}-lag" --ignore-not-found >/dev/null 2>&1
     kubectl delete switchl3interface "${P}-lo" --ignore-not-found >/dev/null 2>&1
@@ -206,3 +221,47 @@ gone() {
 vlab::wait_for 60 5 "the deletes" gone || { dump; vlab::die "${sw}: ${LAG} or ${LO} is still configured after its object was deleted"; }
 created=0
 vlab::log "${sw}: ${LAG} and ${LO} were applied with the published image and deleted again"
+
+# 5. A static route needs the bgp container for its checks. Without
+# container access its generation is refused before anything is written.
+route_key="STATIC_ROUTE|default|${ROUTE}"
+! key_exists "${route_key}" || vlab::die "${sw}: ${route_key} exists before the scenario"
+saved_before="$(vlab::ssh "${ip}" "sha256sum /etc/sonic/config_db.json" | tr -d '\r')"
+generation="$(sc_field '{.metadata.generation}')"
+route_created=1
+kubectl apply -f - >/dev/null <<EOF
+apiVersion: sonic.k8c.io/v1alpha1
+kind: SwitchStaticRoute
+metadata:
+  name: ${P}-route
+spec:
+  switchRef:
+    name: ${sw}
+  managementPolicy: Manage
+  prefix: ${ROUTE}
+  nextHops:
+    - address: ${ROUTE_VIA}
+EOF
+route_generation=""
+route_failed() {
+  local g
+  g="$(sc_field '{.metadata.generation}')"
+  [[ -n "${g}" && "${g}" != "${generation}" ]] || return 1
+  # Refused before the transaction (Configured False), or rolled back.
+  [[ "$(sc_field '{.status.failedGeneration}')" == "${g}" ]] ||
+    [[ "$(sc_field '{.status.attemptedGeneration}')" == "${g}" && "$(sc_field '{.status.conditions[?(@.type=="Configured")].status}')" == "False" ]] || return 1
+  route_generation="${g}"
+}
+vlab::wait_for 300 5 "the static route's generation to fail" route_failed || { dump; vlab::die "${sw}: the generation with ${P}-route was not refused"; }
+vlab::log "${sw}: generation ${route_generation}: $(sc_field '{.status.conditions[?(@.type=="Configured")].message}')"
+[[ "$(sc_field '{.status.appliedGeneration}')" != "${route_generation}" ]] ||
+  vlab::die "${sw}: the generation with the static route is reported applied"
+! key_exists "${route_key}" || vlab::die "${sw}: ${route_key} was written without container access"
+[[ "$(vlab::ssh "${ip}" "sha256sum /etc/sonic/config_db.json" | tr -d '\r')" == "${saved_before}" ]] ||
+  vlab::die "${sw}: the saved configuration changed for the refused static route"
+vlab::log "${sw}: generation ${route_generation} with ${ROUTE} was refused before anything was written and not saved"
+generation="$(sc_field '{.metadata.generation}')"
+kubectl delete switchstaticroute "${P}-route" >/dev/null
+wait_applied "${generation}" "the generation without ${P}-route"
+! key_exists "${route_key}" || vlab::die "${sw}: ${route_key} is configured after its object was deleted"
+route_created=0

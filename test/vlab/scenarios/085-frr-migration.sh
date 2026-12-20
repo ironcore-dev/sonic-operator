@@ -33,9 +33,16 @@
 # 4. Unified -> Traditional on the same resource, with a fresh approval:
 #    false/separated, bgpcfgd runs again.
 #
-# At the end the resource is deleted (it orphans the device configuration),
-# the saved configuration from before the scenario is reloaded, and the agent
-# runs with its own flags again, also when the scenario fails.
+# At the end, also when the scenario fails, the resource is deleted (it
+# orphans the device configuration). Once it is gone, the agent and the
+# rollback watchdog are stopped, the network journal and config_db.json from
+# before the scenario are put back and reloaded, the IPv6 addresses and routes
+# of eth0 and the VM's other interfaces are replayed from a snapshot taken
+# before the scenario changed them, and the agent runs with its own flags
+# again. If the resource does not go away (a pending recovery keeps its
+# finalizer), the switch's configuration, journal and agent are left as they
+# are, the backups are kept and the scenario fails. The docker agent's log
+# from before the scenario restarts it is kept in the artifacts.
 #
 # Needs the manager with --observe-only=false --allow-network-config
 # --allow-frr-migration and the agent with -write-ceiling and a network
@@ -51,6 +58,8 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/../lib.sh"
 
 NAME="vlab-frr-migration"
 BACKUP="/root/vlab-085-config_db.json"
+JOURNAL_BACKUP="/root/vlab-085-network-journal"
+IPV6_STATE="/root/vlab-085-ipv6"
 
 for f in --observe-only=false --allow-network-config --allow-frr-migration; do
   [[ " ${VLAB_MANAGER_ARGS} " == *" ${f} "* ]] ||
@@ -82,6 +91,16 @@ for ((i = 0; i < ${#container_args[@]}; i++)); do
 done
 grep -q -- 'write-ceiling=' <<<"${agent_args[*]}" && grep -q -- '-network-journal-dir' <<<"${agent_args[*]}" ||
   vlab::skip "the agent on ${sw} runs without -write-ceiling or -network-journal-dir (set AGENT_ARGS for redeploy_agent.sh)"
+# The network journal holds the migration's record, owned by the resource's
+# UID: it is put back with config_db.json at the end.
+journal_dir=""
+for ((i = 0; i < ${#agent_args[@]}; i++)); do
+  case "${agent_args[i]}" in
+  -network-journal-dir | --network-journal-dir) journal_dir="${agent_args[i + 1]:-}" ;;
+  -network-journal-dir=* | --network-journal-dir=*) journal_dir="${agent_args[i]#*=}" ;;
+  esac
+done
+[[ "${journal_dir}" =~ ^/[A-Za-z0-9._/-]+$ ]] || vlab::die "${sw}: unexpected network journal directory '${journal_dir}'"
 # The same flags with frr-migration in the write ceiling and SONiC container
 # access through the Docker socket.
 frr_args=()
@@ -96,6 +115,12 @@ for ((i = 0; i < ${#agent_args[@]}; i++)); do
 done
 frr_args+=(-sonic-container-socket /var/run/docker.sock)
 image="$(vlab::ssh "${ip}" "docker inspect -f '{{.Config.Image}}' ${VLAB_AGENT_CONTAINER}" | tr -d '\r')"
+
+# restart_agent removes the container and its log, which covers the earlier
+# scenarios: keep it.
+mkdir -p "${VLAB_ARTIFACTS_DIR}/scenarios"
+vlab::ssh "${ip}" "docker logs ${VLAB_AGENT_CONTAINER}" >"${VLAB_ARTIFACTS_DIR}/scenarios/frr-migration-agent-${sw}-before.log" 2>&1 ||
+  vlab::log "cannot save the agent log of ${sw}"
 
 # restart_agent ARGS... restarts the agent on the switch with other flags,
 # with the mounts and fixed flags of redeploy_agent.sh, and the Docker socket
@@ -158,38 +183,171 @@ diagnose() {
 
 # ---- cleanup -------------------------------------------------------------
 
-fm_gone() { ! kubectl get switchfrrmigration "${NAME}" >/dev/null 2>&1; }
+# fm_gone succeeds once the resource is gone, not when kubectl fails.
+fm_gone() {
+  local out
+  out="$(kubectl get switchfrrmigration "${NAME}" --ignore-not-found -o name 2>/dev/null)" && [[ -z "${out}" ]]
+}
 bgp_running() { [[ "$(vlab::ssh "${ip}" "systemctl is-active bgp" | tr -d '\r')" == active ]]; }
+
+# restore_config puts the network journal and config_db.json from before the
+# scenario back and reloads them, with the agent and the rollback watchdog
+# stopped, so that neither the agent (and a recovery the controller runs
+# through it) nor the watchdog acts on a half-restored switch. The backups
+# are removed only after the reload succeeded.
+restore_config() {
+  vlab::ssh "${ip}" "sudo bash -s -- $(printf '%q ' "${VLAB_AGENT_CONTAINER}" "${BACKUP}" "${JOURNAL_BACKUP}" "${journal_dir}")" <<'EOF'
+set -u
+name="$1" backup="$2" jbackup="$3" journal="$4"
+docker stop "${name}" >/dev/null 2>&1
+timer=""
+if systemctl is-active --quiet sonic-operator-host-recovery.timer; then
+  systemctl stop sonic-operator-host-recovery.timer
+  timer=yes
+fi
+restore_journal() {
+  if [ -e "${jbackup}.absent" ]; then
+    rm -rf "${journal}"
+  else
+    [ -d "${jbackup}" ] && mkdir -p "${journal}" && find "${journal}" -mindepth 1 -delete && cp -a "${jbackup}/." "${journal}/"
+  fi
+}
+status=0
+if restore_journal && cp "${backup}" /etc/sonic/config_db.json && config reload -y >/dev/null 2>&1; then
+  rm -rf "${backup}" "${jbackup}" "${jbackup}.absent"
+else
+  echo "restoring the network journal or reloading the configuration failed; the backups stay in ${backup} and ${jbackup}" >&2
+  status=1
+fi
+if [ -n "${timer}" ]; then
+  systemctl start sonic-operator-host-recovery.timer || status=1
+fi
+exit "${status}"
+EOF
+}
+
+# The IPv6 addresses and routes of eth0 and of the VM's interfaces that are
+# not SONiC's, saved on the switch before the scenario changes them, as lines
+# "addr DEV ARGS..." and "route DEV ROUTE..." for ip -6 addr/route add.
+# Link-local and temporary addresses and the local and anycast routes the
+# kernel derives from addresses are left out; lifetimes are the remaining
+# ones, and route expiry and nexthop object ids are dropped. A route through
+# a gateway the kernel no longer takes as on-link is added with onlink.
+ipv6_snapshot() {
+  vlab::ssh "${ip}" "sudo bash -s -- $(printf '%q' "${IPV6_STATE}")" <<'EOS'
+set -eu
+out="$1"
+: >"${out}.tmp"
+for d in /sys/class/net/*; do
+  n="${d##*/}"
+  case "${n}" in
+  lo | docker0 | Bridge | dummy | sr0 | Ethernet* | Vlan* | PortChannel* | Loopback* | pimreg* | vrf*) continue ;;
+  esac
+  ip -6 -o addr show dev "${n}" | awk -v n="${n}" '{
+    a = $4; scope = ""; flags = ""; valid = "forever"; pref = "forever"; skip = 0
+    for (i = 5; i <= NF; i++) {
+      if ($i == "scope") { scope = $(i + 1); i++ }
+      else if ($i == "valid_lft") { valid = $(i + 1); i++ }
+      else if ($i == "preferred_lft") { pref = $(i + 1); i++ }
+      else if ($i == "mngtmpaddr" || $i == "noprefixroute" || $i == "nodad" || $i == "home") flags = flags " " $i
+      else if ($i == "temporary" || $i == "dadfailed") skip = 1
+    }
+    if (skip || scope == "link" || scope == "host") next
+    sub(/sec$/, "", valid); sub(/sec$/, "", pref)
+    print "addr", n, a, "scope", scope flags, "valid_lft", valid, "preferred_lft", pref
+  }' >>"${out}.tmp"
+  ip -6 route show table all dev "${n}" |
+    sed -E 's/ expires [0-9]+sec//; s/ nhid [0-9]+//; s/ (linkdown|rt_offload_failed|rt_offload|offload|rt_trap|trap)( |$)/\2/g; s/ +$//' |
+    awk -v n="${n}" '/^[^ \t]/ && $1 != "local" && $1 != "anycast" && $1 != "cache" {print "route", n, $0}' >>"${out}.tmp"
+done
+mv "${out}.tmp" "${out}"
+cat "${out}"
+EOS
+}
+
+# ipv6_replay adds what the snapshot holds and the switch lacks, and fails
+# unless every address and route of the snapshot is back.
+ipv6_replay() {
+  vlab::ssh "${ip}" "sudo bash -s -- $(printf '%q' "${IPV6_STATE}")" <<'EOS'
+set -u
+state="$1"
+# Routes are compared without onlink: see replay.
+norm() {
+  ip -6 route show table all dev "$1" |
+    sed -E 's/ expires [0-9]+sec//; s/ nhid [0-9]+//; s/ (linkdown|rt_offload_failed|rt_offload|offload|rt_trap|trap|onlink)( |$)/\2/g; s/ +$//'
+}
+unonlink() { sed -E 's/ onlink( |$)/\1/g' <<<"$1"; }
+has_addr() { ip -6 -o addr show dev "$1" | awk '{print $4}' | grep -qxF -- "$2"; }
+# The kernel adds the link-local routes of an interface whose IPv6 was turned
+# on again; give it a moment before adding anything by hand.
+sleep 3
+# The saved arguments are split on purpose.
+replay() {
+  while read -r kind dev rest; do
+    case "${kind}" in
+    addr) has_addr "${dev}" "${rest%% *}" || ip -6 addr add ${rest} dev "${dev}" 2>/dev/null ;;
+    route)
+      norm "${dev}" | grep -qxF -- "$(unonlink "${rest}")" && continue
+      ip -6 route add ${rest} dev "${dev}" 2>/dev/null && continue
+      # The lab's static default route via 2001:db8::1 was added while the
+      # kernel took its gateway as on-link; now it refuses it without onlink.
+      case " ${rest} " in
+      *" via "*" onlink "*) ;;
+      *" via "*) ip -6 route add ${rest} onlink dev "${dev}" 2>/dev/null && echo "added with onlink: route ${rest} on ${dev}" >&2 ;;
+      esac
+      ;;
+    esac
+  done <"${state}"
+}
+# Twice: a route through a gateway needs the route to the gateway first.
+replay
+replay
+missing=0
+while read -r kind dev rest; do
+  case "${kind}" in
+  addr) has_addr "${dev}" "${rest%% *}" || { echo "not restored: address ${rest%% *} on ${dev}" >&2; missing=1; } ;;
+  route) norm "${dev}" | grep -qxF -- "$(unonlink "${rest}")" || { echo "not restored: route ${rest} on ${dev}" >&2; missing=1; } ;;
+  esac
+done <"${state}"
+if [ "${missing}" = 0 ]; then
+  rm -f "${state}"
+else
+  echo "the snapshot stays in ${state}" >&2
+fi
+exit "${missing}"
+EOS
+}
 
 stripped=""
 restarted=""
 eth0_changed=""
-eth0_v6=""
+eth0_ra_pinfo=""
 extra_ifs=""
 docker0_multicast=""
 cleanup() {
   local rc=$?
   set +e
   ((rc == 0)) || diagnose
-  if kubectl get switchfrrmigration "${NAME}" >/dev/null 2>&1; then
+  local frozen=""
+  if ! fm_gone; then
     kubectl delete switchfrrmigration "${NAME}" --wait=false >/dev/null
-    vlab::wait_for 180 5 "SwitchFRRMigration ${NAME} deleted" fm_gone ||
-      vlab::log "SwitchFRRMigration ${NAME} is not deleted yet (pending recovery keeps its finalizer)"
+    if ! vlab::wait_for 180 5 "SwitchFRRMigration ${NAME} deleted" fm_gone; then
+      vlab::log "SwitchFRRMigration ${NAME} is still present (a pending recovery keeps its finalizer): leaving the configuration, the network journal and the agent of ${sw} as they are; the backups stay in ${BACKUP} and ${JOURNAL_BACKUP} on the switch"
+      frozen=yes
+      rc=1
+    fi
   fi
-  if [[ -n "${stripped}" ]]; then
-    vlab::log "reloading the configuration of ${sw} from before the scenario"
-    vlab::ssh "${ip}" "sudo cp ${BACKUP} /etc/sonic/config_db.json && sudo config reload -y >/dev/null 2>&1; sudo rm -f ${BACKUP}"
+  if [[ -n "${stripped}" && -z "${frozen}" ]]; then
+    vlab::log "stopping the agent on ${sw}; reloading its network journal and configuration from before the scenario"
+    restore_config || { vlab::log "the configuration of ${sw} from before the scenario was not restored"; rc=1; }
     # The reload applies the saved DEVICE_METADATA hostname to the VM; keep
     # the VM's own name, as the lab deployed it.
     vlab::ssh "${ip}" "echo ${vm_hostname} | sudo tee /etc/hostname >/dev/null && sudo hostname ${vm_hostname}"
     vlab::wait_for 300 10 "bgp on ${sw}" bgp_running || { vlab::log "bgp on ${sw} does not run after the reload"; rc=1; }
   fi
   if [[ -n "${eth0_changed}" ]]; then
-    # Router advertisements add the site-local prefix again once
-    # accept_ra_pinfo is back; the static default routes are added here.
-    read -r -a v6 <<<"${eth0_v6}"
-    vlab::ssh "${ip}" "sudo sysctl -qw net.ipv6.conf.eth0.accept_ra_pinfo=${v6[0]:-1}; for gw in ${v6[*]:1}; do sudo ip -6 route replace default via \${gw} dev eth0 onlink metric 1024; done" ||
-      { vlab::log "cannot restore the IPv6 management settings of ${sw}"; rc=1; }
+    vlab::ssh "${ip}" "sudo sysctl -qw net.ipv6.conf.eth0.accept_ra_pinfo=${eth0_ra_pinfo:-1}" ||
+      { vlab::log "cannot restore accept_ra_pinfo on eth0 of ${sw}"; rc=1; }
   fi
   if [[ -n "${docker0_multicast}" ]]; then
     vlab::ssh "${ip}" "sudo ip -6 route replace multicast ff00::/8 dev docker0 table local proto kernel metric 256" ||
@@ -199,9 +357,14 @@ cleanup() {
     vlab::ssh "${ip}" "echo 0 | sudo tee /proc/sys/net/ipv6/conf/${n}/disable_ipv6 >/dev/null" ||
       { vlab::log "cannot turn IPv6 on again on ${n} of ${sw}"; rc=1; }
   done
-  if [[ -n "${restarted}" ]]; then
+  if [[ -n "${eth0_changed}" ]]; then
+    ipv6_replay || { vlab::log "the IPv6 addresses and routes of ${sw} are not all restored"; rc=1; }
+  fi
+  # restore_config stopped the agent; a frozen switch keeps the agent its
+  # pending recovery needs.
+  if [[ -z "${frozen}" && (-n "${restarted}" || -n "${stripped}") ]]; then
     vlab::log "restarting the agent on ${sw} with its own flags"
-    restart_agent "${agent_args[@]}" || rc=1
+    (restart_agent "${agent_args[@]}") || rc=1
   fi
   exit "${rc}"
 }
@@ -212,7 +375,25 @@ trap cleanup EXIT
 vlab::sync_saved_config "${ip}"
 vm_hostname="$(vlab::ssh "${ip}" hostname | tr -d '\r')"
 [[ "${vm_hostname}" =~ ^[A-Za-z0-9.-]+$ ]] || vlab::die "${sw}: unexpected hostname ${vm_hostname}"
-vlab::ssh "${ip}" "sudo cp /etc/sonic/config_db.json ${BACKUP}"
+# Backups an earlier run kept because it could not restore them are not
+# overwritten.
+vlab::ssh "${ip}" "sudo bash -s -- $(printf '%q ' "${BACKUP}" "${JOURNAL_BACKUP}" "${journal_dir}" "${IPV6_STATE}")" <<'EOF' ||
+set -eu
+backup="$1" jbackup="$2" journal="$3" v6="$4"
+for f in "${backup}" "${jbackup}" "${jbackup}.absent" "${v6}"; do
+  if [ -e "${f}" ]; then
+    echo "${f} is left from an earlier run that could not restore it; restore or remove it first" >&2
+    exit 1
+  fi
+done
+cp /etc/sonic/config_db.json "${backup}"
+if [ -d "${journal}" ]; then
+  cp -a "${journal}" "${jbackup}"
+else
+  touch "${jbackup}.absent"
+fi
+EOF
+  vlab::die "${sw}: cannot back up config_db.json and the network journal"
 stripped=yes
 vlab::log "1. removing the routing configuration of ${sw}"
 # The tables and DEVICE_METADATA fields SwitchFRRMigration's preflight
@@ -250,8 +431,10 @@ if db.get_entry("SYSTEM_DEFAULTS", "software_bfd"):
 print("removed tables:", " ".join(removed))
 EOF
 vlab::log "1. removing the QEMU network's site-local IPv6 prefix and static IPv6 default route from eth0"
-eth0_v6="$(vlab::ssh "${ip}" "cat /proc/sys/net/ipv6/conf/eth0/accept_ra_pinfo; ip -6 route show default dev eth0 | grep -v ' proto ra ' | awk '{print \$3}'" | tr -d '\r' | paste -sd' ')"
-vlab::log "eth0 accept_ra_pinfo and static IPv6 gateways before: ${eth0_v6}"
+eth0_ra_pinfo="$(vlab::ssh "${ip}" "cat /proc/sys/net/ipv6/conf/eth0/accept_ra_pinfo" | tr -d '\r')"
+[[ "${eth0_ra_pinfo}" =~ ^[0-9]+$ ]] || vlab::die "${sw}: cannot read eth0's accept_ra_pinfo"
+vlab::log "IPv6 addresses and routes of ${sw} before the scenario (eth0 accept_ra_pinfo ${eth0_ra_pinfo}):"
+ipv6_snapshot | tr -d '\r' >&2 || vlab::die "${sw}: cannot save its IPv6 addresses and routes"
 eth0_changed=yes
 vlab::ssh "${ip}" "sudo bash -s" <<'EOS'
 set -eu

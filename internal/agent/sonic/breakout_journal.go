@@ -44,8 +44,17 @@ type breakoutRecord struct {
 	DefaultsBefore vlanChangeDB      `json:"defaults_before,omitempty"`
 	// OIDs are the SAI OIDs of the deleted ports, for the removal wait.
 	OIDs map[string]string `json:"oids,omitempty"`
+	// RollbackOIDs are the ports the rollback deletes (the new ports that
+	// are not in the previous layout) with their SAI OIDs, "" where
+	// COUNTERS_DB has none. They are journaled before the rollback's first
+	// write, so that a rollback resumed after a crash still waits until
+	// orchagent has removed them, by OID, before it adds the previous ports.
+	RollbackOIDs map[string]string `json:"rollback_oids,omitempty"`
 	// Failure latches a request that was rolled back.
 	Failure *breakoutFailure `json:"failure,omitempty"`
+	// RollbackError is why the last rollback attempt did not finish; it is
+	// reported while the record is pending.
+	RollbackError string `json:"rollback_error,omitempty"`
 }
 
 // breakoutRecordVersion is the record format written. Version 1 records,
@@ -144,7 +153,7 @@ func loadBreakoutRecord(j *vlanAuthorityJournal) (*breakoutRecord, error) {
 // complete layouts of the parent.
 func validateBreakoutRecord(r *breakoutRecord) error {
 	switch {
-	case r.Version == 1 && r.Phase == "" && r.Defaults == nil && r.DefaultsBefore == nil && r.OIDs == nil && r.Failure == nil:
+	case r.Version == 1 && r.Phase == "" && r.Defaults == nil && r.DefaultsBefore == nil && r.OIDs == nil && r.RollbackOIDs == nil && r.Failure == nil && r.RollbackError == "":
 	case r.Version == breakoutRecordVersion && slices.Contains([]string{breakoutPhaseApplying, breakoutPhaseConfirmed, breakoutPhaseRollingBack, breakoutPhaseRolledBack}, r.Phase):
 	default:
 		return fmt.Errorf("invalid breakout journal version or phase")

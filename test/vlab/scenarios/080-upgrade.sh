@@ -65,6 +65,10 @@
 #
 # Needs the manager with --observe-only=false --allow-artifacts; skipped
 # otherwise.
+#
+# A pass takes about 13 minutes; the waits below add up to more than run.sh's
+# default 30 minutes, so the scenario asks for 45.
+# vlab-scenario-timeout: 2700
 
 set -euo pipefail
 

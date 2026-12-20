@@ -130,9 +130,13 @@ func RequestedSwitchName(pemData []byte) string {
 	return ""
 }
 
-// RequestedSwitchIdentities returns every switch identity
-// switch:<name>:<tag>:<generation> that a PEM PKCS#10 request asks for in a
-// common name. A request that does not parse asks for none.
+// RequestedSwitchIdentities returns the switch identity
+// switch:<name>:<tag>:<generation> that a PEM PKCS#10 request asks for in its
+// common name, as a slice of at most one. Only Subject.CommonName counts:
+// kube-apiserver takes the user name of a client certificate from that field
+// alone, so a second CN in the request names no identity the certificate
+// carries (kubermatic-labs/sonic-operator#196). A request that does not parse
+// asks for none.
 func RequestedSwitchIdentities(pemData []byte) []SwitchIdentity {
 	block, _ := pem.Decode(pemData)
 	if block == nil {
@@ -142,15 +146,10 @@ func RequestedSwitchIdentities(pemData []byte) []SwitchIdentity {
 	if err != nil {
 		return nil
 	}
-	var ids []SwitchIdentity
-	for _, n := range req.Subject.Names {
-		if v, ok := n.Value.(string); ok && n.Type.Equal(oidCommonName) {
-			if id, ok := ParseSwitchUsername(v); ok {
-				ids = append(ids, id)
-			}
-		}
+	if id, ok := ParseSwitchUsername(req.Subject.CommonName); ok {
+		return []SwitchIdentity{id}
 	}
-	return ids
+	return nil
 }
 
 // switchGroupPrefix is the prefix of every group the operator issues
@@ -251,6 +250,14 @@ func IsDenied(csr *certificatesv1.CertificateSigningRequest) bool {
 // IsFailed reports whether the signer failed the request.
 func IsFailed(csr *certificatesv1.CertificateSigningRequest) bool {
 	return hasCondition(csr, certificatesv1.CertificateFailed)
+}
+
+// IsIssued reports whether a certificate was issued for the request: the
+// signer wrote it to status.certificate. An approved request has none until
+// the signer ran, and never gets one if the signer failed it or it was
+// deleted first.
+func IsIssued(csr *certificatesv1.CertificateSigningRequest) bool {
+	return len(csr.Status.Certificate) > 0
 }
 
 func hasCondition(csr *certificatesv1.CertificateSigningRequest, t certificatesv1.RequestConditionType) bool {

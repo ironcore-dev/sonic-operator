@@ -1,9 +1,11 @@
 name: VLAB
 
 # Runs the SONiC-VS virtual lab (test/vlab) on the CLOS lab from
-# test/emulation/clos: kind, Clabernetes and SONiC VMs under KVM. The lab is too
-# slow for every pull request, and this workflow is not a required check. It
-# runs on demand and every night against feat/switchlet.
+# test/emulation/clos: kind, Clabernetes and SONiC VMs under KVM. It runs on
+# pull requests to main and feat/switchlet that are ready for review (not
+# drafts; a new push cancels the run of the older head), on demand, and every
+# night against feat/switchlet. A run takes about 75 minutes, so pull requests
+# that change only documentation skip it.
 #
 # Nightly: GitHub runs a schedule only from the workflow files of the default
 # branch. Until this file is on main, main's vlab-nightly.yml dispatches this
@@ -18,6 +20,14 @@ name: VLAB
 # 32 GB. The first deployment needs about 25 GB of free disk.
 
 on:
+  pull_request:
+    branches:
+      - main
+      - feat/switchlet
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
   schedule:
     # 02:17 UTC; the run takes about an hour.
     - cron: '17 2 * * *'
@@ -46,18 +56,24 @@ on:
         options:
           - small
           - clos
+      # A choice, so that a dispatch cannot pick an arbitrary runner. Add a
+      # larger runner's label here once the organization has one.
       runner:
         description: 'Runner label. Use a larger runner for the clos topology.'
         required: false
         default: 'ubuntu-latest'
-        type: string
+        type: choice
+        options:
+          - ubuntu-latest
 
 permissions:
   contents: read
 
+# A pull request runs one lab at a time: a new push cancels the run of the
+# older head. Nightly and dispatched runs are never cancelled.
 concurrency:
-  group: vlab-${{ github.event_name == 'schedule' && 'refs/heads/feat/switchlet' || inputs.ref || github.ref }}
-  cancel-in-progress: false
+  group: vlab-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'schedule' && 'refs/heads/feat/switchlet' || inputs.ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # What the nightly schedule tests.
@@ -68,14 +84,28 @@ env:
 jobs:
   vlab:
     name: Virtual lab
+    # Draft pull requests do not run the lab; marking one ready for review does.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 120
     steps:
+      - name: Check the inputs
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          if [[ -n "${REF}" && ! "${REF}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::invalid ref: only letters, digits and . _ / - are allowed"
+            exit 1
+          fi
+
       - name: Clone the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Empty checks out the ref the workflow runs on.
           ref: ${{ github.event_name == 'schedule' && env.VLAB_NIGHTLY_REF || inputs.ref }}
+          # The lab and scenario code, from whatever ref is tested, does not
+          # need the token.
+          persist-credentials: false
 
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -202,10 +232,15 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
+          # The ref ends up in a search query and an issue title.
+          if [[ ! "${TESTED_REF}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::invalid ref: only letters, digits and . _ / - are allowed"
+            exit 1
+          fi
           title="Nightly VLAB fails on ${TESTED_REF}"
           body="The nightly VLAB run failed on \`${TESTED_REF}\` ($(date -u +%Y-%m-%d)): ${RUN_URL}"
-          number="$(gh issue list --state open --search "in:title \"${title}\"" --json number,title \
-            --jq "map(select(.title == \"${title}\")) | .[0].number // empty")"
+          number="$(gh issue list --state open --search "in:title \"${title}\"" --json number,title |
+            jq -r --arg title "${title}" 'map(select(.title == $title)) | .[0].number // empty')"
           if [[ -n "${number}" ]]; then
             gh issue comment "${number}" --body "${body}"
           else

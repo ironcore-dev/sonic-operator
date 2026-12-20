@@ -39,8 +39,9 @@ import (
 var ErrContainerAccessOff = errors.New("needs SONiC container access, which is off: start the agent with -sonic-container-socket (see docs/usage/agent.md)")
 
 // ContainerKinds are the network kinds whose checks need a SONiC container,
-// with what for. Without container access their preflight is refused and
-// their runtime is reported as not verifiable, with ErrContainerAccessOff.
+// with what for. Without container access a write of one is refused before
+// anything is written, and its runtime is reported as not verifiable, with
+// ErrContainerAccessOff. Recovery of a pending write is not refused.
 var ContainerKinds = map[string]string{
 	"StaticRoute":   "FRR route state (vtysh in bgp)",
 	"BGP":           "FRR configuration and daemons (vtysh, supervisorctl in bgp); the traditional mode also renders and hashes its templates in bgp",
@@ -58,6 +59,13 @@ var ContainerKinds = map[string]string{
 	"BufferQueue":   "buffer consumer check (swss)",
 	"FRRMigration":  "FRR configuration, daemons, routes and rendered startup files (vtysh, supervisorctl, python3 in bgp)",
 }
+
+// uncheckedWithoutContainer are the ContainerKinds whose preflight can pass
+// without a container (a StaticRoute, a BGPPeer created down, BGP fields
+// already in CONFIG_DB, a DHCPRelay before its activation probe). Without
+// container access a write of one is refused before anything is written
+// (networkResource); the other kinds' preflight already fails then.
+var uncheckedWithoutContainer = map[string]bool{"StaticRoute": true, "BGP": true, "BGPPeer": true, "DHCPRelay": true}
 
 type containerAccessKey struct{}
 
@@ -88,6 +96,15 @@ func (m *SonicAgent) SetContainerAccess(ctx context.Context, socket string) erro
 func containerAccessOn(ctx context.Context) bool {
 	c, _ := ctx.Value(containerAccessKey{}).(*dockerClient)
 	return c != nil
+}
+
+// containerChecksOn reports whether the container checks of the network
+// kinds can run under ctx: container access is on, or the checks' commands
+// go to a runner of their own (routingCommandRunnerKey: tests and the exec
+// path).
+func containerChecksOn(ctx context.Context) bool {
+	_, runner := ctx.Value(routingCommandRunnerKey{}).(routingCommandRunner)
+	return containerAccessOn(ctx) || runner
 }
 
 // ContainerAccess reports whether the agent has SONiC container access.
@@ -640,7 +657,7 @@ func LogContainerAccess(on bool) {
 		log.Printf("SONiC container access on: the checks of %s use the Docker Engine API", strings.Join(containerKindNames(), ", "))
 		return
 	}
-	log.Printf("SONiC container access off: the checks of %s need a SONiC container; a check that needs one fails, so these kinds are refused where their preflight needs a container and otherwise not verified (see -sonic-container-socket)", strings.Join(containerKindNames(), ", "))
+	log.Printf("SONiC container access off: the checks of %s need a SONiC container, so writes of these kinds are refused before anything is written and their runtime is not verified (see -sonic-container-socket)", strings.Join(containerKindNames(), ", "))
 }
 
 func containerKindNames() []string {
