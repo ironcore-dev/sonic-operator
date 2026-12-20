@@ -340,6 +340,13 @@ if ((host_units)); then
   [[ "${where}" == "db conf daemon saved" ]] || vlab::die "${sw}: NTP server ${NTP_SERVER} applied, but found only in: ${where}"
   check_running_config NTP_SERVER || vlab::die "the system generation changed CONFIG_DB beyond NTP_SERVER"
   vlab::log "${sw}: NTP server ${NTP_SERVER} applied by the agent image through host units (${where})"
+  # The save went through the agent's config save lock, which the ZTP
+  # hostname save holds too (#176), in the agent's own host unit directory:
+  # root's, 0700 (#184).
+  units="$(vlab::ssh "${ip}" "sudo stat -c '%a %U %F' /var/lib/sonic-operator-host-units /var/lib/sonic-operator-host-units/.config-save.lock" | tr -d '\r' | tr '\n' ';')"
+  [[ "${units}" == "700 root directory;600 root regular empty file;" ]] ||
+    { agent_log; vlab::die "${sw}: host unit directory and config save lock: ${units}"; }
+  vlab::log "${sw}: host unit directory and config save lock: ${units}"
 
   # 3. A change of the server that cannot be confirmed: the same generation
   # cuts the management path (as 020-mgmt-route-cut-rollback does).

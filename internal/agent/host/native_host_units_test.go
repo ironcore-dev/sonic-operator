@@ -410,6 +410,19 @@ func TestSystemDestinationDirectories(t *testing.T) {
 			t.Errorf("%+v: checked %v, want %v", tc.s, checked, tc.want)
 		}
 	}
+	// A change that drops makeStep removes a drop-in that is there: its
+	// directory is checked as well, so a read-only conf.d refuses the change
+	// before chrony.conf is written (kubermatic-labs/sonic-operator#192).
+	f.files[chronyStepFile] = []byte("makestep 1 3\n")
+	checked = nil
+	n.dirWritable = func(dir string) error {
+		checked = append(checked, dir)
+		return readOnly("/etc/chrony/conf.d")(dir)
+	}
+	err := n.missingPrograms(t.Context(), "System", &System{NTP: &NTP{Servers: []string{"192.0.2.1"}}})
+	if !errors.Is(err, ErrDestinationNotWritable) || !strings.Contains(err.Error(), "/etc/chrony/conf.d: read-only file system") {
+		t.Errorf("drop-in removal with a read-only conf.d: %v (checked %v)", err, checked)
+	}
 }
 
 // A system rollback whose snmp.yml goes back to a read-only /etc/sonic
@@ -436,6 +449,11 @@ func TestSystemRollbackRefusedWhenADestinationIsNotWritable(t *testing.T) {
 	after, afterFiles := s.state()
 	if !scopedEqual(applied, after, HostTables...) || !maps.EqualFunc(appliedFiles, afterFiles, bytes.Equal) {
 		t.Error("the refused restore wrote")
+	}
+	// Not even the agent's own owed-restart marker is written before the
+	// gate (kubermatic-labs/sonic-operator#192).
+	if marked, err := s.f.n.runtimeMarked(snmpRestartOwed); marked || err != nil {
+		t.Errorf("the refused restore recorded an owed SNMP restart: %v %v", marked, err)
 	}
 
 	s.f.n.dirWritable = readOnly()

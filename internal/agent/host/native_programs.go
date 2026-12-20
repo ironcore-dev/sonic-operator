@@ -112,7 +112,9 @@ func (n *Native) destinationDirs(kind string, s *System) []string {
 			switch n.ntpBackend() {
 			case "chrony":
 				dirs = append(dirs, "/etc/chrony")
-				if s.NTP.MakeStep != nil {
+				// The drop-in is written when declared and removed when
+				// not declared but present: both write its directory.
+				if s.NTP.MakeStep != nil || n.chronyStepPresent() {
 					dirs = append(dirs, filepath.Dir(chronyStepFile))
 				}
 			case "ntpsec":
