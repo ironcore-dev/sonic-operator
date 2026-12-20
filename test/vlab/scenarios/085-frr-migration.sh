@@ -37,21 +37,24 @@
 # orphans the device configuration). Once it is gone, the agent and the
 # rollback watchdog (timer and a run in progress) are stopped, the
 # FRRMigration|* records and the migration's storage are taken out of the
-# network journal (the restore refuses if any other record, the host journal,
-# the ownership record's other claims changed during the scenario, or a
-# SwitchConfig transaction is in flight), config_db.json from before the scenario is put back and reloaded,
-# the watchdog's timer runs again, the IPv6 addresses and routes of eth0 and
-# the VM's other interfaces are replayed from a snapshot taken before the
-# scenario changed them (without SLAAC addresses and routes from router
-# advertisements, which the kernel adds again), and the agent runs with its
-# own flags again. If the resource does not go away (a pending recovery keeps
-# its finalizer), the switch's configuration, journal and agent are left as
-# they are, the backups are kept and the scenario fails. If the restore
-# refuses or fails, the agent stays stopped, the switch and the backups are
-# left as they are, the log names the manual steps, and the scenario fails.
-# A run that finds backups an earlier run left, or a transaction in flight,
-# refuses before it changes anything. The docker agent's log from before the scenario restarts it is
-# kept in the artifacts.
+# network journal, config_db.json from before the scenario is put back and
+# reloaded, the watchdog's timer runs again, the IPv6 addresses and routes of
+# eth0 and the VM's other interfaces are replayed from a snapshot taken
+# before the scenario changed them (without SLAAC addresses and routes from
+# router advertisements, which the kernel adds again), and the agent runs
+# with its own flags again. The restore refuses if any other network journal
+# record, the host journal or the ownership record's other claims changed
+# during the scenario, or a transaction is pending.
+#
+# If the resource does not go away (a pending recovery keeps its finalizer),
+# the switch's configuration, journal and agent are left as they are and the
+# backups are kept. If the restore refuses or fails, the agent stays stopped
+# and the switch and the backups are left as they are. Either way the
+# cleanup report names what is left and the manual steps in LEFT ON lines,
+# and the scenario exits VLAB_UNCLEAN_CODE, so run.sh starts no further
+# scenario. A run that finds backups an earlier run left, or a pending
+# transaction, refuses before it changes anything. The docker agent's log
+# from before the scenario restarts it is kept in the artifacts.
 #
 # Needs the manager with --observe-only=false --allow-network-config
 # --allow-frr-migration and the agent with -write-ceiling and a network
@@ -228,11 +231,18 @@ fm_gone() {
 bgp_running() { [[ "$(vlab::ssh "${ip}" "systemctl is-active bgp" | tr -d '\r')" == active ]]; }
 
 # STATE_PY, run on the switch with the transaction journal directory, the
-# ownership file and the host journal directory (each may be ""), prints the
-# agent's state the restore does not put back. "compare" lines must be the
-# same at the restore as before the scenario:
-# - host-journal: the host journal's files (names and contents, without lock
-#   files). The scenario writes no host resource.
+# ownership file, the host journal directory and the network journal
+# directory (each may be ""), prints the agent's state the restore does not
+# put back, and what is pending. "compare" lines must be the same at the
+# restore as before the scenario, and before the scenario nothing may be
+# pending:
+# - host-journal: the host journal's files (names and contents, without its
+#   lock file "lock" and the temporary .host-* files of a save). The
+#   scenario writes no host resource.
+# - host-pending: whether host.json holds a host transaction that is not
+#   finished.
+# - network-pending: the network journal records other than FRRMigration|*
+#   with a pending change.
 # - ownership-claims: the claims of the ownership record other than
 #   FRRMigration/*. The record's generation is not compared: with SwitchConfig
 #   delivery the migration itself arrives as SwitchConfig generations.
@@ -243,8 +253,8 @@ bgp_running() { [[ "$(vlab::ssh "${ip}" "systemctl is-active bgp" | tr -d '\r')"
 # "sha256" lines record the raw files for the log.
 STATE_PY='
 import hashlib, json, os, sys
-txn, own, host = sys.argv[1:4]
-def tree(d):
+txn, own, host, net = sys.argv[1:5]
+def tree(d, skip):
     if not d:
         return "unset"
     if not os.path.isdir(d):
@@ -253,7 +263,7 @@ def tree(d):
     for root, dirs, files in os.walk(d):
         dirs.sort()
         for n in sorted(files):
-            if n == ".lock":
+            if skip(n):
                 continue
             p = os.path.join(root, n)
             h.update(os.path.relpath(p, d).encode() + b"\0")
@@ -284,15 +294,36 @@ if txn:
             e = json.load(f).get("entry")
         if e:
             entry = "in-flight:" + str(e.get("phase"))
-print("compare host-journal", tree(host))
+host_pending = "unset"
+if host:
+    host_pending = "none"
+    p = os.path.join(host, "host.json")
+    if os.path.exists(p):
+        with open(p) as f:
+            if json.load(f).get("pending"):
+                host_pending = "pending"
+net_pending = "unset"
+if net:
+    net_pending = "none"
+    p = os.path.join(net, "network.json")
+    if os.path.exists(p):
+        with open(p) as f:
+            ids = sorted(k for k, r in json.load(f)["records"].items()
+                         if r.get("pending") and not k.startswith("FRRMigration|"))
+        if ids:
+            net_pending = "pending:" + ",".join(ids)
+host_skip = lambda n: n == "lock" or n.startswith(".host-")
+print("compare host-journal", tree(host, host_skip))
+print("compare host-pending", host_pending)
+print("compare network-pending", net_pending)
 print("compare ownership-claims", claims)
 print("compare txn-in-flight", entry)
-print("sha256 txn-journal-dir", tree(txn))
+print("sha256 txn-journal-dir", tree(txn, lambda n: n == ".lock"))
 print("sha256 ownership-file", filesum(own))
-print("sha256 host-journal-dir", tree(host))
+print("sha256 host-journal-dir", tree(host, host_skip))
 '
 agent_state() {
-  vlab::ssh "${ip}" "sudo python3 -c $(printf '%q ' "${STATE_PY}" "${txn_dir}" "${ownership_file}" "${host_dir}")" | tr -d '\r'
+  vlab::ssh "${ip}" "sudo python3 -c $(printf '%q ' "${STATE_PY}" "${txn_dir}" "${ownership_file}" "${host_dir}" "${journal_dir}")" | tr -d '\r'
 }
 
 # restore_config takes the migration's state out of the network journal and
@@ -368,7 +399,7 @@ main() {
   esac
   # The agent state the restore does not put back must be as before.
   local state_now changed
-  if ! state_now="$(python3 -c "${state_py}" "${txn}" "${own}" "${host}")"; then
+  if ! state_now="$(python3 -c "${state_py}" "${txn}" "${own}" "${host}" "${journal}")"; then
     echo "cannot read the agent's transaction journal, ownership record or host journal; nothing was restored" >&2
     exit 2
   fi
@@ -543,7 +574,13 @@ creport() {
   printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*" >>"${CLEANUP_REPORT}" 2>/dev/null
 }
 # left MESSAGE: what the cleanup leaves on the switch, and the manual step.
-left() { creport "LEFT ON ${sw}: $*"; }
+# A LEFT ON line makes run.sh start no further scenario, and the scenario
+# exits VLAB_UNCLEAN_CODE.
+unclean=""
+left() {
+  unclean=yes
+  creport "LEFT ON ${sw}: $*"
+}
 cleanup() {
   local rc=$?
   set +e
@@ -562,6 +599,8 @@ cleanup() {
       creport "deleting SwitchFRRMigration ${NAME}: FAILED, it is still present (a pending recovery keeps its finalizer)"
       if [[ -n "${stripped}" ]]; then
         left "the configuration, the network journal and the agent (with frr-migration in its write ceiling) are as the scenario left them; the backups stay in ${BACKUP} and ${JOURNAL_BACKUP}. Manual step: once the recovery finished and SwitchFRRMigration ${NAME} is gone, restore as for a failed restore below"
+      else
+        left "SwitchFRRMigration ${NAME} is still present; the switch's configuration and journals were not changed by the scenario. Manual step: once its recovery finished, check that it is gone (kubectl get switchfrrmigration ${NAME})"
       fi
       frozen=yes
       rc=1
@@ -664,6 +703,9 @@ cleanup() {
       rc=1
     fi
   fi
+  if [[ -n "${unclean}" ]]; then
+    rc="${VLAB_UNCLEAN_CODE}"
+  fi
   creport "finished (exit ${rc})"
   exit "${rc}"
 }
@@ -685,14 +727,16 @@ leftovers="$(tr -d '\r' <<<"${leftovers}" | paste -sd' ')"
 [[ -z "${leftovers}" ]] ||
   vlab::die "${sw}: ${leftovers} left from an earlier run that could not restore it; restore the switch from them (see that run's log) or remove them first"
 # The agent state the restore compares with (see STATE_PY), also before the
-# save below. A transaction in flight would be rolled back or confirmed
-# while the scenario runs: not started then.
+# save below. A pending transaction (SwitchConfig, host or network) would be
+# rolled back or confirmed while the scenario runs, and the save below would
+# save it unconfirmed: not started then.
 state_before="$(agent_state)" && grep -q '^compare txn-in-flight ' <<<"${state_before}" ||
   vlab::die "${sw}: cannot read the agent's transaction journal, ownership record and host journal"
 vlab::log "agent state of ${sw} before the scenario:"
 while read -r line; do vlab::log "  ${line}"; done <<<"${state_before}"
-grep -q '^compare txn-in-flight in-flight' <<<"${state_before}" &&
-  vlab::die "${sw}: a SwitchConfig transaction is in flight; not starting"
+pending="$(grep -E '^compare (txn-in-flight in-flight|host-pending pending|network-pending pending)' <<<"${state_before}" | cut -d' ' -f2- | paste -sd';' || true)"
+[[ -z "${pending}" ]] ||
+  vlab::die "${sw}: a transaction is pending (${pending}); not starting"
 vlab::sync_saved_config "${ip}"
 vm_hostname="$(vlab::ssh "${ip}" hostname | tr -d '\r')"
 [[ "${vm_hostname}" =~ ^[A-Za-z0-9.-]+$ ]] || vlab::die "${sw}: unexpected hostname ${vm_hostname}"

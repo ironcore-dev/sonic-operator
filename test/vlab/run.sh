@@ -18,7 +18,10 @@
 # "# vlab-scenario-kill-after: SECONDS". After a kill the lab's state is
 # unknown: the remaining scenarios are not started and count as failed, and
 # the killed scenario's cleanup report (scenarios/NAME-cleanup.log in the
-# artifacts), if it writes one, is printed.
+# artifacts), if it writes one, is printed. The same holds for a scenario
+# that left the lab unclean: it exits VLAB_UNCLEAN_CODE (78), or its cleanup
+# report has a line containing "LEFT ON ". On Ctrl-C the running scenario
+# runs its cleanup and no further scenario starts.
 #
 # With VLAB_RUN_DEADLINE (seconds since the epoch) a scenario starts only if
 # its timeout and kill grace both fit before the deadline; otherwise it is not
@@ -34,8 +37,19 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 : "${VLAB_SCENARIO_TIMEOUT:=1800}"
 : "${VLAB_SCENARIO_KILL_AFTER:=600}"
 : "${VLAB_RUN_DEADLINE:=}"
-[[ -z "${VLAB_RUN_DEADLINE}" || "${VLAB_RUN_DEADLINE}" =~ ^[0-9]+$ ]] ||
+# Positive whole seconds only, without a leading zero: timeout -k 0 never
+# kills, and bash reads 0900 as an invalid octal number. Arithmetic below
+# uses 10# all the same.
+for v in VLAB_SCENARIO_TIMEOUT VLAB_SCENARIO_KILL_AFTER; do
+  [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || vlab::die "${v} must be a positive number of seconds: ${!v}"
+done
+[[ -z "${VLAB_RUN_DEADLINE}" || "${VLAB_RUN_DEADLINE}" =~ ^[1-9][0-9]*$ ]] ||
   vlab::die "VLAB_RUN_DEADLINE must be seconds since the epoch: ${VLAB_RUN_DEADLINE}"
+
+# Ctrl-C: the scenario that runs gets SIGINT too and runs its cleanup; run.sh
+# starts no further scenario and prints the summary.
+interrupted=""
+trap 'interrupted=1' INT
 
 scenario_dir="${VLAB_DIR}/scenarios"
 
@@ -60,9 +74,11 @@ kill_leftovers() {
   fi
 }
 
-# header FILE NAME prints the value of the scenario's line "# NAME: SECONDS".
+# header FILE NAME prints the value of the scenario's line "# NAME: SECONDS",
+# a positive number without a leading zero; a line with another value is
+# ignored.
 header() {
-  sed -n "s/^# $2: \([0-9][0-9]*\)\$/\1/p" "$1" | head -n 1
+  sed -n "s/^# $2: \([1-9][0-9]*\)\$/\1/p" "$1" | head -n 1
 }
 
 # scenario_name FILE prints the scenario's short name: 010-convergence.sh -> convergence.
@@ -98,15 +114,19 @@ mkdir -p "${VLAB_ARTIFACTS_DIR}/scenarios"
 
 passed=0 failed=0 skipped=0
 summary=$'| Scenario | Result | Duration |\n| --- | --- | --- |\n'
-# Set once a scenario was killed: the lab's state is unknown.
-killed=""
+# Why the remaining scenarios are not started, once one was killed (the
+# lab's state is unknown), left the lab unclean, or the run was interrupted.
+stop=""
 
 for f in "${selected[@]}"; do
   name="$(scenario_name "${f}")"
   log="${VLAB_ARTIFACTS_DIR}/scenarios/${name}.log"
   report="${VLAB_ARTIFACTS_DIR}/scenarios/${name}-cleanup.log"
-  if [[ -n "${killed}" ]]; then
-    result="fail (not started: ${killed} was killed, lab state unknown)"
+  if [[ -z "${stop}" && -n "${interrupted}" ]]; then
+    stop="interrupted"
+  fi
+  if [[ -n "${stop}" ]]; then
+    result="fail (not started: ${stop})"
     vlab::log "=== scenario ${name}: ${result}"
     echo "${result}" >"${log}"
     failed=$((failed + 1))
@@ -114,11 +134,12 @@ for f in "${selected[@]}"; do
     continue
   fi
   limit="$(header "${f}" vlab-scenario-timeout)"
-  ((${limit:-0} > VLAB_SCENARIO_TIMEOUT)) || limit="${VLAB_SCENARIO_TIMEOUT}"
+  ((10#${limit:-0} > 10#${VLAB_SCENARIO_TIMEOUT})) || limit="${VLAB_SCENARIO_TIMEOUT}"
   grace="$(header "${f}" vlab-scenario-kill-after)"
   grace="${grace:-${VLAB_SCENARIO_KILL_AFTER}}"
+  limit=$((10#${limit})) grace=$((10#${grace}))
   if [[ -n "${VLAB_RUN_DEADLINE}" ]]; then
-    left=$((VLAB_RUN_DEADLINE - $(date +%s)))
+    left=$((10#${VLAB_RUN_DEADLINE} - $(date +%s)))
     if ((limit + grace > left)); then
       result="fail (not started: deadline)"
       vlab::log "=== scenario ${name}: ${result}; it may take ${limit}s plus ${grace}s to be killed, ${left}s are left before VLAB_RUN_DEADLINE"
@@ -159,7 +180,7 @@ for f in "${selected[@]}"; do
     137)
       # Killed, by timeout after the grace or from outside: its cleanup did
       # not finish.
-      killed="${name}"
+      stop="${name} was killed, lab state unknown"
       if ((duration >= limit)); then
         result="fail (timeout, killed ${grace}s after SIGTERM)"
       else
@@ -173,8 +194,22 @@ for f in "${selected[@]}"; do
         vlab::log "=== scenario ${name} was killed and wrote no cleanup report; see \"Manual cleanup after a killed scenario\" in test/vlab/README.md"
       fi
       ;;
+    "${VLAB_UNCLEAN_CODE}") result="fail (left the lab unclean)"; failed=$((failed + 1)) ;;
     *) result="fail (exit ${rc})"; failed=$((failed + 1)) ;;
   esac
+  # A scenario that says it left the lab unclean, by its exit code or by a
+  # LEFT ON line in its cleanup report: the next scenarios would run against
+  # what it left. A killed one is reported above.
+  if ((rc != 137)) && { ((rc == VLAB_UNCLEAN_CODE)) || grep -qsF 'LEFT ON ' "${report}"; }; then
+    stop="${name} left the lab unclean"
+    [[ "${result}" == pass ]] && { result="fail (left the lab unclean)"; passed=$((passed - 1)); failed=$((failed + 1)); }
+    if [[ -s "${report}" ]]; then
+      vlab::log "=== scenario ${name} left the lab unclean; its cleanup report (${report}):"
+      sed 's/^/    /' "${report}" >&2
+    else
+      vlab::log "=== scenario ${name} left the lab unclean and wrote no cleanup report; see its log and \"Manual cleanup after a killed scenario\" in test/vlab/README.md"
+    fi
+  fi
   vlab::log "=== scenario ${name}: ${result} in ${duration}s"
   summary+="| ${name} | ${result} | ${duration}s |"$'\n'
 done

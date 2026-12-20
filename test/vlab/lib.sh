@@ -78,6 +78,13 @@ VLAB_SWITCH_LABEL="vlab.sonic.k8c.io/lab=clos"
 
 # Exit code a scenario uses to report that it was skipped.
 VLAB_SKIP_CODE=77
+# Exit code a scenario uses when its cleanup left the lab unclean (backups
+# kept, an agent stopped, objects left): run.sh then starts no further
+# scenario. A line containing "LEFT ON " in the scenario's cleanup report,
+# scenarios/NAME-cleanup.log in the artifacts, has the same effect, whatever
+# the exit code. See "Scenarios" in README.md.
+# shellcheck disable=SC2034 # used by run.sh and the scenarios
+VLAB_UNCLEAN_CODE=78
 
 # run.sh runs every scenario under timeout(1), which ends it with SIGTERM.
 # Without a trap bash runs the scenario's EXIT trap with the status of the
