@@ -588,14 +588,37 @@ approved, `status.pendingEnrollmentGrant` names it and the generation
 recorded before; if the approver stops in between and the request is denied
 when it is checked again (its window was replaced meanwhile, for example),
 or if someone else denies it, the signer fails it or it is deleted before
-it was approved, the approver sets `status.enrolledProvisioningGeneration`
-back, removes the access it wrote for it and raises an
-`EnrollmentGrantWithdrawn` warning, so the Switch never shows a generation
-for which no certificate was issued. A request that was approved, by the
-approver or anyone else, never has its access taken back this way; only
-the marker is removed. The approver learns of a deletion from its watch, so
-a request deleted while the approver is not running leaves the marker and
-the generation in place until the switch's next enrollment.
+a certificate was issued for it, the approver sets
+`status.enrolledProvisioningGeneration` back, removes the access it wrote for
+it and raises an `EnrollmentGrantWithdrawn` warning, so the Switch never shows
+a generation for which no certificate was issued. Only a request that still
+holds the marker can be taken back this way. An approval alone does not count:
+a request that holds the marker and is then failed by the signer, or deleted
+before the signer issued its certificate, is taken back the same way. In the
+usual flow, though, the approver removes the marker as soon as it has approved
+the request; a request that the signer fails, or that is deleted without a
+certificate, after that keeps its generation and access (stale state: a
+binding for an identity that has no certificate, never extra access) until the
+switch's next enrollment or a bump of `spec.provisioningGeneration`. Only a
+request whose approval landed while the approver was stopped, before it
+removed the marker, is taken back after a failure or deletion.
+A request for which a certificate was issued, or that is approved and still
+waits for the signer, never has its access taken back; only the marker is
+removed, and so is the marker of another request of the same generation, whose
+denial would otherwise take back the access that certificate uses. Before it
+takes a generation back, the approver also checks without its cache that no
+other request of the switch's identity at that generation has, or may still
+get, a certificate; if one does, only the marker is removed. Only the
+request's `Subject.CommonName` counts as the identity it asks for, as for
+kube-apiserver. When a later request of the generation is granted while the
+marker names a request that no longer exists, the marker is removed rather
+than moved, because a certificate may have been issued for the deleted
+request, and an `EnrollmentGrantMarkerCleared` warning is raised on the
+Switch: the generation then stays enrolled even if the later request is
+denied. Bump `spec.provisioningGeneration` if the deleted request never got a
+certificate. The approver learns of a deletion from its watch, so a request
+deleted while the approver is not running leaves the marker and the
+generation in place until the switch's next enrollment.
 An operator's
 approval is followed by the same RBAC only if the request passes the same
 checks. A pending request is checked again whenever its Switch's spec or
