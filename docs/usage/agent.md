@@ -169,18 +169,35 @@ docker run ... -v /var/lib/sonic-operator-host-units:/var/lib/sonic-operator-hos
   special bit, or holds anything but the agent's files (`.config-save.lock`,
   `.input-*`, `sonic-operator-host-*`; a directory that is not 0700 may hold
   only `.config-save.lock`). It leaves such a directory unchanged and does not
-  start the container.
+  start that container. It names the directory in
+  `/var/lib/sonic-operator/ztp-host-unit-refused` and, after it ran to its
+  end, exits non-zero, so ZTP reports the switch as failed. Other container
+  failures only print a message and do not change the exit status, as before.
+- The hostname save takes the save lock only in a directory that is the
+  agent's own by the same rules (opened without following a link, root's, no
+  special bit, not writable by others, only the agent's files). In any other
+  directory it does not create `.config-save.lock` and saves the hostname
+  without the lock; the container check above then refuses the directory.
 - If the agent refuses its directory at start, it stops before it recovers
-  its host journal (`--host-journal-dir`). A host transaction pending there
-  stays pending, neither rolled back nor confirmed; the fatal message says so
-  and names the journal. Fix the directory and restart the agent, which then
-  recovers it.
+  its host journal (`--host-journal-dir`). The fatal message says whether a
+  host transaction is pending there (or was just pending, when the record
+  changed while it was read) and names the journal. The host recovery
+  watchdog (`sonic-operator-host-recovery.timer`, every 5 seconds) runs
+  without the agent and rolls such a transaction back at its deadline. If the
+  watchdog is not running, the transaction stays pending until the directory
+  is fixed and the agent restarts, which then recovers it.
 - The agent saves the running configuration (`config save` over D-Bus) only
   while it holds an flock on `.config-save.lock` in `--host-unit-dir`. The
   generated ZTP script holds the same lock while it writes the hostname into
   `config_db.json` (see [Provisioning](provisioning.md#generated-ztp-mode)).
   A save that waits too long for the lock fails, naming either holder:
   another save or the ZTP script's hostname save.
+- Upgrade note: a `--host-unit-dir` or `--host-unit-host-dir` under `/etc`,
+  `/home` or `/root` (for example `/home/admin`) is now refused. An agent
+  started with one exits at start, and the ZTP script of a Switch whose
+  container names one is not rendered (the request fails). Move the
+  directory, for example to `/var/lib/sonic-operator-host-units`, before you
+  upgrade. The directories the repository's deployments use are not affected.
 - Upgrade the agent before you run the ZTP script again on a switch. An agent
   from before the save lock does not take it, and an older script does not
   either, so the agent's save and the script's hostname save are not
@@ -308,8 +325,11 @@ operator's confirmation.
   same holds for management and system configuration. A dropped Port claim only removes the agent's record; the
   port stays as it is. So does a dropped VLAN claim, unless its `SwitchVLAN`
   had `reconcilePolicy: Owned` with `deletionPolicy: Delete`: then the members
-  and the VLAN that the operator added are removed, and a VLAN that still has
-  other members or is still used stays (see [VLANs](vlans.md#deleting-the-vlan-deletionpolicy-delete)).
+  and the VLAN that the operator added are removed. A delete of a VLAN that
+  still has other members or is still referenced (a VLAN interface, an L2VNI
+  mapping, a DHCP relay, an ACL rule, ...) is blocked (`DeleteBlocked`): nothing
+  is written, the claim stays, and it is tried again with later generations
+  until the references are gone (see [VLANs](vlans.md#deleting-the-vlan-deletionpolicy-delete)).
 - **OwnershipUnknown.** A switch that starts without an ownership file and
   holds no network records starts with an empty record. If the file is
   missing or unusable on a switch that holds network records, the agent

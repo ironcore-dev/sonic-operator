@@ -703,22 +703,32 @@ func retryBreakoutRecovery(ctx context.Context, recover func(context.Context) (b
 
 // hostUnitsFailure is the fatal message for host units the agent refuses at
 // start (a host unit directory that is not the agent's own). The agent then
-// stops before it recovers its host journal, so a host transaction pending
-// there stays pending, neither rolled back nor confirmed, until the directory
-// is fixed: the message says so, and names the journal. pending is
-// host.CheckPending.
+// stops before it recovers its host journal. A host transaction pending there
+// is still rolled back at its deadline by the host recovery watchdog
+// (sonic-operator-host-recovery.timer), which runs without the agent; only
+// without the watchdog does it stay pending until the directory is fixed and
+// the agent restarts. The message says so and names the journal. pending is
+// host.CheckPending. Its ErrConflict can also mean that the record changed
+// while it was read, so a conflict is checked a second time: only two
+// conflicts in a row are reported as pending.
 func hostUnitsFailure(err error, hostJournal string, pending func(string) error) string {
 	msg := fmt.Sprintf("invalid host units: %v", err)
 	if hostJournal == "" {
 		return msg
 	}
-	switch perr := pending(hostJournal); {
+	const recovery = "the host recovery watchdog (sonic-operator-host-recovery.timer) rolls it back at its deadline even though the agent does not start; if the watchdog is not running it stays pending until the host unit directory is fixed and the agent restarts"
+	perr := pending(hostJournal)
+	switch {
 	case perr == nil:
 		return msg
 	case errors.Is(perr, host.ErrConflict):
-		return msg + fmt.Sprintf("; a host transaction is pending in the host journal %s and stays pending (not rolled back) while the agent does not start: fix the host unit directory and restart the agent, which then recovers it", hostJournal)
+		state := "is pending"
+		if again := pending(hostJournal); !errors.Is(again, host.ErrConflict) {
+			state = "is or was just pending"
+		}
+		return msg + fmt.Sprintf("; a host transaction %s in the host journal %s: %s", state, hostJournal, recovery)
 	default:
-		return msg + fmt.Sprintf("; whether a host transaction is pending in the host journal %s is unknown (%v): one would stay pending (not rolled back) while the agent does not start; fix the host unit directory and restart the agent, which then recovers it", hostJournal, perr)
+		return msg + fmt.Sprintf("; whether a host transaction is pending in the host journal %s is unknown (%v); if one is, %s", hostJournal, perr, recovery)
 	}
 }
 

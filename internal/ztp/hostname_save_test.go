@@ -46,6 +46,7 @@ func hostnameSaveScript(t *testing.T, dir string) (string, string) {
 	configDB := filepath.Join(dir, "config_db.json")
 	script = strings.ReplaceAll(script, "/etc/sonic/config_db.json", configDB)
 	script = strings.ReplaceAll(script, "/var/lib/sonic-operator-host-units", filepath.Join(dir, "units"))
+	script = strings.ReplaceAll(script, "/var/lib/sonic-operator/ztp-host-unit-refused", filepath.Join(dir, "ztp-host-unit-refused"))
 	bin := filepath.Join(dir, "bin")
 	if err := os.Mkdir(bin, 0o700); err != nil {
 		t.Fatal(err)

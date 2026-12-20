@@ -46,14 +46,39 @@ config hostname {{ shellQuote .Hostname }}
 # unit directory; the script holds it too, so neither puts back what the other
 # just saved.
 python3 - {{ shellQuote .Hostname }}{{ if .ConfigSaveLock }} {{ shellQuote .ConfigSaveLock }}{{ end }} <<'EOF'
-import fcntl, json, os, sys, time
+import fcntl, json, os, stat, sys, time
 path, hostname = "/etc/sonic/config_db.json", sys.argv[1]
 lock = sys.argv[2] if len(sys.argv) > 2 else ""
 def fail(message):
     sys.exit("sonic-operator: " + message + "; the hostname is not saved and enrollment does not start; run the script again once fixed")
-# Without the directory no agent that takes the lock has run.
-if lock and os.path.isdir(os.path.dirname(lock)):
-    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+def agents_own(dir_fd):
+    # The host unit directory as the agent leaves it: the script's user's
+    # (root's), no special bit, not writable by others, holding only the
+    # agent's files (only the lock unless it is 0700). The lock is never
+    # created in another directory, nor through a link.
+    st = os.fstat(dir_fd)
+    mode = stat.S_IMODE(st.st_mode)
+    if st.st_uid != os.geteuid() or mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX | stat.S_IWGRP | stat.S_IWOTH):
+        return False
+    for name in os.listdir(dir_fd):
+        if name != ".config-save.lock" and (mode != 0o700 or not name.startswith((".input-", "sonic-operator-host-"))):
+            return False
+    return True
+dir_fd = -1
+if lock:
+    try:
+        dir_fd = os.open(os.path.dirname(lock), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        pass  # Without the directory no agent that takes the lock has run.
+    except OSError:
+        print("sonic-operator: " + os.path.dirname(lock) + " is not a directory; the save lock is not taken", file=sys.stderr)
+if dir_fd >= 0 and not agents_own(dir_fd):
+    print("sonic-operator: " + os.path.dirname(lock) + " is not the agent's own directory; the save lock is not taken there", file=sys.stderr)
+    os.close(dir_fd)
+    dir_fd = -1
+if dir_fd >= 0:
+    fd = os.open(os.path.basename(lock), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+    os.close(dir_fd)
     deadline = time.monotonic() + 120
     while True:
         try:
@@ -107,7 +132,10 @@ install -d -m 0700 {{ shellQuote .Enrollment.Dir }}
 echo {{ shellQuote (printf "sonic-operator: no enrollment bootstrap: %s" .EnrollmentSkipped) }} >&2
 {{ end }}{{ if .Containers }}
 # containers
-{{ if .ConfigSaveLock }}# The host unit directory must be the agent's own. A missing one is created
+{{ if .ConfigSaveLock }}# A host unit directory refused below is named in this file, and the script
+# exits non-zero at its end; other container failures only print a message.
+rm -f '/var/lib/sonic-operator/ztp-host-unit-refused'
+# The host unit directory must be the agent's own. A missing one is created
 # root's and private. An existing one is used only when it is a directory (not
 # a link) of the script's user (root) and holds only the agent's files; one
 # with another mode is made private only when it is empty (but for the save
@@ -115,6 +143,14 @@ echo {{ shellQuote (printf "sonic-operator: no enrollment bootstrap: %s" .Enroll
 # runtime creates a missing bind-mount source. Anything
 # else (a home, a shared directory) is refused and left unchanged.
 sonic_operator_host_unit_dir() {
+  if ! sonic_operator_check_host_unit_dir "$1"; then
+    install -d -m 0700 /var/lib/sonic-operator &&
+      printf '%s\n' "$1" >>'/var/lib/sonic-operator/ztp-host-unit-refused'
+    return 1
+  fi
+  install -d -m 0700 -o root -g root -- "$1"
+}
+sonic_operator_check_host_unit_dir() {
   local dir="$1" owner mode entry
   if [ -L "${dir}" ] || { [ -e "${dir}" ] && [ ! -d "${dir}" ]; }; then
     echo "sonic-operator: host unit directory ${dir} exists and is not a directory; give the agent a directory of its own" >&2
@@ -143,7 +179,6 @@ sonic_operator_host_unit_dir() {
       return 1
     fi
   fi
-  install -d -m 0700 -o root -g root -- "${dir}"
 }
 {{ end }}{{ range .Containers }}if ! (
 {{ if .InjectControlKubeconfig }}install -d -m 0700 /etc/sonic-operator/credentials &&
@@ -159,3 +194,8 @@ docker run -d --name {{ shellQuote .Name }} --network host{{ if .HostPID }} --pi
   echo {{ shellQuote .FailureMessage }} >&2
 fi
 {{ end }}{{ end }}sync
+{{ if .ConfigSaveLock }}if [ -e '/var/lib/sonic-operator/ztp-host-unit-refused' ]; then
+  echo "sonic-operator: host unit directory refused, its container is not started (see /var/lib/sonic-operator/ztp-host-unit-refused)" >&2
+  exit 1
+fi
+{{ end }}

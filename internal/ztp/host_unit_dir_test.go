@@ -139,21 +139,36 @@ func TestGeneratedScriptHostUnitDirectoryCheck(t *testing.T) {
 			if info, err := os.Lstat(units); err == nil {
 				before = info
 			}
+			// The lock file in a directory that is not the agent's own, or
+			// in a link's target: the hostname save must not create it.
+			foreignLock := filepath.Join(units, nativeprog.ConfigSaveLock)
+			_, lockErr := os.Stat(foreignLock)
+			lockExisted := lockErr == nil
 			out, err := hostnameSaveCommand(dir, scriptPath).CombinedOutput()
-			if err != nil {
-				t.Fatalf("script failed: %v: %s", err, out)
-			}
 			got, _ := os.ReadFile(installed)
 			if accepted := strings.Contains(string(got), units); accepted != tc.accept {
 				t.Errorf("accepted %v, want %v: install %q, output %s", accepted, tc.accept, got, out)
 			}
-			if !tc.accept {
-				if !strings.Contains(string(out), "host unit directory "+units) || !strings.Contains(string(out), "container sonic-agent failed") {
-					t.Errorf("output %s", out)
+			marker, _ := os.ReadFile(filepath.Join(dir, "ztp-host-unit-refused"))
+			if tc.accept {
+				if err != nil || len(marker) != 0 {
+					t.Fatalf("script failed: %v, marker %q: %s", err, marker, out)
 				}
-				if info, err := os.Lstat(units); err != nil || info.Mode() != before.Mode() {
-					t.Errorf("directory changed: %v %v", info, err)
-				}
+				return
+			}
+			// Refused: named in the marker, the script exits non-zero
+			// after it ran to its end, and the directory is unchanged.
+			if err == nil || string(marker) != units+"\n" {
+				t.Errorf("refusal not reported: exit %v, marker %q", err, marker)
+			}
+			if !strings.Contains(string(out), "host unit directory "+units) || !strings.Contains(string(out), "container sonic-agent failed") || !strings.Contains(string(out), "host unit directory refused, its container is not started") {
+				t.Errorf("output %s", out)
+			}
+			if info, err := os.Lstat(units); err != nil || info.Mode() != before.Mode() {
+				t.Errorf("directory changed: %v %v", info, err)
+			}
+			if _, err := os.Stat(foreignLock); err == nil && !lockExisted {
+				t.Errorf("the hostname save created %s in a directory that is not the agent's", foreignLock)
 			}
 		})
 	}

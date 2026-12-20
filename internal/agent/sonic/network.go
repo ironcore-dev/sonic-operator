@@ -1058,7 +1058,7 @@ func (m *SonicAgent) reportKeptUnverified(ctx context.Context, out *agent.Networ
 		return
 	}
 	out.RuntimeVerified = false
-	kept := KeptUnverifiedMessage + ": " + r.Kind + " is checked through " + needs + ", which " + ErrContainerAccessOff.Error() + "; the entry is kept and saved as it is, never checked by this agent"
+	kept := KeptUnverifiedMessage + ": " + r.Kind + " is checked through " + needs + ", which " + ErrContainerAccessOff.Error() + "; the entry is kept and saved as it is, not checked now (container access off)"
 	if out.Message != "" {
 		kept += "; " + out.Message
 	}

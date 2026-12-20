@@ -68,7 +68,7 @@ func TestContainerKindResaveWithoutAccessReportsKeptUnverified(t *testing.T) {
 	if st != nil && st.Code != 0 {
 		t.Fatalf("resave refused: %+v %+v", got, st)
 	}
-	if got == nil || got.RuntimeVerified || !strings.Contains(got.Message, KeptUnverifiedMessage) || !strings.Contains(got.Message, "vtysh in bgp") {
+	if got == nil || got.RuntimeVerified || !strings.Contains(got.Message, KeptUnverifiedMessage) || !strings.Contains(got.Message, "vtysh in bgp") || !strings.Contains(got.Message, "not checked now (container access off)") {
 		t.Fatalf("resave not reported as kept unverified: %+v", got)
 	}
 	after, _, err := m.vlanChangeSnapshot(t.Context())
