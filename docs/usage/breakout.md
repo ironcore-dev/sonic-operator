@@ -154,9 +154,10 @@ minutes stops and reports what is left; the journal keeps the previous layout
 for inspection.
 
 The rollback changes only what the transition wrote. Before its first write
-it checks CONFIG_DB and stops with `rollback incomplete`, changing nothing,
-when it finds any of the following. The report names the rows and the manual
-step, and the rollback is retried after that step:
+it checks CONFIG_DB and stops with `rollback incomplete` when it finds any of
+the following. It has changed nothing at that point, and the report says so
+("changed nothing"). The report names the rows and the manual step, and the
+rollback is retried after that step:
 
 - A row that refers to a port the rollback deletes, by name, short
   sub-interface name (`Eth0.10`) or alias, and that the transition did not
@@ -164,13 +165,37 @@ step, and the rollback is retried after that step:
   `PORT_QOS_MAP` row) and every other table (`VLAN_MEMBER`, `INTERFACE`,
   `VLAN_SUB_INTERFACE`, ACL bindings, ...). orchagent would not remove a port
   that is still referenced. Manual step: remove or move the rows.
+- A `PORT` row of a port the rollback deletes that differs from the row the
+  transition wrote and from its admin-down form, such as a changed MTU or an
+  added description. The rollback does not delete a change it did not make.
+  Manual step: set the row back to its value after the breakout. The report
+  lists the fields and their values, such as `mtu="9100"` or
+  `remove field description`.
 - A default row the rollback would restore that someone else wrote with
   other content since, such as a lossy `BUFFER_PG` on a port name that was
   absent meanwhile. Manual step: restore or remove the rows.
 - A `PORT` row of the previous layout that is still in place but differs
-  from both its value before the breakout and the shut-down form the apply
-  writes, such as a changed MTU. The report lists the fields and their
-  previous values. Manual step: set the row back to those values.
+  from its value before the breakout, from the value the transition wrote,
+  and from their admin-down forms. A port that keeps its lanes but that the
+  transition changed (its subport, speed or FEC) holds the value the
+  transition wrote and does not stop the rollback. Manual step: set the row
+  back to its value before the breakout, as listed in the report.
+
+The rollback repeats the checks in its later steps. Each write applies only
+if CONFIG_DB is still the snapshot the check read, so nothing written in
+between is missed. A stop in a later step has already changed something,
+and the report says what:
+
+- In the delete step, the ports the rollback deletes are already set admin
+  down: "the rollback shut … down and stopped before it deleted them".
+- Before it waits for orchagent, the rollback checks again for references
+  to the deleted ports, including ports an earlier attempt deleted. A hit is
+  reported by name instead of as a removal timeout.
+- In the restore step, the new ports are already deleted and `BREAKOUT_CFG`
+  is set back to the previous mode: "the new ports are already deleted and
+  BREAKOUT_CFG|… is set back to …; the rollback stopped before it added the
+  previous ports … back". Until the manual step is done and the rollback is
+  retried, the previous ports that the apply deleted stay absent.
 
 The only rows the rollback treats as buffermgrd's, and deletes or overwrites
 without asking, are `BUFFER_PG` rows whose only field is `profile` and names
@@ -183,13 +208,14 @@ rollback that needs more than one attempt restores the right value too.
 
 ### Upgrades and downgrades with a pending record
 
-While a breakout record is pending, the agent writes `rollback_error` and
-`was_dirty` into it. An older agent rejects a journal record with fields it
-does not know, and then refuses all writes. Downgrading the agent while a
-breakout record is pending is therefore not supported: let the agent finish
-the transition or the rollback first, until `GetPortBreakout` no longer
-reports it pending. Once it is no longer pending, the record holds neither
-field.
+While the record of a transition (a mode change) is pending, the agent
+writes `was_dirty` into it, and `rollback_error` after a rollback attempt
+that did not finish. An adoption-only record, which changes no mode, carries
+neither. An older agent rejects a journal record with fields it does not
+know, and then refuses all writes. Downgrading the agent while a transition
+record is pending is therefore not supported: let the agent finish the
+transition or the rollback first, until `GetPortBreakout` no longer reports
+it pending. Once the record is no longer pending, it holds neither field.
 
 A record that an older agent left in the middle of a rollback has no
 `rollback_oids`. For such a record the new agent behaves as agents did

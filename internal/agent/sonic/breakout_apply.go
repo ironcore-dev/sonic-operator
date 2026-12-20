@@ -153,13 +153,21 @@ func (m *SonicAgent) breakoutReplace(ctx context.Context, raw string, before, af
 // of order (a key missing from the result is deleted). plan may refuse. It
 // retries when another writer changed CONFIG_DB between read and write.
 func (m *SonicAgent) breakoutStep(ctx context.Context, order []string, plan func(current vlanChangeDB) (vlanChangeDB, error)) error {
+	return m.breakoutStepFull(ctx, order, func(current, _ vlanChangeDB) (vlanChangeDB, error) { return plan(current) })
+}
+
+// breakoutStepFull is breakoutStep with a plan that also sees the full
+// CONFIG_DB snapshot it read. The write applies only if CONFIG_DB is still
+// that snapshot (the CAS compares all of it), so a check plan makes on full
+// holds at the moment of the write.
+func (m *SonicAgent) breakoutStepFull(ctx context.Context, order []string, plan func(current, full vlanChangeDB) (vlanChangeDB, error)) error {
 	for range 5 {
 		db, raw, err := m.readBreakoutDB(ctx)
 		if err != nil {
 			return err
 		}
 		current := breakoutRows(db, order)
-		want, err := plan(current)
+		want, err := plan(current, db)
 		if err != nil {
 			return err
 		}
@@ -176,11 +184,6 @@ func (m *SonicAgent) breakoutStep(ctx context.Context, order []string, plan func
 		}
 	}
 	return fmt.Errorf("CONFIG_DB kept changing during the breakout write")
-}
-
-// breakoutFixed is a plan that writes want whatever the current rows are.
-func breakoutFixed(want vlanChangeDB) func(vlanChangeDB) (vlanChangeDB, error) {
-	return func(vlanChangeDB) (vlanChangeDB, error) { return want, nil }
 }
 
 // breakoutPortOIDs reads the SAI OIDs of ports from COUNTERS_DB
@@ -710,23 +713,17 @@ func breakoutStaleDefaults(scope vlanChangeDB, stale []string, created vlanChang
 }
 
 // breakoutStaleReferences lists the CONFIG_DB entries outside the default
-// scope that refer to the ports the rollback deletes (stale), by name, short
-// sub-interface name or alias, the way breakoutDependencies scans before a
-// transition: a VLAN_MEMBER, INTERFACE, VLAN_SUB_INTERFACE, ACL binding and
+// scope that refer to the ports the rollback deletes or deleted (stale), by
+// name, short sub-interface name or alias, the way breakoutDependencies
+// scans before a transition: a VLAN_MEMBER, INTERFACE, VLAN_SUB_INTERFACE, ACL binding and
 // so on. The transition refused to start while any existed, so each one was
 // written since, by someone else. orchagent does not remove a port that is
 // still referenced, and the rollback deletes none of them. The PORT entries
 // of the parent, BREAKOUT_CFG and the default rows of the stale ports, which
 // breakoutStaleDefaults classifies, are not listed.
-func breakoutStaleReferences(db vlanChangeDB, p *breakoutPlatform, stale []string) []string {
+func breakoutStaleReferences(db vlanChangeDB, p *breakoutPlatform, stale, aliases []string) []string {
 	if len(stale) == 0 {
 		return nil
-	}
-	var aliases []string
-	for _, name := range stale {
-		if alias := db["PORT|"+name]["alias"]; alias != "" {
-			aliases = append(aliases, alias)
-		}
 	}
 	ref := breakoutDependencyPattern(stale, aliases)
 	names := breakoutNames(p)
@@ -752,23 +749,40 @@ func breakoutStaleReferences(db vlanChangeDB, p *breakoutPlatform, stale []strin
 	return out
 }
 
+// breakoutAdminDown returns row with admin_status down, or nil for nil.
+func breakoutAdminDown(row map[string]string) map[string]string {
+	if row == nil {
+		return nil
+	}
+	down := maps.Clone(row)
+	down["admin_status"] = "down"
+	return down
+}
+
+// breakoutRecordedPort reports whether cur is one of the forms the
+// transition or its rollback writes for a PORT row: one of rows (the value
+// before the transition, the value after it) or its admin-down form.
+func breakoutRecordedPort(cur map[string]string, rows ...map[string]string) bool {
+	for _, row := range rows {
+		if row != nil && (reflect.DeepEqual(cur, row) || reflect.DeepEqual(cur, breakoutAdminDown(row))) {
+			return true
+		}
+	}
+	return false
+}
+
 // breakoutForeignPortChanges lists the PORT rows of keys that current holds
-// with content other than both their value before the transition and its
-// shut-down form: someone else changed them after the record was written
-// (an MTU, a description). The restore would revert that change. It returns
-// the rows with the differing fields, and the manual step that restores them.
-func breakoutForeignPortChanges(current vlanChangeDB, r *breakoutRecord, keys []string) (changed []string, restore []string) {
+// with content other than every form the transition and the rollback write
+// for them (breakoutRecordedPort of r.Before[key] and r.After[key]): someone
+// else changed them after the record was written (an MTU, a description).
+// The rollback would revert or delete that change. A port the transition
+// itself changed on the same lanes (subport, speed, fec) is r.After[key] and
+// not listed. It returns the rows with the differing fields, and the manual
+// step that restores them to compare (r.Before or r.After).
+func breakoutForeignPortChanges(current vlanChangeDB, r *breakoutRecord, keys []string, compare vlanChangeDB) (changed []string, restore []string) {
 	for _, key := range keys {
-		cur, before := current[key], r.Before[key]
-		if cur == nil || reflect.DeepEqual(cur, before) {
-			continue
-		}
-		down := maps.Clone(before)
-		if down == nil {
-			down = map[string]string{}
-		}
-		down["admin_status"] = "down"
-		if reflect.DeepEqual(cur, down) {
+		cur, before := current[key], compare[key]
+		if cur == nil || breakoutRecordedPort(cur, r.Before[key], r.After[key]) {
 			continue
 		}
 		all := maps.Clone(cur)
@@ -782,13 +796,17 @@ func breakoutForeignPortChanges(current vlanChangeDB, r *breakoutRecord, keys []
 			}
 			fields = append(fields, f)
 			if bok {
-				values = append(values, f+"="+b)
+				values = append(values, fmt.Sprintf("%s=%q", f, b))
 			} else {
-				values = append(values, "no "+f)
+				values = append(values, "remove field "+f)
 			}
 		}
 		changed = append(changed, fmt.Sprintf("%s changed since the breakout started (%s)", key, strings.Join(fields, ",")))
-		restore = append(restore, fmt.Sprintf("%s %s", key, strings.Join(values, " ")))
+		if before == nil {
+			restore = append(restore, "delete "+key)
+		} else {
+			restore = append(restore, fmt.Sprintf("%s %s", key, strings.Join(values, " ")))
+		}
 	}
 	return changed, restore
 }
@@ -870,7 +888,13 @@ func (m *SonicAgent) rollbackBreakoutSteps(ctx context.Context, j *vlanAuthority
 	// Nor does anything outside the default tables (a VLAN member, an IP, a
 	// sub-interface) that someone wrote on a stale port meanwhile: orchagent
 	// would not remove the port, and the rollback deletes none of it.
-	if refs := breakoutStaleReferences(db, p, stale); len(refs) > 0 {
+	var staleAliases []string
+	for _, name := range stale {
+		if alias := db["PORT|"+name]["alias"]; alias != "" {
+			staleAliases = append(staleAliases, alias)
+		}
+	}
+	if refs := breakoutStaleReferences(db, p, stale, staleAliases); len(refs) > 0 {
 		return fmt.Errorf("rollback incomplete: %s refer to the ports %s the rollback deletes, and the breakout did not create them; orchagent does not remove a port that is still referenced, and the rollback deletes no configuration it does not own; the rollback changed nothing; remove them, and the rollback is retried", strings.Join(refs, ", "), strings.Join(stale, ","))
 	}
 	afterStale := cloneVLANChangeDB(db)
@@ -887,8 +911,18 @@ func (m *SonicAgent) rollbackBreakoutSteps(ctx context.Context, j *vlanAuthority
 			kept = append(kept, key)
 		}
 	}
-	if changed, restore := breakoutForeignPortChanges(db, r, kept); len(changed) > 0 {
+	if changed, restore := breakoutForeignPortChanges(db, r, kept, r.Before); len(changed) > 0 {
 		return fmt.Errorf("rollback incomplete: %s; the rollback does not overwrite a change it did not make and changed nothing; set the rows back to their values before the breakout (%s), and the rollback is retried", strings.Join(changed, ", "), strings.Join(restore, "; "))
+	}
+	// The PORT rows the rollback deletes are the ones the transition wrote
+	// (r.After), or their shut-down form; a change someone else made to them
+	// is not deleted.
+	staleKeys := make([]string, 0, len(stale))
+	for _, name := range stale {
+		staleKeys = append(staleKeys, "PORT|"+name)
+	}
+	if changed, restore := breakoutForeignPortChanges(db, r, staleKeys, r.After); len(changed) > 0 {
+		return fmt.Errorf("rollback incomplete: %s; the rollback deletes these ports and does not delete a change it did not make; it changed nothing; set the rows back to their values after the breakout (%s), and the rollback is retried", strings.Join(changed, ", "), strings.Join(restore, "; "))
 	}
 	// Shut down and delete the ports that are not in the previous layout,
 	// with the defaults created for them.
@@ -913,28 +947,44 @@ func (m *SonicAgent) rollbackBreakoutSteps(ctx context.Context, j *vlanAuthority
 				return fmt.Errorf("rollback: journal the OIDs of %s: %w", strings.Join(stale, ","), err)
 			}
 		}
-		staleKeys := make([]string, 0, len(stale))
-		down := vlanChangeDB{}
-		for _, name := range stale {
-			staleKeys = append(staleKeys, "PORT|"+name)
-			down["PORT|"+name] = maps.Clone(db["PORT|"+name])
-			down["PORT|"+name]["admin_status"] = "down"
-		}
-		if err := m.breakoutStep(ctx, staleKeys, breakoutFixed(down)); err != nil {
+		if err := m.breakoutStep(ctx, staleKeys, func(current vlanChangeDB) (vlanChangeDB, error) {
+			if changed, restore := breakoutForeignPortChanges(current, r, staleKeys, r.After); len(changed) > 0 {
+				return nil, fmt.Errorf("rollback incomplete: %s; the rollback does not delete a change it did not make and changed nothing; set the rows back to their values after the breakout (%s), and the rollback is retried", strings.Join(changed, ", "), strings.Join(restore, "; "))
+			}
+			down := vlanChangeDB{}
+			for _, key := range staleKeys {
+				if current[key] != nil {
+					down[key] = breakoutAdminDown(current[key])
+				}
+			}
+			return down, nil
+		}); err != nil {
 			return fmt.Errorf("rollback: shut down %s: %w", strings.Join(stale, ","), err)
 		}
+		// Checked again against the snapshot the delete is written on:
+		// whatever was written since the checks above stops it too.
+		stopped := fmt.Sprintf("the rollback shut %s down and stopped before it deleted them", strings.Join(stale, ","))
 		order := append(breakoutDefaultKeys(staleDefaults), staleKeys...)
 		order = append(order, "BREAKOUT_CFG|"+p.Port)
-		if err := m.breakoutStep(ctx, order, func(current vlanChangeDB) (vlanChangeDB, error) {
+		if err := m.breakoutStepFull(ctx, order, func(current, full vlanChangeDB) (vlanChangeDB, error) {
+			if _, foreign := breakoutStaleDefaults(breakoutDefaultScope(full, p), stale, created); len(foreign) > 0 {
+				return nil, fmt.Errorf("rollback incomplete: %s refer to the ports %s the rollback deletes, and the breakout did not create them; %s; remove or move them, and the rollback is retried", strings.Join(foreign, ", "), strings.Join(stale, ","), stopped)
+			}
+			if refs := breakoutStaleReferences(full, p, stale, staleAliases); len(refs) > 0 {
+				return nil, fmt.Errorf("rollback incomplete: %s refer to the ports %s the rollback deletes, and the breakout did not create them; orchagent does not remove a port that is still referenced; %s; remove them, and the rollback is retried", strings.Join(refs, ", "), strings.Join(stale, ","), stopped)
+			}
+			if changed, restore := breakoutForeignPortChanges(current, r, staleKeys, r.After); len(changed) > 0 {
+				return nil, fmt.Errorf("rollback incomplete: %s; the rollback does not delete a change it did not make; %s; set the rows back to their values after the breakout (%s), and the rollback is retried", strings.Join(changed, ", "), stopped, strings.Join(restore, "; "))
+			}
 			for key, fields := range staleDefaults {
 				if strings.HasPrefix(key, "CABLE_LENGTH|") {
 					for f, v := range fields {
 						if cur, ok := current[key][f]; ok && cur != v {
-							return nil, fmt.Errorf("rollback incomplete: %s field %s changed during the rollback", key, f)
+							return nil, fmt.Errorf("rollback incomplete: %s field %s changed during the rollback; %s; set it back to %q, and the rollback is retried", key, f, stopped, v)
 						}
 					}
 				} else if current[key] != nil && !reflect.DeepEqual(current[key], fields) {
-					return nil, fmt.Errorf("rollback incomplete: %s changed during the rollback", key)
+					return nil, fmt.Errorf("rollback incomplete: %s changed during the rollback; %s; restore or remove it, and the rollback is retried", key, stopped)
 				}
 			}
 			want := cloneVLANChangeDB(current)
@@ -957,6 +1007,24 @@ func (m *SonicAgent) rollbackBreakoutSteps(ctx context.Context, j *vlanAuthority
 		}
 	}
 	if len(gone) > 0 {
+		// orchagent does not remove a port that is still referenced. A
+		// reference written after the delete, or before a resumed attempt,
+		// is named here instead of a timeout.
+		latest, _, err := m.readBreakoutDB(ctx)
+		if err != nil {
+			return err
+		}
+		var goneAliases []string
+		for _, name := range gone {
+			for _, row := range []map[string]string{r.After["PORT|"+name], latest["PORT|"+name]} {
+				if alias := row["alias"]; alias != "" {
+					goneAliases = append(goneAliases, alias)
+				}
+			}
+		}
+		if refs := breakoutStaleReferences(latest, p, gone, goneAliases); len(refs) > 0 {
+			return fmt.Errorf("rollback incomplete: %s refer to the ports %s the rollback deleted, and the breakout did not create them; orchagent does not remove a port that is still referenced, so the previous ports cannot be added back; remove them, and the rollback is retried", strings.Join(refs, ", "), strings.Join(gone, ","))
+		}
 		if err := m.waitBreakoutRemoval(ctx, gone, r.RollbackOIDs); err != nil {
 			return fmt.Errorf("rollback: %w; %s", err, breakoutRemovalHint)
 		}
@@ -973,14 +1041,16 @@ func (m *SonicAgent) rollbackBreakoutSteps(ctx context.Context, j *vlanAuthority
 			return fmt.Errorf("rollback: %w; %s", err, breakoutRemovalHint)
 		}
 	}
-	// Add the previous PORT entries, defaults and BREAKOUT_CFG.
+	// Add the previous PORT entries, defaults and BREAKOUT_CFG. A stop here
+	// comes after the new ports were deleted and BREAKOUT_CFG was set back.
+	restoreStopped := fmt.Sprintf("the new ports are already deleted and BREAKOUT_CFG|%s is set back to %s; the rollback stopped before it added the previous ports %s back", p.Port, breakoutMode(r.Before, p), strings.Join(slices.Sorted(maps.Keys(p.Modes[breakoutMode(r.Before, p)])), ","))
 	order := append(append(slices.Clone(oldKeys), breakoutDefaultKeys(restoreDefaults)...), "BREAKOUT_CFG|"+p.Port)
 	if err := m.breakoutStep(ctx, order, func(current vlanChangeDB) (vlanChangeDB, error) {
 		if conflicts := breakoutDefaultConflicts(current, restoreDefaults); len(conflicts) > 0 {
-			return nil, fmt.Errorf("rollback incomplete: %s appeared with other content during the rollback; the rollback does not overwrite them; restore or remove them, and the rollback is retried", strings.Join(conflicts, ", "))
+			return nil, fmt.Errorf("rollback incomplete: %s appeared with other content during the rollback; the rollback does not overwrite them; %s; restore or remove them, and the rollback is retried", strings.Join(conflicts, ", "), restoreStopped)
 		}
-		if changed, restore := breakoutForeignPortChanges(current, r, oldKeys); len(changed) > 0 {
-			return nil, fmt.Errorf("rollback incomplete: %s; the rollback does not overwrite a change it did not make and stopped before it restored the previous ports; set the rows back to their values before the breakout (%s) or delete them, and the rollback is retried", strings.Join(changed, ", "), strings.Join(restore, "; "))
+		if changed, restore := breakoutForeignPortChanges(current, r, oldKeys, r.Before); len(changed) > 0 {
+			return nil, fmt.Errorf("rollback incomplete: %s; the rollback does not overwrite a change it did not make; %s; set the rows back to their values before the breakout (%s) or delete them, and the rollback is retried", strings.Join(changed, ", "), restoreStopped, strings.Join(restore, "; "))
 		}
 		want := cloneVLANChangeDB(current)
 		for _, key := range oldKeys {

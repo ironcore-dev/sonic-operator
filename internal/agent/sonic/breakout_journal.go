@@ -56,11 +56,12 @@ type breakoutRecord struct {
 	// reported while the record is pending.
 	RollbackError string `json:"rollback_error,omitempty"`
 	// WasDirty is the configDirty flag of before the transition, which a
-	// rollback restores, also when an earlier attempt set the flag. It is
+	// rollback restores, also when an earlier attempt set the flag. Only a
+	// transition (a mode change) journals it, not an adoption, and it is
 	// cleared when the record stops being pending.
 	//
-	// RollbackError and WasDirty are written only while the record is
-	// pending. An older agent rejects a record with fields it does not know,
+	// RollbackError and WasDirty are written only while a transition record
+	// is pending. An older agent rejects a record with fields it does not know,
 	// and then refuses all writes, so downgrading the agent while a breakout
 	// record is pending is not supported: let the agent finish or roll it
 	// back first (GetPortBreakout no longer reports it pending).

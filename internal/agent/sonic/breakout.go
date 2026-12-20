@@ -298,8 +298,13 @@ func (m *SonicAgent) ReconcilePortBreakout(ctx context.Context, request *agent.P
 		phase = breakoutPhaseApplying
 	}
 	defaultsBefore := breakoutDefaultScope(db, p)
-	dirtyBefore := wasDirty
-	record = &breakoutRecord{Version: breakoutRecordVersion, Request: r, Platform: *p, Before: before, Native: native, After: after, UnrelatedHash: breakoutUnrelatedHash(db, p), Pending: true, NativeSucceeded: !transition, Phase: phase, Defaults: defaults, DefaultsBefore: defaultsBefore, WasDirty: &dirtyBefore}
+	record = &breakoutRecord{Version: breakoutRecordVersion, Request: r, Platform: *p, Before: before, Native: native, After: after, UnrelatedHash: breakoutUnrelatedHash(db, p), Pending: true, NativeSucceeded: !transition, Phase: phase, Defaults: defaults, DefaultsBefore: defaultsBefore}
+	if transition {
+		// Only a transition journals it, so that an adoption-only record
+		// stays readable by older agents.
+		dirtyBefore := wasDirty
+		record.WasDirty = &dirtyBefore
+	}
 	if len(oids) > 0 {
 		record.OIDs = oids
 	}
