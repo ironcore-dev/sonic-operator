@@ -22,6 +22,18 @@ type SwitchArtifactRolloutReleaseApplyConfiguration struct {
 	// Message is, for a failure, what the API server reported; for a release
 	// in the batch that is not written yet, the last write error.
 	Message *string `json:"message,omitempty"`
+	// Written is set, for a release in the batch, once the rollout has seen
+	// its SwitchArtifact carry it. A written release whose SwitchArtifact is
+	// deleted may still be in flight on the switch: it is waited for in the
+	// batch until the progress deadline and then in stalled until
+	// spec.resume, and until then no rollout or SwitchArtifact changes
+	// another member of its groups.
+	Written *bool `json:"written,omitempty"`
+	// Spine records that the switch was a spine when it was released.
+	Spine *bool `json:"spine,omitempty"`
+	// MLAGGroup records the switch and its MLAG peers, comma-separated in
+	// name order, when it was released.
+	MLAGGroup *string `json:"mlagGroup,omitempty"`
 }
 
 // SwitchArtifactRolloutReleaseApplyConfiguration constructs a declarative configuration of the SwitchArtifactRolloutRelease type for use with
@@ -75,5 +87,29 @@ func (b *SwitchArtifactRolloutReleaseApplyConfiguration) WithReason(value string
 // If called multiple times, the Message field is set to the value of the last call.
 func (b *SwitchArtifactRolloutReleaseApplyConfiguration) WithMessage(value string) *SwitchArtifactRolloutReleaseApplyConfiguration {
 	b.Message = &value
+	return b
+}
+
+// WithWritten sets the Written field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Written field is set to the value of the last call.
+func (b *SwitchArtifactRolloutReleaseApplyConfiguration) WithWritten(value bool) *SwitchArtifactRolloutReleaseApplyConfiguration {
+	b.Written = &value
+	return b
+}
+
+// WithSpine sets the Spine field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Spine field is set to the value of the last call.
+func (b *SwitchArtifactRolloutReleaseApplyConfiguration) WithSpine(value bool) *SwitchArtifactRolloutReleaseApplyConfiguration {
+	b.Spine = &value
+	return b
+}
+
+// WithMLAGGroup sets the MLAGGroup field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the MLAGGroup field is set to the value of the last call.
+func (b *SwitchArtifactRolloutReleaseApplyConfiguration) WithMLAGGroup(value string) *SwitchArtifactRolloutReleaseApplyConfiguration {
+	b.MLAGGroup = &value
 	return b
 }
