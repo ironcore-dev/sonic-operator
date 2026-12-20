@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -1482,6 +1484,170 @@ var _ = Describe("Switch API access", Ordered, func() {
 		decide(r0, certificatesv1.CertificateFailed)
 		reconcileCSR(r0)
 		keepsGrant(s, s.name)
+	})
+
+	// kubermatic-labs/sonic-operator#208, item 1: the approver is down for
+	// more than an hour. R1, of the generation R0's marker was recorded for,
+	// is approved and issued, then removed by kube's CSR cleaner; the switch
+	// renews with R1's certificate. When R0 is denied at last, the renewal
+	// request shows that a certificate of the generation is in use: only the
+	// marker goes, whatever the renewal's state.
+	It("does not take back a grant whose generation a renewal request of the switch shows in use, after a long approver outage", func() {
+		for _, c := range []struct {
+			name, addr string
+			issued     bool
+		}{
+			{"access-outage-renewing", "198.51.100.134", false},
+			{"access-outage-renewed", "198.51.100.135", true},
+		} {
+			s := newSwitch(c.name, c.addr, "")
+			r0 := grantedNotApproved(s)
+			reopen(s.name, "again")
+			r1 := enroll(s)
+			Expect(r1).NotTo(Equal(r0), c.name)
+			decide(r1, certificatesv1.CertificateApproved)
+			issue(r1)
+			// The cleaner removes R1 while the approver is down: no record of
+			// its deletion.
+			Expect(k8sClient.Delete(ctx, getCSR(r1))).To(Succeed(), c.name)
+
+			uid := getSwitch(s.name).UID
+			sc, _ := switchClient(s.name, uid, 1)
+			renewal := createRenewal(sc, enrollment.RenewalCSRName(s.name), api.SwitchIdentityUsername(s.name, uid, 1), api.SwitchIdentityGroup)
+			if c.issued {
+				decide(renewal, certificatesv1.CertificateApproved)
+				issue(renewal)
+			}
+
+			// The approver is back; R0's window was replaced, so it is denied.
+			reopen(s.name, "once-more")
+			reconcileCSR(r0)
+			Expect(conditionTypes(getCSR(r0))).To(ConsistOf(certificatesv1.CertificateDenied), c.name)
+			keepsGrant(s, c.name)
+			Expect(k8sClient.Delete(ctx, getCSR(renewal))).To(Succeed(), c.name)
+		}
+
+		// A renewal request of another generation, or of an earlier Switch
+		// of the same name, shows nothing about this one: the grant is taken
+		// back.
+		s := newSwitch("access-outage-other-identity", "198.51.100.136", "")
+		r0 := grantedNotApproved(s)
+		uid := getSwitch(s.name).UID
+		sc, _ := switchClient(s.name, uid, 2)
+		renewal := createRenewal(sc, enrollment.RenewalCSRName(s.name), api.SwitchIdentityUsername(s.name, uid, 2), api.SwitchIdentityGroup)
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, &certificatesv1.CertificateSigningRequest{ObjectMeta: metav1.ObjectMeta{Name: renewal}})
+		})
+		reopen(s.name, "again")
+		reconcileCSR(r0)
+		sw := getSwitch(s.name)
+		Expect(sw.Status.EnrolledProvisioningGeneration).To(BeZero())
+		Expect(sw.Status.PendingEnrollmentGrant).To(BeNil())
+		Expect(accessLeft(s.name)).To(BeEmpty())
+		Expect(recorder.has(s.name, "EnrollmentGrantWithdrawn")).To(BeTrue())
+	})
+
+	// kubermatic-labs/sonic-operator#208, item 2: R1 of the generation is
+	// approved and issued in the moment between the approver's uncached list
+	// and its status patch that takes the generation back. The approver lists
+	// again after the patch and restores the generation before it removes any
+	// access.
+	It("restores a generation it took back when another request of it was issued meanwhile", func() {
+		s := newSwitch("access-withdraw-race", "198.51.100.137", "")
+		r0 := grantedNotApproved(s)
+		reopen(s.name, "again")
+		r1 := enroll(s)
+		Expect(r1).NotTo(Equal(r0))
+
+		racing := *approver
+		var once sync.Once
+		racing.Client = interceptor.NewClient(approverClient, interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if err := c.SubResource(sub).Patch(ctx, obj, patch, opts...); err != nil {
+					return err
+				}
+				if sw, ok := obj.(*api.Switch); ok && sub == "status" && sw.Name == s.name && sw.Status.EnrolledProvisioningGeneration == 0 {
+					once.Do(func() {
+						decide(r1, certificatesv1.CertificateApproved)
+						issue(r1)
+					})
+				}
+				return nil
+			},
+		})
+		reopen(s.name, "once-more")
+		_, err := racing.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: r0}})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(conditionTypes(getCSR(r0))).To(ConsistOf(certificatesv1.CertificateDenied))
+		keepsGrant(s, s.name)
+		Expect(recorder.has(s.name, "EnrollmentGrantRestored")).To(BeTrue())
+	})
+
+	// kubermatic-labs/sonic-operator#208 (review of PR 216): once the
+	// withdrawal is written the marker is gone, so a retry of the reconcile
+	// would not check again. The re-check is retried inline; if it keeps
+	// failing, the withdrawal stands and a warning names the manual step.
+	It("retries the re-check after a withdrawal inline, and reports it when it keeps failing", func() {
+		for _, c := range []struct {
+			name, addr string
+			// failures is how many re-check lists fail; -1 for all.
+			failures int32
+		}{
+			{"access-recheck-retried", "198.51.100.138", 2},
+			{"access-recheck-failed", "198.51.100.139", -1},
+		} {
+			s := newSwitch(c.name, c.addr, "")
+			r0 := grantedNotApproved(s)
+			reopen(s.name, "again")
+			r1 := enroll(s)
+			Expect(r1).NotTo(Equal(r0), c.name)
+
+			checking := *approver
+			var withdrawn atomic.Bool
+			var failed atomic.Int32
+			checking.Client = interceptor.NewClient(approverClient, interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					if err := cl.SubResource(sub).Patch(ctx, obj, patch, opts...); err != nil {
+						return err
+					}
+					if sw, ok := obj.(*api.Switch); ok && sub == "status" && sw.Name == s.name && sw.Status.EnrolledProvisioningGeneration == 0 &&
+						withdrawn.CompareAndSwap(false, true) {
+						// R1 is issued between the list and the patch.
+						decide(r1, certificatesv1.CertificateApproved)
+						issue(r1)
+					}
+					return nil
+				},
+			})
+			checking.APIReader = interceptor.NewClient(approverClient, interceptor.Funcs{
+				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*certificatesv1.CertificateSigningRequestList); ok && withdrawn.Load() &&
+						(c.failures < 0 || failed.Load() < c.failures) {
+						failed.Add(1)
+						return apierrors.NewServiceUnavailable("kube-apiserver is unavailable")
+					}
+					return cl.List(ctx, list, opts...)
+				},
+			})
+			reopen(s.name, "once-more")
+			_, err := checking.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: r0}})
+			Expect(err).NotTo(HaveOccurred(), c.name)
+			Expect(conditionTypes(getCSR(r0))).To(ConsistOf(certificatesv1.CertificateDenied), c.name)
+			if c.failures >= 0 {
+				Expect(failed.Load()).To(Equal(c.failures), c.name)
+				keepsGrant(s, c.name)
+				Expect(recorder.has(s.name, "EnrollmentGrantRestored")).To(BeTrue(), c.name)
+				Expect(recorder.has(s.name, "EnrollmentGrantRecheckFailed")).To(BeFalse(), c.name)
+				continue
+			}
+			Expect(failed.Load()).To(BeNumerically(">", 1), c.name)
+			sw := getSwitch(s.name)
+			Expect(sw.Status.EnrolledProvisioningGeneration).To(BeZero(), c.name)
+			Expect(sw.Status.PendingEnrollmentGrant).To(BeNil(), c.name)
+			Expect(recorder.has(s.name, "EnrollmentGrantRecheckFailed")).To(BeTrue(), c.name)
+			Expect(recorder.notes(s.name, "EnrollmentGrantRecheckFailed")).To(ContainElement(ContainSubstring("spec.enrollment.reopenWindow")), c.name)
+			Expect(recorder.has(s.name, "EnrollmentGrantWithdrawn")).To(BeTrue(), c.name)
+		}
 	})
 
 	// kubermatic-labs/sonic-operator#196, item 1: a marked request that was

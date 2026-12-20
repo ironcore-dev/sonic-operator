@@ -910,15 +910,24 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: message
       type:
         scalar: string
+    - name: mlagGroup
+      type:
+        scalar: string
     - name: reason
       type:
         scalar: string
     - name: revision
       type:
         scalar: string
+    - name: spine
+      type:
+        scalar: boolean
     - name: switch
       type:
         scalar: string
+    - name: written
+      type:
+        scalar: boolean
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchArtifactRolloutSpec
   map:
     fields:

@@ -181,13 +181,17 @@ spec:
               spineSelector:
                 description: |-
                   SpineSelector selects the spines among all Switches, selected by this
-                  rollout or not. It is required; a selector that matches no Switch
-                  suits a fabric without spines. A switch is taken as a spine when the
-                  spineSelector of any SwitchArtifactRollout in the cluster matches it,
-                  so that all rollouts agree. At most one spine is released per batch,
-                  and none while a SwitchArtifact of another spine, of any owner, has
-                  not been confirmed or rolled back. The two members of an MLAG pair
-                  (from SwitchMLAG objects) are handled the same way.
+                  rollout or not. It is required and must not be empty: an empty
+                  selector matches every Switch. For a fabric without spines, select a
+                  label no Switch carries, for example
+                  matchLabels: {sonic.k8c.io/no-spines: "true"}. A switch is taken as a
+                  spine when the spineSelector of any SwitchArtifactRollout in the
+                  cluster matches it, so that all rollouts agree, or when one of its
+                  SwitchArtifacts carries sonic.k8c.io/artifact-spine=true. At most one
+                  spine is released per batch, and none while a SwitchArtifact of another
+                  spine, of any owner, has not been confirmed or rolled back. The two
+                  members of an MLAG pair (from SwitchMLAG objects, and from the
+                  sonic.k8c.io/artifact-mlag-group annotation) are handled the same way.
                 properties:
                   matchExpressions:
                     description: matchExpressions is a list of label selector requirements.
@@ -232,6 +236,12 @@ spec:
                     type: object
                 type: object
                 x-kubernetes-map-type: atomic
+                x-kubernetes-validations:
+                - message: 'spineSelector must not be empty: an empty selector matches
+                    every Switch; for a fabric without spines select a label no Switch
+                    carries'
+                  rule: (has(self.matchLabels) && size(self.matchLabels) > 0) || (has(self.matchExpressions)
+                    && size(self.matchExpressions) > 0)
               stages:
                 description: |-
                   Stages orders the rollout. Every switch of a stage is updated before
@@ -760,6 +770,12 @@ spec:
                         in the batch that is not written yet, the last write error.
                       maxLength: 1024
                       type: string
+                    mlagGroup:
+                      description: |-
+                        MLAGGroup records the switch and its MLAG peers, comma-separated in
+                        name order, when it was released.
+                      maxLength: 1024
+                      type: string
                     reason:
                       description: Reason is, for a failure, RolledBack or Rejected.
                       maxLength: 64
@@ -767,9 +783,22 @@ spec:
                     revision:
                       maxLength: 64
                       type: string
+                    spine:
+                      description: Spine records that the switch was a spine when
+                        it was released.
+                      type: boolean
                     switch:
                       maxLength: 253
                       type: string
+                    written:
+                      description: |-
+                        Written is set, for a release in the batch, once the rollout has seen
+                        its SwitchArtifact carry it. A written release whose SwitchArtifact is
+                        deleted may still be in flight on the switch: it is waited for in the
+                        batch until the progress deadline and then in stalled until
+                        spec.resume, and until then no rollout or SwitchArtifact changes
+                        another member of its groups.
+                      type: boolean
                   required:
                   - artifact
                   - revision
@@ -810,6 +839,12 @@ spec:
                         in the batch that is not written yet, the last write error.
                       maxLength: 1024
                       type: string
+                    mlagGroup:
+                      description: |-
+                        MLAGGroup records the switch and its MLAG peers, comma-separated in
+                        name order, when it was released.
+                      maxLength: 1024
+                      type: string
                     reason:
                       description: Reason is, for a failure, RolledBack or Rejected.
                       maxLength: 64
@@ -817,9 +852,22 @@ spec:
                     revision:
                       maxLength: 64
                       type: string
+                    spine:
+                      description: Spine records that the switch was a spine when
+                        it was released.
+                      type: boolean
                     switch:
                       maxLength: 253
                       type: string
+                    written:
+                      description: |-
+                        Written is set, for a release in the batch, once the rollout has seen
+                        its SwitchArtifact carry it. A written release whose SwitchArtifact is
+                        deleted may still be in flight on the switch: it is waited for in the
+                        batch until the progress deadline and then in stalled until
+                        spec.resume, and until then no rollout or SwitchArtifact changes
+                        another member of its groups.
+                      type: boolean
                   required:
                   - artifact
                   - revision
@@ -876,6 +924,12 @@ spec:
                         in the batch that is not written yet, the last write error.
                       maxLength: 1024
                       type: string
+                    mlagGroup:
+                      description: |-
+                        MLAGGroup records the switch and its MLAG peers, comma-separated in
+                        name order, when it was released.
+                      maxLength: 1024
+                      type: string
                     reason:
                       description: Reason is, for a failure, RolledBack or Rejected.
                       maxLength: 64
@@ -883,9 +937,22 @@ spec:
                     revision:
                       maxLength: 64
                       type: string
+                    spine:
+                      description: Spine records that the switch was a spine when
+                        it was released.
+                      type: boolean
                     switch:
                       maxLength: 253
                       type: string
+                    written:
+                      description: |-
+                        Written is set, for a release in the batch, once the rollout has seen
+                        its SwitchArtifact carry it. A written release whose SwitchArtifact is
+                        deleted may still be in flight on the switch: it is waited for in the
+                        batch until the progress deadline and then in stalled until
+                        spec.resume, and until then no rollout or SwitchArtifact changes
+                        another member of its groups.
+                      type: boolean
                   required:
                   - artifact
                   - revision

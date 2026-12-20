@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -58,7 +59,7 @@ func (d HostDir) valid() error {
 			return fmt.Errorf("host unit directory %q: not an absolute directory path", p)
 		}
 		if SharedDir(p) {
-			return fmt.Errorf("host unit directory %q: a shared system directory; give the agent a directory of its own, for example /var/lib/sonic-operator-host-units", p)
+			return fmt.Errorf("host unit directory %q: a shared system directory, or one under /etc, /home or /root; give the agent a directory of its own, for example /var/lib/sonic-operator-host-units", p)
 		}
 	}
 	return nil
@@ -75,10 +76,25 @@ var sharedDirs = []string{
 	"/var/spool", "/var/tmp",
 }
 
+// othersTrees are trees whose directories belong to users or to the system's
+// configuration (a home such as /home/admin, /etc/sonic-operator). No
+// directory under them is a host unit directory: the ZTP script makes the
+// directory root's and private (install -d -m 0700 -o root -g root).
+var othersTrees = []string{"/etc", "/home", "/root"}
+
 // SharedDir reports whether p, a clean absolute path, is a shared system
-// directory that cannot be a host unit directory.
+// directory, or a directory under /etc, /home or /root, that cannot be a
+// host unit directory.
 func SharedDir(p string) bool {
-	return slices.Contains(sharedDirs, p)
+	if slices.Contains(sharedDirs, p) {
+		return true
+	}
+	for _, tree := range othersTrees {
+		if strings.HasPrefix(p, tree+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // HostPath returns the host path of p, a path under d.Container, and
@@ -373,6 +389,12 @@ const (
 // agent's user, has no sticky, setuid or setgid bit and is empty, as a
 // container runtime creates a missing bind-mount source (0755); a shared
 // directory (/tmp, /var/lib) is refused, never changed.
+//
+// The checks, the listing and the chmod all go through one descriptor of the
+// directory, opened without following a link (O_NOFOLLOW), so a directory
+// swapped for a link in between cannot redirect the chmod to the link's
+// target. A path that no longer names the checked directory afterwards is
+// refused.
 func NewHostUnits(dir HostDir) (*HostUnits, error) {
 	if err := dir.valid(); err != nil {
 		return nil, err
@@ -380,27 +402,42 @@ func NewHostUnits(dir HostDir) (*HostUnits, error) {
 	if err := os.MkdirAll(dir.Container, 0o700); err != nil {
 		return nil, fmt.Errorf("host unit directory: %w", err)
 	}
-	info, err := os.Lstat(dir.Container)
+	f, err := os.OpenFile(dir.Container, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("host unit directory %s: not a directory (a link is refused): %w", dir.Container, err)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
 	if err != nil || !info.IsDir() {
 		return nil, fmt.Errorf("host unit directory %s: not a directory", dir.Container)
 	}
 	if uid, ok := fileOwner(info); ok && uid != os.Geteuid() {
 		return nil, fmt.Errorf("host unit directory %s: owned by uid %d, not by the agent (uid %d); it must be the agent's own directory, mode 0700", dir.Container, uid, os.Geteuid())
 	}
+	if hostDirChecked != nil {
+		hostDirChecked()
+	}
 	if mode := info.Mode(); mode.Perm() != 0o700 || mode&(os.ModeSticky|os.ModeSetuid|os.ModeSetgid) != 0 {
-		entries, err := os.ReadDir(dir.Container)
+		entries, err := f.ReadDir(-1)
 		if err != nil {
 			return nil, fmt.Errorf("host unit directory: %w", err)
 		}
 		if len(entries) != 0 || mode&(os.ModeSticky|os.ModeSetuid|os.ModeSetgid) != 0 {
 			return nil, fmt.Errorf("host unit directory %s: mode %s and not empty; it must be the agent's own directory, mode 0700 (the agent does not change a shared directory)", dir.Container, mode)
 		}
-		if err := os.Chmod(dir.Container, 0o700); err != nil {
+		if err := f.Chmod(0o700); err != nil {
 			return nil, fmt.Errorf("host unit directory: %w", err)
 		}
 	}
+	if now, err := os.Lstat(dir.Container); err != nil || !os.SameFile(info, now) {
+		return nil, fmt.Errorf("host unit directory %s: replaced while the agent checked it; it must be the agent's own directory, mode 0700", dir.Container)
+	}
 	return &HostUnits{dir: dir}, nil
 }
+
+// hostDirChecked, when set (by tests), runs after NewHostUnits checked the
+// directory and before it reads or changes it.
+var hostDirChecked func()
 
 // Dir is the runner's directory.
 func (h *HostUnits) Dir() HostDir { return h.dir }

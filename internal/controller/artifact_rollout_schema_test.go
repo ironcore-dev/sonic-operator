@@ -74,8 +74,13 @@ func TestArtifactRolloutSchemaAndAPIServer(t *testing.T) {
 			ro.Spec.Template.Files = append(ro.Spec.Template.Files, api.ArtifactFile{Slot: "AgentKey", SHA256: strings.Repeat("c", 64), Chunks: []api.ArtifactContentRef{{Kind: "Secret", Name: "key", UID: "u", Key: "k"}}})
 		},
 		"without spine selector": func(ro *api.SwitchArtifactRollout) { ro.Spec.SpineSelector = nil },
-		"zero batch":             func(ro *api.SwitchArtifactRollout) { ro.Spec.BatchSize = -1 },
-		"short deadline":         func(ro *api.SwitchArtifactRollout) { ro.Spec.ProgressDeadlineSeconds = 10 },
+		// An empty selector matches every Switch, not none.
+		"empty spine selector": func(ro *api.SwitchArtifactRollout) { ro.Spec.SpineSelector = &metav1.LabelSelector{} },
+		"spine selector with empty lists": func(ro *api.SwitchArtifactRollout) {
+			ro.Spec.SpineSelector = &metav1.LabelSelector{MatchLabels: map[string]string{}, MatchExpressions: []metav1.LabelSelectorRequirement{}}
+		},
+		"zero batch":     func(ro *api.SwitchArtifactRollout) { ro.Spec.BatchSize = -1 },
+		"short deadline": func(ro *api.SwitchArtifactRollout) { ro.Spec.ProgressDeadlineSeconds = 10 },
 	}
 	for name, change := range invalid {
 		ro := rollout("invalid", template(binA, strings.Repeat("2", 64)))
@@ -93,6 +98,20 @@ func TestArtifactRolloutSchemaAndAPIServer(t *testing.T) {
 		t.Fatal("shared CA with retained TLS pair rejected", err)
 	}
 	_ = c.Delete(ctx, allowed)
+
+	// The documented selector that matches no Switch is accepted.
+	noSpines := rollout("no-spines", template(binA, strings.Repeat("2", 64)))
+	noSpines.Spec.SpineSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"sonic.k8c.io/no-spines": "true"}}
+	if err := c.Create(ctx, noSpines); err != nil {
+		t.Fatal("selector that matches no Switch rejected: ", err)
+	}
+	_ = c.Delete(ctx, noSpines)
+	byExpression := rollout("spines-by-expression", template(binA, strings.Repeat("2", 64)))
+	byExpression.Spec.SpineSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "role", Operator: metav1.LabelSelectorOpIn, Values: []string{"spine"}}}}
+	if err := c.Create(ctx, byExpression); err != nil {
+		t.Fatal("spine selector by expression rejected: ", err)
+	}
+	_ = c.Delete(ctx, byExpression)
 
 	sample, err := os.ReadFile(filepath.Join("..", "..", "config", "samples", "sonic_v1alpha1_switchartifactrollout.yaml"))
 	if err != nil {

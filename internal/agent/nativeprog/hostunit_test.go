@@ -489,6 +489,57 @@ func TestHostUnitDirectoryMustBeTheAgents(t *testing.T) {
 	}
 }
 
+// A directory swapped for a link after the check: the checks and the chmod go
+// through the directory that was checked, never through the link, so the
+// link's target is not made private. The swap itself is refused.
+func TestHostUnitDirectorySwappedForALink(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "units")
+	target := filepath.Join(base, "target")
+	for _, p := range []string{dir, target} {
+		if err := os.Mkdir(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer nativeprog.SetHostDirCheckedHook(func() {
+		if err := os.Rename(dir, dir+".checked"); err != nil {
+			t.Error(err)
+		}
+		if err := os.Symlink(target, dir); err != nil {
+			t.Error(err)
+		}
+	})()
+	if _, err := nativeprog.NewHostUnits(nativeprog.HostDir{Container: dir, Host: dir}); err == nil || !strings.Contains(err.Error(), "replaced") {
+		t.Errorf("swapped directory: %v", err)
+	}
+	if info, _ := os.Stat(target); info.Mode().Perm() != 0o755 {
+		t.Errorf("link target mode changed to %s", info.Mode())
+	}
+}
+
+// Directories of others under /home, /etc and /root are refused, not only
+// the exact shared directories: the ZTP script would make one root's and
+// private.
+func TestHostUnitDirectoryUnderHomeEtcRoot(t *testing.T) {
+	for _, p := range []string{"/home/admin", "/home/admin/units", "/etc/sonic-operator/units", "/root/units", "/root"} {
+		if !nativeprog.SharedDir(p) {
+			t.Errorf("%s: not refused", p)
+		}
+		if _, err := nativeprog.NewHostUnits(nativeprog.HostDir{Container: "/var/lib/sonic-operator-host-units-test-nonexistent", Host: p}); err == nil || !strings.Contains(err.Error(), "shared system directory") {
+			t.Errorf("host %s: %v", p, err)
+		}
+	}
+	// The directories switches use today stay accepted.
+	for _, p := range []string{"/var/lib/sonic-operator-host-units", "/var/lib/units", "/srv/units", "/units", "/homes", "/etcd/units"} {
+		if nativeprog.SharedDir(p) {
+			t.Errorf("%s: refused", p)
+		}
+	}
+}
+
 // sonic-cfggen renders, as root, only a template of the host or a file
 // InputFile wrote: not another unit's stdin or output in the directory.
 func TestHostUnitTemplateIsAnInputFile(t *testing.T) {

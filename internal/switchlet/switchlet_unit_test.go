@@ -450,12 +450,12 @@ func TestTranslate(t *testing.T) {
 		t.Fatal("owner IDs must be stable and prefixed")
 	}
 
-	sc.Spec.VLANs = []api.SwitchConfigVLAN{{ID: 10}}
+	sc.Spec.QoS = &api.SwitchConfigQoS{}
 	var unsupported *UnsupportedError
-	if _, err := Translate(sc, 0, nil); !errors.As(err, &unsupported) || !slices.Contains(unsupported.Parts, "vlans") {
+	if _, err := Translate(sc, 0, nil); !errors.As(err, &unsupported) || !slices.Contains(unsupported.Parts, "qos") {
 		t.Fatalf("unsupported: %v", err)
 	}
-	sc.Spec.VLANs = nil
+	sc.Spec.QoS = nil
 	sc.Spec.SchemaVersion = 9
 	if _, err := Translate(sc, 0, nil); err == nil {
 		t.Fatal("unknown schema must be refused")

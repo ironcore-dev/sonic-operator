@@ -55,6 +55,17 @@ type breakoutRecord struct {
 	// RollbackError is why the last rollback attempt did not finish; it is
 	// reported while the record is pending.
 	RollbackError string `json:"rollback_error,omitempty"`
+	// WasDirty is the configDirty flag of before the transition, which a
+	// rollback restores, also when an earlier attempt set the flag. Only a
+	// transition (a mode change) journals it, not an adoption, and it is
+	// cleared when the record stops being pending.
+	//
+	// RollbackError and WasDirty are written only while a transition record
+	// is pending. An older agent rejects a record with fields it does not know,
+	// and then refuses all writes, so downgrading the agent while a breakout
+	// record is pending is not supported: let the agent finish or roll it
+	// back first (GetPortBreakout no longer reports it pending).
+	WasDirty *bool `json:"was_dirty,omitempty"`
 }
 
 // breakoutRecordVersion is the record format written. Version 1 records,
@@ -153,7 +164,7 @@ func loadBreakoutRecord(j *vlanAuthorityJournal) (*breakoutRecord, error) {
 // complete layouts of the parent.
 func validateBreakoutRecord(r *breakoutRecord) error {
 	switch {
-	case r.Version == 1 && r.Phase == "" && r.Defaults == nil && r.DefaultsBefore == nil && r.OIDs == nil && r.RollbackOIDs == nil && r.Failure == nil && r.RollbackError == "":
+	case r.Version == 1 && r.Phase == "" && r.Defaults == nil && r.DefaultsBefore == nil && r.OIDs == nil && r.RollbackOIDs == nil && r.Failure == nil && r.RollbackError == "" && r.WasDirty == nil:
 	case r.Version == breakoutRecordVersion && slices.Contains([]string{breakoutPhaseApplying, breakoutPhaseConfirmed, breakoutPhaseRollingBack, breakoutPhaseRolledBack}, r.Phase):
 	default:
 		return fmt.Errorf("invalid breakout journal version or phase")

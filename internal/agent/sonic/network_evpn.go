@@ -105,8 +105,75 @@ func planNetworkVXLANTunnel(db vlanChangeDB, r *agent.NetworkRequest) (*networkP
 	return p, nil
 }
 
-//nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.
+// vlanVNIPlan is a VLANVNI request checked against CONFIG_DB: its
+// normalized spec, the source address of its tunnel and the rows it writes.
+// planNetworkVLANVNI adds the checks of one entry; NetworkVLANVNIs runs the
+// same checks once for many.
+type vlanVNIPlan struct {
+	spec     evpnMapSpec
+	source   string
+	identity string
+	desired  vlanChangeDB
+}
+
 func planNetworkVLANVNI(db vlanChangeDB, r *agent.NetworkRequest) (*networkPlan, error) {
+	v, err := planVLANVNI(db, r)
+	if err != nil {
+		return nil, err
+	}
+	s, source, desired := v.spec, v.source, v.desired
+	p := &networkPlan{Identity: v.identity, Desired: desired}
+	p.Underlay = func(ctx context.Context) error { return evpnUnderlay(ctx, db, source, "") }
+	p.Preflight = func(ctx context.Context, m *SonicAgent) error {
+		if err := evpnInitializedMappingPreflight(ctx, m, r, s, desired); err != nil {
+			return err
+		}
+		if err := evpnBootstrapPreflight(ctx, m, source); err != nil {
+			return err
+		}
+		config, err := runRoutingRead(ctx, routingBGPConfig)
+		if err != nil {
+			return err
+		}
+		return evpnFRRVNI(config, db["BGP_GLOBALS|default"]["local_asn"], s, false)
+	}
+	p.Runtime = func(ctx context.Context, m *SonicAgent) (bool, json.RawMessage, error) {
+		config, err := runRoutingRead(ctx, routingBGPConfig)
+		if err != nil {
+			return evpnObservation(false, "FRR read failed", nil, err)
+		}
+		_, parsed := evpnFRRParse(config, db)
+		return vlanVNIRuntime(ctx, qosRedisRead{m}, db, config, parsed, v, func(ctx context.Context) (map[string]any, error) {
+			return evpnForwardingObservation(ctx, m, []evpnMapSpec{s})
+		})
+	}
+	return p, nil
+}
+
+// vlanVNIRuntime is the runtime observation of one mapping from an FRR
+// configuration that was read without error; parsed is the error of
+// evpnFRRParse(config, db), which many mappings share.
+func vlanVNIRuntime(ctx context.Context, read qosRead, db vlanChangeDB, config []byte, parsed error, v *vlanVNIPlan, forwarding func(context.Context) (map[string]any, error)) (bool, json.RawMessage, error) {
+	s := v.spec
+	if parsed != nil {
+		return evpnObservation(false, parsed.Error(), nil, nil)
+	}
+	if err := evpnFRRVNI(config, db["BGP_GLOBALS|default"]["local_asn"], s, true); err != nil {
+		return evpnObservation(false, err.Error(), nil, nil)
+	}
+	ok, err := evpnMapASIC(ctx, read, s.Tunnel, v.source, s.VLANID, s.VNI)
+	if err != nil {
+		return evpnObservation(false, "mapping ASIC probe failed", nil, err)
+	}
+	evidence, err := forwarding(ctx)
+	return evpnObservation(ok, "FRR RD/RT plus tunnel-linked ASIC VLAN/VNI mapping", evidence, err)
+}
+
+// planVLANVNI checks a VLANVNI request against CONFIG_DB, without looking at
+// the runtime.
+//
+//nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.
+func planVLANVNI(db vlanChangeDB, r *agent.NetworkRequest) (*vlanVNIPlan, error) {
 	var s evpnMapSpec
 	if err := routingDecode(r, "VLANVNI", &s, "tunnel vlanID vni routeDistinguisher importRouteTargets exportRouteTargets"); err != nil {
 		return nil, err
@@ -197,40 +264,7 @@ func planNetworkVLANVNI(db vlanChangeDB, r *agent.NetworkRequest) (*networkPlan,
 			}
 		}
 	}
-	p := &networkPlan{Identity: fmt.Sprintf("VLANVNI|%s|%d", s.Tunnel, s.VLANID), Desired: desired}
-	p.Underlay = func(ctx context.Context) error { return evpnUnderlay(ctx, db, source, "") }
-	p.Preflight = func(ctx context.Context, m *SonicAgent) error {
-		if err := evpnInitializedMappingPreflight(ctx, m, r, s, desired); err != nil {
-			return err
-		}
-		if err := evpnBootstrapPreflight(ctx, m, source); err != nil {
-			return err
-		}
-		config, err := runRoutingRead(ctx, routingBGPConfig)
-		if err != nil {
-			return err
-		}
-		return evpnFRRVNI(config, db["BGP_GLOBALS|default"]["local_asn"], s, false)
-	}
-	p.Runtime = func(ctx context.Context, m *SonicAgent) (bool, json.RawMessage, error) {
-		config, err := runRoutingRead(ctx, routingBGPConfig)
-		if err != nil {
-			return evpnObservation(false, "FRR read failed", nil, err)
-		}
-		if _, err := evpnFRRParse(config, db); err != nil {
-			return evpnObservation(false, err.Error(), nil, nil)
-		}
-		if err := evpnFRRVNI(config, db["BGP_GLOBALS|default"]["local_asn"], s, true); err != nil {
-			return evpnObservation(false, err.Error(), nil, nil)
-		}
-		ok, err := evpnMapASIC(ctx, qosRedisRead{m}, s.Tunnel, source, s.VLANID, s.VNI)
-		if err != nil {
-			return evpnObservation(false, "mapping ASIC probe failed", nil, err)
-		}
-		evidence, err := evpnForwardingObservation(ctx, m, []evpnMapSpec{s})
-		return evpnObservation(ok, "FRR RD/RT plus tunnel-linked ASIC VLAN/VNI mapping", evidence, err)
-	}
-	return p, nil
+	return &vlanVNIPlan{spec: s, source: source, identity: fmt.Sprintf("VLANVNI|%s|%d", s.Tunnel, s.VLANID), desired: desired}, nil
 }
 
 //nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.

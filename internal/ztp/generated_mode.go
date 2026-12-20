@@ -246,9 +246,12 @@ func containerVolumeMounts(container networkingv1alpha1.Container, volumes map[s
 // -host-unit-host-dir when given, else the host path of the volume mounted
 // at -host-unit-dir, else -host-unit-dir itself. Empty without the flag or
 // with a path that is not absolute. A shared system directory (/tmp,
-// /var/lib, ...) is an error: the script would make it private (install -d
-// -m 0700) and the agent removes its own entries there, so it must be a
-// directory of the agent's own; the agent refuses one as well.
+// /var/lib, ...) or one under /etc, /home or /root (a user's home) is an
+// error: the script would make it root's and private (install -d -m 0700 -o
+// root) and the agent removes its own entries there, so it must be a
+// directory of the agent's own; the agent refuses one as well. The script
+// also refuses, on the switch, an existing directory that is not root's or
+// holds files that are not the agent's.
 func hostUnitDir(container networkingv1alpha1.Container, volumes map[string]string) (string, error) {
 	flag := func(name string) string {
 		value := ""
@@ -277,7 +280,7 @@ func hostUnitDir(container networkingv1alpha1.Container, volumes map[string]stri
 	}
 	for _, p := range []string{dir, hostDir} {
 		if path.IsAbs(p) && nativeprog.SharedDir(path.Clean(p)) {
-			return "", fmt.Errorf("host unit directory %s is a shared system directory; give the agent a directory of its own, for example /var/lib/sonic-operator-host-units", path.Clean(p))
+			return "", fmt.Errorf("host unit directory %s is a shared system directory, or one under /etc, /home or /root; give the agent a directory of its own, for example /var/lib/sonic-operator-host-units", path.Clean(p))
 		}
 	}
 	return path.Clean(hostDir), nil

@@ -477,7 +477,9 @@ generation's conditions `False` (reason `Failed`) instead of keeping them
 
 Schema version 1, these sections only:
 
-- `portChannels` (without `vlans`)
+- `portChannels`, with their `vlans`
+- `ports`, with `name` and `vlans` only
+- `vlans` (without `l2vni` and `dhcpRelay`)
 - `vrfs`
 - `l3Interfaces`
 - `staticRoutes`
@@ -485,12 +487,105 @@ Schema version 1, these sections only:
 - `bgpPeers` (without `passwordSecretKey`)
 
 A generation with any other section (`system`, `management`, `breakouts`,
-`ports`, `vlans`, `vxlan`, `evpnPeers`, `mlag`, `aclTables`, `qos`,
-`buffers`) is refused as a whole with reason `NotSupportedBySwitchlet`, and
-nothing of it is applied. Records carry owner IDs derived from the kind and
+`vxlan`, `evpnPeers`, `mlag`, `aclTables`, `qos`, `buffers`), a port with
+any other field (`ports[<name>]`: `adminState`, `speed`, `mtu`, `fec`,
+`qos`, `buffers`), or a VLAN with `l2vni` or `dhcpRelay`
+(`vlans[<id>].l2vni`, `vlans[<id>].dhcpRelay`) is refused as a whole with
+reason `NotSupportedBySwitchlet`, and nothing of it is applied. The message
+names each refused part. Records carry owner IDs derived from the kind and
 key (`switchlet-<hash>`). Every delivered kind the switchlet does not write
 is claimed as a kind, so a switchlet generation never deletes configuration
 of such a kind.
+
+#### VLANs
+
+Each entry of `spec.vlans` becomes one VLAN request, with the members that
+`ports[].vlans` and `portChannels[].vlans` give it: `untagged` for the
+access VLAN, `tagged` for each VLAN ID in a tagged range. The request is
+byte for byte the one the manager's push delivery sends for a `SwitchVLAN`
+with the same VLAN and members and the default `reconcilePolicy`
+(`{"vlanID":10,"reconcilePolicy":"Additive","members":[...]}`); only its
+owner differs, `switchlet-<hash>` of `VLAN|<id>` instead of the
+`SwitchVLAN` UID. All VLAN requests go through the transaction engine with
+the rest of the generation: verified, confirmed by the status write, and
+rolled back otherwise. As with push delivery, observed `VLAN` keys in
+`spec.ownership.observed` are not sent, because delivered kinds own fields
+of VLAN keys.
+
+A member that names a VLAN ID not in `spec.vlans`, a port that lists a VLAN
+twice (also untagged and tagged), or an invalid range is refused with reason
+`InvalidSpec`.
+
+What differs from push delivery:
+
+- **Every VLAN is Additive.** Schema version 1 does not carry the
+  `reconcilePolicy` of the `SwitchVLAN` a VLAN was compiled from, so the
+  switchlet always sends `Additive` and never a `deletionPolicy`. A member
+  that a later generation no longer lists stays on the switch, also when
+  its `SwitchVLAN` has `reconcilePolicy: Owned`; a VLAN that a later
+  generation no longer lists stays on the switch too (as with
+  `deletionPolicy: Orphan`). Nothing the switch had before is removed.
+  Explicitly: a `SwitchVLAN` with `reconcilePolicy: Owned`, and one with
+  `deletionPolicy: Delete`, is delivered as `Additive`. Deleting such a
+  `SwitchVLAN` leaves the VLAN and its members on the switch, although the
+  `SwitchVLAN` reported it configured and push delivery would have removed
+  them. Remove them on the switch by hand if they must go.
+- **Authoritative VLANs are refused.** An authoritative `SwitchVLAN` uses
+  its own RPC (`ReconcileVLANAuthority`), outside the generation (#177).
+  The compiler leaves it out of the SwitchConfig (`NotRepresentable`), the
+  switchlet never sends `Authoritative`, and the agent refuses a VLAN
+  request for a VLAN that holds authoritative ownership on the switch, so
+  that generation is not applied.
+- **Ports removed from a VLAN stay held by the intent layer.** A Subnet
+  releases a port only after the `SwitchVLAN` was read from the switch
+  without it. The manager never reads a switchlet's switch, so on a
+  `Switchlet` switch a port that leaves a Subnet stays recorded in its
+  `status.vlanMembers` and is not given to another Subnet. That is safe,
+  but it does not end until the switchlet reports the VLAN members it
+  applied (#140, second part). The port itself also stays on the VLAN,
+  because every VLAN is Additive.
+
+Two changes cannot complete while every VLAN is Additive:
+
+- **Moving a port's untagged VLAN.** With switchlet delivery, a generation
+  that makes a port the untagged member of VLAN B while it is the untagged
+  member of VLAN A is always rolled back and latched: Additive does not take
+  the port out of A, and a port has one untagged VLAN. `Configured` turns
+  `False` with reason `RolledBack`, and that generation is not attempted
+  again. Remove the port from VLAN A on the switch by hand
+  (`config vlan member del <A> <port>`). Then make a change that the
+  compiler turns into a new SwitchConfig generation, for example change
+  the members of `SwitchVLAN` B again (remove the port and add it back, or
+  change another member). An edit that does not change the compiled
+  SwitchConfig, such as an annotation or a re-apply of the same spec, writes
+  no new generation, so nothing is applied.
+- **Deleting a port channel that is a VLAN member.** The port channel stays
+  a member of its VLANs, so its deletion stays blocked. Remove its VLAN
+  memberships on the switch by hand first.
+
+Since VLAN is now a kind the switchlet writes, a switch whose network
+journal holds VLAN records of the push delivery (owned by `SwitchVLAN`
+UIDs) is refused with `PushDeliveryState`, like the other kinds below.
+Before, such records were protected by a kind claim and left alone.
+
+For VLAN records there is a lighter way than reprovisioning:
+
+1. Set `spec.configDelivery` of the Switch back to `Push`, and wait until
+   its SwitchConfig is applied by push.
+2. Set `deletionPolicy: Orphan` on each of its `SwitchVLAN`s, wait until
+   that generation is applied, and delete them. The generation that drops
+   their claims removes the records and leaves the VLANs on the switch.
+3. Set `spec.configDelivery` to `Switchlet` again. If records are left,
+   the switchlet reports `PushDeliveryState` again, and its message names
+   the remaining claims (`VLAN/<uid>`).
+4. Create the `SwitchVLAN`s again. The switchlet adopts the VLANs and their
+   members as they are, and records only what it adds.
+
+This needs `--switchconfig-ownership` on the manager (and
+`--switchconfig-ownership-file` on the agent): without ownership a
+generation never drops a claim, and the records stay.
+
+#### Push-delivery state
 
 A switch whose journals hold records written by the manager's push delivery
 is refused with reason `PushDeliveryState`. Moving a pushed switch to

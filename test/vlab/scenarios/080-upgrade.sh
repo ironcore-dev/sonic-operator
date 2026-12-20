@@ -40,9 +40,11 @@
 #    "canary", also its spineSelector) and a second switch (no stage, so after
 #    it), batch size 1. The second switch gets an Observe SwitchArtifact
 #    handed over too, so that it is releasable and only the pause can keep it
-#    back (its docker agent takes no artifacts in any case). The agent's TLS pair is per switch and retained
-#    (retainSlots); the bad artifact in the template is a client CA from
-#    another CA: the restarted agent refuses the manager, the candidate is
+#    back (its docker agent takes no artifacts in any case). The agent's TLS
+#    pair is per switch and retained (retainSlots): the second switch's
+#    SwitchArtifact declares its own pair, issued from the lab CA, since the
+#    manager does not stage a TLS Secret two switches declare. The bad
+#    artifact in the template is a client CA from another CA: the restarted agent refuses the manager, the candidate is
 #    never confirmed and the supervisor rolls it back, as in step 3. The spine
 #    is released alone, rolls the candidate back, and the rollout pauses with
 #    reason Failed, naming the spine and the artifact identity. The second
@@ -412,13 +414,37 @@ bad_ca="$(jq -c '.[] | select(.slot == "AgentCA")' <<<"${bad_tls}")"
 lab_ca_sha="$(sha "${VLAB_TLS_DIR}/ca.crt")"
 bad_ca_sha="$(sha "${work}/bad-ca.crt")"
 
+# The second switch's own TLS pair, from the lab CA: the manager refuses to
+# stage a SwitchArtifact whose agent TLS Secret another switch also declares,
+# so each switch has its own pair, and the rollout retains it per switch.
+[[ -s "${VLAB_TLS_DIR}/ca.key" ]] || vlab::die "missing lab CA key ${VLAB_TLS_DIR}/ca.key"
+other_ip="$(kubectl get switch "${other}" -o jsonpath='{.spec.management.host}')"
+[[ -n "${other_ip}" ]] || vlab::die "${other}: no management address"
+(
+  umask 077
+  cd "${work}"
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=${VLAB_TLS_SERVER_NAME}" \
+    -keyout other.key -out other.csr 2>/dev/null
+  printf 'subjectAltName=DNS:%s,IP:%s\nextendedKeyUsage=serverAuth\n' "${VLAB_TLS_SERVER_NAME}" "${other_ip}" >other.ext
+  openssl x509 -req -in other.csr -CA "${VLAB_TLS_DIR}/ca.crt" -CAkey "${VLAB_TLS_DIR}/ca.key" \
+    -CAserial other-ca.srl -CAcreateserial -days 2 -extfile other.ext -out other.crt 2>/dev/null
+)
+[[ -s "${work}/other.crt" && -s "${work}/other.key" ]] || vlab::die "could not issue a TLS pair for ${other} from the lab CA"
+other_crt="$(file_json AgentCertificate "${work}/other.crt" "$(publish_secret other-tls-crt "${work}/other.crt")")"
+other_key="$(file_json AgentKey "${work}/other.key" "$(publish_secret other-tls-key "${work}/other.key")")"
+
 # The second switch's SwitchArtifact: Observe, so nothing reaches its docker
-# agent, with the lab TLS pair to retain.
+# agent, with its own TLS pair to retain.
 kubectl get switchartifact -n "${NS}" "${NAME}" -o json |
   jq --arg name "${NAME}-other" --arg ro "${ROLLOUT}" --arg sw "${other}" \
+    --argjson crt "${other_crt}" --argjson key "${other_key}" \
     '{apiVersion, kind, metadata: {name: $name, namespace: .metadata.namespace, labels: {"sonic.k8c.io/artifact-rollout": $ro}},
-      spec: (.spec | .switchName = $sw | .managementPolicy = "Observe")}' |
+      spec: (.spec | .switchName = $sw | .managementPolicy = "Observe"
+        | .files |= map(if .slot == "AgentCertificate" then $crt elif .slot == "AgentKey" then $key else . end))}' |
   kubectl create -f - >/dev/null
+[[ "$(other_sa '{.spec.files[?(@.slot=="AgentCertificate")].chunks[0].name}')" == other-tls-crt &&
+  "$(other_sa '{.spec.files[?(@.slot=="AgentKey")].chunks[0].name}')" == other-tls-key ]] ||
+  vlab::die "${NAME}-other does not declare its own TLS pair: $(other_sa '{.spec.files}')"
 other_gen="$(other_sa '{.metadata.generation}')"
 
 kubectl label switch "${sw}" --overwrite "${ROLLOUT_LABEL}=canary" >/dev/null

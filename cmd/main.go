@@ -544,7 +544,7 @@ func main() {
 	// manager acts on them, so that a rollout never waits for confirmations
 	// that cannot come.
 	if allowArtifacts && !observeOnly {
-		if err := (&controller.ArtifactRolloutReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+		if err := (&controller.ArtifactRolloutReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Recorder: mgr.GetEventRecorder("sonic-artifact-rollout")}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create artifact rollout controller")
 			os.Exit(1)
 		}

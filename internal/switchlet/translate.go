@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,7 +25,7 @@ var SupportedSchemaVersions = []int32{1}
 // supportedKinds are the network kinds the switchlet derives from a
 // SwitchConfig spec. Every other section of the spec is refused as a whole
 // (ErrUnsupported): nothing of such a generation is applied.
-var supportedKinds = []string{"PortChannel", "VRF", "L3Interface", "StaticRoute", "BGP", "BGPPeer"}
+var supportedKinds = []string{"PortChannel", "VRF", "L3Interface", "StaticRoute", "BGP", "BGPPeer", "VLAN"}
 
 // OwnerPrefix starts every owner ID the switchlet derives. The manager's push
 // delivery uses source object UIDs instead; a switch whose journals hold
@@ -190,11 +191,170 @@ func Translate(sc *api.SwitchConfig, confirmedOwnership int64, secrets map[strin
 			return nil, err
 		}
 	}
+	vlans, err := vlanRequests(spec)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range vlans {
+		target := strconv.FormatUint(uint64(v.VLANID), 10)
+		// The owner is keyed by the VLAN ID, not by the object that asked
+		// for the VLAN: push delivery uses the SwitchVLAN UID, which the
+		// SwitchConfig does not carry. Every SwitchVLAN that is ever
+		// compiled to this VLAN ID therefore shares one record and one set
+		// of owned members. That is safe only while every VLAN is Additive
+		// (vlanReconcilePolicy), because the record then never removes
+		// anything. Before Owned removal is enabled, the owner key must be
+		// decided: with this key, an Owned generation would remove members
+		// that an earlier, different SwitchVLAN of the same ID added.
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		d.Entries = append(d.Entries, agent.SwitchConfigEntry{
+			Source:  "VLAN/" + target,
+			Network: &agent.NetworkRequest{Kind: "VLAN", OwnerID: OwnerID("VLAN", target), Spec: raw},
+		})
+	}
 	if err := agent.ValidateSwitchConfigDelivery(d); err != nil {
 		return nil, err
 	}
 	d.Ownership = ownership(spec, d.Entries, confirmedOwnership)
 	return d, agent.ValidateSwitchConfigDelivery(d)
+}
+
+// vlanReconcilePolicy is the reconcile policy of every VLAN the switchlet
+// writes. Schema version 1 does not carry the policy of the SwitchVLAN a
+// VLAN was compiled from, so the switchlet sends the push delivery's
+// default: members are added, and a member that a later generation no
+// longer lists stays on the switch. Additive never removes a member, so no
+// foreign member can be lost. Authoritative is never sent: an authoritative
+// VLAN goes through its own RPC (ReconcileVLANAuthority), which the
+// switchlet does not serve, the compiler leaves such a SwitchVLAN out of the
+// SwitchConfig, and the agent refuses a VLAN entry for a VLAN that holds
+// authoritative ownership.
+const vlanReconcilePolicy = api.VLANReconcilePolicyAdditive
+
+// vlanRequest is the spec of a VLAN network request, field for field the
+// one the manager's push delivery sends for a SwitchVLAN
+// (controller.vlanNetworkRequest).
+type vlanRequest struct {
+	VLANID          uint32                  `json:"vlanID"`
+	ReconcilePolicy api.VLANReconcilePolicy `json:"reconcilePolicy"`
+	DeletionPolicy  api.VLANDeletionPolicy  `json:"deletionPolicy,omitempty"`
+	Members         []api.SwitchVLANMember  `json:"members"`
+}
+
+// vlanRequests derives one VLAN request per entry of spec.vlans, with the
+// members that spec.ports[].vlans and spec.portChannels[].vlans give it,
+// ordered by VLAN ID and then by interface (Ethernet before PortChannel,
+// by number).
+func vlanRequests(spec *api.SwitchConfigSpec) ([]*vlanRequest, error) {
+	byID := map[uint32]*vlanRequest{}
+	var out []*vlanRequest
+	for _, v := range spec.VLANs {
+		if v.ID < 1 || v.ID > 4094 {
+			return nil, fmt.Errorf("VLAN %d: the ID must be in 1-4094", v.ID)
+		}
+		if byID[v.ID] != nil {
+			return nil, fmt.Errorf("VLAN %d is declared twice", v.ID)
+		}
+		r := &vlanRequest{VLANID: v.ID, ReconcilePolicy: vlanReconcilePolicy, Members: []api.SwitchVLANMember{}}
+		byID[v.ID] = r
+		out = append(out, r)
+	}
+	member := func(iface string, m *api.SwitchConfigVLANMembership) error {
+		if m == nil {
+			return nil
+		}
+		modes := map[uint32]string{}
+		join := func(id uint32, mode string) error {
+			r := byID[id]
+			if r == nil {
+				return fmt.Errorf("%s is a member of VLAN %d, which spec.vlans does not declare", iface, id)
+			}
+			if _, dup := modes[id]; dup {
+				return fmt.Errorf("%s lists VLAN %d more than once", iface, id)
+			}
+			modes[id] = mode
+			r.Members = append(r.Members, api.SwitchVLANMember{InterfaceName: iface, TaggingMode: mode})
+			return nil
+		}
+		if m.Untagged != nil {
+			if err := join(*m.Untagged, "untagged"); err != nil {
+				return err
+			}
+		}
+		for _, rg := range m.Tagged {
+			first, last, err := parseVLANRange(rg)
+			if err != nil {
+				return fmt.Errorf("%s: %w", iface, err)
+			}
+			for id := first; id <= last; id++ {
+				if err := join(id, "tagged"); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for _, p := range spec.Ports {
+		if err := member(p.Name, p.VLANs); err != nil {
+			return nil, err
+		}
+	}
+	for _, pc := range spec.PortChannels {
+		if err := member(pc.Name, pc.VLANs); err != nil {
+			return nil, err
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].VLANID < out[j].VLANID })
+	for _, r := range out {
+		sort.SliceStable(r.Members, func(i, j int) bool { return interfaceLess(r.Members[i].InterfaceName, r.Members[j].InterfaceName) })
+	}
+	return out, nil
+}
+
+// parseVLANRange parses "N" or "N-M" with 1 <= N <= M <= 4094.
+func parseVLANRange(r api.VLANRange) (uint32, uint32, error) {
+	lo, hi, isRange := strings.Cut(string(r), "-")
+	first, err := strconv.ParseUint(lo, 10, 32)
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid VLAN range %q", r)
+	}
+	last := first
+	if isRange {
+		if last, err = strconv.ParseUint(hi, 10, 32); err != nil {
+			return 0, 0, fmt.Errorf("invalid VLAN range %q", r)
+		}
+	}
+	if first < 1 || last > 4094 || first > last {
+		return 0, 0, fmt.Errorf("invalid VLAN range %q: IDs must be in 1-4094, in ascending order", r)
+	}
+	return uint32(first), uint32(last), nil
+}
+
+// interfaceLess orders Ethernet before PortChannel, and each by number.
+func interfaceLess(a, b string) bool {
+	split := func(s string) (string, int) {
+		i := strings.IndexFunc(s, func(r rune) bool { return r >= '0' && r <= '9' })
+		if i < 0 {
+			return s, -1
+		}
+		n, err := strconv.Atoi(s[i:])
+		if err != nil {
+			return s, -1
+		}
+		return s[:i], n
+	}
+	pa, na := split(a)
+	pb, nb := split(b)
+	if pa != pb {
+		return pa < pb
+	}
+	if na != nb {
+		return na < nb
+	}
+	return a < b
 }
 
 func vrfOrDefault(v api.NetworkVRFName) api.NetworkVRFName {
@@ -215,19 +375,26 @@ func unsupportedParts(spec *api.SwitchConfigSpec) []string {
 	check(spec.System != nil, "system")
 	check(spec.Management != nil, "management")
 	check(len(spec.Breakouts) > 0, "breakouts")
-	check(len(spec.Ports) > 0, "ports")
-	check(len(spec.VLANs) > 0, "vlans")
+	for _, p := range spec.Ports {
+		// A port that is present only for its VLAN membership is
+		// supported; any other field of it is the Port kind.
+		rest := p
+		rest.Name, rest.VLANs = "", nil
+		if !reflect.DeepEqual(rest, api.SwitchConfigPort{}) {
+			parts = append(parts, "ports["+p.Name+"]")
+		}
+	}
+	for _, v := range spec.VLANs {
+		id := strconv.FormatUint(uint64(v.ID), 10)
+		check(v.L2VNI != nil, "vlans["+id+"].l2vni")
+		check(v.DHCPRelay != nil, "vlans["+id+"].dhcpRelay")
+	}
 	check(spec.VXLAN != nil, "vxlan")
 	check(len(spec.EVPNPeers) > 0, "evpnPeers")
 	check(spec.MLAG != nil, "mlag")
 	check(len(spec.ACLTables) > 0, "aclTables")
 	check(spec.QoS != nil, "qos")
 	check(spec.Buffers != nil, "buffers")
-	for _, pc := range spec.PortChannels {
-		if pc.VLANs != nil {
-			parts = append(parts, "portChannels["+pc.Name+"].vlans")
-		}
-	}
 	for _, p := range spec.BGPPeers {
 		if p.PasswordSecretKey != "" {
 			parts = append(parts, "bgpPeers["+string(vrfOrDefault(p.VRF))+"/"+string(p.Address)+"].passwordSecretKey")

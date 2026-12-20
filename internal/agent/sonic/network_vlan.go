@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"maps"
 	"reflect"
 	"slices"
@@ -282,7 +283,7 @@ func (m *SonicAgent) NetworkVLANs(ctx context.Context, requests []*agent.Network
 		plans[i] = p
 	}
 	if !write {
-		m.observeNetworkVLANs(ctx, state, plans, results, statuses)
+		m.observeNetworkVLANs(ctx, locks.network, state, plans, results, statuses)
 		return results, statuses
 	}
 	failed, err := m.writeNetworkVLANs(ctx, locks.network, state, requests, plans)
@@ -573,8 +574,9 @@ func (m *SonicAgent) waitUntaggedLeft(ctx context.Context, from, to, covered vla
 }
 
 // observeNetworkVLANs fills in results and statuses for the plans that are
-// not nil.
-func (m *SonicAgent) observeNetworkVLANs(ctx context.Context, state *networkJournalState, plans []*networkVLANPlan, results []*agent.NetworkResult, statuses []*agent.Status) {
+// not nil. With the network journal j, it also forgets the ownership of the
+// rows it sees missing (forgetMissingVLANRows).
+func (m *SonicAgent) observeNetworkVLANs(ctx context.Context, j *vlanAuthorityJournal, state *networkJournalState, plans []*networkVLANPlan, results []*agent.NetworkResult, statuses []*agent.Status) {
 	db, raw, err := m.vlanChangeSnapshot(ctx)
 	var appl networkVLANRuntime
 	var runtimeErr error
@@ -585,6 +587,9 @@ func (m *SonicAgent) observeNetworkVLANs(ctx context.Context, state *networkJour
 		if _, again, err = m.vlanChangeSnapshot(ctx); err == nil && again != raw {
 			err = fmt.Errorf("configuration changed during the observation; retry")
 		}
+	}
+	if err == nil && j != nil {
+		m.forgetMissingVLANRows(ctx, j, state, db)
 	}
 	index := newNetworkVLANMembers(db)
 	hash, unsaved := "", m.transactionUnsaved(ctx)
@@ -811,17 +816,25 @@ func (m *SonicAgent) releaseNetworkVLANRecord(ctx context.Context, id uint32, ow
 //   - a member that the record owns, with the tagging mode it was added
 //     with. A member that was there before, that someone else added, or
 //     whose tagging mode someone changed stays;
-//   - the VLAN itself, when the record created it, its row holds nothing but
-//     the vlanid it was created with, no member is left in it after the
-//     removal and no other configuration refers to it (a VLAN interface, an
-//     L2VNI mapping, a DHCP relay). Otherwise the VLAN stays, with what is
-//     left in it, as foreign configuration.
+//   - the VLAN itself, when the record created it and its row holds nothing
+//     but the vlanid it was created with. Every other row that names the
+//     VLAN, by name or by number (vlanMentions), must be a member that this
+//     delete removes, or a row of another claim of the operator, which keeps
+//     the VLAN (it stays, with what is left in it, as foreign
+//     configuration). Anything else fails closed: a DeleteBlockedError (#204).
 //
-// The members are removed first, and the VLAN only after SONiC took them out
-// (APPL_DB): SONiC does not remove a VLAN that still has members. The
-// records are dropped before CONFIG_DB is changed, as in DeleteNetworkClaim,
-// so that a rollback restores every field of them. It runs inside a
-// transaction.
+// Everything that can block the delete is checked before anything is
+// written: the references, and that SONiC has caught up with the VLAN in
+// APPL_DB. A blocked delete writes nothing and keeps the records, so the
+// claim stays and the generation goes on. The members are removed first,
+// and the VLAN only after SONiC took them out (APPL_DB): SONiC does not
+// remove a VLAN that still has members. What happens after the first write
+// (SONiC is slow to take the members out, a writer outside the cooperating
+// locks changed the VLAN) fails as not ready: the transaction rolls back and
+// tries again, and the next attempt sees a new reference before it writes.
+// The records are dropped before CONFIG_DB is changed, as in
+// DeleteNetworkClaim, so that a rollback restores every field of them. It
+// runs inside a transaction.
 func (m *SonicAgent) deleteNetworkVLANClaim(ctx context.Context, j *vlanAuthorityJournal, state *networkJournalState, identities []string) error {
 	for identity, r := range state.Records {
 		if r.Pending != nil {
@@ -832,17 +845,18 @@ func (m *SonicAgent) deleteNetworkVLANClaim(ctx context.Context, j *vlanAuthorit
 	if err != nil {
 		return err
 	}
-	var deleting []*networkRecord
-	members, vlans := vlanChangeDB{}, vlanChangeDB{}
-	for _, identity := range identities {
-		if r := state.Records[identity]; r.DeletionPolicy == networkVLANDeletionDelete {
-			deleting = append(deleting, r)
-			maps.Copy(members, networkVLANOwnedMembers(db, r))
-		}
+	records := maps.Clone(state.Records)
+	members, vlans, err := networkVLANDeletion(db, records, identities)
+	if err != nil {
+		return err
 	}
-	for _, r := range deleting {
-		if key, fields := networkVLANOwnedRow(db, r, members); key != "" {
-			vlans[key] = fields
+	if len(vlans) > 0 {
+		appl, err := m.networkVLANRuntime(ctx)
+		if err != nil {
+			return err
+		}
+		if err := appl.settled(db, vlans); err != nil {
+			return err
 		}
 	}
 	for _, identity := range identities {
@@ -858,7 +872,7 @@ func (m *SonicAgent) deleteNetworkVLANClaim(ctx context.Context, j *vlanAuthorit
 			return fmt.Errorf("remove VLAN members: write outcome uncertain: %w", err)
 		}
 		if !applied {
-			return fmt.Errorf("CONFIG_DB changed during the removal of the VLAN members")
+			return networkNotReadyError{fmt.Errorf("CONFIG_DB changed during the removal of the VLAN members")}
 		}
 		if len(vlans) > 0 {
 			if err := m.waitVLANMembersLeft(ctx, members); err != nil {
@@ -873,22 +887,18 @@ func (m *SonicAgent) deleteNetworkVLANClaim(ctx context.Context, j *vlanAuthorit
 			return err
 		}
 		// The VLAN is checked again: a writer that does not take the
-		// cooperating locks may have added a member or a reference.
-		again := vlanChangeDB{}
-		for _, r := range deleting {
-			if key, fields := networkVLANOwnedRow(current, r, vlanChangeDB{}); key != "" {
-				again[key] = fields
-			}
-		}
-		if !reflect.DeepEqual(again, vlans) {
-			return fmt.Errorf("the VLAN changed during the delete; it is not deleted")
+		// cooperating locks may have added a member or a reference. The
+		// next attempt sees it before it writes.
+		_, again, err := networkVLANDeletion(current, records, identities)
+		if err != nil || !reflect.DeepEqual(again, vlans) {
+			return networkNotReadyError{fmt.Errorf("the VLAN changed during the delete; it is not deleted")}
 		}
 		applied, err := m.casVLANChange(ctx, raw, vlans, vlanChangeDB{})
 		if err != nil {
 			return fmt.Errorf("delete VLAN: write outcome uncertain: %w", err)
 		}
 		if !applied {
-			return fmt.Errorf("CONFIG_DB changed during the delete of the VLAN")
+			return networkNotReadyError{fmt.Errorf("CONFIG_DB changed during the delete of the VLAN")}
 		}
 	}
 	after, _, err := m.vlanChangeSnapshot(ctx)
@@ -905,6 +915,65 @@ func (m *SonicAgent) deleteNetworkVLANClaim(ctx context.Context, j *vlanAuthorit
 	return nil
 }
 
+// networkVLANDeletion returns what deleting the claim of identities removes
+// from db: the owned members of its records with deletionPolicy Delete, and
+// the VLAN rows they created. It returns a DeleteBlockedError when a VLAN
+// that a record created was changed by someone else, or is named by a row
+// that the delete does not remove: a foreign one, or one of another claim
+// of the operator, which is deleted first once that claim goes.
+func networkVLANDeletion(db vlanChangeDB, records map[string]*networkRecord, identities []string) (members, vlans vlanChangeDB, err error) {
+	members, vlans = vlanChangeDB{}, vlanChangeDB{}
+	var deleting []*networkRecord
+	for _, identity := range identities {
+		if r := records[identity]; r.DeletionPolicy == networkVLANDeletionDelete {
+			deleting = append(deleting, r)
+			maps.Copy(members, networkVLANOwnedMembers(db, r))
+		}
+	}
+	// operator returns the other claim of the operator that writes key.
+	operator := func(key string) string {
+		for _, identity := range slices.Sorted(maps.Keys(records)) {
+			if r := records[identity]; !slices.Contains(identities, identity) && (r.Owned[key] != nil || r.Fields[key] != nil) {
+				return agent.ClaimID(r.Kind, r.OwnerID)
+			}
+		}
+		return ""
+	}
+	for _, r := range deleting {
+		for _, key := range slices.Sorted(maps.Keys(r.Owned)) {
+			table, vlan, _ := strings.Cut(key, "|")
+			if table != "VLAN" || db[key] == nil {
+				continue
+			}
+			if !maps.Equal(db[key], r.Owned[key]) {
+				return nil, nil, &DeleteBlockedError{Reason: fmt.Sprintf("%s was changed since the operator created it; it is not deleted. Restore it, or delete it by hand", vlan)}
+			}
+			id, err := strconv.ParseUint(r.Owned[key]["vlanid"], 10, 32)
+			if err != nil {
+				return nil, nil, &DeleteBlockedError{Reason: fmt.Sprintf("%s has no valid vlanid; it is not deleted", vlan)}
+			}
+			var foreign, used []string
+			for _, ref := range vlanMentions(db, uint32(id)) {
+				switch {
+				case ref == key || members[ref] != nil:
+				case operator(ref) != "":
+					used = append(used, fmt.Sprintf("%s (%s)", operator(ref), ref))
+				default:
+					foreign = append(foreign, ref)
+				}
+			}
+			if len(foreign) > 0 {
+				return nil, nil, &DeleteBlockedError{Reason: fmt.Sprintf("%s is not deleted: %s refer to it and are not the operator's. Remove them, or delete the VLAN by hand; the delete is tried again with the next generation", vlan, capped(foreign))}
+			}
+			if len(used) > 0 {
+				return nil, nil, &DeleteBlockedError{Reason: fmt.Sprintf("%s is still used by %s; it is deleted once that is gone", vlan, capped(used))}
+			}
+			vlans[key] = r.Owned[key]
+		}
+	}
+	return members, vlans, nil
+}
+
 // networkVLANOwnedMembers returns the VLAN_MEMBER rows that r owns and that
 // are on the switch exactly as r added them.
 func networkVLANOwnedMembers(db vlanChangeDB, r *networkRecord) vlanChangeDB {
@@ -917,31 +986,94 @@ func networkVLANOwnedMembers(db vlanChangeDB, r *networkRecord) vlanChangeDB {
 	return out
 }
 
-// networkVLANOwnedRow returns the VLAN row of r when the switch may delete
-// it once the rows in removed are gone: r created it, it holds exactly what
-// r owns, no member is left in it and nothing else refers to it.
-func networkVLANOwnedRow(db vlanChangeDB, r *networkRecord, removed vlanChangeDB) (string, map[string]string) {
-	for key, fields := range r.Owned {
-		if table, _, _ := strings.Cut(key, "|"); table != "VLAN" || !maps.Equal(db[key], fields) {
-			continue
-		}
-		post := vlanChangeDB{}
-		for k, v := range db {
-			if k != key && removed[k] == nil {
-				post[k] = v
+// capped lists up to ten items and says how many more there are.
+func capped(items []string) string {
+	const most = 10
+	if len(items) <= most {
+		return strings.Join(items, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(items[:most], ", "), len(items)-most)
+}
+
+// settled refuses to delete a VLAN of vlans while SONiC still has a member
+// in it that CONFIG_DB no longer lists: SONiC has not caught up with an
+// earlier removal, so it would not take the members out in time either.
+func (a networkVLANRuntime) settled(db vlanChangeDB, vlans vlanChangeDB) error {
+	for _, key := range slices.Sorted(maps.Keys(vlans)) {
+		_, vlan, _ := strings.Cut(key, "|")
+		for _, port := range slices.Sorted(maps.Keys(a[vlan])) {
+			if db["VLAN_MEMBER|"+vlan+"|"+port] == nil {
+				return &DeleteBlockedError{Reason: fmt.Sprintf("%s is not deleted: SONiC still has %s in it, which CONFIG_DB no longer lists; it is deleted once SONiC has caught up", vlan, port)}
 			}
 		}
-		// A member left in the VLAN refers to it as well.
-		if keyReferences(post, key) != "" {
-			return "", nil
-		}
-		return key, fields
 	}
-	return "", nil
+	return nil
+}
+
+// forgetMissingVLANRows drops from the Owned of every VLAN record the
+// fields that db does not have: a row the agent has seen missing is no
+// longer the operator's, even when someone creates it again in the same
+// form, so a later delete leaves it (#204). A record whose request still
+// lists the row owns it again when it writes it.
+//
+// It only shrinks Owned, and only when it cannot get in the way of a
+// rollback or a reload:
+//   - never while a transaction may hold unsaved writes (inside one, or one
+//     in flight): Restore takes every field of a record that differs from
+//     its snapshot as touched by the transaction, and would write it back;
+//   - never while CONFIG_DB is not initialized: a config reload flushes it
+//     and sets CONFIG_DB_INITIALIZED to 1 only once it is loaded again, and
+//     db is one atomic snapshot, so a half-loaded CONFIG_DB is never taken
+//     for missing rows.
+//
+// It is best effort: a journal it cannot store (for example while an
+// artifact operation holds its reservation) is logged and tried again with
+// the next observation.
+func (m *SonicAgent) forgetMissingVLANRows(ctx context.Context, j *vlanAuthorityJournal, state *networkJournalState, db vlanChangeDB) {
+	if m.transactionUnsaved(ctx) || db["CONFIG_DB_INITIALIZED"]["__sonic_string__"] != "1" {
+		return
+	}
+	records := maps.Clone(state.Records)
+	changed := false
+	for identity, r := range state.Records {
+		if r.Kind != networkKindVLAN || r.Pending != nil {
+			continue
+		}
+		owned := vlanChangeDB{}
+		for key, fields := range r.Owned {
+			for field, value := range fields {
+				if _, ok := db[key][field]; !ok {
+					continue
+				}
+				if owned[key] == nil {
+					owned[key] = map[string]string{}
+				}
+				owned[key][field] = value
+			}
+		}
+		if !reflect.DeepEqual(owned, r.Owned) {
+			copied := *r
+			copied.Owned = owned
+			records[identity] = &copied
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	forgotten := *state
+	forgotten.Records = records
+	if err := storeNetworkJournal(j, &forgotten); err != nil {
+		log.Printf("network journal: ownership of VLAN rows seen missing not forgotten yet: %v", err)
+		return
+	}
+	state.Records = records
 }
 
 // waitVLANMembersLeft waits until SONiC took the removed VLAN_MEMBER rows out
-// of APPL_DB.
+// of APPL_DB. If SONiC has not in time, the delete is not ready: the wait is
+// the switch's own work, so it is not metered as waiting for other writers
+// (no txn.Backoff), and the generation is applied again (#205).
 func (m *SonicAgent) waitVLANMembersLeft(ctx context.Context, removed vlanChangeDB) error {
 	deadline := time.Now().Add(networkVLANMoveWait)
 	for {
@@ -961,7 +1093,7 @@ func (m *SonicAgent) waitVLANMembersLeft(ctx context.Context, removed vlanChange
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("SONiC did not take %s out of the VLAN within %s; the VLAN is not deleted before that", strings.Join(pending, ", "), networkVLANMoveWait)
+			return networkNotReadyError{fmt.Errorf("SONiC did not take %s out of the VLAN within %s; the VLAN is not deleted before that", strings.Join(pending, ", "), networkVLANMoveWait)}
 		}
 		select {
 		case <-ctx.Done():

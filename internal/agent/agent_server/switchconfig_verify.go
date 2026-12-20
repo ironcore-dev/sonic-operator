@@ -84,7 +84,7 @@ func (s *proxyServer) observeBaseline(ctx context.Context, request *pb.ApplySwit
 			out.daemons = daemons
 		}
 	}
-	resource := s.generationResources(ctx, request, "get", vlanEntries(request))
+	resource, _ := s.generationResources(ctx, request, "get", generationGroups(request), nil)
 	for i, entry := range request.GetEntries() {
 		if !slices.Contains(runtimeRequiredKinds, entry.GetNetwork().GetKind()) {
 			continue
