@@ -44,7 +44,9 @@
 # router advertisements, which the kernel adds again), and the agent runs
 # with its own flags again. The restore refuses if any other network journal
 # record, the host journal or the ownership record's other claims changed
-# during the scenario, or a transaction is pending.
+# during the scenario, or a transaction is pending; a SwitchConfig
+# transaction in flight at the end (the manager's next generation once the
+# resource is gone) is first given time to settle.
 #
 # If the resource does not go away (a pending recovery keeps its finalizer),
 # the switch's configuration, journal and agent are left as they are and the
@@ -60,12 +62,13 @@
 # --allow-frr-migration and the agent with -write-ceiling and a network
 # journal; skipped otherwise.
 #
-# The cleanup can take about 15 minutes at most (resource deletion 180 s, the
-# restore with up to 60 s for a recovery run and the reload, bgp 300 s, the
-# IPv6 replay and the agent restart with its 60 s wait), so run.sh gives it
-# 1200 s after its SIGTERM before it kills the scenario. Each cleanup step is
+# The cleanup can take about 25 minutes at most (resource deletion 180 s; the
+# restore with twice up to 300 s for a SwitchConfig transaction in flight to
+# settle, up to 60 s for a recovery run and the reload; bgp 300 s; the IPv6
+# replay and the agent restart with its 60 s wait), so run.sh gives it
+# 1800 s after its SIGTERM before it kills the scenario. Each cleanup step is
 # written to scenarios/frr-migration-cleanup.log in the artifacts as it goes.
-# vlab-scenario-kill-after: 1200
+# vlab-scenario-kill-after: 1800
 
 # A && B || vlab::die is meant: vlab::die exits.
 # shellcheck disable=SC2015
@@ -80,6 +83,11 @@ BACKUP="/root/vlab-085-config_db.json"
 JOURNAL_BACKUP="/root/vlab-085-network-journal"
 IPV6_STATE="/root/vlab-085-ipv6"
 CLEANUP_REPORT="${VLAB_ARTIFACTS_DIR}/scenarios/frr-migration-cleanup.log"
+# How long the restore waits for a SwitchConfig transaction in flight to
+# settle: once with the agent running, once more after it stopped (the
+# watchdog then rolls back what it started). Longer than a transaction's
+# deadline (60s by default).
+SETTLE_WAIT=300
 
 for f in --observe-only=false --allow-network-config --allow-frr-migration; do
   [[ " ${VLAB_MANAGER_ARGS} " == *" ${f} "* ]] ||
@@ -286,14 +294,19 @@ if own and os.path.exists(own):
         c = sorted(x for x in json.load(f)["claims"] if not x.startswith("FRRMigration/"))
     claims = hashlib.sha256(json.dumps(c).encode()).hexdigest()
 entry = "unset"
+info = []
 if txn:
     entry = "none"
     p = os.path.join(txn, "journal.json")
     if os.path.exists(p):
         with open(p) as f:
-            e = json.load(f).get("entry")
+            j = json.load(f)
+        e = j.get("entry")
         if e:
             entry = "in-flight:" + str(e.get("phase"))
+        num = lambda g: str((g or {}).get("number", "none"))
+        info.append("txn-applied-generation " + num(j.get("applied")))
+        info.append("txn-failed-generation " + num((j.get("failed") or {}).get("generation")))
 host_pending = "unset"
 if host:
     host_pending = "none"
@@ -321,16 +334,23 @@ print("compare txn-in-flight", entry)
 print("sha256 txn-journal-dir", tree(txn, lambda n: n == ".lock"))
 print("sha256 ownership-file", filesum(own))
 print("sha256 host-journal-dir", tree(host, host_skip))
+for line in info:
+    print("info", line)
 '
 agent_state() {
   vlab::ssh "${ip}" "sudo python3 -c $(printf '%q ' "${STATE_PY}" "${txn_dir}" "${ownership_file}" "${host_dir}" "${journal_dir}")" | tr -d '\r'
 }
 
 # restore_config takes the migration's state out of the network journal and
-# puts config_db.json from before the scenario back and reloads it. The agent
-# (and a recovery the controller runs through it) and the rollback watchdog,
-# its timer and a run already in progress, are stopped first, and nothing is
-# changed unless both are confirmed stopped. The journal's records other than
+# puts config_db.json from before the scenario back and reloads it. A
+# SwitchConfig transaction in flight is first given SETTLE_WAIT to be
+# confirmed or rolled back, with the agent and the watchdog running, so the
+# agent is not stopped in the middle of a confirmation; one the agent started
+# just before its stop gets SETTLE_WAIT more, for the watchdog to roll it
+# back. The agent (and a recovery the controller runs through it) and the
+# rollback watchdog, its timer and a run already in progress, are stopped,
+# and nothing is changed unless both are confirmed stopped and no transaction
+# is in flight. The journal's records other than
 # FRRMigration|* must be those of the backup, and the agent state STATE_PY
 # compares must be as before the scenario: another resource that wrote to the
 # switch during the scenario would no longer match the configuration put
@@ -346,12 +366,12 @@ agent_state() {
 # restored and removed the backups but could not start the watchdog's timer
 # again.
 restore_config() {
-  vlab::ssh "${ip}" "sudo bash -s -- $(printf '%q ' "${VLAB_AGENT_CONTAINER}" "${BACKUP}" "${JOURNAL_BACKUP}" "${journal_dir}" "${STATE_PY}" "${state_before}" "${txn_dir}" "${ownership_file}" "${host_dir}")" <<'EOF'
+  vlab::ssh "${ip}" "sudo bash -s -- $(printf '%q ' "${VLAB_AGENT_CONTAINER}" "${BACKUP}" "${JOURNAL_BACKUP}" "${journal_dir}" "${STATE_PY}" "${state_before}" "${txn_dir}" "${ownership_file}" "${host_dir}" "${SETTLE_WAIT}")" <<'EOF'
 trap '' HUP PIPE
 # The whole script is read before it runs: a dropped session cannot cut it.
 main() {
   set -u
-  local name="$1" backup="$2" jbackup="$3" journal="$4" state_py="$5" state_before="$6" txn="$7" own="$8" host="$9"
+  local name="$1" backup="$2" jbackup="$3" journal="$4" state_py="$5" state_before="$6" txn="$7" own="$8" host="$9" settle_wait="${10}"
   # Global: the EXIT trap reads them.
   unit=sonic-operator-host-recovery timer="" restored=""
   # On exit, also after a failure: the timer runs again if this script
@@ -369,6 +389,30 @@ main() {
     exit "${rc}"
   }
   trap on_exit EXIT
+  # in_flight prints the phase of a SwitchConfig transaction that is not
+  # finished, and fails if there is none.
+  in_flight() {
+    [ -n "${txn}" ] || return 1
+    python3 -c "${state_py}" "${txn}" "" "" "" | sed -n 's/^compare txn-in-flight in-flight:\(.*\)/\1/p' | grep .
+  }
+  # settle SECONDS waits until no transaction is in flight.
+  settle() {
+    local end=$((SECONDS + $1))
+    while in_flight >/dev/null; do
+      [ "${SECONDS}" -lt "${end}" ] || return 1
+      sleep 2
+    done
+  }
+  # A SwitchConfig transaction in flight, for example the generation the
+  # manager delivers once the resource is gone: wait, with the agent and the
+  # watchdog running, until it is confirmed and cleared or rolled back. The
+  # agent is not stopped in the middle of a confirmation.
+  local phase
+  if ! settle "${settle_wait}"; then
+    phase="$(in_flight)"
+    echo "a SwitchConfig transaction is still in flight (${phase}) after ${settle_wait}s; the agent and the watchdog keep running; nothing was stopped or restored" >&2
+    exit 2
+  fi
   if ! docker stop "${name}" >/dev/null; then
     echo "cannot stop the agent container ${name}; nothing was restored" >&2
     exit 2
@@ -377,6 +421,14 @@ main() {
     echo "the agent container ${name} still runs; nothing was restored" >&2
     exit 2
   fi
+  # A transaction the agent started between the wait and its stop is rolled
+  # back by the watchdog, which still runs, once its deadline passed.
+  if ! settle "${settle_wait}"; then
+    phase="$(in_flight)"
+    echo "a SwitchConfig transaction started before the agent stopped is still in flight (${phase}) after ${settle_wait}s; the agent is stopped and the watchdog keeps running; nothing was restored" >&2
+    exit 2
+  fi
+  python3 -c "${state_py}" "${txn}" "" "" "" | sed -n 's/^info /transactions settled: /p' >&2
   if systemctl is-active --quiet "${unit}.timer"; then
     systemctl stop "${unit}.timer" || { echo "cannot stop ${unit}.timer; nothing was restored" >&2; exit 2; }
     timer=yes
@@ -526,6 +578,13 @@ replay() {
       case " ${rest} " in *" proto ra "*) continue ;; esac
       norm "${dev}" | grep -qxF -- "$(unonlink "${rest}")" && continue
       ip -6 route add ${rest} dev "${dev}" 2>/dev/null && continue
+      # A route without a gateway whose prefix and metric another interface
+      # also has (multicast ff00::/8 table local is on every interface): add
+      # refuses it (File exists), append adds it next to the other one.
+      case " ${rest} " in
+      *" via "*) ;;
+      *) ip -6 route append ${rest} dev "${dev}" 2>/dev/null && continue ;;
+      esac
       # The lab's static default route via 2001:db8::1 was added while the
       # kernel took its gateway as on-link; now it refuses it without onlink.
       case " ${rest} " in
@@ -539,16 +598,31 @@ replay() {
 # Twice: a route through a gateway needs the route to the gateway first.
 replay
 replay
+# check [REPORT] fails if anything of the snapshot is missing, and with
+# REPORT names it.
+check() {
+  local missing=0
+  while read -r kind dev rest; do
+    case "${kind}" in
+    addr) has_addr "${dev}" "${rest%% *}" || { [ -z "${1:-}" ] || echo "not restored: address ${rest%% *} on ${dev}" >&2; missing=1; } ;;
+    route)
+      case " ${rest} " in *" proto ra "*) continue ;; esac
+      norm "${dev}" | grep -qxF -- "$(unonlink "${rest}")" || { [ -z "${1:-}" ] || echo "not restored: route ${rest} on ${dev}" >&2; missing=1; }
+      ;;
+    esac
+  done <"${state}"
+  return "${missing}"
+}
+# The kernel adds the routes of an interface (proto kernel) back on its own
+# once its IPv6 and link are up, maybe a moment later: replay and check again
+# for up to 15s before anything is reported missing.
 missing=0
-while read -r kind dev rest; do
-  case "${kind}" in
-  addr) has_addr "${dev}" "${rest%% *}" || { echo "not restored: address ${rest%% *} on ${dev}" >&2; missing=1; } ;;
-  route)
-    case " ${rest} " in *" proto ra "*) continue ;; esac
-    norm "${dev}" | grep -qxF -- "$(unonlink "${rest}")" || { echo "not restored: route ${rest} on ${dev}" >&2; missing=1; }
-    ;;
-  esac
-done <"${state}"
+for i in 1 2 3; do
+  check && break
+  sleep 5
+  replay
+done
+check report || missing=1
 if [ "${missing}" = 0 ]; then
   rm -f "${state}"
 else
@@ -663,11 +737,15 @@ cleanup() {
     fi
   fi
   if [[ -n "${docker0_multicast}" ]]; then
-    if vlab::ssh "${ip}" "sudo ip -6 route replace multicast ff00::/8 dev docker0 table local proto kernel metric 256"; then
+    # append, not replace: every interface has a route multicast ff00::/8
+    # table local metric 256, and an IPv6 replace takes the first of them
+    # whatever its device, so it moved eth0's to docker0; add refuses one
+    # with the same prefix and metric (File exists).
+    if vlab::ssh "${ip}" "ip -6 route show table local dev docker0 | grep -q '^multicast ff00::/8' || sudo ip -6 route append multicast ff00::/8 dev docker0 table local proto kernel metric 256"; then
       creport "docker0 IPv6 multicast route: restored"
     else
       creport "docker0 IPv6 multicast route: FAILED"
-      left "Manual step: sudo ip -6 route replace multicast ff00::/8 dev docker0 table local proto kernel metric 256"
+      left "Manual step: sudo ip -6 route append multicast ff00::/8 dev docker0 table local proto kernel metric 256"
       rc=1
     fi
   fi
