@@ -65,13 +65,61 @@ func TestVLANMentions(t *testing.T) {
 		"SCHEDULER|10":                          {"weight": "10"},
 		"PORT|Ethernet10":                       {"mtu": "9100", "index": "10"},
 		"ACL_TABLE|DATAACL":                     {"ports@": "[VLAN|Vlan10]"},
+		// Other forms of the name, also in a table name.
+		"VENDOR|intfVlan10": {"a": "b"},
+		"VENDOR|x1":         {"if": "vlan.10"},
+		"VENDOR|x2":         {"if": "vlan:10"},
+		"VENDOR|x3":         {"match": "vlan=10"},
+		"VLAN10_VENDOR|x":   {"a": "b"},
+		// Ranges.
+		"VENDOR|r1": {"vlans": "Vlan5-Vlan20"},
+		"VENDOR|r2": {"vlans": "Vlan5-20"},
+		"VENDOR|r3": {"vlan_list": "[5..20]"},
+		"VENDOR|r4": {"vlan_list": "5 - 20"},
+		"VENDOR|r5": {"vlan_list": "5:20"},
+		"VENDOR|r6": {"trunk": "vlan 1-4094"},
+		// Numbers in VLAN tables and VID fields.
+		"VLAN_TRANSLATION|Ethernet8": {"inner": "10"},
+		"PORT|Ethernet12":            {"pvid": "10"},
+		"VENDOR_PORT|Ethernet16":     {"vid": "10"},
+		// Not VLAN 10.
+		"VLAN_INTERFACE|Vlan20|10.0.0.1/24": {"NULL": "NULL"},
+		"VLAN_MEMBER|Vlan20|Ethernet10":     {"tagging_mode": "tagged"},
+		"VLAN|Vlan20":                       {"vlanid": "20", "dhcpv6_servers@": "fc02::10", "mac": "00:10:10:10:10:10"},
+		"VENDOR|n1":                         {"vlans": "Vlan11-Vlan20"},
+		"VENDOR|n2":                         {"port": "Ethernet0.10", "count": "10"},
+		"PORT|Ethernet20":                   {"pvid": "110"},
 	}
 	want := []string{
 		"ACL_RULE|DATAACL|RULE_1", "ACL_TABLE|DATAACL", "DHCP_RELAY|Vlan10", "MSTP_INST|1", "MSTP_INST|2",
-		"STP_VLAN_PORT|Vlan10|Ethernet0", "VENDOR_L2|vlan-10", "VLAN_INTERFACE|Vlan10|10.0.0.1/24", "VLAN_MEMBER|Vlan10|Ethernet0",
-		"VLAN_STACKING|Ethernet4|10", "VLAN|Vlan10", "VXLAN_TUNNEL_MAP|vtep|map_1010_Vlan10",
+		"PORT|Ethernet12", "STP_VLAN_PORT|Vlan10|Ethernet0",
+		"VENDOR_L2|vlan-10", "VENDOR_PORT|Ethernet16",
+		"VENDOR|intfVlan10", "VENDOR|r1", "VENDOR|r2", "VENDOR|r3", "VENDOR|r4", "VENDOR|r5", "VENDOR|r6",
+		"VENDOR|x1", "VENDOR|x2", "VENDOR|x3",
+		"VLAN10_VENDOR|x", "VLAN_INTERFACE|Vlan10|10.0.0.1/24", "VLAN_MEMBER|Vlan10|Ethernet0",
+		"VLAN_STACKING|Ethernet4|10", "VLAN_TRANSLATION|Ethernet8", "VLAN|Vlan10", "VXLAN_TUNNEL_MAP|vtep|map_1010_Vlan10",
 	}
 	if got := vlanMentions(db, 10); !slices.Equal(got, want) {
 		t.Errorf("vlanMentions = %q,\nwant %q", got, want)
+	}
+}
+
+// The rows of a VLAN do not keep its VLAN interface: an L3Interface and the
+// VLAN it is on can both be deleted (#204).
+func TestKeyReferencesVLANInterfaceParents(t *testing.T) {
+	db := vlanChangeDB{
+		"VLAN|Vlan10":                       {"vlanid": "10"},
+		"VLAN_MEMBER|Vlan10|Ethernet0":      {"tagging_mode": "tagged"},
+		"VLAN_INTERFACE|Vlan10|10.0.0.1/24": {"NULL": "NULL"},
+	}
+	if got := keyReferences(db, "VLAN_INTERFACE|Vlan10"); got != "VLAN_INTERFACE|Vlan10|10.0.0.1/24" {
+		t.Errorf("an address of the VLAN interface does not keep it: %q", got)
+	}
+	delete(db, "VLAN_INTERFACE|Vlan10|10.0.0.1/24")
+	if got := keyReferences(db, "VLAN_INTERFACE|Vlan10"); got != "" {
+		t.Errorf("the VLAN keeps its VLAN interface: %q", got)
+	}
+	if got := keyReferences(vlanChangeDB{"VLAN_INTERFACE|Vlan10": {"NULL": "NULL"}}, "VLAN|Vlan10"); got != "VLAN_INTERFACE|Vlan10" {
+		t.Errorf("the VLAN interface does not keep its VLAN: %q", got)
 	}
 }

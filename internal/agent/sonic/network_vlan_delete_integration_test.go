@@ -136,17 +136,12 @@ func networkVLANDeleteState(t *testing.T, m *SonicAgent) [2]string {
 	return [2]string{string(a), string(c)}
 }
 
-// A row that another claim of the operator owns does not block the delete:
-// the VLAN stays for it, the members go, and so does the claim.
-func TestNetworkVLANClaimDeletionKeepsAVLANTheOperatorStillUses(t *testing.T) {
-	b, m, _ := networkVLANFixture(t, nil)
-	ctx := txn.Within(t.Context())
-	r := networkVLANDeleteRequest(10, "Ethernet0=untagged")
-	if err := networkVLANEnsure(ctx, m, r); err != nil {
-		t.Fatal(err)
-	}
+// networkVLANAddL3Interface records an L3Interface claim of the operator
+// that owns VLAN_INTERFACE|Vlan10, and writes the row.
+func networkVLANAddL3Interface(t *testing.T, b *suiteBackend, m *SonicAgent) {
+	t.Helper()
 	l3 := vlanChangeDB{"VLAN_INTERFACE|Vlan10": {"NULL": "NULL"}}
-	if err := b.db.HSet(ctx, "VLAN_INTERFACE|Vlan10", "NULL", "NULL").Err(); err != nil {
+	if err := b.db.HSet(t.Context(), "VLAN_INTERFACE|Vlan10", "NULL", "NULL").Err(); err != nil {
 		t.Fatal(err)
 	}
 	j, err := m.lockNetworkJournal(t.Context())
@@ -162,17 +157,61 @@ func TestNetworkVLANClaimDeletionKeepsAVLANTheOperatorStillUses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+// A row that another claim of the operator owns keeps the VLAN, and the
+// claim: the delete is blocked, names that claim, and writes nothing. The
+// VLAN is deleted once the other claim is gone.
+func TestNetworkVLANClaimDeletionWaitsForTheOperatorsOtherClaims(t *testing.T) {
+	b, m, _ := networkVLANFixture(t, nil)
+	ctx := txn.Within(t.Context())
+	r := networkVLANDeleteRequest(10, "Ethernet0=untagged")
+	if err := networkVLANEnsure(ctx, m, r); err != nil {
+		t.Fatal(err)
+	}
+	networkVLANAddL3Interface(t, b, m)
+	before := networkVLANDeleteState(t, m)
+	err := m.DeleteNetworkClaim(ctx, networkKindVLAN, r.OwnerID)
+	if !IsDeleteBlocked(err) || !strings.Contains(err.Error(), "still used by L3Interface/uid-l3 (VLAN_INTERFACE|Vlan10)") {
+		t.Fatalf("got %v", err)
+	}
+	if after := networkVLANDeleteState(t, m); !reflect.DeepEqual(before, after) {
+		t.Fatal("a blocked delete wrote")
+	}
+	// The VLAN's own rows do not keep the VLAN interface (#204): both
+	// claims dropped in one generation complete, dependents first.
+	if err := m.DeleteNetworkClaim(ctx, "L3Interface", "uid-l3"); err != nil {
+		t.Fatal(err)
+	}
 	if err := m.DeleteNetworkClaim(ctx, networkKindVLAN, r.OwnerID); err != nil {
 		t.Fatal(err)
 	}
-	if len(b.row(t, "VLAN_MEMBER|Vlan10|Ethernet0")) != 0 {
-		t.Error("the owned member stayed")
+	for _, key := range []string{"VLAN_INTERFACE|Vlan10", "VLAN_MEMBER|Vlan10|Ethernet0", "VLAN|Vlan10"} {
+		if len(b.row(t, key)) != 0 {
+			t.Errorf("%s is still there", key)
+		}
 	}
-	if b.row(t, "VLAN|Vlan10")["vlanid"] != "10" || len(b.row(t, "VLAN_INTERFACE|Vlan10")) == 0 {
-		t.Error("a VLAN the operator still uses was deleted")
+	if claims, err := m.NetworkClaims(t.Context()); err != nil || len(claims) != 0 {
+		t.Fatalf("claims left: %v %v", claims, err)
 	}
-	if claims, err := m.NetworkClaims(t.Context()); err != nil || claims["VLAN/"+r.OwnerID] || !claims["L3Interface/uid-l3"] {
-		t.Fatalf("claims: %v %v", claims, err)
+}
+
+// A blocked delete names every foreign reference, up to ten.
+func TestNetworkVLANClaimDeletionNamesTheReferences(t *testing.T) {
+	b, m, _ := networkVLANFixture(t, nil)
+	ctx := txn.Within(t.Context())
+	r := networkVLANDeleteRequest(10, "Ethernet0=untagged")
+	if err := networkVLANEnsure(ctx, m, r); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 12 {
+		if err := b.db.HSet(ctx, fmt.Sprintf("ACL_RULE|DATAACL|RULE_%02d", i), "VLAN_ID", "10").Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := m.DeleteNetworkClaim(ctx, networkKindVLAN, r.OwnerID)
+	if !IsDeleteBlocked(err) || !strings.Contains(err.Error(), "ACL_RULE|DATAACL|RULE_00, ACL_RULE|DATAACL|RULE_01") || !strings.Contains(err.Error(), "RULE_09 and 2 more") {
+		t.Fatalf("got %v", err)
 	}
 }
 
@@ -261,11 +300,53 @@ func TestNetworkVLANClaimDeletionLockTimeoutIsNotReady(t *testing.T) {
 	}
 }
 
+// networkVLANForgetFixture makes ownership end after two observations
+// 50ms apart, on an initialized CONFIG_DB.
+func networkVLANForgetFixture(t *testing.T, b *suiteBackend) {
+	t.Helper()
+	after := networkVLANForgetAfter
+	networkVLANForgetAfter = 50 * time.Millisecond
+	t.Cleanup(func() { networkVLANForgetAfter = after })
+	if err := b.db.Set(t.Context(), "CONFIG_DB_INITIALIZED", "1", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// networkVLANObserve observes r twice, networkVLANForgetAfter apart.
+func networkVLANObserve(t *testing.T, ctx context.Context, m *SonicAgent, r *agent.NetworkRequest) {
+	t.Helper()
+	for i := range 2 {
+		if i > 0 {
+			time.Sleep(networkVLANForgetAfter + 10*time.Millisecond)
+		}
+		if _, statuses := m.NetworkVLANs(ctx, []*agent.NetworkRequest{r}, false); statuses[0] != nil {
+			t.Fatal(statuses[0].Message)
+		}
+	}
+}
+
+// networkVLANOwns reports whether the record of r owns key.
+func networkVLANOwns(t *testing.T, m *SonicAgent, r *agent.NetworkRequest, key string) bool {
+	t.Helper()
+	j, err := m.lockNetworkJournal(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.close()
+	state, err := loadNetworkJournal(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := state.Records[fmt.Sprintf("VLAN|%s", strings.TrimPrefix(r.OwnerID, "uid-"))]
+	return record != nil && record.Owned[key] != nil
+}
+
 // A VLAN and member that the operator created, that an admin deleted and
 // created again, are the admin's: once the agent has seen them missing they
 // are no longer owned, and the delete leaves them (#204).
 func TestNetworkVLANClaimDeletionLeavesAVLANAnAdminRecreated(t *testing.T) {
 	b, m, _ := networkVLANFixture(t, nil)
+	networkVLANForgetFixture(t, b)
 	ctx := txn.Within(t.Context())
 	r := networkVLANDeleteRequest(10, "Ethernet0=untagged")
 	if err := networkVLANEnsure(ctx, m, r); err != nil {
@@ -275,9 +356,7 @@ func TestNetworkVLANClaimDeletionLeavesAVLANAnAdminRecreated(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The agent observes the switch, as it does between generations.
-	if _, statuses := m.NetworkVLANs(t.Context(), []*agent.NetworkRequest{r}, false); statuses[0] != nil {
-		t.Fatal(statuses[0].Message)
-	}
+	networkVLANObserve(t, t.Context(), m, r)
 	if err := b.db.HSet(ctx, "VLAN|Vlan10", "vlanid", "10").Err(); err != nil {
 		t.Fatal(err)
 	}
@@ -292,6 +371,95 @@ func TestNetworkVLANClaimDeletionLeavesAVLANAnAdminRecreated(t *testing.T) {
 	}
 	if claims, err := m.NetworkClaims(t.Context()); err != nil || claims["VLAN/"+r.OwnerID] {
 		t.Fatalf("claims: %v %v", claims, err)
+	}
+}
+
+// Ownership ends only on what two observations a while apart saw, on an
+// initialized CONFIG_DB, outside a transaction.
+func TestNetworkVLANOwnershipIsForgottenOnlyWhenSafe(t *testing.T) {
+	const member = "VLAN_MEMBER|Vlan10|Ethernet0"
+	for name, tt := range map[string]struct {
+		uninitialized bool
+		inFlight      bool
+		within        bool
+		once          bool
+		forgotten     bool
+	}{
+		"two observations":          {forgotten: true},
+		"one observation":           {once: true},
+		"CONFIG_DB not initialized": {uninitialized: true},
+		"a transaction in flight":   {inFlight: true},
+		"inside a transaction":      {within: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, m, _ := networkVLANFixture(t, nil)
+			networkVLANForgetFixture(t, b)
+			r := networkVLANDeleteRequest(10, "Ethernet0=untagged")
+			if err := networkVLANEnsure(txn.Within(t.Context()), m, r); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.db.Del(t.Context(), member).Err(); err != nil {
+				t.Fatal(err)
+			}
+			if tt.uninitialized {
+				if err := b.db.Del(t.Context(), "CONFIG_DB_INITIALIZED").Err(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.inFlight {
+				m.transactionGuard = func(context.Context) error { return txn.ErrPending }
+			}
+			ctx := t.Context()
+			if tt.within {
+				ctx = txn.Within(ctx)
+			}
+			if tt.once {
+				if _, statuses := m.NetworkVLANs(ctx, []*agent.NetworkRequest{r}, false); statuses[0] != nil {
+					t.Fatal(statuses[0].Message)
+				}
+			} else {
+				networkVLANObserve(t, ctx, m, r)
+			}
+			if owned := networkVLANOwns(t, m, r, member); owned == tt.forgotten {
+				t.Fatalf("owned %v, want forgotten %v", owned, tt.forgotten)
+			}
+		})
+	}
+}
+
+// An observation between the entries of a transaction in flight changes no
+// record, so a rollback does not take an untouched record as written and
+// put back a member an admin removed meanwhile.
+func TestNetworkVLANObservationInFlightKeepsTheRollbackExact(t *testing.T) {
+	b, m, _ := networkVLANFixture(t, nil)
+	r := networkVLANRequest(10, "Owned", "Ethernet0=untagged", "Ethernet4=tagged")
+	if err := networkVLANEnsure(txn.Within(t.Context()), m, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.save(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// After the save, which writes hashes only.
+	networkVLANForgetFixture(t, b)
+	group, err := m.NetworkTransactionGroup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := group.Snapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.transactionGuard = func(context.Context) error { return txn.ErrPending }
+	if err := b.db.Del(t.Context(), "VLAN_MEMBER|Vlan10|Ethernet4").Err(); err != nil {
+		t.Fatal(err)
+	}
+	networkVLANObserve(t, t.Context(), m, r)
+	m.transactionGuard = nil
+	if err := group.Restore(t.Context(), snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.row(t, "VLAN_MEMBER|Vlan10|Ethernet4")) != 0 {
+		t.Fatal("the rollback put back a member that the admin removed")
 	}
 }
 

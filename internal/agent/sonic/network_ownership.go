@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
@@ -131,6 +130,18 @@ func (m *SonicAgent) NetworkPlannedKeys(ctx context.Context, r *agent.NetworkReq
 
 var physicalPortName = regexp.MustCompile(`^Ethernet[0-9]+$`)
 
+// interfaceParents are, per interface table, the tables of the object the
+// interface is on. Their rows carry the interface's name but do not depend
+// on the interface: the VLAN and its members stay when its VLAN interface
+// goes, so they are no reference to it.
+//
+// Only the VLAN interface is listed: a VLAN with deletionPolicy Delete is
+// deleted after its VLAN interface in the same generation, which its own
+// row would otherwise block for good.
+var interfaceParents = map[string][]string{
+	"VLAN_INTERFACE": {"VLAN", "VLAN_MEMBER"},
+}
+
 // keyReferences returns a key of db that still depends on the fully removed
 // key: a child in the same table, a key in another table named after it, or
 // a field that refers to it by name. Physical port names are present
@@ -154,7 +165,7 @@ func keyReferences(db vlanChangeDB, removed string) string {
 		}
 		otherTable, rest, _ := strings.Cut(key, "|")
 		segments := strings.Split(rest, "|")
-		if otherTable != table && slices.Contains(segments, name) {
+		if otherTable != table && slices.Contains(segments, name) && !slices.Contains(interfaceParents[table], otherTable) {
 			return key
 		}
 		if name == "default" {
@@ -169,55 +180,80 @@ func keyReferences(db vlanChangeDB, removed string) string {
 	return ""
 }
 
-// vlanMentions returns the keys of db, sorted, that name VLAN id: by its
-// name (Vlan<id>, also inside a longer key or value such as map_1010_Vlan10,
-// vlan-10 or [VLAN|Vlan10]), or by its number, alone, in a list or in a
-// range ("10", "5,10,20", "1-200"), in a field whose name says VLAN (vlan@,
-// VLAN_ID, vlanid) or as a key segment of a table whose name says VLAN. It
-// errs on the side of naming too much: a VLAN delete fails closed on every
-// key it returns that is not the operator's.
+// vlanMentionItem is one VLAN reference in a text: a name (vlan followed by
+// an optional separator and the number: Vlan100, intfVlan100, vlan-100,
+// vlan.100, vlan:100, vlan=100) or a bare number, either one alone or as the
+// low end of a range up to another number or name (100-200, 100..200,
+// 100:200, 100 - 200, Vlan100-200, Vlan100-Vlan200).
+var vlanMentionItem = regexp.MustCompile(`(?i)(vlan[ _.:=-]?)?([0-9]+)(?:\s*(?:-|\.\.|:)\s*(vlan[ _.:=-]?)?([0-9]+))?`)
+
+// vlanMentionAddresses are IPv4 and IPv6 addresses and MAC addresses, whose
+// numbers are not VLAN numbers.
+var vlanMentionAddresses = regexp.MustCompile(`[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:/[0-9]+)?|[0-9A-Fa-f]*(?::[0-9A-Fa-f]*){2,}(?:/[0-9]+)?`)
+
+// textMentionsVLAN reports whether s names VLAN id by name, or, with bare,
+// also by a bare number or range. A bare number counts only as a token of
+// its own: not preceded by a letter or digit (Ethernet10 is not VLAN 10).
+func textMentionsVLAN(s string, id uint32, bare bool) bool {
+	if bare {
+		s = vlanMentionAddresses.ReplaceAllString(s, " ")
+	}
+	for _, m := range vlanMentionItem.FindAllStringSubmatchIndex(s, -1) {
+		named := m[2] >= 0
+		if !named {
+			if !bare {
+				continue
+			}
+			if start := m[0]; start > 0 {
+				if r := s[start-1]; r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' {
+					continue
+				}
+			}
+		}
+		low, err := strconv.ParseUint(s[m[4]:m[5]], 10, 64)
+		if err != nil {
+			continue
+		}
+		high := low
+		if m[8] >= 0 {
+			if high, err = strconv.ParseUint(s[m[8]:m[9]], 10, 64); err != nil {
+				continue
+			}
+		}
+		if low <= uint64(id) && uint64(id) <= high {
+			return true
+		}
+	}
+	return false
+}
+
+// vlanMentions returns the keys of db, sorted, that name VLAN id. Every key,
+// field name and value is searched for the VLAN's name in any of its forms
+// (vlanMentionItem), also as an end of a range. Bare numbers and ranges
+// ("10", "5,10,20", "[1-200]") count in the values of fields whose name says
+// VLAN or VID (vlan@, VLAN_ID, vlanid, pvid, vid), and in the key and every
+// value of a table whose name says VLAN. It errs on the side of naming too
+// much: a VLAN delete fails closed on every key it returns that is not the
+// operator's.
 func vlanMentions(db vlanChangeDB, id uint32) []string {
-	name := regexp.MustCompile(fmt.Sprintf(`(?i)(^|[^a-z0-9])vlan[ _-]?0*%d($|[^0-9])`, id))
 	var out []string
 	for _, key := range slices.Sorted(maps.Keys(db)) {
 		table, rest, _ := strings.Cut(key, "|")
-		mentions := name.MatchString(rest) || strings.Contains(strings.ToUpper(table), "VLAN") && vlanNumberListed(strings.Split(rest, "|"), id)
+		vlanTable := strings.Contains(strings.ToUpper(table), "VLAN")
+		mentions := textMentionsVLAN(key, id, false) || vlanTable && textMentionsVLAN(rest, id, true)
 		for field, value := range db[key] {
 			if mentions {
 				break
 			}
-			mentions = name.MatchString(field) || name.MatchString(value) ||
-				strings.Contains(strings.ToLower(field), "vlan") && vlanNumberListed(strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ';' || unicode.IsSpace(r) }), id)
+			name := strings.ToLower(strings.TrimSuffix(field, "@"))
+			bare := vlanTable || strings.Contains(name, "vlan") || strings.HasSuffix(name, "vid")
+			mentions = textMentionsVLAN(field, id, false) || textMentionsVLAN(value, id, bare)
 		}
 		if mentions {
 			out = append(out, key)
 		}
 	}
 	return out
-}
-
-// vlanNumberListed reports whether one of tokens is id or a range ("a-b" or
-// "a..b") that holds it.
-func vlanNumberListed(tokens []string, id uint32) bool {
-	number := func(s string) (uint64, bool) {
-		n, err := strconv.ParseUint(strings.TrimSpace(s), 10, 32)
-		return n, err == nil
-	}
-	for _, token := range tokens {
-		low, high, isRange := strings.Cut(token, "-")
-		if !isRange {
-			low, high, isRange = strings.Cut(token, "..")
-		}
-		if !isRange {
-			high = low
-		}
-		a, okA := number(low)
-		b, okB := number(high)
-		if okA && okB && a <= uint64(id) && uint64(id) <= b {
-			return true
-		}
-	}
-	return false
 }
 
 // DeleteNetworkClaim deletes the owned configuration of every network

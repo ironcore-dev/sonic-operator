@@ -192,23 +192,34 @@ claim, and the switch removes, in that generation's transaction:
   `vlanid`.
 
 The VLAN is deleted only when every other row of CONFIG_DB that names it is a
-member that the same delete removes. The agent looks for the VLAN's name
-(`Vlan100`, also inside another name such as `map_1010_Vlan100` or `vlan-100`)
-and for its number, alone, in a list or in a range (`100`, `10,100`, `1-200`), in
-fields such as MSTP's `vlan@` or an ACL rule's `VLAN_ID`. It errs on the side of
-finding too much. Then:
+member that the same delete removes. The agent looks for the VLAN's name in any
+key, field name or value, in its usual forms (`Vlan100`, `intfVlan100`,
+`map_1010_Vlan100`, `vlan-100`, `vlan.100`, `vlan:100`, `vlan=100`), also as an
+end of a range (`Vlan50-Vlan200`, `Vlan50-200`). It looks for the bare number,
+alone, in a list or in a range (`100`, `10,100`, `[1-200]`, `1..200`, `1:200`,
+`1 - 200`), in fields such as MSTP's `vlan@`, an ACL rule's `VLAN_ID`, `pvid`
+or `vid`, and in the key and every value of a table whose name contains `VLAN`.
+IP and MAC addresses are not read as numbers. It errs on the side of finding
+too much. If any such row is not one of the members the delete removes, or
+someone changed the VLAN's row or a member's tagging mode, the delete is
+blocked. It fails closed: nothing is written, the claim stays, and the
+`SwitchConfig` reports it as blocked in its status, naming up to ten of the rows.
+The rest of the generation is applied as usual.
 
-- if such a row belongs to another claim of the operator (for example the VLAN
-  interface of an `L3Interface` delivered in the same `SwitchConfig`), the VLAN
-  stays for it as foreign configuration; the members are removed and the claim
-  is released;
-- if any other row names the VLAN (a member someone else added, a VLAN
-  interface, an L2VNI mapping, a DHCP relay, an MSTP instance, an ACL rule), or
-  someone changed the VLAN's row or a member's tagging mode, the delete is
-  blocked. It fails closed: nothing is written, the claim stays, and the
-  `SwitchConfig` reports it as blocked in its status. The rest of the
-  generation is applied as usual. Remove the reference, or delete the VLAN by
-  hand; a later generation then releases the claim.
+- A row of another claim of the operator (for example the VLAN interface of an
+  `L3Interface`) blocks the delete until that claim is gone. When both objects
+  are deleted together, the generation deletes the VLAN interface first and the
+  VLAN after it.
+- For any other row (a member someone else added, a VLAN interface, an L2VNI
+  mapping, a DHCP relay, an MSTP instance, an ACL rule), remove the reference,
+  or delete the VLAN by hand.
+
+A blocked claim is tried again with each later generation that the switch
+applies; a generation that is applied once is not applied again by itself. To
+retry after fixing the switch, make a change that the switch's `SwitchConfig`
+carries, for example to the spec of any device object delivered to that
+switch: the manager compiles a new generation, and its transaction tries the
+delete again.
 
 A VLAN that was there before the operator managed it is never deleted; only the
 members the operator added to it go.
@@ -224,17 +235,29 @@ the delete removed, and it is applied again (up to the transaction's
 reference is blocked before it writes.
 
 If SONiC keeps failing to take the members out (for example `vlanmgrd` hangs),
-the generation is latched as failed after those attempts. The way out is on the
-switch: fix SONiC (`systemctl restart swss` restarts `vlanmgrd`), or remove the
-members and the VLAN by hand (`config vlan member del`, `config vlan del`). The
-next generation finds nothing left that the operator owns and releases the
-claim.
+the generation is latched as failed after those attempts. The rollback puts the
+members back in CONFIG_DB only: a member that `vlanmgrd` took out before it hung
+is not in APPL_DB again until SONiC processes CONFIG_DB again. The way out is on
+the switch:
 
-Ownership of a row ends once the agent has seen it missing. If someone deletes
-the VLAN or one of the operator's members and creates it again, and the agent
-observed the switch in between, the row is theirs: a later delete leaves it. If
-the `SwitchVLAN` still lists it, the next generation that writes it owns it
-again.
+1. Remove the members and the VLAN by hand: `config vlan member del <vlanid>
+   <port>` for each member, then `config vlan del <vlanid>` (for example
+   `config vlan member del 100 Ethernet0`, `config vlan del 100`). The next generation
+   finds nothing left that the operator owns and releases the claim.
+2. Only if that does not help, restart SONiC's switch state service
+   (`systemctl restart swss`, which restarts `vlanmgrd`). **This takes down the
+   data plane of the whole switch** until the service is back, and restarts the
+   services that depend on it.
+
+Ownership of a row ends once the agent has seen it missing: on two
+observations at least five seconds apart (and on every one in between), outside
+a transaction in flight, and while CONFIG_DB is initialized
+(`CONFIG_DB_INITIALIZED` is `1`, so a config reload does not end it). If someone
+deletes the VLAN or one of the operator's members and creates it again, and the
+agent saw it missing that way in between, the row is theirs: a later delete
+leaves it. If the `SwitchVLAN` still lists it, the next generation that writes
+it owns it again. A row deleted and created again between observations stays
+the operator's.
 
 The `SwitchVLAN` itself is gone at once (it has no finalizer for this); the
 switch removes the VLAN with the generation after that. With `Additive`,
