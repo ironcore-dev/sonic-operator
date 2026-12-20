@@ -82,7 +82,10 @@ VLAB_SKIP_CODE=77
 # run.sh runs every scenario under timeout(1), which ends it with SIGTERM.
 # Without a trap bash runs the scenario's EXIT trap with the status of the
 # last command, often 0, and the cleanup would take the timeout for a pass
-# and skip its diagnostics. With this trap the EXIT trap sees 143.
+# and skip its diagnostics. With this trap the EXIT trap sees 143. bash runs
+# the trap once the command in the foreground returns (vlab::ssh has a
+# keepalive for that), and run.sh kills the scenario if it still runs
+# VLAB_SCENARIO_KILL_AFTER seconds after the SIGTERM.
 if [[ "$0" == */scenarios/*.sh ]]; then
   trap 'exit 143' TERM
 fi
@@ -149,6 +152,11 @@ vlab::switch_ip() {
   kubectl get -n "${VLAB_NAMESPACE}" svc "$1" -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null
 }
 
+# vlab::ssh IP COMMAND... runs COMMAND on the switch at IP. The keepalive ends
+# the session about a minute after the switch stopped answering. Without it,
+# ssh to a hung VM waits forever: run.sh's timeout ends the scenario with
+# SIGTERM, but bash runs the scenario's TERM trap only once the ssh in the
+# foreground has returned.
 vlab::ssh() {
   local ip="$1"
   shift
@@ -157,6 +165,8 @@ vlab::ssh() {
     -o UserKnownHostsFile=/dev/null \
     -o LogLevel=ERROR \
     -o ConnectTimeout=10 \
+    -o ServerAliveInterval=15 \
+    -o ServerAliveCountMax=4 \
     "${VLAB_SSH_USER}@${ip}" "$@"
 }
 
