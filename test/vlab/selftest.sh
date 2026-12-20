@@ -120,7 +120,17 @@ cat >"${T}/bin/docker" <<'EOF'
 #!/bin/bash
 echo "docker $*" >>"$SIM/calls"
 case "$1" in
-stop) exit "${DOCKER_STOP_RC:-0}" ;;
+stop)
+  # Whether the txn journal lock is held while the agent stops.
+  if flock -n "$SIM/txn/.lock" true; then echo free >"$SIM/lock-at-stop"; else echo held >"$SIM/lock-at-stop"; fi
+  # A transaction the agent began just before it stopped; the watchdog
+  # rolls it back after DOCKER_STOP_INFLIGHT seconds.
+  if [ -n "${DOCKER_STOP_INFLIGHT:-}" ]; then
+    echo '{"version":1,"checksum":"y","entry":{"id":"e2","phase":"Applying"}}' >"$SIM/txn/journal.json"
+    (sleep "${DOCKER_STOP_INFLIGHT}" && echo '{"version":1,"checksum":"z","applied":{"uid":"u","number":9}}' >"$SIM/txn/journal.json") >/dev/null 2>&1 &
+  fi
+  exit "${DOCKER_STOP_RC:-0}"
+  ;;
 inspect) echo "${AGENT_RUNNING:-false}" ;;
 esac
 EOF
@@ -172,6 +182,7 @@ restore() {
     CHANGE_CLAIM=1) sed -i 's#"VLAN/a"#"VLAN/a","VRF/x"#' "${SIM}/txn/ownership.json" ;;
     CHANGE_RECORD=1) sed -i 's/"owner_id":"a"/"owner_id":"b"/' "${SIM}/journal/network.json" ;;
     HOST_PENDING=1) echo '{"management":{},"pending":{"id":"h"}}' >"${SIM}/host/host.json" ;;
+    UNREADABLE=1) echo '{"version":1,' >"${SIM}/txn/journal.json" ;;
     IN_FLIGHT=*)
       echo '{"version":1,"checksum":"y","entry":{"id":"e","phase":"Verified"}}' >"${SIM}/txn/journal.json"
       # Settles after the given seconds; never with "never".
@@ -197,9 +208,17 @@ expect "085 restore: the scenario's own changes restore" test "$(restore ok)" = 
 expect "085 restore: ... and it is restored" restored ok
 expect "085 restore: a transaction in flight that settles is waited for" test "$(restore settles IN_FLIGHT=2)" = 0
 expect "085 restore: ... before the agent is stopped" grep -q 'transactions settled: txn-applied-generation 10' "${T}/r-settles/err"
-expect "085 restore: a transaction that stays in flight refuses" test "$(restore stuck IN_FLIGHT=never)" = 2
+expect "085 restore: a transaction that stays in flight refuses with exit 4" test "$(restore stuck IN_FLIGHT=never)" = 4
 expect "085 restore: ... without stopping the agent" bash -c "! grep -q '^docker stop' '${T}/r-stuck/calls' 2>/dev/null"
 expect "085 restore: ... and changes nothing" untouched stuck
+expect "085 restore: the agent stops under the txn journal lock" grep -qx held "${T}/r-ok/lock-at-stop"
+expect "085 restore: a transaction begun just before the stop is waited for" test "$(restore stopsettles DOCKER_STOP_INFLIGHT=2)" = 0
+expect "085 restore: ... and it is restored" restored stopsettles
+expect "085 restore: one that stays after the stop refuses with exit 5" test "$(restore stopstuck DOCKER_STOP_INFLIGHT=never)" = 5
+expect "085 restore: ... and changes nothing" untouched stopstuck
+expect "085 restore: an unreadable txn journal refuses with exit 4" test "$(restore unreadable UNREADABLE=1)" = 4
+expect "085 restore: ... without stopping the agent" bash -c "! grep -q '^docker stop' '${T}/r-unreadable/calls' 2>/dev/null"
+expect "085 restore: ... and changes nothing" untouched unreadable
 expect "085 restore: another ownership claim refuses" test "$(restore claim CHANGE_CLAIM=1)" = 2
 expect "085 restore: another network record refuses" test "$(restore record CHANGE_RECORD=1)" = 2
 expect "085 restore: a pending host transaction refuses" test "$(restore host HOST_PENDING=1)" = 2
@@ -213,38 +232,99 @@ expect "085 restore: stopped the agent when it restored" stopped_agent ok
 
 # ---- 085: the IPv6 replay --------------------------------------------------
 
-# A stub ip(8) over a table file of "DEV|ROUTE" lines. As the kernel does for
-# IPv6, "route add" refuses a route that another device has with the same
-# prefix, table and metric, and "route append" adds it next to it.
+# A stub ip(8) over a table file of "DEV|ROUTE" lines, with the kernel's
+# IPv6 rules for routes of the same prefix, table and metric on different
+# devices (such as "multicast ff00::/8 table local metric 256", which every
+# interface has): "add" refuses one if any device has it (File exists),
+# "append" adds it next to the others and refuses only an identical one on
+# the same device, and "replace" takes over the first of them whatever its
+# device.
 cat >"${T}/bin/ip" <<'EOF'
 #!/bin/bash
 db="$SIM/routes"
-args="$*"
-case "${args}" in
+touch "${db}"
+key() { sed -E 's/ (proto|pref) [^ ]+//g' <<<"$1"; }
+case "$*" in
 "-6 -o addr show dev "*) exit 0 ;;
-"-6 route show table all dev "*) dev="${args##* }"; grep "^${dev}|" "${db}" | cut -d'|' -f2- ;;
-"-6 route add "* | "-6 route append "*)
-  op="$3"; shift 3
-  dev="${*: -1}"; route="${*:1:$#-2}"
-  if [ "${op}" = add ] && cut -d'|' -f2- "${db}" | grep -qxF -- "${route}"; then echo "RTNETLINK answers: File exists" >&2; exit 2; fi
+"-6 route show table all dev "*) grep "^${*: -1}|" "${db}" | cut -d'|' -f2- ;;
+"-6 route show table local dev "*) grep "^${*: -1}|.* table local" "${db}" | cut -d'|' -f2- ;;
+"-6 route add "* | "-6 route append "* | "-6 route replace "*)
+  [ ! -e "$SIM/readonly" ] || { echo "RTNETLINK answers: Operation not permitted" >&2; exit 2; }
+  op="$3"
+  shift 3
+  dev="" route=""
+  while (($#)); do
+    if [ "$1" = dev ]; then dev="$2"; shift 2; else route="${route:+${route} }$1"; shift; fi
+  done
+  case " ${route} " in *" pref "*) ;; *) route="${route} pref medium" ;; esac
+  k="$(key "${route}")"
+  first="" same=""
+  while IFS='|' read -r d r; do
+    [ "$(key "${r}")" = "${k}" ] || continue
+    [ -n "${first}" ] || first="${d}|${r}"
+    [ "${d}" != "${dev}" ] || same=1
+  done <"${db}"
+  case "${op}" in
+  add) [ -z "${first}" ] || { echo "RTNETLINK answers: File exists" >&2; exit 2; } ;;
+  append) [ -z "${same}" ] || { echo "RTNETLINK answers: File exists" >&2; exit 2; } ;;
+  replace)
+    if [ -n "${first}" ]; then
+      grep -vxF -- "${first}" "${db}" >"${db}.new"
+      mv "${db}.new" "${db}"
+    fi
+    ;;
+  esac
   echo "${dev}|${route}" >>"${db}"
   ;;
 *) exit 1 ;;
 esac
 EOF
-chmod +x "${T}/bin/ip"
-SIM="${T}/v6"
-mkdir -p "${SIM}"
+printf '#!/bin/bash\nexec "$@"\n' >"${T}/bin/sudo"
+chmod +x "${T}/bin/ip" "${T}/bin/sudo"
 mc='multicast ff00::/8 table local proto kernel metric 256 pref medium'
-printf 'route eth0 %s\n' "${mc}" >"${SIM}/state"
-# What the lab run showed: docker0 has the multicast route, eth0 lost it.
-printf 'docker0|%s\n' "${mc}" >"${SIM}/routes"
-sed 's/^sleep [0-9]*$/:/; s/^  sleep 5$/  :/' "${T}/replay.sh" >"${SIM}/replay.sh"
+# v6 NAME ROUTES...: a switch whose route table has ROUTES ("DEV|ROUTE").
+v6() {
+  SIM="${T}/v6-$1"
+  shift
+  mkdir -p "${SIM}"
+  printf '%s\n' "$@" >"${SIM}/routes"
+}
+# replay: 085's IPv6 replay of a snapshot with eth0's multicast route.
+replay() {
+  printf 'route eth0 %s\n' "${mc}" >"${SIM}/state"
+  sed 's/^sleep [0-9]*$/:/; s/^  sleep 5$/  :/' "${T}/replay.sh" >"${SIM}/replay.sh"
+  env SIM="${SIM}" PATH="${T}/bin:${PATH}" bash "${SIM}/replay.sh" "${SIM}/state" 2>"${SIM}/err"
+}
+# docker0_step: the command 085's cleanup runs to put docker0's multicast
+# route back, cut from the scenario.
+docker0_cmd="$(sed -n 's/^ *if vlab::ssh "${ip}" "\(.*dev docker0 table local.*\)"; then$/\1/p' "${S085}")"
+expect "085 cleanup: found the docker0 step" test -n "${docker0_cmd}"
+docker0_step() { env SIM="${SIM}" PATH="${T}/bin:${PATH}" bash -c "${docker0_cmd}" 2>"${SIM}/err"; }
+count() { grep -cxF -- "$1" "${SIM}/routes"; }
+
+v6 stub "eth0|${mc}"
+env SIM="${SIM}" PATH="${T}/bin:${PATH}" ip -6 route replace multicast ff00::/8 dev docker0 table local proto kernel metric 256
+expect "stub ip: replace takes eth0's route over to docker0, as in the lab run" test "$(count "eth0|${mc}")" = 0
+
+v6 lab "docker0|${mc}"
+expect "085 replay: eth0's lost multicast route comes back next to docker0's" replay
+expect "085 replay: ... on eth0" test "$(count "eth0|${mc}")" = 1
+v6 present "eth0|${mc}" "docker0|${mc}"
+expect "085 replay: a route that is there already passes (append refuses an identical one)" replay
+expect "085 replay: ... and is not added twice" test "$(count "eth0|${mc}")" = 1
+v6 missing "docker0|${mc}"
+touch "${SIM}/readonly"
 rc=0
-env SIM="${SIM}" PATH="${T}/bin:${PATH}" bash "${SIM}/replay.sh" "${SIM}/state" 2>"${SIM}/err" || rc=$?
-expect "085 replay: eth0's multicast route comes back next to docker0's" test "${rc}" = 0
-expect "085 replay: ... on eth0" grep -qxF "eth0|${mc}" "${SIM}/routes"
-expect "085 cleanup: docker0's multicast route is appended, not replaced" bash -c "grep -q 'ip -6 route append multicast ff00::/8 dev docker0' '${S085}' && ! grep -q 'ip -6 route replace multicast' '${S085}'"
+replay || rc=$?
+expect "085 replay: a route that cannot be added fails the replay" test "${rc}" = 1
+expect "085 replay: ... and is named" grep -qF "not restored: route ${mc} on eth0" "${SIM}/err"
+
+v6 docker0 "eth0|${mc}"
+expect "085 cleanup: the docker0 step runs" docker0_step
+expect "085 cleanup: ... docker0 has its multicast route back" test "$(count "docker0|${mc}")" = 1
+expect "085 cleanup: ... and eth0 keeps its own" test "$(count "eth0|${mc}")" = 1
+expect "085 cleanup: the docker0 step again changes nothing" docker0_step
+expect "085 cleanup: ... still one route each" test "$(count "docker0|${mc}")$(count "eth0|${mc}")" = 11
 
 echo
 if ((fails > 0)); then

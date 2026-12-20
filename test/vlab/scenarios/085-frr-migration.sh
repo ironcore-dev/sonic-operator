@@ -345,9 +345,9 @@ agent_state() {
 # puts config_db.json from before the scenario back and reloads it. A
 # SwitchConfig transaction in flight is first given SETTLE_WAIT to be
 # confirmed or rolled back, with the agent and the watchdog running, so the
-# agent is not stopped in the middle of a confirmation; one the agent started
-# just before its stop gets SETTLE_WAIT more, for the watchdog to roll it
-# back. The agent (and a recovery the controller runs through it) and the
+# agent is not stopped in the middle of a confirmation; the last check that
+# none is in flight and the agent's stop run under the txn journal's lock, so
+# none can begin in between. The agent (and a recovery the controller runs through it) and the
 # rollback watchdog, its timer and a run already in progress, are stopped,
 # and nothing is changed unless both are confirmed stopped and no transaction
 # is in flight. The journal's records other than
@@ -362,9 +362,11 @@ agent_state() {
 # in the middle of "config reload", and restarts the watchdog's timer when it
 # exits, also after a failure. The backups are removed only after the reload
 # succeeded. Exits 0 when restored, 2 if it refused before changing
-# anything, 1 if a step after that failed (the backups stay), and 3 if it
+# anything, 1 if a step after that failed (the backups stay), 3 if it
 # restored and removed the backups but could not start the watchdog's timer
-# again.
+# again, and, also refused before changing anything, 4 if a transaction did
+# not settle with the agent running (the agent still runs) and 5 if one is in
+# the journal after the agent stopped.
 restore_config() {
   vlab::ssh "${ip}" "sudo bash -s -- $(printf '%q ' "${VLAB_AGENT_CONTAINER}" "${BACKUP}" "${JOURNAL_BACKUP}" "${journal_dir}" "${STATE_PY}" "${state_before}" "${txn_dir}" "${ownership_file}" "${host_dir}" "${SETTLE_WAIT}")" <<'EOF'
 trap '' HUP PIPE
@@ -390,29 +392,81 @@ main() {
   }
   trap on_exit EXIT
   # in_flight prints the phase of a SwitchConfig transaction that is not
-  # finished, and fails if there is none.
+  # finished and returns 0, returns 1 if there is none, and 2 if the txn
+  # journal cannot be read: that is never taken as "none".
   in_flight() {
     [ -n "${txn}" ] || return 1
-    python3 -c "${state_py}" "${txn}" "" "" "" | sed -n 's/^compare txn-in-flight in-flight:\(.*\)/\1/p' | grep .
+    local out
+    if ! out="$(python3 -c "${state_py}" "${txn}" "" "" "")"; then
+      echo "cannot read the txn journal in ${txn}" >&2
+      return 2
+    fi
+    out="$(sed -n 's/^compare txn-in-flight in-flight:\(.*\)/\1/p' <<<"${out}")"
+    [ -n "${out}" ] || return 1
+    echo "${out}"
   }
-  # settle SECONDS waits until no transaction is in flight.
+  # settle UNTIL waits until no transaction is in flight, up to SECONDS
+  # UNTIL. Returns 0 once none is, 1 at UNTIL, 2 if the journal cannot be
+  # read.
   settle() {
-    local end=$((SECONDS + $1))
-    while in_flight >/dev/null; do
-      [ "${SECONDS}" -lt "${end}" ] || return 1
+    local st
+    while :; do
+      st=0
+      in_flight >/dev/null || st=$?
+      case "${st}" in
+      1) return 0 ;;
+      2) return 2 ;;
+      esac
+      [ "${SECONDS}" -lt "$1" ] || return 1
       sleep 2
     done
   }
-  # A SwitchConfig transaction in flight, for example the generation the
-  # manager delivers once the resource is gone: wait, with the agent and the
-  # watchdog running, until it is confirmed and cleared or rolled back. The
-  # agent is not stopped in the middle of a confirmation.
-  local phase
-  if ! settle "${settle_wait}"; then
-    phase="$(in_flight)"
-    echo "a SwitchConfig transaction is still in flight (${phase}) after ${settle_wait}s; the agent and the watchdog keep running; nothing was stopped or restored" >&2
-    exit 2
-  fi
+  # refuse_running and refuse_stopped refuse with their own exit codes, so
+  # the cleanup can name what is left: 4 with the agent still running (with
+  # the scenario's flags), 5 with the agent stopped and a transaction left
+  # in the journal. Nothing was restored either way.
+  refuse_running() {
+    echo "$1; the agent and the watchdog keep running; nothing was stopped or restored" >&2
+    exit 4
+  }
+  refuse_stopped() {
+    echo "$1; the agent is stopped and the watchdog keeps running; nothing was restored" >&2
+    exit 5
+  }
+  # Stop the agent only between transactions. A SwitchConfig transaction in
+  # flight, for example the generation the manager delivers once the
+  # resource is gone, gets until the deadline to be confirmed and cleared or
+  # rolled back, with the agent and the watchdog running: the agent is not
+  # stopped in the middle of a confirmation. The "no entry" check and the
+  # stop then run under the txn journal's lock (.lock, which the engine
+  # flocks around every journal write and the directory is bind-mounted at
+  # the same path), so the agent cannot begin a new transaction between
+  # them; one blocked on the lock dies with the agent before it wrote one.
+  local until=$((SECONDS + settle_wait)) st phase lk=""
+  while :; do
+    st=0
+    settle "${until}" || st=$?
+    case "${st}" in
+    1) refuse_running "a SwitchConfig transaction is still in flight ($(in_flight)) after ${settle_wait}s" ;;
+    2) refuse_running "the txn journal cannot be read" ;;
+    esac
+    if [ -n "${txn}" ]; then
+      exec {lk}>>"${txn}/.lock" || refuse_running "cannot open ${txn}/.lock"
+      flock -w 30 "${lk}" || refuse_running "the txn journal lock ${txn}/.lock was not free within 30s"
+    fi
+    st=0
+    phase="$(in_flight)" || st=$?
+    case "${st}" in
+    1) break ;;
+    2) refuse_running "the txn journal cannot be read" ;;
+    esac
+    # A transaction began between the wait and the lock: wait again.
+    if [ -n "${lk}" ]; then
+      exec {lk}>&-
+      lk=""
+    fi
+    [ "${SECONDS}" -lt "${until}" ] || refuse_running "a SwitchConfig transaction is still in flight (${phase}) after ${settle_wait}s"
+  done
   if ! docker stop "${name}" >/dev/null; then
     echo "cannot stop the agent container ${name}; nothing was restored" >&2
     exit 2
@@ -421,13 +475,17 @@ main() {
     echo "the agent container ${name} still runs; nothing was restored" >&2
     exit 2
   fi
-  # A transaction the agent started between the wait and its stop is rolled
-  # back by the watchdog, which still runs, once its deadline passed.
-  if ! settle "${settle_wait}"; then
-    phase="$(in_flight)"
-    echo "a SwitchConfig transaction started before the agent stopped is still in flight (${phase}) after ${settle_wait}s; the agent is stopped and the watchdog keeps running; nothing was restored" >&2
-    exit 2
+  if [ -n "${lk}" ]; then
+    exec {lk}>&-
   fi
+  # Nothing can have begun under the lock; check again all the same, and
+  # give the watchdog, which still runs, time to roll back whatever is there.
+  st=0
+  settle $((SECONDS + settle_wait)) || st=$?
+  case "${st}" in
+  1) refuse_stopped "a SwitchConfig transaction is in flight ($(in_flight)) after the agent stopped, still after ${settle_wait}s" ;;
+  2) refuse_stopped "the txn journal cannot be read" ;;
+  esac
   python3 -c "${state_py}" "${txn}" "" "" "" | sed -n 's/^info /transactions settled: /p' >&2
   if systemctl is-active --quiet "${unit}.timer"; then
     systemctl stop "${unit}.timer" || { echo "cannot stop ${unit}.timer; nothing was restored" >&2; exit 2; }
@@ -718,7 +776,14 @@ cleanup() {
       # if it was running, and may still roll back a pending transaction.
       frozen=yes
       rc=1
-      if ((restore_rc == 2)); then
+      if ((restore_rc == 4)); then
+        creport "restore: REFUSED before it stopped anything: a SwitchConfig transaction did not settle (reason above)"
+        left "the agent container ${VLAB_AGENT_CONTAINER} still runs with the scenario's flags: -write-ceiling with frr-migration and -sonic-container-socket. The SwitchFRRMigration is gone, but the switch still runs the migrated FRR configuration, and the backups stay in ${BACKUP} and ${JOURNAL_BACKUP}. Manual steps on the switch: wait until ${txn_dir}/journal.json has no \"entry\" (or find out why it stays), then stop the agent and sonic-operator-host-recovery.timer and follow the steps below"
+      elif ((restore_rc == 5)); then
+        creport "restore: REFUSED after it stopped the agent: a SwitchConfig transaction is in the journal (reason above)"
+        left "the agent container ${VLAB_AGENT_CONTAINER} is stopped and ${txn_dir}/journal.json has a transaction in flight. Manual step first: make sure ${txn_dir}/journal.json has no \"entry\" (let sonic-operator-host-recovery roll it back) before copying any backup or starting the timer; then follow the steps below"
+      fi
+      if ((restore_rc == 2 || restore_rc == 4 || restore_rc == 5)); then
         creport "restore: REFUSED before it changed anything (reason above)"
       else
         creport "restore: FAILED partway or its ssh session ended (exit ${restore_rc}); the switch may be half restored"
@@ -726,6 +791,26 @@ cleanup() {
       left "the agent container ${VLAB_AGENT_CONTAINER} stays stopped (or as the restore found it), the backups stay in ${BACKUP} and ${JOURNAL_BACKUP}, and config_db.json and the network journal ${journal_dir} are as the restore left them. Manual steps on the switch, with the agent and sonic-operator-host-recovery.timer stopped and no recovery running: check that ${journal_dir}/network.json differs from ${JOURNAL_BACKUP}/network.json only in FRRMigration|* records; copy that network.json and ${JOURNAL_BACKUP}/frr-migration back (or remove both from ${journal_dir} if ${JOURNAL_BACKUP}.absent exists); copy ${BACKUP} to /etc/sonic/config_db.json; run 'sudo config reload -y'; set the VM hostname back with 'echo ${vm_hostname} | sudo tee /etc/hostname; sudo hostname ${vm_hostname}'; remove the backups; start sonic-operator-host-recovery.timer; redeploy the agent with redeploy_agent.sh"
       ;;
     esac
+  fi
+  # A transaction cut short and rolled back on its deadline latches its
+  # generation: the agent refuses that generation from then on, also in the
+  # scenarios after this one.
+  if [[ -n "${txn_dir}" && -n "${state_before}" ]]; then
+    local failed_before failed_now
+    failed_before="$(sed -n 's/^info txn-failed-generation //p' <<<"${state_before}")"
+    if failed_now="$(agent_state | sed -n 's/^info txn-failed-generation //p')" && [[ -n "${failed_now}" ]]; then
+      if [[ "${failed_now}" != "${failed_before}" ]]; then
+        creport "SwitchConfig failed generation: ${failed_now} (was ${failed_before:-none})"
+        left "the txn journal ${txn_dir}/journal.json latched SwitchConfig generation ${failed_now} as failed during the scenario (before: ${failed_before:-none}); the agent refuses that generation until a newer one is delivered. Manual step: check the SwitchConfig's status and the agent log for why it failed before the next scenario"
+        rc=1
+      else
+        creport "SwitchConfig failed generation: unchanged (${failed_now})"
+      fi
+    else
+      creport "SwitchConfig failed generation: cannot be read"
+      left "the txn journal ${txn_dir}/journal.json could not be read after the cleanup. Manual step: check it for a \"failed\" generation latched during the scenario"
+      rc=1
+    fi
   fi
   if [[ -n "${eth0_changed}" ]]; then
     if vlab::ssh "${ip}" "sudo sysctl -qw net.ipv6.conf.eth0.accept_ra_pinfo=${eth0_ra_pinfo:-1}"; then
