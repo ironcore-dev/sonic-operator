@@ -477,7 +477,9 @@ generation's conditions `False` (reason `Failed`) instead of keeping them
 
 Schema version 1, these sections only:
 
-- `portChannels` (without `vlans`)
+- `portChannels`, with their `vlans`
+- `ports`, with `name` and `vlans` only
+- `vlans` (without `l2vni` and `dhcpRelay`)
 - `vrfs`
 - `l3Interfaces`
 - `staticRoutes`
@@ -485,12 +487,65 @@ Schema version 1, these sections only:
 - `bgpPeers` (without `passwordSecretKey`)
 
 A generation with any other section (`system`, `management`, `breakouts`,
-`ports`, `vlans`, `vxlan`, `evpnPeers`, `mlag`, `aclTables`, `qos`,
-`buffers`) is refused as a whole with reason `NotSupportedBySwitchlet`, and
-nothing of it is applied. Records carry owner IDs derived from the kind and
+`vxlan`, `evpnPeers`, `mlag`, `aclTables`, `qos`, `buffers`), a port with
+any other field (`ports[<name>]`: `adminState`, `speed`, `mtu`, `fec`,
+`qos`, `buffers`), or a VLAN with `l2vni` or `dhcpRelay`
+(`vlans[<id>].l2vni`, `vlans[<id>].dhcpRelay`) is refused as a whole with
+reason `NotSupportedBySwitchlet`, and nothing of it is applied. The message
+names each refused part. Records carry owner IDs derived from the kind and
 key (`switchlet-<hash>`). Every delivered kind the switchlet does not write
 is claimed as a kind, so a switchlet generation never deletes configuration
 of such a kind.
+
+#### VLANs
+
+Each entry of `spec.vlans` becomes one VLAN request, with the members that
+`ports[].vlans` and `portChannels[].vlans` give it: `untagged` for the
+access VLAN, `tagged` for each VLAN ID in a tagged range. The request is
+byte for byte the one the manager's push delivery sends for a `SwitchVLAN`
+with the same VLAN and members and the default `reconcilePolicy`
+(`{"vlanID":10,"reconcilePolicy":"Additive","members":[...]}`); only its
+owner differs, `switchlet-<hash>` of `VLAN|<id>` instead of the
+`SwitchVLAN` UID. All VLAN requests go through the transaction engine with
+the rest of the generation: verified, confirmed by the status write, and
+rolled back otherwise. As with push delivery, observed `VLAN` keys in
+`spec.ownership.observed` are not sent, because delivered kinds own fields
+of VLAN keys.
+
+A member that names a VLAN ID not in `spec.vlans`, a port that lists a VLAN
+twice (also untagged and tagged), or an invalid range is refused with reason
+`InvalidSpec`.
+
+What differs from push delivery:
+
+- **Every VLAN is Additive.** Schema version 1 does not carry the
+  `reconcilePolicy` of the `SwitchVLAN` a VLAN was compiled from, so the
+  switchlet always sends `Additive` and never a `deletionPolicy`. A member
+  that a later generation no longer lists stays on the switch, also when
+  its `SwitchVLAN` has `reconcilePolicy: Owned`; a VLAN that a later
+  generation no longer lists stays on the switch too (as with
+  `deletionPolicy: Orphan`). Nothing the switch had before is removed.
+- **Authoritative VLANs are refused.** An authoritative `SwitchVLAN` uses
+  its own RPC (`ReconcileVLANAuthority`), outside the generation (#177).
+  The compiler leaves it out of the SwitchConfig (`NotRepresentable`), the
+  switchlet never sends `Authoritative`, and the agent refuses a VLAN
+  request for a VLAN that holds authoritative ownership on the switch, so
+  that generation is not applied.
+- **Ports removed from a VLAN stay held by the intent layer.** A Subnet
+  releases a port only after the `SwitchVLAN` was read from the switch
+  without it. The manager never reads a switchlet's switch, so on a
+  `Switchlet` switch a port that leaves a Subnet stays recorded in its
+  `status.vlanMembers` and is not given to another Subnet. That is safe,
+  but it does not end until the switchlet reports the VLAN members it
+  applied (#140, second part). The port itself also stays on the VLAN,
+  because every VLAN is Additive.
+
+Since VLAN is now a kind the switchlet writes, a switch whose network
+journal holds VLAN records of the push delivery (owned by `SwitchVLAN`
+UIDs) is refused with `PushDeliveryState`, like the other kinds below.
+Before, such records were protected by a kind claim and left alone.
+
+#### Push-delivery state
 
 A switch whose journals hold records written by the manager's push delivery
 is refused with reason `PushDeliveryState`. Moving a pushed switch to
