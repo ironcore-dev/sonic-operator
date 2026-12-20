@@ -188,18 +188,53 @@ claim, and the switch removes, in that generation's transaction:
 
 - each member that the operator added for this `SwitchVLAN` and that is still
   on the switch with the tagging mode it was added with;
-- the VLAN itself, if the operator created it, its row holds nothing but its
-  `vlanid`, no member is left in it, and nothing else uses it (a VLAN
-  interface, an L2VNI mapping, a DHCP relay, a field of someone else).
+- the VLAN itself, if the operator created it and its row holds nothing but its
+  `vlanid`.
 
-Everything else stays as foreign configuration: a VLAN that was there before,
-members that were there before or that someone else added or changed, and a
-VLAN that still has other members or is still used. The agent removes the
-members first and deletes the VLAN only after SONiC took them out (APPL_DB). If
-SONiC does not within 15 seconds, the generation fails and is rolled back, and
-the next generation tries again. A rollback puts back everything the delete
-removed. The switch's `SwitchConfig` reports deleted and blocked claims in its
-status.
+The VLAN is deleted only when every other row of CONFIG_DB that names it is a
+member that the same delete removes. The agent looks for the VLAN's name
+(`Vlan100`, also inside another name such as `map_1010_Vlan100` or `vlan-100`)
+and for its number, alone, in a list or in a range (`100`, `10,100`, `1-200`), in
+fields such as MSTP's `vlan@` or an ACL rule's `VLAN_ID`. It errs on the side of
+finding too much. Then:
+
+- if such a row belongs to another claim of the operator (for example the VLAN
+  interface of an `L3Interface` delivered in the same `SwitchConfig`), the VLAN
+  stays for it as foreign configuration; the members are removed and the claim
+  is released;
+- if any other row names the VLAN (a member someone else added, a VLAN
+  interface, an L2VNI mapping, a DHCP relay, an MSTP instance, an ACL rule), or
+  someone changed the VLAN's row or a member's tagging mode, the delete is
+  blocked. It fails closed: nothing is written, the claim stays, and the
+  `SwitchConfig` reports it as blocked in its status. The rest of the
+  generation is applied as usual. Remove the reference, or delete the VLAN by
+  hand; a later generation then releases the claim.
+
+A VLAN that was there before the operator managed it is never deleted; only the
+members the operator added to it go.
+
+Before it writes anything, the agent also checks that SONiC has caught up with
+the VLAN: if APPL_DB still holds a member of it that CONFIG_DB no longer lists,
+the delete is blocked the same way. Then it removes the members, and deletes the
+VLAN only after SONiC took them out (APPL_DB). If SONiC does not within 15
+seconds, or a writer that does not take the agent's locks adds a reference in
+between, the generation is rolled back as not ready, which puts back everything
+the delete removed, and it is applied again (up to the transaction's
+`MaxNotReady` attempts, five by default). An attempt that then finds the new
+reference is blocked before it writes.
+
+If SONiC keeps failing to take the members out (for example `vlanmgrd` hangs),
+the generation is latched as failed after those attempts. The way out is on the
+switch: fix SONiC (`systemctl restart swss` restarts `vlanmgrd`), or remove the
+members and the VLAN by hand (`config vlan member del`, `config vlan del`). The
+next generation finds nothing left that the operator owns and releases the
+claim.
+
+Ownership of a row ends once the agent has seen it missing. If someone deletes
+the VLAN or one of the operator's members and creates it again, and the agent
+observed the switch in between, the row is theirs: a later delete leaves it. If
+the `SwitchVLAN` still lists it, the next generation that writes it owns it
+again.
 
 The `SwitchVLAN` itself is gone at once (it has no finalizer for this); the
 switch removes the VLAN with the generation after that. With `Additive`,
@@ -228,6 +263,18 @@ journal, save and recovery. So:
 To get a generation's rollback for a VLAN, use `Owned` instead. Changing a
 delivered `SwitchVLAN` to `Authoritative` in place hands the VLAN over on the
 agent.
+
+### Downgrading the agent
+
+An agent older than `deletionPolicy` cannot read a network journal or a
+transaction snapshot that records `deletion_policy`: it refuses it, and network
+operations and the rollback of a transaction in flight fail (closed, as for
+`port_layout`). To downgrade:
+
+1. Set `deletionPolicy: Orphan` on every `SwitchVLAN` of the switch. A change of
+   the policy alone is delivered, and the new generation records no policy.
+2. Wait until the switch's `SwitchConfig` reports that generation confirmed.
+3. Downgrade the agent while no transaction is in flight.
 
 ## Ownership and migration
 

@@ -10,8 +10,10 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
@@ -167,6 +169,57 @@ func keyReferences(db vlanChangeDB, removed string) string {
 	return ""
 }
 
+// vlanMentions returns the keys of db, sorted, that name VLAN id: by its
+// name (Vlan<id>, also inside a longer key or value such as map_1010_Vlan10,
+// vlan-10 or [VLAN|Vlan10]), or by its number, alone, in a list or in a
+// range ("10", "5,10,20", "1-200"), in a field whose name says VLAN (vlan@,
+// VLAN_ID, vlanid) or as a key segment of a table whose name says VLAN. It
+// errs on the side of naming too much: a VLAN delete fails closed on every
+// key it returns that is not the operator's.
+func vlanMentions(db vlanChangeDB, id uint32) []string {
+	name := regexp.MustCompile(fmt.Sprintf(`(?i)(^|[^a-z0-9])vlan[ _-]?0*%d($|[^0-9])`, id))
+	var out []string
+	for _, key := range slices.Sorted(maps.Keys(db)) {
+		table, rest, _ := strings.Cut(key, "|")
+		mentions := name.MatchString(rest) || strings.Contains(strings.ToUpper(table), "VLAN") && vlanNumberListed(strings.Split(rest, "|"), id)
+		for field, value := range db[key] {
+			if mentions {
+				break
+			}
+			mentions = name.MatchString(field) || name.MatchString(value) ||
+				strings.Contains(strings.ToLower(field), "vlan") && vlanNumberListed(strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ';' || unicode.IsSpace(r) }), id)
+		}
+		if mentions {
+			out = append(out, key)
+		}
+	}
+	return out
+}
+
+// vlanNumberListed reports whether one of tokens is id or a range ("a-b" or
+// "a..b") that holds it.
+func vlanNumberListed(tokens []string, id uint32) bool {
+	number := func(s string) (uint64, bool) {
+		n, err := strconv.ParseUint(strings.TrimSpace(s), 10, 32)
+		return n, err == nil
+	}
+	for _, token := range tokens {
+		low, high, isRange := strings.Cut(token, "-")
+		if !isRange {
+			low, high, isRange = strings.Cut(token, "..")
+		}
+		if !isRange {
+			high = low
+		}
+		a, okA := number(low)
+		b, okB := number(high)
+		if okA && okB && a <= uint64(id) && uint64(id) <= b {
+			return true
+		}
+	}
+	return false
+}
+
 // DeleteNetworkClaim deletes the owned configuration of every network
 // record of one claim and drops the records. Owned fields are those the
 // records created; adopted fields that existed before stay. It deletes
@@ -176,8 +229,21 @@ func keyReferences(db vlanChangeDB, removed string) string {
 // inside a transaction: the journal is updated before CONFIG_DB, so that a
 // rollback restores every field of the dropped records.
 //
-//nolint:gocyclo // Ordered safety-check sequence.
+// An error that only says the switch was busy (the network locks or a wait
+// for SONiC ran out of the apply time, an artifact operation holds its
+// reservation, SONiC has not caught up yet) wraps txn.ErrNotReady: the
+// transaction rolls back and applies the generation again, up to its
+// MaxNotReady, instead of latching it on the first attempt (#205).
 func (m *SonicAgent) DeleteNetworkClaim(ctx context.Context, kind, ownerID string) error {
+	err := m.deleteNetworkClaim(ctx, kind, ownerID)
+	if err != nil && !IsDeleteBlocked(err) && !errors.Is(err, txn.ErrNotReady) && networkNotReady(err) {
+		return fmt.Errorf("%w: %w", txn.ErrNotReady, err)
+	}
+	return err
+}
+
+//nolint:gocyclo // Ordered safety-check sequence.
+func (m *SonicAgent) deleteNetworkClaim(ctx context.Context, kind, ownerID string) error {
 	j, unlock, err := m.lockNetworkWriters(ctx)
 	if err != nil {
 		return err
