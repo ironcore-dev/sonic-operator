@@ -209,9 +209,11 @@ new file with a free number.
 
 ## CI
 
-`.github/workflows/vlab.yml` runs on `workflow_dispatch` and every night
-against `feat/switchlet`. It is not triggered by pull requests and is not a
-required check. The inputs select the ref to test (empty: the ref the workflow
+`.github/workflows/vlab.yml` runs on `workflow_dispatch`, every night
+against `feat/switchlet`, and on pull requests to `main` and `feat/switchlet`
+that are ready for review. Draft pull requests are skipped, and so are pull
+requests that change only Markdown files or `docs/`. A new push cancels the
+run for the older head. It is not a required check. The inputs select the ref to test (empty: the ref the workflow
 runs on), scenarios, the topology and a runner label, and whether a failure
 opens or updates the nightly failure issue. The ref must match
 `^[A-Za-z0-9._/-]+$`, and the runner is a choice (only `ubuntu-latest` for

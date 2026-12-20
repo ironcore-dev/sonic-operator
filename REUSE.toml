@@ -26,6 +26,7 @@ SPDX-PackageDownloadLocation = "https://github.com/ironcore-dev/sonic-operator"
 	    ".devcontainer/**",
 	    "docs/**",
 	    "README.md",
+	    "AGENTS.md",
 	    "internal/agent/hack/**",
 	    "internal/agent/proto/**",
 	    "pkg/agent/proto/**",
