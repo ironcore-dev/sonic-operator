@@ -547,14 +547,18 @@ What differs from push delivery:
 
 Two changes cannot complete while every VLAN is Additive:
 
-- **Moving a port's untagged VLAN.** A generation that makes a port the
-  untagged member of VLAN B while it is the untagged member of VLAN A
-  fails: Additive does not take the port out of A, and a port has one
-  untagged VLAN. `Configured` turns `False` with the agent's message; a
-  generation whose transaction rolled back is latched (reason
-  `RolledBack`) and not attempted again. Remove the port
-  from VLAN A on the switch by hand (`config vlan member del <A> <port>`),
-  then change the SwitchConfig again, so that a new generation is applied.
+- **Moving a port's untagged VLAN.** With switchlet delivery, a generation
+  that makes a port the untagged member of VLAN B while it is the untagged
+  member of VLAN A is always rolled back and latched: Additive does not take
+  the port out of A, and a port has one untagged VLAN. `Configured` turns
+  `False` with reason `RolledBack`, and that generation is not attempted
+  again. Remove the port from VLAN A on the switch by hand
+  (`config vlan member del <A> <port>`). Then make a change that the
+  compiler turns into a new SwitchConfig generation, for example change
+  the members of `SwitchVLAN` B again (remove the port and add it back, or
+  change another member). An edit that does not change the compiled
+  SwitchConfig, such as an annotation or a re-apply of the same spec, writes
+  no new generation, so nothing is applied.
 - **Deleting a port channel that is a VLAN member.** The port channel stays
   a member of its VLANs, so its deletion stays blocked. Remove its VLAN
   memberships on the switch by hand first.
