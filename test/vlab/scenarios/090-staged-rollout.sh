@@ -34,7 +34,9 @@
 # rollout still holds both switches; once the reverted revisions are held,
 # the Fabric's spec.rollout is removed (a Fabric without a rollout releases
 # everything at once), the switches leave the Fabric and it is deleted. A
-# held revision with the second VRF is therefore never written. The cleanup
+# held revision with the second VRF is therefore never written. If the
+# reverted revisions are not seen held within 60 s, spec.rollout, the labels
+# and the Fabric are kept and reported instead. The cleanup
 # then waits until both SwitchConfigs carry the spec they had before the
 # scenario and have applied it, and checks the saved configuration of both
 # switches against a copy taken before the scenario, that the Fabric is gone
@@ -56,11 +58,12 @@
 # configuration snapshots 120, members 180, change 1 480 + 120, snapshots
 # 120, pause 240, held 60 + 70, saved-config checks 120, abort 60 + 60 + 40,
 # resume 480 + 120, plus the precondition checks), those of the cleanup to
-# about 550 s (reverted revisions held 60 + settle margin 30, restore 300,
-# saved-config checks 120, Fabric gone 30). A pass takes far less; the
-# limit below leaves room for the poll rounds that run past a deadline. A
-# TERM from run.sh at the limit ends the body and runs the cleanup, which
-# ignores further signals.
+# about 420 s (reverted revisions held 60, the settle margin within it,
+# restore 180, saved-config checks 120, Fabric gone 30, state dump and
+# kubectl calls about 30). A pass takes far less; the limit below leaves
+# room for the poll rounds that run past a deadline. A TERM from run.sh at
+# the limit ends the body and runs the cleanup, which ignores further
+# signals and stays well within the 600 s run.sh allows before its KILL.
 # vlab-scenario-timeout: 3600
 
 # A && B || vlab::die is meant: vlab::die exits.
@@ -82,7 +85,7 @@ VRF_B="Vrf090b"
 # one by one, and must reach the leaf as one revision.
 SETTLE=20
 WAIT_APPLY=$((VLAB_CONVERGE_TIMEOUT < 240 ? VLAB_CONVERGE_TIMEOUT : 240))
-CLEANUP_WAIT=300
+CLEANUP_WAIT=180
 CLEANUP_REPORT="${VLAB_ARTIFACTS_DIR}/scenarios/staged-rollout-cleanup.log"
 SAVED_COPY="/root/vlab-090-saved-before.json"
 
@@ -272,7 +275,7 @@ fabric_gone() { ! kubectl get fabric "${FABRIC}" >/dev/null 2>&1; }
 # clog MESSAGE: the cleanup report, to stderr and to CLEANUP_REPORT. Neither
 # write can end the cleanup: it ignores SIGPIPE.
 clog() {
-  vlab::log "cleanup: $*" 2>/dev/null
+  printf '[vlab %s] cleanup: %s\n' "$(date -u +%H:%M:%S)" "$*" >&2 2>/dev/null
   printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*" >>"${CLEANUP_REPORT}" 2>/dev/null
 }
 # creport COMMAND...: the output of COMMAND to stderr and to CLEANUP_REPORT;
@@ -300,8 +303,8 @@ cleanup() {
   set +e
   mkdir -p "$(dirname -- "${CLEANUP_REPORT}")" 2>/dev/null
   : >"${CLEANUP_REPORT}" 2>/dev/null
-  clog "scenario exit status ${rc}"
-  if ((rc != 0)); then
+  clog "scenario exit status ${rc}; this report is also in ${CLEANUP_REPORT}"
+  if ((rc != 0 && rc != VLAB_SKIP_CODE)); then
     clog "scenario failed; state for the log"
     creport dump
   fi
@@ -321,31 +324,42 @@ cleanup() {
   # carries its old spec already), and past settleSeconds since the last
   # object changed, so that removing spec.rollout cannot write a held
   # revision that still has the scenario's VRFs.
+  # If they are not seen held, spec.rollout stays: removing it could release
+  # a held revision that still has the second VRF. The rollout and the
+  # Fabric are then kept and reported, and the steps that need the removal
+  # are skipped.
+  local released=1
   if ((fabric_created && labelled)) && [[ -n "${leaf_spec}" ]]; then
-    vlab::wait_for 60 3 "the reverted revisions held" both_reverted_held "${t0}" 2>/dev/null ||
-      clog "the reverted revisions were not seen held within 60s (leaf pending since '$(sw_field "${leaf}" '{.status.pendingSwitchConfig.since}')', spine pending since '$(sw_field "${spine}" '{.status.pendingSwitchConfig.since}')'); removing spec.rollout after the settle margin anyway"
-    while (($(date -u +%s) < t0 + SETTLE + 10)); do sleep 2; done
+    if vlab::wait_for 60 3 "the reverted revisions held" both_reverted_held "${t0}" 2>/dev/null; then
+      while (($(date -u +%s) < t0 + SETTLE + 10)); do sleep 2; done
+    else
+      released=0
+      clog "the reverted revisions were not seen held within 60s (leaf pending since '$(sw_field "${leaf}" '{.status.pendingSwitchConfig.since}')', spine pending since '$(sw_field "${spine}" '{.status.pendingSwitchConfig.since}')'); spec.rollout, the labels and Fabric ${FABRIC} are kept"
+      left+=("Fabric ${FABRIC} (held revisions not reverted; spec.rollout kept)")
+    fi
   fi
   # 3. A Fabric without spec.rollout releases everything: the reverted
   # revisions are written at once. Then the switches leave the Fabric, and
   # it goes.
-  if ((fabric_created)); then
-    kubectl patch fabric "${FABRIC}" --type merge -p '{"spec":{"rollout":null}}' >/dev/null 2>&1 ||
-      clog "cannot remove spec.rollout of Fabric ${FABRIC}"
-  fi
-  if ((labelled)); then
-    kubectl label switch "${leaf}" "${spine}" "${FABRIC_LABEL}-" >/dev/null 2>&1 ||
-      clog "cannot remove the label ${FABRIC_LABEL} from ${leaf} and ${spine}"
-    kubectl label switch "${leaf}" "${CANARY_LABEL}-" >/dev/null 2>&1 ||
-      clog "cannot remove the label ${CANARY_LABEL} from ${leaf}"
-  fi
-  if ((fabric_created)); then
-    kubectl delete fabric "${FABRIC}" --ignore-not-found --wait=false >/dev/null 2>&1 ||
-      clog "cannot delete Fabric ${FABRIC}"
+  if ((released)); then
+    if ((fabric_created)); then
+      kubectl patch fabric "${FABRIC}" --type merge -p '{"spec":{"rollout":null}}' >/dev/null 2>&1 ||
+        clog "cannot remove spec.rollout of Fabric ${FABRIC}"
+    fi
+    if ((labelled)); then
+      kubectl label switch "${leaf}" "${spine}" "${FABRIC_LABEL}-" >/dev/null 2>&1 ||
+        clog "cannot remove the label ${FABRIC_LABEL} from ${leaf} and ${spine}"
+      kubectl label switch "${leaf}" "${CANARY_LABEL}-" >/dev/null 2>&1 ||
+        clog "cannot remove the label ${CANARY_LABEL} from ${leaf}"
+    fi
+    if ((fabric_created)); then
+      kubectl delete fabric "${FABRIC}" --ignore-not-found --wait=false >/dev/null 2>&1 ||
+        clog "cannot delete Fabric ${FABRIC}"
+    fi
   fi
   # 4. Both switches are back on the spec they had before the scenario and
   # have applied it.
-  if [[ -n "${leaf_spec}" ]]; then
+  if ((released)) && [[ -n "${leaf_spec}" ]]; then
     if ! vlab::wait_for "${CLEANUP_WAIT}" 5 "${leaf} and ${spine} back on their SwitchConfig from before the scenario" both_restored 2>/dev/null; then
       for s in "${leaf}" "${spine}"; do
         if [[ "${s}" == "${leaf}" ]]; then ip="${leaf_ip}" spec="${leaf_spec}"; else ip="${spine_ip}" spec="${spine_spec}"; fi
@@ -378,12 +392,13 @@ cleanup() {
       left+=("${ip} config_db.json")
     fi
   done
-  # 6. The Fabric is gone and the labels are removed.
-  if ((fabric_created)) && ! vlab::wait_for 30 3 "Fabric ${FABRIC} gone" fabric_gone 2>/dev/null; then
+  # 6. The Fabric is gone and the labels are removed (unless they were kept
+  # on purpose above).
+  if ((released && fabric_created)) && ! vlab::wait_for 30 3 "Fabric ${FABRIC} gone" fabric_gone 2>/dev/null; then
     clog "Fabric ${FABRIC} still exists"
     left+=("Fabric ${FABRIC}")
   fi
-  if ((labelled)); then
+  if ((released && labelled)); then
     for s in "${leaf}" "${spine}"; do
       if [[ -n "$(sw_field "${s}" "{.metadata.labels.sonic\.k8c\.io/fabric}")" || -n "$(sw_field "${s}" "{.metadata.labels.vlab\.sonic\.k8c\.io/090-stage}")" ]]; then
         clog "${s} still has the label ${FABRIC_LABEL} or ${CANARY_LABEL}"
@@ -393,6 +408,7 @@ cleanup() {
   fi
   if ((${#left[@]} > 0)); then
     clog "left: ${left[*]}"
+    ((released)) || clog "manual step first: spec.rollout of Fabric ${FABRIC} was kept because the reverted revisions were not seen held. Check 'kubectl get switch ${leaf} ${spine} -o yaml' (status.pendingSwitchConfig) and the manager log until the compiler holds revisions compiled after the SwitchVRFs were deleted, before you remove spec.rollout"
     clog "manual steps: kubectl delete switchvrf -l vlab.sonic.k8c.io/scenario=090; kubectl patch switchinterface ${iface:-<leaf port>} --type merge -p '{\"spec\":{\"managementPolicy\":\"${iface_policy:-Observe}\",\"mtu\":${iface_mtu}}}'; kubectl patch fabric ${FABRIC} --type merge -p '{\"spec\":{\"rollout\":null}}'; kubectl label switch ${leaf} ${spine} ${FABRIC_LABEL}- ${CANARY_LABEL}-; kubectl delete fabric ${FABRIC}; wait until 'kubectl get switchconfig -n ${SC_NAMESPACE}' shows Applied equal to Generation; remove VRF|${VRF_A} and VRF|${VRF_B} from CONFIG_DB if they stay; compare /etc/sonic/config_db.json with ${SAVED_COPY} on a switch named above and 'sudo config save -y' once CONFIG_DB is right"
     ((rc != 0)) || rc=1
   elif [[ -n "${leaf_spec}" ]]; then
@@ -467,6 +483,10 @@ vlab::wait_for "${WAIT_APPLY}" 5 "the adoption of ${port} on ${leaf}" healthy "$
 
 # ---- enable the rollout ----------------------------------------------------
 
+# Set before the apply: the precondition proved the Fabric absent, and the
+# cleanup deletes it with --ignore-not-found, so a signal during the apply
+# cannot leave it behind unnamed.
+fabric_created=1
 kubectl apply -f - >/dev/null <<EOF
 apiVersion: sonic.k8c.io/v1alpha1
 kind: Fabric
@@ -484,7 +504,6 @@ spec:
     progressDeadlineSeconds: 600
     settleSeconds: ${SETTLE}
 EOF
-fabric_created=1
 labelled=1
 kubectl label switch "${leaf}" --overwrite "${CANARY_LABEL}=canary" >/dev/null
 kubectl label switch "${leaf}" "${spine}" --overwrite "${FABRIC_LABEL}=${FABRIC}" >/dev/null
