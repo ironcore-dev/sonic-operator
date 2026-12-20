@@ -525,6 +525,11 @@ What differs from push delivery:
   its `SwitchVLAN` has `reconcilePolicy: Owned`; a VLAN that a later
   generation no longer lists stays on the switch too (as with
   `deletionPolicy: Orphan`). Nothing the switch had before is removed.
+  Explicitly: a `SwitchVLAN` with `reconcilePolicy: Owned`, and one with
+  `deletionPolicy: Delete`, is delivered as `Additive`. Deleting such a
+  `SwitchVLAN` leaves the VLAN and its members on the switch, although the
+  `SwitchVLAN` reported it configured and push delivery would have removed
+  them. Remove them on the switch by hand if they must go.
 - **Authoritative VLANs are refused.** An authoritative `SwitchVLAN` uses
   its own RPC (`ReconcileVLANAuthority`), outside the generation (#177).
   The compiler leaves it out of the SwitchConfig (`NotRepresentable`), the
@@ -540,10 +545,41 @@ What differs from push delivery:
   applied (#140, second part). The port itself also stays on the VLAN,
   because every VLAN is Additive.
 
+Two changes cannot complete while every VLAN is Additive:
+
+- **Moving a port's untagged VLAN.** A generation that makes a port the
+  untagged member of VLAN B while it is the untagged member of VLAN A
+  fails: Additive does not take the port out of A, and a port has one
+  untagged VLAN. `Configured` turns `False` with the agent's message; a
+  generation whose transaction rolled back is latched (reason
+  `RolledBack`) and not attempted again. Remove the port
+  from VLAN A on the switch by hand (`config vlan member del <A> <port>`),
+  then change the SwitchConfig again, so that a new generation is applied.
+- **Deleting a port channel that is a VLAN member.** The port channel stays
+  a member of its VLANs, so its deletion stays blocked. Remove its VLAN
+  memberships on the switch by hand first.
+
 Since VLAN is now a kind the switchlet writes, a switch whose network
 journal holds VLAN records of the push delivery (owned by `SwitchVLAN`
 UIDs) is refused with `PushDeliveryState`, like the other kinds below.
 Before, such records were protected by a kind claim and left alone.
+
+For VLAN records there is a lighter way than reprovisioning:
+
+1. Set `spec.configDelivery` of the Switch back to `Push`, and wait until
+   its SwitchConfig is applied by push.
+2. Set `deletionPolicy: Orphan` on each of its `SwitchVLAN`s, wait until
+   that generation is applied, and delete them. The generation that drops
+   their claims removes the records and leaves the VLANs on the switch.
+3. Set `spec.configDelivery` to `Switchlet` again. If records are left,
+   the switchlet reports `PushDeliveryState` again, and its message names
+   the remaining claims (`VLAN/<uid>`).
+4. Create the `SwitchVLAN`s again. The switchlet adopts the VLANs and their
+   members as they are, and records only what it adds.
+
+This needs `--switchconfig-ownership` on the manager (and
+`--switchconfig-ownership-file` on the agent): without ownership a
+generation never drops a claim, and the records stay.
 
 #### Push-delivery state
 

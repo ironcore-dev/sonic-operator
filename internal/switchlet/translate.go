@@ -197,6 +197,15 @@ func Translate(sc *api.SwitchConfig, confirmedOwnership int64, secrets map[strin
 	}
 	for _, v := range vlans {
 		target := strconv.FormatUint(uint64(v.VLANID), 10)
+		// The owner is keyed by the VLAN ID, not by the object that asked
+		// for the VLAN: push delivery uses the SwitchVLAN UID, which the
+		// SwitchConfig does not carry. Every SwitchVLAN that is ever
+		// compiled to this VLAN ID therefore shares one record and one set
+		// of owned members. That is safe only while every VLAN is Additive
+		// (vlanReconcilePolicy), because the record then never removes
+		// anything. Before Owned removal is enabled, the owner key must be
+		// decided: with this key, an Owned generation would remove members
+		// that an earlier, different SwitchVLAN of the same ID added.
 		raw, err := json.Marshal(v)
 		if err != nil {
 			return nil, err
