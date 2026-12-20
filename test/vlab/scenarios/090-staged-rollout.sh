@@ -63,8 +63,10 @@
 # kubectl calls about 30). A pass takes far less; the limit below leaves
 # room for the poll rounds that run past a deadline. A TERM from run.sh at
 # the limit ends the body and runs the cleanup, which ignores further
-# signals and stays well within the 600 s run.sh allows before its KILL.
+# signals. Its worst case of about 420 s stays well within the 900 s the
+# scenario asks run.sh to allow between TERM and KILL.
 # vlab-scenario-timeout: 3600
+# vlab-scenario-kill-after: 900
 
 # A && B || vlab::die is meant: vlab::die exits.
 # shellcheck disable=SC2015
