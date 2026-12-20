@@ -6,9 +6,11 @@ package agent_server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	switchAgent "github.com/kubermatic-labs/sonic-operator/internal/agent/interface"
 	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
@@ -185,5 +187,30 @@ func TestConfigureBreakoutJournal(t *testing.T) {
 	}
 	if err := configureBreakoutJournal(struct{}{}, "/private/journal", true, false); err == nil {
 		t.Fatal("unsupported backend accepted")
+	}
+}
+
+// kubermatic-labs/sonic-operator#190 F3: the breakout recovery retries,
+// with a growing wait and without a cap, until the rollback finishes.
+func TestBreakoutRecoveryRetriesWithoutCap(t *testing.T) {
+	attempts := 0
+	var waits []time.Duration
+	retryBreakoutRecovery(t.Context(), func(context.Context) (bool, error) {
+		attempts++
+		if attempts <= 100 {
+			return false, fmt.Errorf("held back")
+		}
+		return true, nil
+	}, func(_ context.Context, d time.Duration) error { waits = append(waits, d); return nil })
+	if attempts != 101 || len(waits) != 100 {
+		t.Fatalf("attempts %d, waits %d", attempts, len(waits))
+	}
+	if waits[0] != 10*time.Second || waits[1] != 20*time.Second || waits[99] != 5*time.Minute {
+		t.Fatalf("backoff %v %v %v", waits[0], waits[1], waits[99])
+	}
+	for _, d := range waits {
+		if d > 5*time.Minute {
+			t.Fatalf("wait %v above the cap", d)
+		}
 	}
 }

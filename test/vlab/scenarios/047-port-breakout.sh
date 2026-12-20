@@ -18,14 +18,19 @@
 #    a loopback, and a default PORT_QOS_MAP row on every port) is refused,
 #    naming the port's INTERFACE entries only: BGP_NEIGHBOR,
 #    LOOPBACK_INTERFACE and the default QoS rows do not block
-#    (https://github.com/kubermatic-labs/sonic-operator/issues/157). Nothing
-#    changes.
+#    (https://github.com/kubermatic-labs/sonic-operator/issues/157). An
+#    entry that names the port by its short sub-interface form (Eth<n>.10)
+#    blocks too (https://github.com/kubermatic-labs/sonic-operator/issues/190).
+#    Nothing changes.
 # 3. With the port's IP removed and released by orchagent (the agent does not
 #    start while orchagent holds a router interface on the port), the agent
 #    is killed after it deleted the old PORT entry and before it added the
 #    new ones (swss is paused meanwhile, so the agent waits for orchagent). Restarted, the agent restores the
 #    previous layout when it starts and reports the rollback; the same
 #    request is not attempted again.
+# 3b. While COUNTERS_DB has no OID for the port, a changed request waits,
+#    naming the port; nothing changes
+#    (https://github.com/kubermatic-labs/sonic-operator/issues/195).
 # 4. A changed request splits the port; the default QoS row is created for
 #    every new port and the saved configuration holds the new layout.
 # 5. The agent wrote the PORT entries `config interface breakout` writes for
@@ -34,6 +39,7 @@
 # 6. A merge restores the parent port.
 # 7. `config interface breakout` itself writes the same PORT entries (alias,
 #    lanes, speed, index, subport, fec) for the same mode, and merges back.
+#    A port it leaves without a host interface (SONiC-VS) is only logged.
 #
 # It picks a port whose VM NIC exists, and fails when a transition leaves
 # a port of the parent without a host interface; only the cleanup restarts
@@ -370,6 +376,8 @@ swss_paused=""
 cleanup() {
   set +e
   [[ -z "${swss_paused}" ]] || vlab::ssh "${ip}" "docker unpause swss" >/dev/null 2>&1
+  [[ -z "${removed_oid:-}" ]] || db COUNTERS_DB HSET COUNTERS_PORT_NAME_MAP "'${port}'" "'${removed_oid}'" >/dev/null 2>&1
+  [[ -z "${short_ref:-}" ]] || cdb DEL "'${short_ref}'" >/dev/null 2>&1
   kubectl delete switchportbreakout "${name}" --ignore-not-found --wait=false >/dev/null 2>&1
   if [[ -n "${installed}" ]]; then
     # Children first, so orchagent removes them before the parent returns.
@@ -443,6 +451,10 @@ vlab::wait_for 180 5 "${name} to observe ${one}" observed || {
 vlab::log "${name}: observed ${one}, supported $(field '{.status.supportedModes}')"
 
 # 2. The routed port refuses; BGP neighbours, loopback and default QoS do not.
+# A neutral table stands for VLAN_SUB_INTERFACE|Eth<n>.10, so that no
+# sub-interface is created on the switch.
+short_ref="VLAB047_REF|Eth${port#Ethernet}.10"
+cdb HSET "'${short_ref}'" note vlab >/dev/null
 kubectl patch switchportbreakout "${name}" --type merge -p "{\"spec\":{\"mode\":\"${four}\",\"managementPolicy\":\"Manage\"}}" >/dev/null
 vlab::wait_for 240 5 "${name} to be refused for INTERFACE|${port}" says "INTERFACE|${port}" || {
   dump
@@ -453,7 +465,10 @@ vlab::log "${name}: ${msg}"
 for unwanted in BGP_NEIGHBOR LOOPBACK_INTERFACE PORT_QOS_MAP; do
   grep -qF "${unwanted}" <<<"${msg}" && vlab::die "${name}: ${unwanted} blocks the breakout (#157): ${msg}"
 done
+grep -qF "${short_ref}" <<<"${msg}" || vlab::die "${name}: ${short_ref} (short sub-interface name) does not block the breakout (#190): ${msg}"
 [[ "$(rows "${children[@]}")" == "${before}" ]] || vlab::die "the refused breakout changed PORT entries"
+cdb DEL "'${short_ref}'" >/dev/null
+short_ref=""
 
 # 3. Killed between deletion and addition: rolled back. The request is
 # observed only while the IP goes: the agent does not start while orchagent
@@ -515,10 +530,34 @@ says "not attempted again" && [[ "$(rows "${children[@]}")" == "${before}" ]] ||
 
 hostifs_created "the rollback at agent start"
 
-# 4. Split.
+# 3b. Without the port's OID in COUNTERS_DB the agent cannot check that
+# orchagent removed the port from ASIC_DB: the changed request waits and
+# changes nothing. The OID is put back as it was.
+removed_oid="$(db COUNTERS_DB HGET COUNTERS_PORT_NAME_MAP "'${port}'")"
+[[ "${removed_oid}" == oid:0x* ]] || vlab::die "COUNTERS_DB has no OID for ${port}: ${removed_oid}"
+db COUNTERS_DB HDEL COUNTERS_PORT_NAME_MAP "'${port}'" >/dev/null
 kubectl patch switchportbreakout "${name}" --type merge -p '{"spec":{"childAdminState":"Up"}}' >/dev/null
+vlab::wait_for 180 5 "${name} to wait for the OID of ${port}" says "has no OID for ${port}" || {
+  dump
+  vlab::die "${name}: no refusal naming the missing OID of ${port}: $(message)"
+}
+vlab::log "${name}: $(message)"
+[[ "$(rows "${children[@]}")" == "${before}" ]] || vlab::die "the breakout without an OID changed PORT entries"
+# Observe while the OID goes back: the controller retries failed requests
+# with a growing backoff, and a successful observation resets it, so the
+# split below starts at once (as in step 3).
+kubectl patch switchportbreakout "${name}" --type merge -p '{"spec":{"managementPolicy":"Observe"}}' >/dev/null
+db COUNTERS_DB HSET COUNTERS_PORT_NAME_MAP "'${port}'" "'${removed_oid}'" >/dev/null
+removed_oid=""
+sleep 10
+kubectl patch switchportbreakout "${name}" --type merge -p '{"spec":{"managementPolicy":"Manage"}}' >/dev/null
+
+# 4. Split (the request of 3b, now with the OID back).
+# Only a status of the Manage generation counts: the observation before it
+# still reports the rolled-back request of step 3.
 split_done() {
   ports
+  [[ "$(field '{.status.observedGeneration}')" == "$(field '{.metadata.generation}')" ]] && ! says "Observation only" || return 1
   ready "${four}" || says "was rolled back: "
 }
 vlab::wait_for 300 5 "${name} to split ${port} to ${four}" split_done || {
@@ -574,7 +613,11 @@ out="$(vlab::ssh "${ip}" "sudo config interface breakout ${port} '${four}' -y" 2
 }
 ran_rows="$(native "$(rows "${children[@]}")")"
 vlab::ssh "${ip}" "sudo config interface breakout ${port} '${one}' -y" >/dev/null 2>&1 || vlab::log "config interface breakout ${port} ${one} failed; the cleanup restores ${port}"
-hostifs_created "config interface breakout"
+# The CLI's own transition is not the agent's: when SONiC-VS creates no host
+# interface for it (the VS hostif limitation), only log it. heal_mark stays,
+# so heal_vs restarts swss in the cleanup (kubermatic-labs/sonic-operator#195).
+cli_hits="$(hostif_failures | tail -n +"$((heal_mark + 1))")"
+[[ -z "${cli_hits}" ]] || vlab::log "${sw}: config interface breakout left a port of ${port} without a host interface (SONiC-VS, not the agent); the cleanup heals it:"$'\n'"${cli_hits}"
 [[ "${agent_rows}" == "${ran_rows}" ]] || {
   diff <(echo "${agent_rows}") <(echo "${ran_rows}") >&2 || true
   vlab::die "the agent's PORT entries differ from those config interface breakout wrote"
