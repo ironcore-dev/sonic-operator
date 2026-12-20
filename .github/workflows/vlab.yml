@@ -2,17 +2,14 @@ name: VLAB
 
 # Runs the SONiC-VS virtual lab (test/vlab) on the CLOS lab from
 # test/emulation/clos: kind, Clabernetes and SONiC VMs under KVM. It runs on
-# pull requests to main and feat/switchlet that are ready for review (not
-# drafts; a new push cancels the run of the older head), on demand, and every
-# night against feat/switchlet. A run takes about 95 minutes, so pull requests
-# that change only documentation skip it.
+# pull requests to main that are ready for review (not drafts; a new push
+# cancels the run of the older head), on demand, and every night against main.
+# A run takes about 95 minutes, so pull requests that change only
+# documentation skip it.
 #
 # Nightly: GitHub runs a schedule only from the workflow files of the default
-# branch. Until this file is on main, main's vlab-nightly.yml dispatches this
-# workflow on feat/switchlet every night with report-failures set (remove that
-# file once this one is on main, or the lab runs twice). A failed nightly run
-# fails, and the report job opens an issue, or comments on the open one, with
-# the run's link.
+# branch (main). A failed nightly run fails, and the report job opens an
+# issue, or comments on the open one, with the run's link.
 #
 # Sizing: every SONiC VM takes 4 GB of RAM and 2 vCPUs. The default "small"
 # topology (two switches) fits a standard 4 vCPU / 16 GB runner; the full
@@ -23,7 +20,6 @@ on:
   pull_request:
     branches:
       - main
-      - feat/switchlet
     types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
       - 'docs/**'
@@ -72,12 +68,12 @@ permissions:
 # A pull request runs one lab at a time: a new push cancels the run of the
 # older head. Nightly and dispatched runs are never cancelled.
 concurrency:
-  group: vlab-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'schedule' && 'refs/heads/feat/switchlet' || inputs.ref || github.ref }}
+  group: vlab-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'schedule' && 'refs/heads/main' || inputs.ref || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # What the nightly schedule tests.
-  VLAB_NIGHTLY_REF: 'feat/switchlet'
+  VLAB_NIGHTLY_REF: 'main'
   KIND_VERSION: 'v0.33.0'
   KIND_SHA256: 'aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d'
 
