@@ -29,12 +29,19 @@
 #    revision, then the spine applies the second change, and the rollout is
 #    Complete.
 #
-# At the end, also when the scenario fails, the Fabric's spec.rollout is
-# removed (a Fabric without a rollout releases everything at once), the
-# scenario's objects are deleted and the leaf port is put back as it was,
-# the switches leave the Fabric and it is deleted. The cleanup then waits
-# until both SwitchConfigs carry the spec they had before the scenario and
-# have applied it, and fails, naming what is left, if they do not.
+# At the end, also when the scenario fails or is timed out, the scenario's
+# objects are deleted and the leaf port is put back as it was while the
+# rollout still holds both switches; once the reverted revisions are held,
+# the Fabric's spec.rollout is removed (a Fabric without a rollout releases
+# everything at once), the switches leave the Fabric and it is deleted. A
+# held revision with the second VRF is therefore never written. The cleanup
+# then waits until both SwitchConfigs carry the spec they had before the
+# scenario and have applied it, and checks the saved configuration of both
+# switches against a copy taken before the scenario, that the Fabric is gone
+# and that the labels are removed. It ignores TERM, INT, HUP and PIPE, writes
+# its report to stderr and to
+# ${VLAB_ARTIFACTS_DIR}/scenarios/staged-rollout-cleanup.log, and fails,
+# naming what is left and the manual steps, if anything is.
 #
 # Needs the manager with --switchconfig-staged-rollout next to what
 # 040-brownfield-adoption needs (--enable-switchconfig-compiler
@@ -43,8 +50,17 @@
 # -switchconfig-ownership-file); skipped otherwise. Needs a leaf and a spine
 # that are in no Fabric.
 #
-# Two batches per change, a failure, an abort and a resume: the waits below
-# add up to more than run.sh's default 30 minutes.
+# Time budget. One switch gets WAIT_APPLY (240 s, or VLAB_CONVERGE_TIMEOUT if
+# lower) to apply a generation, so a change to both takes at most 480 s. The
+# waits of the body add up to about 2600 s at most (adoption 240, two saved
+# configuration snapshots 120, members 180, change 1 480 + 120, snapshots
+# 120, pause 240, held 60 + 70, saved-config checks 120, abort 60 + 60 + 40,
+# resume 480 + 120, plus the precondition checks), those of the cleanup to
+# about 550 s (reverted revisions held 60 + settle margin 30, restore 300,
+# saved-config checks 120, Fabric gone 30). A pass takes far less; the
+# limit below leaves room for the poll rounds that run past a deadline. A
+# TERM from run.sh at the limit ends the body and runs the cleanup, which
+# ignores further signals.
 # vlab-scenario-timeout: 3600
 
 # A && B || vlab::die is meant: vlab::die exits.
@@ -65,6 +81,10 @@ VRF_B="Vrf090b"
 # Longer than the default 10 s: the second change is three objects, applied
 # one by one, and must reach the leaf as one revision.
 SETTLE=20
+WAIT_APPLY=$((VLAB_CONVERGE_TIMEOUT < 240 ? VLAB_CONVERGE_TIMEOUT : 240))
+CLEANUP_WAIT=300
+CLEANUP_REPORT="${VLAB_ARTIFACTS_DIR}/scenarios/staged-rollout-cleanup.log"
+SAVED_COPY="/root/vlab-090-saved-before.json"
 
 for flag in --switchconfig-staged-rollout --enable-switchconfig-compiler --deliver-switchconfig --switchconfig-ownership; do
   [[ " ${VLAB_MANAGER_ARGS} " == *" ${flag} "* ]] ||
@@ -97,7 +117,23 @@ cdb() { # IP ARGS...
   shift
   vlab::ssh "${ip}" "sonic-db-cli CONFIG_DB $*" | tr -d '\r'
 }
-vrf_on() { [[ "$(cdb "$1" EXISTS "'VRF|$2'")" == "1" ]]; }
+# vrf_on IP VRF: 0 if VRF is in CONFIG_DB, 1 if it is not, 2 if that cannot
+# be told (ssh failed or an unexpected answer).
+vrf_on() {
+  local out
+  out="$(cdb "$1" EXISTS "'VRF|$2'")" || return 2
+  case "${out}" in
+    1) return 0 ;;
+    0) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+# vrf_absent IP VRF: VRF is known not to be in CONFIG_DB.
+vrf_absent() {
+  local rc=0
+  vrf_on "$1" "$2" || rc=$?
+  ((rc == 1))
+}
 sc_json() { kubectl get switchconfig -n "${SC_NAMESPACE}" "$1" -o json 2>/dev/null; }
 sc_field() { kubectl get switchconfig -n "${SC_NAMESPACE}" "$1" -o jsonpath="$2" 2>/dev/null || true; }
 sc_gen() { sc_field "$1" '{.metadata.generation}'; }
@@ -177,7 +213,7 @@ dump() {
 # an applied generation stays applied. No batch lists two switches.
 watch_order() {
   local first="$1" second="$2" base1="$3" base2="$4" what="$5"
-  local deadline=$((SECONDS + 2 * VLAB_CONVERGE_TIMEOUT)) g2 batch seen=""
+  local deadline=$((SECONDS + 2 * WAIT_APPLY)) g2 batch seen=""
   while :; do
     g2="$(sc_gen "${second}")"
     if [[ -n "${g2}" && "${g2}" != "${base2}" ]] && ! healthy "${first}" "${base1}"; then
@@ -198,7 +234,7 @@ watch_order() {
     fi
     if ((SECONDS >= deadline)); then
       dump
-      vlab::die "${what}: not applied by both switches within $((2 * VLAB_CONVERGE_TIMEOUT))s"
+      vlab::die "${what}: not applied by both switches within $((2 * WAIT_APPLY))s"
     fi
     sleep 2
   done
@@ -209,11 +245,44 @@ watch_order() {
 # ---- cleanup ---------------------------------------------------------------
 
 # restored SWITCH IP SPEC: SWITCH holds no revision, its SwitchConfig carries
-# SPEC and has applied it, and the scenario's VRFs are not in its CONFIG_DB.
+# SPEC and has applied it, and the scenario's VRFs are known not to be in its
+# CONFIG_DB.
 restored() {
   [[ -z "$(sw_field "$1" '{.status.pendingSwitchConfig.revision}')" ]] &&
     [[ "$(sc_spec "$1")" == "$3" ]] && healthy "$1" 0 &&
-    ! vrf_on "$2" "${VRF_A}" && ! vrf_on "$2" "${VRF_B}"
+    vrf_absent "$2" "${VRF_A}" && vrf_absent "$2" "${VRF_B}"
+}
+both_restored() {
+  restored "${leaf}" "${leaf_ip}" "${leaf_spec}" && restored "${spine}" "${spine_ip}" "${spine_spec}"
+}
+# reverted_held SWITCH SPEC SINCE: SWITCH carries SPEC already, or the
+# compiler holds a revision for it that it compiled at or after SINCE (epoch
+# seconds), from the reverted objects.
+reverted_held() {
+  [[ "$(sc_spec "$1")" == "$2" ]] && return 0
+  local since
+  since="$(sw_field "$1" '{.status.pendingSwitchConfig.since}')"
+  [[ -n "${since}" ]] && (($(date -u -d "${since}" +%s 2>/dev/null || echo 0) >= $3))
+}
+both_reverted_held() {
+  reverted_held "${leaf}" "${leaf_spec}" "$1" && reverted_held "${spine}" "${spine_spec}" "$1"
+}
+fabric_gone() { ! kubectl get fabric "${FABRIC}" >/dev/null 2>&1; }
+
+# clog MESSAGE: the cleanup report, to stderr and to CLEANUP_REPORT. Neither
+# write can end the cleanup: it ignores SIGPIPE.
+clog() {
+  vlab::log "cleanup: $*" 2>/dev/null
+  printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*" >>"${CLEANUP_REPORT}" 2>/dev/null
+}
+# creport COMMAND...: the output of COMMAND to stderr and to CLEANUP_REPORT;
+# returns the status of COMMAND.
+creport() {
+  local out st=0
+  out="$("$@" 2>&1)" || st=$?
+  printf '%s\n' "${out}" >>"${CLEANUP_REPORT}" 2>/dev/null
+  printf '%s\n' "${out}" >&2 2>/dev/null
+  return "${st}"
 }
 
 fabric_created=0
@@ -222,58 +291,114 @@ iface=""
 iface_policy=""
 iface_mtu="null"
 leaf_spec="" spine_spec=""
+leaf_saved0="" spine_saved0=""
 cleanup() {
   local rc=$?
+  # A second TERM from run.sh, a Ctrl-C or a closed tee must not end the
+  # cleanup half way.
+  trap '' TERM INT HUP PIPE
   set +e
+  mkdir -p "$(dirname -- "${CLEANUP_REPORT}")" 2>/dev/null
+  : >"${CLEANUP_REPORT}" 2>/dev/null
+  clog "scenario exit status ${rc}"
   if ((rc != 0)); then
-    vlab::log "scenario failed; state for the log"
-    dump
+    clog "scenario failed; state for the log"
+    creport dump
   fi
-  # 1. A Fabric without spec.rollout releases everything: whatever is held
-  # or aborted is written at once from here on.
-  if ((fabric_created)); then
-    kubectl patch fabric "${FABRIC}" --type merge -p '{"spec":{"rollout":null}}' >/dev/null 2>&1 ||
-      vlab::log "cleanup: cannot remove spec.rollout of Fabric ${FABRIC}"
-  fi
-  # 2. The scenario's objects go and the leaf port is put back.
-  kubectl delete switchvrf -l vlab.sonic.k8c.io/scenario=090 --ignore-not-found --wait=false >/dev/null 2>&1
+  local left=() s ip spec pair sum
+  # 1. The scenario's objects go and the leaf port is put back, while the
+  # rollout still holds both switches.
+  local t0
+  t0="$(date -u +%s)"
+  kubectl delete switchvrf -l vlab.sonic.k8c.io/scenario=090 --ignore-not-found --wait=false >/dev/null 2>&1 ||
+    clog "cannot delete the SwitchVRFs labelled vlab.sonic.k8c.io/scenario=090"
   if [[ -n "${iface}" && -n "${iface_policy}" ]]; then
     kubectl patch switchinterface "${iface}" --type merge \
       -p "{\"spec\":{\"managementPolicy\":\"${iface_policy}\",\"mtu\":${iface_mtu}}}" >/dev/null 2>&1 ||
-      vlab::log "cleanup: cannot restore SwitchInterface ${iface} (managementPolicy ${iface_policy}, mtu ${iface_mtu})"
+      clog "cannot restore SwitchInterface ${iface} (managementPolicy ${iface_policy}, mtu ${iface_mtu})"
   fi
-  # 3. The switches leave the Fabric, and it goes.
+  # 2. Wait until the compiler holds the reverted revisions (or the switch
+  # carries its old spec already), and past settleSeconds since the last
+  # object changed, so that removing spec.rollout cannot write a held
+  # revision that still has the scenario's VRFs.
+  if ((fabric_created && labelled)) && [[ -n "${leaf_spec}" ]]; then
+    vlab::wait_for 60 3 "the reverted revisions held" both_reverted_held "${t0}" 2>/dev/null ||
+      clog "the reverted revisions were not seen held within 60s (leaf pending since '$(sw_field "${leaf}" '{.status.pendingSwitchConfig.since}')', spine pending since '$(sw_field "${spine}" '{.status.pendingSwitchConfig.since}')'); removing spec.rollout after the settle margin anyway"
+    while (($(date -u +%s) < t0 + SETTLE + 10)); do sleep 2; done
+  fi
+  # 3. A Fabric without spec.rollout releases everything: the reverted
+  # revisions are written at once. Then the switches leave the Fabric, and
+  # it goes.
+  if ((fabric_created)); then
+    kubectl patch fabric "${FABRIC}" --type merge -p '{"spec":{"rollout":null}}' >/dev/null 2>&1 ||
+      clog "cannot remove spec.rollout of Fabric ${FABRIC}"
+  fi
   if ((labelled)); then
     kubectl label switch "${leaf}" "${spine}" "${FABRIC_LABEL}-" >/dev/null 2>&1 ||
-      vlab::log "cleanup: cannot remove the label ${FABRIC_LABEL} from ${leaf} and ${spine}"
-    kubectl label switch "${leaf}" "${CANARY_LABEL}-" >/dev/null 2>&1
+      clog "cannot remove the label ${FABRIC_LABEL} from ${leaf} and ${spine}"
+    kubectl label switch "${leaf}" "${CANARY_LABEL}-" >/dev/null 2>&1 ||
+      clog "cannot remove the label ${CANARY_LABEL} from ${leaf}"
   fi
   if ((fabric_created)); then
-    kubectl delete fabric "${FABRIC}" --ignore-not-found --wait=false >/dev/null 2>&1
+    kubectl delete fabric "${FABRIC}" --ignore-not-found --wait=false >/dev/null 2>&1 ||
+      clog "cannot delete Fabric ${FABRIC}"
   fi
   # 4. Both switches are back on the spec they had before the scenario and
   # have applied it.
   if [[ -n "${leaf_spec}" ]]; then
-    local s ip spec left=()
-    for s in "${leaf}" "${spine}"; do
-      if [[ "${s}" == "${leaf}" ]]; then ip="${leaf_ip}" spec="${leaf_spec}"; else ip="${spine_ip}" spec="${spine_spec}"; fi
-      if ! vlab::wait_for "${VLAB_CONVERGE_TIMEOUT}" 5 "${s} back on its SwitchConfig from before the scenario" restored "${s}" "${ip}" "${spec}"; then
-        left+=("${s}")
-        diff <(printf '%s\n' "${spec}") <(sc_spec "${s}") >&2
-        vlab::log "cleanup: ${s} is not back on its previous SwitchConfig: generation $(sc_gen "${s}"), applied $(sc_field "${s}" '{.status.appliedGeneration}'), failed $(sc_field "${s}" '{.status.failedGeneration}'), pending '$(sw_field "${s}" '{.status.pendingSwitchConfig.revision}')'"
-      fi
-    done
-    if [[ -n "${port_before:-}" && "$(port_row)" != "${port_before}" ]]; then
-      vlab::log "cleanup: ${leaf} ${port} differs from before the scenario: $(port_row)"
-      left+=("${leaf} ${port}")
+    if ! vlab::wait_for "${CLEANUP_WAIT}" 5 "${leaf} and ${spine} back on their SwitchConfig from before the scenario" both_restored 2>/dev/null; then
+      for s in "${leaf}" "${spine}"; do
+        if [[ "${s}" == "${leaf}" ]]; then ip="${leaf_ip}" spec="${leaf_spec}"; else ip="${spine_ip}" spec="${spine_spec}"; fi
+        restored "${s}" "${ip}" "${spec}" && continue
+        left+=("${s} SwitchConfig")
+        creport diff <(printf '%s\n' "${spec}") <(sc_spec "${s}")
+        local a b
+        vrf_on "${ip}" "${VRF_A}"
+        a=$?
+        vrf_on "${ip}" "${VRF_B}"
+        b=$?
+        clog "${s} is not back on its previous SwitchConfig: generation $(sc_gen "${s}"), applied $(sc_field "${s}" '{.status.appliedGeneration}'), failed $(sc_field "${s}" '{.status.failedGeneration}'), pending '$(sw_field "${s}" '{.status.pendingSwitchConfig.revision}')', ${VRF_A} $([[ ${a} == 0 ]] && echo present || { [[ ${a} == 1 ]] && echo absent || echo unknown; }), ${VRF_B} $([[ ${b} == 0 ]] && echo present || { [[ ${b} == 1 ]] && echo absent || echo unknown; })"
+      done
     fi
-    if ((${#left[@]} > 0)); then
-      vlab::log "cleanup left: ${left[*]}. Manual step: delete the SwitchVRFs labelled vlab.sonic.k8c.io/scenario=090, set SwitchInterface ${iface:-<leaf port>} back to managementPolicy ${iface_policy:-Observe} and mtu ${iface_mtu}, remove the labels ${FABRIC_LABEL} and ${CANARY_LABEL} from ${leaf} and ${spine}, delete Fabric ${FABRIC}, and wait until 'kubectl get switchconfig -n ${SC_NAMESPACE}' shows Applied equal to Generation; remove VRF|${VRF_A} and VRF|${VRF_B} from CONFIG_DB if they stay"
-      ((rc != 0)) || rc=1
-    else
-      vlab::log "cleanup: ${leaf} and ${spine} are back on their SwitchConfig from before the scenario"
+    if [[ -n "${port_before:-}" && "$(port_row)" != "${port_before}" ]]; then
+      clog "${leaf} ${port} differs from before the scenario: $(port_row)"
+      left+=("${leaf} PORT|${port}")
     fi
   fi
+  # 5. The saved configuration of both switches is the one from before the
+  # scenario.
+  for pair in "${leaf_ip}=${leaf_saved0}" "${spine_ip}=${spine_saved0}"; do
+    ip="${pair%%=*}" sum="${pair#*=}"
+    [[ -n "${sum}" ]] || continue
+    vlab::ssh "${ip}" "sudo cp -p ${SAVED_COPY} /root/vlab-saved-before.json" >/dev/null 2>&1
+    if creport vlab::check_saved_config "${ip}" "${sum}"; then
+      vlab::ssh "${ip}" "sudo rm -f ${SAVED_COPY}" >/dev/null 2>&1
+    else
+      clog "${ip}: /etc/sonic/config_db.json differs from before the scenario (copy kept in ${SAVED_COPY} on the switch)"
+      left+=("${ip} config_db.json")
+    fi
+  done
+  # 6. The Fabric is gone and the labels are removed.
+  if ((fabric_created)) && ! vlab::wait_for 30 3 "Fabric ${FABRIC} gone" fabric_gone 2>/dev/null; then
+    clog "Fabric ${FABRIC} still exists"
+    left+=("Fabric ${FABRIC}")
+  fi
+  if ((labelled)); then
+    for s in "${leaf}" "${spine}"; do
+      if [[ -n "$(sw_field "${s}" "{.metadata.labels.sonic\.k8c\.io/fabric}")" || -n "$(sw_field "${s}" "{.metadata.labels.vlab\.sonic\.k8c\.io/090-stage}")" ]]; then
+        clog "${s} still has the label ${FABRIC_LABEL} or ${CANARY_LABEL}"
+        left+=("${s} labels")
+      fi
+    done
+  fi
+  if ((${#left[@]} > 0)); then
+    clog "left: ${left[*]}"
+    clog "manual steps: kubectl delete switchvrf -l vlab.sonic.k8c.io/scenario=090; kubectl patch switchinterface ${iface:-<leaf port>} --type merge -p '{\"spec\":{\"managementPolicy\":\"${iface_policy:-Observe}\",\"mtu\":${iface_mtu}}}'; kubectl patch fabric ${FABRIC} --type merge -p '{\"spec\":{\"rollout\":null}}'; kubectl label switch ${leaf} ${spine} ${FABRIC_LABEL}- ${CANARY_LABEL}-; kubectl delete fabric ${FABRIC}; wait until 'kubectl get switchconfig -n ${SC_NAMESPACE}' shows Applied equal to Generation; remove VRF|${VRF_A} and VRF|${VRF_B} from CONFIG_DB if they stay; compare /etc/sonic/config_db.json with ${SAVED_COPY} on a switch named above and 'sudo config save -y' once CONFIG_DB is right"
+    ((rc != 0)) || rc=1
+  elif [[ -n "${leaf_spec}" ]]; then
+    clog "${leaf} and ${spine} are back on their SwitchConfig and saved configuration from before the scenario; Fabric ${FABRIC} and the labels are gone"
+  fi
+  clog "done, exit status ${rc}"
   exit "${rc}"
 }
 trap cleanup EXIT
@@ -281,7 +406,7 @@ trap cleanup EXIT
 # ---- preconditions ---------------------------------------------------------
 
 kubectl get crd fabrics.sonic.k8c.io >/dev/null 2>&1 || vlab::die "the Fabric CRD is not installed"
-! kubectl get fabric "${FABRIC}" >/dev/null 2>&1 || vlab::die "Fabric ${FABRIC} exists before the scenario"
+fabric_gone || vlab::die "Fabric ${FABRIC} exists before the scenario, probably left by an earlier run. Clean up by hand: kubectl delete switchvrf -l vlab.sonic.k8c.io/scenario=090; kubectl patch fabric ${FABRIC} --type merge -p '{\"spec\":{\"rollout\":null}}'; kubectl label switch ${leaf} ${spine} ${FABRIC_LABEL}- ${CANARY_LABEL}-; kubectl delete fabric ${FABRIC}"
 for s in "${leaf}" "${spine}"; do
   f="$(sw_field "${s}" "{.metadata.labels.sonic\.k8c\.io/fabric}")"
   [[ -z "${f}" ]] || vlab::skip "${s} is in Fabric ${f}; the scenario needs a leaf and a spine in no Fabric"
@@ -290,7 +415,13 @@ for s in "${leaf}" "${spine}"; do
 done
 for ip in "${leaf_ip}" "${spine_ip}"; do
   for v in "${VRF_A}" "${VRF_B}"; do
-    ! vrf_on "${ip}" "${v}" || vlab::die "${ip}: VRF|${v} exists before the scenario"
+    rc=0
+    vrf_on "${ip}" "${v}" || rc=$?
+    case "${rc}" in
+      1) ;;
+      0) vlab::die "${ip}: VRF|${v} exists before the scenario" ;;
+      *) vlab::die "${ip}: cannot tell whether VRF|${v} exists (CONFIG_DB not readable over ssh)" ;;
+    esac
   done
 done
 vlab::log "staged rollout on ${leaf} (${leaf_ip}, stage canary) and ${spine} (${spine_ip}, no stage)"
@@ -316,11 +447,21 @@ iface_mtu="$(jq -c '.spec.mtu // null' <<<"${iface_json}")"
 iface_policy="$(jq -r '.spec.managementPolicy // "Observe"' <<<"${iface_json}")"
 iface="$(jq -r '.metadata.name' <<<"${iface_json}")"
 
+# The saved configuration of both switches before anything changes: the
+# cleanup compares with it. A difference left by an earlier scenario is saved
+# first (as in 042).
+for ip in "${leaf_ip}" "${spine_ip}"; do
+  vlab::sync_saved_config "${ip}"
+done
+leaf_saved0="$(vlab::saved_config_sum "${leaf_ip}" "${SAVED_COPY}" | tr -d '\r')"
+spine_saved0="$(vlab::saved_config_sum "${spine_ip}" "${SAVED_COPY}" | tr -d '\r')"
+[[ -n "${leaf_saved0}" && -n "${spine_saved0}" ]] || vlab::die "cannot read the saved configurations of ${leaf} and ${spine}"
+
 # The port is adopted with its own MTU before the Fabric exists (written at
 # once), so that the refusal below is the only reason the leaf rolls back.
 base="$(sc_gen "${leaf}")"
 mtu "${port_mtu}"
-vlab::wait_for "${VLAB_CONVERGE_TIMEOUT}" 5 "the adoption of ${port} on ${leaf}" healthy "${leaf}" "${base}" ||
+vlab::wait_for "${WAIT_APPLY}" 5 "the adoption of ${port} on ${leaf}" healthy "${leaf}" "${base}" ||
   { dump; vlab::die "${leaf}: ${port} with MTU ${port_mtu} was not adopted"; }
 [[ "$(port_row)" == "${port_before}" ]] || vlab::die "adopting ${port} changed it: $(port_row)"
 
@@ -380,7 +521,7 @@ mtu "${bad_mtu}"
 paused_failed() {
   [[ "$(phase)" == "Paused/Failed" ]] && in_list "$(fab '{.status.rollout.failed[*].switch}')" "${leaf}"
 }
-vlab::wait_for "${VLAB_CONVERGE_TIMEOUT}" 5 "the rollout to pause on ${leaf}" paused_failed ||
+vlab::wait_for "${WAIT_APPLY}" 5 "the rollout to pause on ${leaf}" paused_failed ||
   { dump; vlab::die "2. the rollout did not pause on the leaf's rollback: $(phase): $(fab '{.status.rollout.message}')"; }
 failed_at "${leaf}" "${leaf_gen}" ||
   { dump; vlab::die "2. ${leaf} is listed as failed, but its current generation $(sc_gen "${leaf}") is not status.failedGeneration"; }
@@ -391,13 +532,13 @@ vlab::wait_for 60 3 "the revision held for ${spine}" pending "${spine}" ||
 spine_held() {
   [[ "$(sc_gen "${spine}")" == "${spine_gen}" ]] && pending "${spine}" &&
     [[ "$(phase)" == "Paused/Failed" && -z "$(fab '{.status.rollout.batch[*].switch}')" ]] &&
-    ! vrf_on "${spine_ip}" "${VRF_B}"
+    vrf_absent "${spine_ip}" "${VRF_B}"
 }
 # Longer than settleSeconds and a few rollout steps.
 holds $((SETTLE + 50)) spine_held ||
   { dump; vlab::die "2. the paused rollout did not hold ${spine}: generation $(sc_gen "${spine}") (was ${spine_gen}), $(phase), batch '$(fab '{.status.rollout.batch[*].switch}')'"; }
 [[ "$(sc_field "${spine}" '{.status.appliedGeneration}')" == "${spine_gen}" ]] || vlab::die "2. ${spine} applied another generation"
-! vrf_on "${leaf_ip}" "${VRF_B}" || vlab::die "2. the rolled-back generation left ${VRF_B} on ${leaf}"
+vrf_absent "${leaf_ip}" "${VRF_B}" || vlab::die "2. the rolled-back generation left ${VRF_B} on ${leaf}, or its CONFIG_DB cannot be read"
 [[ "$(port_row)" == "${port_before}" ]] || vlab::die "2. the refused generation changed ${port}: $(port_row)"
 vlab::check_saved_config "${leaf_ip}" "${leaf_saved}" || vlab::die "2. the rolled-back generation changed the saved configuration of ${leaf}"
 vlab::check_saved_config "${spine_ip}" "${spine_saved}" || vlab::die "2. the held change reached the saved configuration of ${spine}"
