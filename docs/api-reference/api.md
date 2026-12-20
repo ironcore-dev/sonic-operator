@@ -14,6 +14,8 @@ SPDX-License-Identifier: Apache-2.0
 
 SPDX-License-Identifier: Apache-2.0
 
+SPDX-License-Identifier: Apache-2.0
+
 ### Resource Types
 - [External](#external)
 - [Fabric](#fabric)
@@ -22,6 +24,7 @@ SPDX-License-Identifier: Apache-2.0
 - [SwitchACLBinding](#switchaclbinding)
 - [SwitchACLPolicy](#switchaclpolicy)
 - [SwitchArtifact](#switchartifact)
+- [SwitchArtifactRollout](#switchartifactrollout)
 - [SwitchBGP](#switchbgp)
 - [SwitchBGPPeer](#switchbgppeer)
 - [SwitchBufferPG](#switchbufferpg)
@@ -137,6 +140,7 @@ flags cannot be supplied as artifact content.
 
 _Appears in:_
 - [SwitchArtifactSpec](#switchartifactspec)
+- [SwitchArtifactTemplateSpec](#switchartifacttemplatespec)
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
@@ -166,6 +170,7 @@ Changes are governed by SwitchArtifactSpec.BootstrapMigrationFrom.
 
 _Appears in:_
 - [SwitchArtifactSpec](#switchartifactspec)
+- [SwitchArtifactTemplateSpec](#switchartifacttemplatespec)
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
@@ -210,6 +215,7 @@ _Appears in:_
 
 _Appears in:_
 - [SwitchArtifactSpec](#switchartifactspec)
+- [SwitchArtifactTemplateSpec](#switchartifacttemplatespec)
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
@@ -1596,6 +1602,123 @@ _Appears in:_
 | `status` _[SwitchArtifactStatus](#switchartifactstatus)_ |  |  |  |
 
 
+#### SwitchArtifactRollout
+
+
+
+SwitchArtifactRollout releases one SwitchArtifact declaration to many
+switches in batches. It writes one SwitchArtifact per switch, labelled
+sonic.k8c.io/artifact-rollout, and never deletes one.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `sonic.k8c.io/v1alpha1` | | |
+| `kind` _string_ | `SwitchArtifactRollout` | | |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[SwitchArtifactRolloutSpec](#switchartifactrolloutspec)_ |  |  |  |
+| `status` _[SwitchArtifactRolloutStatus](#switchartifactrolloutstatus)_ |  |  |  |
+
+
+#### SwitchArtifactRolloutRelease
+
+
+
+SwitchArtifactRolloutRelease is a switch released with a revision.
+
+
+
+_Appears in:_
+- [SwitchArtifactRolloutStatus](#switchartifactrolloutstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `switch` _string_ |  |  | MaxLength: 253 <br /> |
+| `artifact` _string_ | Artifact is the name of the switch's SwitchArtifact. |  | MaxLength: 253 <br /> |
+| `revision` _string_ |  |  | MaxLength: 64 <br /> |
+| `identity` _string_ | Identity is, for a failure, the artifact identity the switch rolled<br />back (SwitchArtifact status.identity). |  | MaxLength: 64 <br /> |
+| `reason` _string_ | Reason is, for a failure, RolledBack or Rejected. |  | MaxLength: 64 <br /> |
+| `message` _string_ | Message is, for a failure, what the API server reported; for a release<br />in the batch that is not written yet, the last write error. |  | MaxLength: 1024 <br /> |
+
+
+#### SwitchArtifactRolloutSpec
+
+
+
+SwitchArtifactRolloutSpec releases one artifact declaration to the
+switches a label selector selects, in batches, and pauses when a switch
+rolls the declaration back.
+
+
+
+_Appears in:_
+- [SwitchArtifactRollout](#switchartifactrollout)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `selector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#labelselector-v1-meta)_ | Selector selects the Switches the rollout manages by label. |  |  |
+| `template` _[SwitchArtifactTemplateSpec](#switchartifacttemplatespec)_ | Template is the SwitchArtifact spec released to each switch. |  |  |
+| `retainSlots` _string array_ | RetainSlots are taken from each switch's existing SwitchArtifact<br />instead of the template, for per-switch content. The agent's TLS pair<br />(AgentCertificate, AgentKey) can never be declared in the template, so<br />a bundle that carries it must retain it. A switch without a<br />SwitchArtifact that declares every retained slot is held back. |  | MaxItems: 3 <br />items:Enum: [AgentCertificate AgentKey AgentCA] <br /> |
+| `batchSize` _integer_ | BatchSize is the largest number of switches released together. | 1 | Maximum: 500 <br />Minimum: 1 <br /> |
+| `stages` _[SwitchArtifactRolloutStage](#switchartifactrolloutstage) array_ | Stages orders the rollout. Every switch of a stage is updated before<br />any switch of a later stage; switches no stage selects come last.<br />Within a stage, switches are released in name order. |  | MaxItems: 16 <br /> |
+| `spineSelector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#labelselector-v1-meta)_ | SpineSelector selects the spines among all Switches, selected by this<br />rollout or not. It is required; a selector that matches no Switch<br />suits a fabric without spines. A switch is taken as a spine when the<br />spineSelector of any SwitchArtifactRollout in the cluster matches it,<br />so that all rollouts agree. At most one spine is released per batch,<br />and none while a SwitchArtifact of another spine, of any owner, has<br />not been confirmed or rolled back. The two members of an MLAG pair<br />(from SwitchMLAG objects) are handled the same way. |  |  |
+| `pauseOnFailure` _boolean_ | PauseOnFailure pauses the rollout when a switch rolls back the<br />declaration it was released with, or its SwitchArtifact cannot be<br />written. Without it the failure is recorded and the rollout continues. | true |  |
+| `progressDeadlineSeconds` _integer_ | ProgressDeadlineSeconds is how long a batch may take to be confirmed.<br />The switch-local supervisor rolls an unconfirmed candidate back five<br />minutes after it was staged, so the default leaves room for that. | 900 | Maximum: 86400 <br />Minimum: 60 <br /> |
+| `paused` _boolean_ | Paused stops the release of further batches while it is true. A batch<br />that is already released still converges. |  |  |
+| `resume` _string_ | Resume continues a rollout paused by a failure or the progress<br />deadline, and ends an abort, when it is set to a new value. |  | MaxLength: 63 <br /> |
+| `abort` _string_ | Abort stops the rollout when it is set to a new value. Until it is<br />resumed no batch is released. Switches already released keep their<br />declaration. |  | MaxLength: 63 <br /> |
+
+
+#### SwitchArtifactRolloutStage
+
+
+
+SwitchArtifactRolloutStage selects the switches of one rollout stage.
+
+
+
+_Appears in:_
+- [SwitchArtifactRolloutSpec](#switchartifactrolloutspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ |  |  | MaxLength: 63 <br />MinLength: 1 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$` <br /> |
+| `selector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#labelselector-v1-meta)_ | Selector selects the switches of this stage by label. A switch belongs<br />to the first stage whose selector matches it. |  |  |
+
+
+#### SwitchArtifactRolloutStatus
+
+
+
+
+
+
+
+_Appears in:_
+- [SwitchArtifactRollout](#switchartifactrollout)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `observedGeneration` _integer_ |  |  |  |
+| `revision` _string_ | Revision is a digest of spec.template. |  |  |
+| `phase` _string_ | Phase is Progressing, Paused, Aborted, Degraded or Complete. |  |  |
+| `reason` _string_ |  |  |  |
+| `message` _string_ |  |  |  |
+| `batch` _[SwitchArtifactRolloutRelease](#switchartifactrolloutrelease) array_ | Batch lists the switches of the current batch. A switch leaves it when<br />its SwitchArtifact is confirmed, rolled back, or the progress deadline<br />passes. |  | MaxItems: 500 <br /> |
+| `batchNumber` _integer_ |  |  |  |
+| `batchStartedAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#time-v1-meta)_ |  |  |  |
+| `pendingSwitches` _integer_ | PendingSwitches counts the selected switches whose SwitchArtifact does<br />not declare the current revision yet. |  |  |
+| `updatedSwitches` _integer_ | UpdatedSwitches counts the selected switches that confirmed the current<br />revision. |  |  |
+| `failed` _[SwitchArtifactRolloutRelease](#switchartifactrolloutrelease) array_ | Failed lists switches that rolled back the revision they were released<br />with, or whose SwitchArtifact could not be written. It is also the<br />record of failures already reported: a failure listed here does not<br />pause the rollout again. |  | MaxItems: 500 <br /> |
+| `stalled` _[SwitchArtifactRolloutRelease](#switchartifactrolloutrelease) array_ | Stalled lists released switches the rollout no longer waits for (past<br />the progress deadline, or taken out of the batch by a resume or an<br />abort) until they are confirmed or roll back. |  | MaxItems: 500 <br /> |
+| `aborted` _boolean_ |  |  |  |
+| `observedResume` _string_ |  |  |  |
+| `observedAbort` _string_ |  |  |  |
+
+
 #### SwitchArtifactSpec
 
 
@@ -1642,7 +1765,33 @@ _Appears in:_
 | `target` _string_ | Target binds UID, endpoint and credential reference across retries. |  |  |
 | `identity` _string_ |  |  |  |
 | `confirmedGeneration` _integer_ | ConfirmedGeneration is the generation whose declaration the switch last<br />confirmed. A later generation with identical content (for example only a<br />managementPolicy change) is converged without staging again. |  |  |
+| `rolledBackGeneration` _integer_ | RolledBackGeneration is the generation whose declaration the switch<br />last rolled back: it reported phase RolledBack for exactly the<br />identity of that generation. The controller does not stage it again. |  |  |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.35/#condition-v1-meta) array_ |  |  |  |
+
+
+#### SwitchArtifactTemplateSpec
+
+
+
+SwitchArtifactTemplateSpec is a SwitchArtifact spec without the switch.
+The rollout writes it, with spec.switchName set, to the SwitchArtifact of
+each switch it releases.
+
+
+
+_Appears in:_
+- [SwitchArtifactRolloutSpec](#switchartifactrolloutspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `bootstrap` _[ArtifactBootstrapSpec](#artifactbootstrapspec)_ |  |  |  |
+| `bootstrapMigrationFrom` _string_ | BootstrapMigrationFrom is written to each SwitchArtifact as<br />spec.bootstrapMigrationFrom. The SwitchArtifact's own rules apply: a<br />SwitchArtifact whose bootstrap would change without it is refused by the<br />API server, and the rollout records that switch as failed. |  | Pattern: `^[a-f0-9]\{64\}$` <br /> |
+| `retireLegacyHook` _boolean_ |  |  |  |
+| `activation` _string_ |  | AgentRestart | Enum: [AgentRestart PlatformNextBoot] <br /> |
+| `baseline` _string_ |  |  | MinLength: 1 <br /> |
+| `managementPolicy` _string_ |  | Observe | Enum: [Observe Manage] <br /> |
+| `files` _[ArtifactFile](#artifactfile) array_ |  |  | MaxItems: 64 <br />MinItems: 1 <br /> |
+| `agent` _[ArtifactAgentOptions](#artifactagentoptions)_ |  |  |  |
 
 
 #### SwitchBGP

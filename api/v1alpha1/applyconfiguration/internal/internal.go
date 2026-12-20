@@ -880,6 +880,156 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: status
       type:
         namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchArtifactStatus
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchArtifactRollout
+  map:
+    fields:
+    - name: apiVersion
+      type:
+        scalar: string
+    - name: kind
+      type:
+        scalar: string
+    - name: metadata
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta
+    - name: spec
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchArtifactRolloutSpec
+    - name: status
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchArtifactRolloutStatus
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchArtifactRolloutRelease
+  map:
+    fields:
+    - name: artifact
+      type:
+        scalar: string
+    - name: identity
+      type:
+        scalar: string
+    - name: message
+      type:
+        scalar: string
+    - name: reason
+      type:
+        scalar: string
+    - name: revision
+      type:
+        scalar: string
+    - name: switch
+      type:
+        scalar: string
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchArtifactRolloutSpec
+  map:
+    fields:
+    - name: abort
+      type:
+        scalar: string
+    - name: batchSize
+      type:
+        scalar: numeric
+      default: 1
+    - name: pauseOnFailure
+      type:
+        scalar: boolean
+      default: true
+    - name: paused
+      type:
+        scalar: boolean
+    - name: progressDeadlineSeconds
+      type:
+        scalar: numeric
+      default: 900
+    - name: resume
+      type:
+        scalar: string
+    - name: retainSlots
+      type:
+        list:
+          elementType:
+            scalar: string
+          elementRelationship: associative
+    - name: selector
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.LabelSelector
+    - name: spineSelector
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.LabelSelector
+    - name: stages
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchArtifactRolloutStage
+          elementRelationship: atomic
+    - name: template
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchArtifactTemplateSpec
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchArtifactRolloutStage
+  map:
+    fields:
+    - name: name
+      type:
+        scalar: string
+    - name: selector
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.LabelSelector
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchArtifactRolloutStatus
+  map:
+    fields:
+    - name: aborted
+      type:
+        scalar: boolean
+    - name: batch
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchArtifactRolloutRelease
+          elementRelationship: atomic
+    - name: batchNumber
+      type:
+        scalar: numeric
+    - name: batchStartedAt
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.Time
+    - name: failed
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchArtifactRolloutRelease
+          elementRelationship: atomic
+    - name: message
+      type:
+        scalar: string
+    - name: observedAbort
+      type:
+        scalar: string
+    - name: observedGeneration
+      type:
+        scalar: numeric
+    - name: observedResume
+      type:
+        scalar: string
+    - name: pendingSwitches
+      type:
+        scalar: numeric
+    - name: phase
+      type:
+        scalar: string
+    - name: reason
+      type:
+        scalar: string
+    - name: revision
+      type:
+        scalar: string
+    - name: stalled
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchArtifactRolloutRelease
+          elementRelationship: atomic
+    - name: updatedSwitches
+      type:
+        scalar: numeric
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchArtifactSpec
   map:
     fields:
@@ -949,12 +1099,49 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: recoveryReason
       type:
         scalar: string
+    - name: rolledBackGeneration
+      type:
+        scalar: numeric
     - name: runtimeVerified
       type:
         scalar: boolean
     - name: target
       type:
         scalar: string
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchArtifactTemplateSpec
+  map:
+    fields:
+    - name: activation
+      type:
+        scalar: string
+      default: AgentRestart
+    - name: agent
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.ArtifactAgentOptions
+    - name: baseline
+      type:
+        scalar: string
+    - name: bootstrap
+      type:
+        namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.ArtifactBootstrapSpec
+    - name: bootstrapMigrationFrom
+      type:
+        scalar: string
+    - name: files
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.ArtifactFile
+          elementRelationship: associative
+          keys:
+          - slot
+    - name: managementPolicy
+      type:
+        scalar: string
+      default: Observe
+    - name: retireLegacyHook
+      type:
+        scalar: boolean
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchBGP
   map:
     fields:

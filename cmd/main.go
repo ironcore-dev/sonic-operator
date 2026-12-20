@@ -540,6 +540,15 @@ func main() {
 		setupLog.Error(err, "unable to create artifact controller")
 		os.Exit(1)
 	}
+	// The fleet rollout only writes SwitchArtifacts; it runs where the
+	// manager acts on them, so that a rollout never waits for confirmations
+	// that cannot come.
+	if allowArtifacts && !observeOnly {
+		if err := (&controller.ArtifactRolloutReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "unable to create artifact rollout controller")
+			os.Exit(1)
+		}
+	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "unable to set up health check")

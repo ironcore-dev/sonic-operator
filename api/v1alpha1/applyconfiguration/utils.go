@@ -103,10 +103,22 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &apiv1alpha1.SwitchACLPolicySpecApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("SwitchArtifact"):
 		return &apiv1alpha1.SwitchArtifactApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SwitchArtifactRollout"):
+		return &apiv1alpha1.SwitchArtifactRolloutApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SwitchArtifactRolloutRelease"):
+		return &apiv1alpha1.SwitchArtifactRolloutReleaseApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SwitchArtifactRolloutSpec"):
+		return &apiv1alpha1.SwitchArtifactRolloutSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SwitchArtifactRolloutStage"):
+		return &apiv1alpha1.SwitchArtifactRolloutStageApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SwitchArtifactRolloutStatus"):
+		return &apiv1alpha1.SwitchArtifactRolloutStatusApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("SwitchArtifactSpec"):
 		return &apiv1alpha1.SwitchArtifactSpecApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("SwitchArtifactStatus"):
 		return &apiv1alpha1.SwitchArtifactStatusApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SwitchArtifactTemplateSpec"):
+		return &apiv1alpha1.SwitchArtifactTemplateSpecApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("SwitchBGP"):
 		return &apiv1alpha1.SwitchBGPApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("SwitchBGPPeer"):
