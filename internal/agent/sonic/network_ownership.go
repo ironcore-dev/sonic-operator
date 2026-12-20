@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -129,6 +130,38 @@ func (m *SonicAgent) NetworkPlannedKeys(ctx context.Context, r *agent.NetworkReq
 
 var physicalPortName = regexp.MustCompile(`^Ethernet[0-9]+$`)
 
+// vlanL2Fields are the fields of a VLAN row that are layer 2 only. A VLAN
+// row that holds nothing else does not depend on its VLAN interface (SVI);
+// one with, say, dhcp_servers, dhcpv6_servers or proxy_arp does.
+var vlanL2Fields = map[string]bool{"vlanid": true, "mtu": true, "admin_status": true, "description": true, "members@": true}
+
+// interfaceParent reports whether the row key, with fields, is the object
+// that the interface removed is on and does not depend on it: a VLAN member,
+// or a VLAN row with layer-2 fields only, for the VLAN interface. Such rows
+// carry the interface's name, and stay when the VLAN interface goes.
+//
+// Only the VLAN interface is handled: a VLAN with deletionPolicy Delete is
+// deleted after its VLAN interface in the same generation, which its own
+// rows would otherwise block for good.
+func interfaceParent(removed, key string, fields map[string]string) bool {
+	table, _, _ := strings.Cut(removed, "|")
+	if table != "VLAN_INTERFACE" {
+		return false
+	}
+	switch other, _, _ := strings.Cut(key, "|"); other {
+	case "VLAN_MEMBER":
+		return true
+	case "VLAN":
+		for field := range fields {
+			if !vlanL2Fields[field] {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // keyReferences returns a key of db that still depends on the fully removed
 // key: a child in the same table, a key in another table named after it, or
 // a field that refers to it by name. Physical port names are present
@@ -152,7 +185,7 @@ func keyReferences(db vlanChangeDB, removed string) string {
 		}
 		otherTable, rest, _ := strings.Cut(key, "|")
 		segments := strings.Split(rest, "|")
-		if otherTable != table && slices.Contains(segments, name) {
+		if otherTable != table && slices.Contains(segments, name) && !interfaceParent(removed, key, db[key]) {
 			return key
 		}
 		if name == "default" {
@@ -167,6 +200,99 @@ func keyReferences(db vlanChangeDB, removed string) string {
 	return ""
 }
 
+// vlanMentionItem is one VLAN reference in a text: a name (vlan followed by
+// an optional separator and the number: Vlan100, intfVlan100, vlan-100,
+// vlan.100, vlan:100, vlan=100) or a bare number, either one alone or as the
+// low end of a range up to another number or name (100-200, 100..200,
+// 100:200, 100 - 200, Vlan100-200, Vlan100-Vlan200).
+var vlanMentionItem = regexp.MustCompile(`(?i)(vlan[ _.:=-]?)?([0-9]+)(?:\s*(?:-|\.\.|:)\s*(vlan[ _.:=-]?)?([0-9]+))?`)
+
+// vlanMentionAddresses are IPv4 and IPv6 addresses and MAC addresses, whose
+// numbers are not VLAN numbers.
+var vlanMentionAddresses = regexp.MustCompile(`[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:/[0-9]+)?|[0-9A-Fa-f]*(?::[0-9A-Fa-f]*){2,}(?:/[0-9]+)?`)
+
+// textMentionsVLAN reports whether s names VLAN id by name, or, with bare,
+// also by a bare number or range. Names are looked for in s as it is; bare
+// numbers only once addresses are taken out, and only as a token of their
+// own: not preceded by a letter or digit (Ethernet10 is not VLAN 10).
+func textMentionsVLAN(s string, id uint32, bare bool) bool {
+	return scanVLANMentions(s, id, false) || bare && scanVLANMentions(vlanMentionAddresses.ReplaceAllString(s, " "), id, true)
+}
+
+// scanVLANMentions is one pass of textMentionsVLAN: names only, or names and
+// bare numbers. A range names id when it holds id, and either end of it
+// names id on its own, also when the range is not one (Vlan10-2 or
+// Vlan10 - 3rd floor still name VLAN 10).
+func scanVLANMentions(s string, id uint32, bare bool) bool {
+	for _, m := range vlanMentionItem.FindAllStringSubmatchIndex(s, -1) {
+		named := m[2] >= 0
+		if !named {
+			if !bare {
+				continue
+			}
+			if start := m[0]; start > 0 {
+				if r := s[start-1]; r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' {
+					continue
+				}
+			}
+		}
+		low, err := strconv.ParseUint(s[m[4]:m[5]], 10, 64)
+		if err != nil {
+			continue
+		}
+		high := low
+		if m[8] >= 0 {
+			if high, err = strconv.ParseUint(s[m[8]:m[9]], 10, 64); err != nil {
+				high = low
+			}
+		}
+		want := uint64(id)
+		if low == want || high == want || low <= want && want <= high {
+			return true
+		}
+	}
+	return false
+}
+
+// vlanNonVLANFields are fields of the VLAN-named tables whose values are
+// never VLAN numbers, so a bare number in them (mtu 1500) is not read as
+// one. Names in them still count.
+var vlanNonVLANFields = map[string]bool{
+	"mtu": true, "admin_status": true, "autostate": true, "description": true, "alias": true, "mac": true,
+	"tagging_mode": true, "proxy_arp": true, "dhcp_servers": true, "dhcpv6_servers": true, "index": true,
+	"speed": true, "fec": true, "lanes": true, "priority": true, "cost": true, "path_cost": true,
+	"hello_time": true, "max_age": true, "forward_delay": true, "bridge_priority": true,
+}
+
+// vlanMentions returns the keys of db, sorted, that name VLAN id. Every key,
+// field name and value is searched for the VLAN's name in any of its forms
+// (vlanMentionItem), also as an end of a range. Bare numbers and ranges
+// ("10", "5,10,20", "[1-200]") count in the values of fields whose name says
+// VLAN or VID (vlan@, VLAN_ID, vlanid, pvid, vid), and in the key and every
+// value of a table whose name says VLAN. It errs on the side of naming too
+// much: a VLAN delete fails closed on every key it returns that is not the
+// operator's.
+func vlanMentions(db vlanChangeDB, id uint32) []string {
+	var out []string
+	for _, key := range slices.Sorted(maps.Keys(db)) {
+		table, rest, _ := strings.Cut(key, "|")
+		vlanTable := strings.Contains(strings.ToUpper(table), "VLAN")
+		mentions := textMentionsVLAN(key, id, false) || vlanTable && textMentionsVLAN(rest, id, true)
+		for field, value := range db[key] {
+			if mentions {
+				break
+			}
+			name := strings.ToLower(strings.TrimSuffix(field, "@"))
+			bare := strings.Contains(name, "vlan") || strings.HasSuffix(name, "vid") || vlanTable && !vlanNonVLANFields[name]
+			mentions = textMentionsVLAN(field, id, false) || textMentionsVLAN(value, id, bare)
+		}
+		if mentions {
+			out = append(out, key)
+		}
+	}
+	return out
+}
+
 // DeleteNetworkClaim deletes the owned configuration of every network
 // record of one claim and drops the records. Owned fields are those the
 // records created; adopted fields that existed before stay. It deletes
@@ -176,8 +302,21 @@ func keyReferences(db vlanChangeDB, removed string) string {
 // inside a transaction: the journal is updated before CONFIG_DB, so that a
 // rollback restores every field of the dropped records.
 //
-//nolint:gocyclo // Ordered safety-check sequence.
+// An error that only says the switch was busy (the network locks or a wait
+// for SONiC ran out of the apply time, an artifact operation holds its
+// reservation, SONiC has not caught up yet) wraps txn.ErrNotReady: the
+// transaction rolls back and applies the generation again, up to its
+// MaxNotReady, instead of latching it on the first attempt (#205).
 func (m *SonicAgent) DeleteNetworkClaim(ctx context.Context, kind, ownerID string) error {
+	err := m.deleteNetworkClaim(ctx, kind, ownerID)
+	if err != nil && !IsDeleteBlocked(err) && !errors.Is(err, txn.ErrNotReady) && networkNotReady(err) {
+		return fmt.Errorf("%w: %w", txn.ErrNotReady, err)
+	}
+	return err
+}
+
+//nolint:gocyclo // Ordered safety-check sequence.
+func (m *SonicAgent) deleteNetworkClaim(ctx context.Context, kind, ownerID string) error {
 	j, unlock, err := m.lockNetworkWriters(ctx)
 	if err != nil {
 		return err
