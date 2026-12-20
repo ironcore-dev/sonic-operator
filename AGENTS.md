@@ -22,12 +22,8 @@ SONiC switches, plus the agent that runs on each switch.
 | `test/vlab` | The virtual lab: SONiC-VS VMs, the scenarios and `run.sh`. See [test/vlab/README.md](test/vlab/README.md) |
 | `test/e2e` | Kind-based e2e tests |
 
-Active development happens on the integration branch **`feat/switchlet`**,
-not on `main`. Unless you are told otherwise, branch from
-`origin/feat/switchlet` and open pull requests against it.
-
-Merging into `feat/switchlet` does not close issues through `Fixes #N`.
-Close them by hand after the merge.
+Development happens on **`main`**. Unless you are told otherwise, branch from
+`origin/main` and open pull requests against it.
 
 ## Safety rules for switch-side changes
 
@@ -104,10 +100,10 @@ generated files together with the change that needs them.
 The lab in `test/vlab` runs the manager and real agents against SONiC-VS VMs.
 `.github/workflows/vlab.yml` runs it:
 
-- on pull requests to `main` and `feat/switchlet` that are **ready for
-  review**. Drafts are skipped, and so are pull requests that change only
-  Markdown files or `docs/`;
-- every night on `feat/switchlet`;
+- on pull requests to `main` that are **ready for review**. Drafts are
+  skipped, and so are pull requests that change only Markdown files or
+  `docs/`;
+- every night on `main`;
 - on demand.
 
 A run takes about 75–95 minutes.
@@ -132,8 +128,7 @@ A run takes about 75–95 minutes.
 
 - One topic per branch and pull request. Touch only the files the change
   needs.
-- Never force-push a shared branch, and never push directly to `main` or
-  `feat/switchlet`.
+- Never force-push a shared branch, and never push directly to `main`.
 - Never use a bare `git stash`: the stash is shared between worktrees. Use a
   WIP commit instead, or `git stash push -m <unique-tag>` and then apply and
   drop that entry by its SHA.

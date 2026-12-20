@@ -210,22 +210,20 @@ new file with a free number.
 ## CI
 
 `.github/workflows/vlab.yml` runs on `workflow_dispatch`, every night
-against `feat/switchlet`, and on pull requests to `main` and `feat/switchlet`
-that are ready for review. Draft pull requests are skipped, and so are pull
-requests that change only Markdown files or `docs/`. A new push cancels the
-run for the older head. It is not a required check. The inputs select the ref to test (empty: the ref the workflow
+against `main`, and on pull requests to `main` that are ready for review.
+Draft pull requests are skipped, and so are pull requests that change only
+Markdown files or `docs/`. A new push cancels the run for the older head. It
+is not a required check. The inputs select the ref to test (empty: the ref the workflow
 runs on), scenarios, the topology and a runner label, and whether a failure
 opens or updates the nightly failure issue. The ref must match
 `^[A-Za-z0-9._/-]+$`, and the runner is a choice (only `ubuntu-latest` for
 now). The checkout does not keep the token (`persist-credentials: false`), so
 the lab and scenario code of the tested ref cannot read it.
 
-GitHub runs a `schedule` only from the default branch's workflow files. Until
-this workflow is on `main`, `main`'s `vlab-nightly.yml` dispatches it on
-`feat/switchlet` every night with `report-failures`; remove that file once this
-one is on `main`. A failed nightly run fails, and its `report` job (the only
-job with `issues: write`) opens an issue titled `Nightly VLAB fails on
-feat/switchlet`, or comments on the open one, with the run's link and result.
+GitHub runs a `schedule` only from the default branch's workflow files, so
+the nightly runs from `main`. A failed nightly run fails, and its `report` job
+(the only job with `issues: write`) opens an issue titled `Nightly VLAB fails
+on main`, or comments on the open one, with the run's link and result.
 It also reports a lab job that hit its `timeout-minutes` or was cancelled,
 which GitHub reports as `cancelled` rather than `failure`.
 
