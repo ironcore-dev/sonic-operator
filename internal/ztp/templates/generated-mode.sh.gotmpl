@@ -107,13 +107,51 @@ install -d -m 0700 {{ shellQuote .Enrollment.Dir }}
 echo {{ shellQuote (printf "sonic-operator: no enrollment bootstrap: %s" .EnrollmentSkipped) }} >&2
 {{ end }}{{ if .Containers }}
 # containers
-{{ range .Containers }}if ! (
+{{ if .ConfigSaveLock }}# The host unit directory must be the agent's own. A missing one is created
+# root's and private. An existing one is used only when it is a directory (not
+# a link) of the script's user (root) and holds only the agent's files; one
+# with another mode is made private only when it is empty (but for the save
+# lock the hostname save above took) and has no special bit, as a container
+# runtime creates a missing bind-mount source. Anything
+# else (a home, a shared directory) is refused and left unchanged.
+sonic_operator_host_unit_dir() {
+  local dir="$1" owner mode entry
+  if [ -L "${dir}" ] || { [ -e "${dir}" ] && [ ! -d "${dir}" ]; }; then
+    echo "sonic-operator: host unit directory ${dir} exists and is not a directory; give the agent a directory of its own" >&2
+    return 1
+  fi
+  if [ -d "${dir}" ]; then
+    owner="$(stat -c %u -- "${dir}")" && mode="$(stat -c %a -- "${dir}")" || return 1
+    if [ "${owner}" != "$(id -u)" ]; then
+      echo "sonic-operator: host unit directory ${dir} is owned by uid ${owner}, not by root; give the agent a directory of its own (left unchanged)" >&2
+      return 1
+    fi
+    for entry in "${dir}"/* "${dir}"/.[!.]* "${dir}"/..?*; do
+      if [ ! -e "${entry}" ] && [ ! -L "${entry}" ]; then
+        continue
+      fi
+      case "${mode}:${entry##*/}" in
+        *:.config-save.lock | 700:.input-* | 700:sonic-operator-host-*) ;;
+        *)
+          echo "sonic-operator: host unit directory ${dir} (mode ${mode}) holds ${entry##*/}, which is not the agent's; give the agent a directory of its own (left unchanged)" >&2
+          return 1
+          ;;
+      esac
+    done
+    if [ "${#mode}" -gt 3 ]; then
+      echo "sonic-operator: host unit directory ${dir} has mode ${mode}; give the agent a directory of its own (left unchanged)" >&2
+      return 1
+    fi
+  fi
+  install -d -m 0700 -o root -g root -- "${dir}"
+}
+{{ end }}{{ range .Containers }}if ! (
 {{ if .InjectControlKubeconfig }}install -d -m 0700 /etc/sonic-operator/credentials &&
 install -d -m 0700 {{ shellQuote (printf "/etc/sonic-operator/credentials/%s" .Name) }} &&
 printf '%s' {{ shellQuote .EncodedControlKubeconfig }} | base64 -d >{{ shellQuote .ControlKubeconfigPath }} &&
 chown {{ .DockerUser }} {{ shellQuote .ControlKubeconfigPath }} &&
 chmod 0600 {{ shellQuote .ControlKubeconfigPath }} &&
-{{ end }}{{ if .HostUnitDir }}install -d -m 0700 -o root -g root {{ shellQuote .HostUnitDir }} &&
+{{ end }}{{ if .HostUnitDir }}sonic_operator_host_unit_dir {{ shellQuote .HostUnitDir }} &&
 {{ end }}docker pull {{ shellQuote .Image }} &&
 (docker rm -f {{ shellQuote .Name }} >/dev/null 2>&1 || true) &&
 docker run -d --name {{ shellQuote .Name }} --network host{{ if .HostPID }} --pid host{{ end }}{{ if .Privileged }} --privileged{{ end }} --restart unless-stopped{{ if .DockerUser }} --user {{ shellQuote .DockerUser }}{{ end }}{{ range .VolumeMounts }} -v {{ shellQuote . }}{{ end }}{{ if .InjectControlKubeconfig }} -e KUBECONFIG=/var/run/sonic-operator/control-kubeconfig -v {{ shellQuote (printf "%s:/var/run/sonic-operator/control-kubeconfig:ro" .ControlKubeconfigPath) }}{{ end }}{{ if .Entrypoint }} --entrypoint {{ shellQuote .Entrypoint }}{{ end }} {{ shellQuote .Image }}{{ range .Command }} {{ shellQuote . }}{{ end }}{{ range .Args }} {{ shellQuote . }}{{ end }}

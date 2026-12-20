@@ -3,10 +3,14 @@
 package ztp
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	networkingv1alpha1 "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/nativeprog"
 )
 
 func TestHostUnitDir(t *testing.T) {
@@ -54,5 +58,120 @@ func TestHostUnitDirRefusesSharedDirectories(t *testing.T) {
 	sw.Spec.Containers = []networkingv1alpha1.Container{{Name: "sonic-agent", Image: "agent", Args: []string{"-host-unit-dir", "/tmp"}}}
 	if _, err := renderGeneratedScript(sw, "/nonexistent/control-kubeconfig"); err == nil || !strings.Contains(err.Error(), "shared system directory") {
 		t.Errorf("rendered with /tmp: %v", err)
+	}
+}
+
+// A directory under /home, /etc or /root is refused, not only the exact
+// shared directories: with -host-unit-host-dir /home/admin the script would
+// make admin's home root's and private (kubermatic-labs/sonic-operator#209).
+func TestHostUnitDirRefusesHomes(t *testing.T) {
+	for _, args := range [][]string{
+		{"-host-unit-dir", "/units", "-host-unit-host-dir", "/home/admin"},
+		{"-host-unit-dir", "/home/admin"},
+		{"-host-unit-dir", "/root/units"},
+		{"-host-unit-dir", "/etc/sonic-operator/units"},
+	} {
+		if got, err := hostUnitDir(networkingv1alpha1.Container{Args: args}, nil); err == nil || !strings.Contains(err.Error(), "shared system directory") {
+			t.Errorf("%q: %q %v", args, got, err)
+		}
+	}
+	// The directory switches use today stays accepted.
+	if got, err := hostUnitDir(networkingv1alpha1.Container{Args: []string{"-host-unit-dir", "/var/lib/sonic-operator-host-units"}}, nil); err != nil || got != "/var/lib/sonic-operator-host-units" {
+		t.Errorf("default directory: %q %v", got, err)
+	}
+}
+
+// The script uses an existing host unit directory only when it is the
+// agent's own (the script's user's, holding only the agent's files) or an
+// empty directory a container runtime made; anything else is refused and left
+// unchanged (kubermatic-labs/sonic-operator#209).
+func TestGeneratedScriptHostUnitDirectoryCheck(t *testing.T) {
+	if _, err := exec.LookPath("stat"); err != nil {
+		t.Skip("stat not available")
+	}
+	for name, tc := range map[string]struct {
+		setup  func(t *testing.T, units string)
+		accept bool
+	}{
+		"missing": {func(*testing.T, string) {}, true},
+		"agent's own": {func(t *testing.T, units string) {
+			mkdir(t, units, 0o700)
+			writeFile(t, filepath.Join(units, nativeprog.ConfigSaveLock))
+			writeFile(t, filepath.Join(units, ".input-123"))
+			mkdir(t, filepath.Join(units, "sonic-operator-host-cfggen-ab.service"), 0o700)
+		}, true},
+		"empty, made by a container runtime": {func(t *testing.T, units string) { mkdir(t, units, 0o755) }, true},
+		"a home": {func(t *testing.T, units string) {
+			mkdir(t, units, 0o755)
+			writeFile(t, filepath.Join(units, ".bashrc"))
+		}, false},
+		"private with a foreign file": {func(t *testing.T, units string) {
+			mkdir(t, units, 0o700)
+			writeFile(t, filepath.Join(units, "notes"))
+		}, false},
+		"agent's files but mode 0755": {func(t *testing.T, units string) {
+			mkdir(t, units, 0o755)
+			writeFile(t, filepath.Join(units, ".input-123"))
+		}, false},
+		"sticky": {func(t *testing.T, units string) { mkdir(t, units, 0o777|os.ModeSticky) }, false},
+		"a link": {func(t *testing.T, units string) {
+			target := units + ".target"
+			mkdir(t, target, 0o755)
+			if err := os.Symlink(target, units); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		"a file": {func(t *testing.T, units string) { writeFile(t, units) }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			scriptPath, configDB := hostnameSaveScript(t, dir)
+			if err := os.WriteFile(configDB, []byte(`{}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			installed := filepath.Join(dir, "installed")
+			if err := os.WriteFile(filepath.Join(dir, "bin", "install"), []byte("#!/bin/sh\necho \"$@\" >>"+installed+"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			units := filepath.Join(dir, "units")
+			tc.setup(t, units)
+			var before os.FileInfo
+			if info, err := os.Lstat(units); err == nil {
+				before = info
+			}
+			out, err := hostnameSaveCommand(dir, scriptPath).CombinedOutput()
+			if err != nil {
+				t.Fatalf("script failed: %v: %s", err, out)
+			}
+			got, _ := os.ReadFile(installed)
+			if accepted := strings.Contains(string(got), units); accepted != tc.accept {
+				t.Errorf("accepted %v, want %v: install %q, output %s", accepted, tc.accept, got, out)
+			}
+			if !tc.accept {
+				if !strings.Contains(string(out), "host unit directory "+units) || !strings.Contains(string(out), "container sonic-agent failed") {
+					t.Errorf("output %s", out)
+				}
+				if info, err := os.Lstat(units); err != nil || info.Mode() != before.Mode() {
+					t.Errorf("directory changed: %v %v", info, err)
+				}
+			}
+		})
+	}
+}
+
+func mkdir(t *testing.T, p string, mode os.FileMode) {
+	t.Helper()
+	if err := os.Mkdir(p, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeFile(t *testing.T, p string) {
+	t.Helper()
+	if err := os.WriteFile(p, nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
