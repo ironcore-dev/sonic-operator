@@ -42,8 +42,9 @@
 # switches against a copy taken before the scenario, that the Fabric is gone
 # and that the labels are removed. It ignores TERM, INT, HUP and PIPE, writes
 # its report to stderr and to
-# ${VLAB_ARTIFACTS_DIR}/scenarios/staged-rollout-cleanup.log, and fails,
-# naming what is left and the manual steps, if anything is.
+# ${VLAB_ARTIFACTS_DIR}/scenarios/staged-rollout-cleanup.log, and, if
+# anything is left, writes one "LEFT ON ..." line per leftover and the manual
+# steps, and exits with VLAB_UNCLEAN_CODE (78), so run.sh stops the run.
 #
 # Needs the manager with --switchconfig-staged-rollout next to what
 # 040-brownfield-adoption needs (--enable-switchconfig-compiler
@@ -409,10 +410,16 @@ cleanup() {
     done
   fi
   if ((${#left[@]} > 0)); then
-    clog "left: ${left[*]}"
+    # One line per leftover, each with "LEFT ON ": run.sh stops the run on
+    # such a line, as on exit status VLAB_UNCLEAN_CODE.
+    local item
+    for item in "${left[@]}"; do
+      clog "LEFT ON ${item}"
+    done
     ((released)) || clog "manual step first: spec.rollout of Fabric ${FABRIC} was kept because the reverted revisions were not seen held. Check 'kubectl get switch ${leaf} ${spine} -o yaml' (status.pendingSwitchConfig) and the manager log until the compiler holds revisions compiled after the SwitchVRFs were deleted, before you remove spec.rollout"
     clog "manual steps: kubectl delete switchvrf -l vlab.sonic.k8c.io/scenario=090; kubectl patch switchinterface ${iface:-<leaf port>} --type merge -p '{\"spec\":{\"managementPolicy\":\"${iface_policy:-Observe}\",\"mtu\":${iface_mtu}}}'; kubectl patch fabric ${FABRIC} --type merge -p '{\"spec\":{\"rollout\":null}}'; kubectl label switch ${leaf} ${spine} ${FABRIC_LABEL}- ${CANARY_LABEL}-; kubectl delete fabric ${FABRIC}; wait until 'kubectl get switchconfig -n ${SC_NAMESPACE}' shows Applied equal to Generation; remove VRF|${VRF_A} and VRF|${VRF_B} from CONFIG_DB if they stay; compare /etc/sonic/config_db.json with ${SAVED_COPY} on a switch named above and 'sudo config save -y' once CONFIG_DB is right"
-    ((rc != 0)) || rc=1
+    clog "the lab is not clean; scenario exit status ${rc} becomes ${VLAB_UNCLEAN_CODE:-78}"
+    rc="${VLAB_UNCLEAN_CODE:-78}"
   elif [[ -n "${leaf_spec}" ]]; then
     clog "${leaf} and ${spine} are back on their SwitchConfig and saved configuration from before the scenario; Fabric ${FABRIC} and the labels are gone"
   fi
