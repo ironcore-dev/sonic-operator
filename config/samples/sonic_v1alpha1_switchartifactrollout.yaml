@@ -18,8 +18,9 @@ spec:
     selector:
       matchLabels:
         rollout.example.com/canary: "true"
-  # Required. Spines are released one at a time; a selector that matches no
-  # Switch suits a fabric without spines.
+  # Required and not empty ({} would match every Switch). Spines are released
+  # one at a time. For a fabric without spines, select a label no Switch
+  # carries, e.g. matchLabels: {sonic.k8c.io/no-spines: "true"}.
   spineSelector:
     matchLabels:
       role: spine

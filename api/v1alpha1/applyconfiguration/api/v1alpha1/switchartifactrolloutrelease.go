@@ -22,6 +22,12 @@ type SwitchArtifactRolloutReleaseApplyConfiguration struct {
 	// Message is, for a failure, what the API server reported; for a release
 	// in the batch that is not written yet, the last write error.
 	Message *string `json:"message,omitempty"`
+	// Written is set, for a release in the batch, once the rollout has seen
+	// its SwitchArtifact carry it. A written release whose SwitchArtifact is
+	// deleted may still be in flight on the switch: it is waited for until
+	// the progress deadline, and no rollout or SwitchArtifact changes a
+	// switch of its group until then.
+	Written *bool `json:"written,omitempty"`
 }
 
 // SwitchArtifactRolloutReleaseApplyConfiguration constructs a declarative configuration of the SwitchArtifactRolloutRelease type for use with
@@ -75,5 +81,13 @@ func (b *SwitchArtifactRolloutReleaseApplyConfiguration) WithReason(value string
 // If called multiple times, the Message field is set to the value of the last call.
 func (b *SwitchArtifactRolloutReleaseApplyConfiguration) WithMessage(value string) *SwitchArtifactRolloutReleaseApplyConfiguration {
 	b.Message = &value
+	return b
+}
+
+// WithWritten sets the Written field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Written field is set to the value of the last call.
+func (b *SwitchArtifactRolloutReleaseApplyConfiguration) WithWritten(value bool) *SwitchArtifactRolloutReleaseApplyConfiguration {
+	b.Written = &value
 	return b
 }

@@ -16,6 +16,19 @@ const (
 	// SwitchArtifactRolloutRevisionAnnotation is the rollout revision a
 	// SwitchArtifact was last written with.
 	SwitchArtifactRolloutRevisionAnnotation = "sonic.k8c.io/artifact-rollout-revision"
+	// SwitchArtifactSpineAnnotation, set to "true", marks the SwitchArtifact
+	// of a spine. A rollout sets it when it writes the SwitchArtifact of a
+	// switch that the spineSelector of any rollout matches. The spine and
+	// MLAG gate takes the switch as a spine while any of its SwitchArtifacts
+	// carries it, whatever the selectors say now: a rollout that is edited or
+	// deleted while its spine is changing does not release another spine.
+	SwitchArtifactSpineAnnotation = "sonic.k8c.io/artifact-spine"
+	// SwitchArtifactMLAGGroupAnnotation lists, comma-separated in name order,
+	// the switch of a SwitchArtifact and its MLAG peers. A rollout sets it
+	// from the SwitchMLAG objects when it writes the SwitchArtifact. The gate
+	// takes the switches it lists as MLAG peers, also when the SwitchMLAG is
+	// gone.
+	SwitchArtifactMLAGGroupAnnotation = "sonic.k8c.io/artifact-mlag-group"
 )
 
 // Phases of a SwitchArtifactRollout.
@@ -38,6 +51,9 @@ const (
 	ArtifactRolloutReasonHeld             = "Held"
 	ArtifactRolloutReasonUnconverged      = "Unconverged"
 	ArtifactRolloutReasonComplete         = "Complete"
+	// ArtifactRolloutReasonInvalidSpec is the reason of a Degraded rollout
+	// whose spec cannot be applied (an invalid selector).
+	ArtifactRolloutReasonInvalidSpec = "InvalidSpec"
 	// ArtifactRolloutFailureRolledBack is the reason of a failure whose
 	// switch rolled back the declaration it was released with.
 	ArtifactRolloutFailureRolledBack = "RolledBack"
@@ -126,14 +142,19 @@ type SwitchArtifactRolloutSpec struct {
 	// +optional
 	Stages []SwitchArtifactRolloutStage `json:"stages,omitempty"`
 	// SpineSelector selects the spines among all Switches, selected by this
-	// rollout or not. It is required; a selector that matches no Switch
-	// suits a fabric without spines. A switch is taken as a spine when the
-	// spineSelector of any SwitchArtifactRollout in the cluster matches it,
-	// so that all rollouts agree. At most one spine is released per batch,
-	// and none while a SwitchArtifact of another spine, of any owner, has
-	// not been confirmed or rolled back. The two members of an MLAG pair
-	// (from SwitchMLAG objects) are handled the same way.
+	// rollout or not. It is required and must not be empty: an empty
+	// selector matches every Switch. For a fabric without spines, select a
+	// label no Switch carries, for example
+	// matchLabels: {sonic.k8c.io/no-spines: "true"}. A switch is taken as a
+	// spine when the spineSelector of any SwitchArtifactRollout in the
+	// cluster matches it, so that all rollouts agree, or when one of its
+	// SwitchArtifacts carries sonic.k8c.io/artifact-spine=true. At most one
+	// spine is released per batch, and none while a SwitchArtifact of another
+	// spine, of any owner, has not been confirmed or rolled back. The two
+	// members of an MLAG pair (from SwitchMLAG objects, and from the
+	// sonic.k8c.io/artifact-mlag-group annotation) are handled the same way.
 	// +required
+	// +kubebuilder:validation:XValidation:rule="(has(self.matchLabels) && size(self.matchLabels) > 0) || (has(self.matchExpressions) && size(self.matchExpressions) > 0)",message="spineSelector must not be empty: an empty selector matches every Switch; for a fabric without spines select a label no Switch carries"
 	SpineSelector *metav1.LabelSelector `json:"spineSelector"`
 	// PauseOnFailure pauses the rollout when a switch rolls back the
 	// declaration it was released with, or its SwitchArtifact cannot be
@@ -189,6 +210,13 @@ type SwitchArtifactRolloutRelease struct {
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Message string `json:"message,omitempty"`
+	// Written is set, for a release in the batch, once the rollout has seen
+	// its SwitchArtifact carry it. A written release whose SwitchArtifact is
+	// deleted may still be in flight on the switch: it is waited for until
+	// the progress deadline, and no rollout or SwitchArtifact changes a
+	// switch of its group until then.
+	// +optional
+	Written bool `json:"written,omitempty"`
 }
 
 type SwitchArtifactRolloutStatus struct {

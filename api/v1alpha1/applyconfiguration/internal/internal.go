@@ -919,6 +919,9 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: switch
       type:
         scalar: string
+    - name: written
+      type:
+        scalar: boolean
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchArtifactRolloutSpec
   map:
     fields:

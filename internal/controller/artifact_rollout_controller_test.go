@@ -11,6 +11,7 @@ import (
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -622,7 +623,7 @@ func TestArtifactRolloutWaitsForSwitchArtifactWithoutSwitch(t *testing.T) {
 	l := newRolloutLab(t, ro, ghost, rolloutSwitch("sw-1", nil))
 	got := l.step()
 	expectPhase(t, got, api.ArtifactRolloutPaused, api.ArtifactRolloutReasonBlocked)
-	if !strings.Contains(got.Status.Message, "waits for gone (SwitchArtifact elsewhere/ghost)") || len(l.children()) != 1 {
+	if !strings.Contains(got.Status.Message, "waits for gone: Switch gone does not exist; delete the SwitchArtifact elsewhere/ghost once the device is gone") || len(l.children()) != 1 {
 		t.Fatalf("message %q children %d", got.Status.Message, len(l.children()))
 	}
 	g := l.children()["gone"]
@@ -633,4 +634,75 @@ func TestArtifactRolloutWaitsForSwitchArtifactWithoutSwitch(t *testing.T) {
 	if b := batchSwitches(l.step()); !reflect.DeepEqual(b, []string{"sw-1"}) {
 		t.Fatalf("batch %v", b)
 	}
+}
+
+// #211 item 9: the switch's refusal, not only the deadline, is in the status.
+func TestArtifactRolloutReportsTheRefusalOfTheSwitch(t *testing.T) {
+	ro := newRollout(rolloutTemplate(binA))
+	l := newRolloutLab(t, ro, rolloutSwitch("sw-1", nil), rolloutSwitch("sw-2", nil))
+	l.step()
+	c := l.children()["sw-1"]
+	c.Status.ObservedGeneration = c.Generation
+	c.Status.RecoveryPhase = "Unknown"
+	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: "Blocked", Message: "removing owned artifact slots is unsupported", ObservedGeneration: c.Generation})
+	if err := l.c.Status().Update(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	got := l.step()
+	if !strings.Contains(got.Status.Message, "removing owned artifact slots is unsupported") {
+		t.Fatalf("batch message %q does not carry the refusal", got.Status.Message)
+	}
+	l.now = l.now.Add(time.Hour)
+	got = l.step()
+	expectPhase(t, got, api.ArtifactRolloutPaused, api.ArtifactRolloutReasonDeadlineExceeded)
+	if !strings.Contains(got.Status.Message, "removing owned artifact slots is unsupported") {
+		t.Fatalf("deadline message %q does not carry the refusal", got.Status.Message)
+	}
+}
+
+// #211 item 5: an invalid spec is reported, and does not end a pause.
+func TestArtifactRolloutInvalidSpecIsDegradedAndKeepsThePause(t *testing.T) {
+	ro := newRollout(rolloutTemplate(binA))
+	l := newRolloutLab(t, ro, rolloutSwitch("sw-1", nil), rolloutSwitch("sw-2", nil))
+	l.step()
+	l.play("sw-1", "RolledBack")
+	got := l.step()
+	expectPhase(t, got, api.ArtifactRolloutPaused, api.ArtifactRolloutReasonFailed)
+	paused := got.Status.Message
+
+	l.editRollout(func(ro *api.SwitchArtifactRollout) {
+		ro.Spec.Selector = metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "fleet", Operator: "Near"}}}
+	})
+	got = l.step()
+	if got.Status.Phase != api.ArtifactRolloutDegraded || !strings.Contains(got.Status.Message, "spec.selector") || !strings.Contains(got.Status.Message, paused) {
+		t.Fatalf("invalid spec reported as %s/%s %q", got.Status.Phase, got.Status.Reason, got.Status.Message)
+	}
+	if got.Status.ObservedGeneration != got.Generation {
+		t.Fatalf("observed generation %d of %d", got.Status.ObservedGeneration, got.Generation)
+	}
+
+	// Fixed: still paused by the failure, and nothing else is released.
+	l.editRollout(func(ro *api.SwitchArtifactRollout) {
+		ro.Spec.Selector = metav1.LabelSelector{MatchLabels: map[string]string{"fleet": "yes"}}
+	})
+	got = l.step()
+	expectPhase(t, got, api.ArtifactRolloutPaused, api.ArtifactRolloutReasonFailed)
+	if got.Status.Message != paused {
+		t.Fatalf("pause message %q, want %q", got.Status.Message, paused)
+	}
+	if l.children()["sw-2"] != nil {
+		t.Fatal("released past the failure after an invalid spec")
+	}
+
+	// Not paused: an invalid spec reads InvalidSpec. (A resume in the same
+	// edit as an invalid spec is not taken: the step does not run.)
+	l.editRollout(func(ro *api.SwitchArtifactRollout) { ro.Spec.Resume = "1" })
+	if b := batchSwitches(l.step()); !reflect.DeepEqual(b, []string{"sw-2"}) {
+		t.Fatalf("batch after resume %v", b)
+	}
+	l.editRollout(func(ro *api.SwitchArtifactRollout) {
+		ro.Spec.SpineSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "role", Operator: "Near"}}}
+	})
+	got = l.step()
+	expectPhase(t, got, api.ArtifactRolloutDegraded, api.ArtifactRolloutReasonInvalidSpec)
 }

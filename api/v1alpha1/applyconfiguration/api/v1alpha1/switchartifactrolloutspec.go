@@ -33,13 +33,17 @@ type SwitchArtifactRolloutSpecApplyConfiguration struct {
 	// Within a stage, switches are released in name order.
 	Stages []SwitchArtifactRolloutStageApplyConfiguration `json:"stages,omitempty"`
 	// SpineSelector selects the spines among all Switches, selected by this
-	// rollout or not. It is required; a selector that matches no Switch
-	// suits a fabric without spines. A switch is taken as a spine when the
-	// spineSelector of any SwitchArtifactRollout in the cluster matches it,
-	// so that all rollouts agree. At most one spine is released per batch,
-	// and none while a SwitchArtifact of another spine, of any owner, has
-	// not been confirmed or rolled back. The two members of an MLAG pair
-	// (from SwitchMLAG objects) are handled the same way.
+	// rollout or not. It is required and must not be empty: an empty
+	// selector matches every Switch. For a fabric without spines, select a
+	// label no Switch carries, for example
+	// matchLabels: {sonic.k8c.io/no-spines: "true"}. A switch is taken as a
+	// spine when the spineSelector of any SwitchArtifactRollout in the
+	// cluster matches it, so that all rollouts agree, or when one of its
+	// SwitchArtifacts carries sonic.k8c.io/artifact-spine=true. At most one
+	// spine is released per batch, and none while a SwitchArtifact of another
+	// spine, of any owner, has not been confirmed or rolled back. The two
+	// members of an MLAG pair (from SwitchMLAG objects, and from the
+	// sonic.k8c.io/artifact-mlag-group annotation) are handled the same way.
 	SpineSelector *v1.LabelSelectorApplyConfiguration `json:"spineSelector,omitempty"`
 	// PauseOnFailure pauses the rollout when a switch rolls back the
 	// declaration it was released with, or its SwitchArtifact cannot be

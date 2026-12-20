@@ -43,6 +43,19 @@ type ArtifactReconciler struct {
 // +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchartifacts,verbs=get;list;watch
 // +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchartifacts/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=configmaps;secrets,verbs=get
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switches;switchmlags;switchartifactrollouts,verbs=get;list;watch
+
+// artifactReasonWaitingForGroup is the reason of the conditions of a
+// SwitchArtifact whose staging waits for another member of its spine or MLAG
+// group. It also tells the gate of the other members that this one is not
+// changing its switch (see artifactGroupWait).
+const artifactReasonWaitingForGroup = "WaitingForGroup"
+
+// artifactGroupWait is the error of a SwitchArtifact whose staging waits for
+// another member of its group.
+type artifactGroupWait struct{ why string }
+
+func (e *artifactGroupWait) Error() string { return e.why }
 
 func (r *ArtifactReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).For(&api.SwitchArtifact{}).
@@ -78,6 +91,16 @@ func (r *ArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 			// A definite refusal, not an error: retried slowly.
 			retErr, result = nil, ctrl.Result{RequeueAfter: switchletRefusalRetry}
 		}
+		var wait *artifactGroupWait
+		waiting := errors.As(retErr, &wait)
+		if waiting {
+			// Not an error: retried at the poll interval. The switch is
+			// not changing for this SwitchArtifact, and it must not look
+			// confirmed to the gates of the others either.
+			retErr, result = nil, ctrl.Result{RequeueAfter: 15 * time.Second}
+			obj.Status.RecoveryPhase = "Unknown"
+			obj.Status.ConfigurationVerified, obj.Status.RuntimeVerified, obj.Status.PersistenceVerified = false, false, false
+		}
 		ready := !isRefusal && retErr == nil && obj.Spec.ManagementPolicy == "Manage" && obj.Status.ConfigurationVerified && obj.Status.RuntimeVerified && obj.Status.PersistenceVerified && obj.Status.RecoveryPhase == "Confirmed"
 		for _, c := range []struct {
 			name string
@@ -90,6 +113,8 @@ func (r *ArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 			reason, message := "Reconciling", "Declared artifact lifecycle verification"
 			if isRefusal {
 				reason, message = networkReasonSwitchletRefusesPush, truncateMessage(refused)
+			} else if waiting {
+				reason, message = artifactReasonWaitingForGroup, truncateMessage(wait.why)
 			} else if retErr != nil {
 				reason, message = "Blocked", artifactBlockedMessage(retErr)
 			} else if c.ok {
@@ -253,6 +278,11 @@ func (r *ArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 	if current.Configuration && current.Runtime && current.Persistence && current.Phase == "Confirmed" && current.Identity == bundle.Identity() {
 		return result, nil
 	}
+	// The switch is not changing for this SwitchArtifact, and staging would
+	// change it: the same spine and MLAG gate as a rollout's release.
+	if err := r.checkArtifactGroup(ctx, obj); err != nil {
+		return result, err
+	}
 	if err := freshInputs(ctx); err != nil {
 		return result, err
 	}
@@ -308,7 +338,83 @@ func (r *ArtifactReconciler) checkArtifactClaims(ctx context.Context, obj *api.S
 			return fmt.Errorf("conflicting artifact bundle owner")
 		}
 	}
+	// The agent's TLS pair is per switch: a Secret that declares it for
+	// another switch would give both switches the same identity.
+	if obj.Spec.ManagementPolicy == "Manage" {
+		mine := agentTLSSecrets(obj)
+		for i := range claims.Items {
+			other := &claims.Items[i]
+			if other.UID == obj.UID || other.Spec.SwitchName == obj.Spec.SwitchName {
+				continue
+			}
+			for key, uid := range agentTLSSecrets(other) {
+				if _, same := mine[key]; !same && !mapHasValue(mine, uid) {
+					continue
+				}
+				return fmt.Errorf("agent TLS Secret %s is also declared for switch %s by SwitchArtifact %s/%s; each switch needs its own TLS pair", key, other.Spec.SwitchName, other.Namespace, other.Name)
+			}
+		}
+	}
 	return nil
+}
+
+// agentTLSSecrets returns the Secrets of the agent's TLS pair a SwitchArtifact
+// declares: UID by "namespace/name".
+func agentTLSSecrets(a *api.SwitchArtifact) map[string]string {
+	out := map[string]string{}
+	for _, f := range a.Spec.Files {
+		if f.Slot != "AgentCertificate" && f.Slot != "AgentKey" {
+			continue
+		}
+		for _, c := range f.Chunks {
+			if c.Kind == "Secret" {
+				out[a.Namespace+"/"+c.Name] = c.UID
+			}
+		}
+	}
+	return out
+}
+
+func mapHasValue(m map[string]string, v string) bool {
+	if v == "" {
+		return false
+	}
+	for _, x := range m {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// checkArtifactGroup applies the spine and MLAG gate of the
+// SwitchArtifactRollout to staging, for every SwitchArtifact, hand-written or
+// not: the SwitchArtifact waits while a SwitchArtifact of another member of
+// its groups may be changing its switch. Two that wait for each other at the
+// same time go in "namespace/name" order: one that waits records it
+// (artifactReasonWaitingForGroup), and a SwitchArtifact with a lower key
+// does not wait for it.
+func (r *ArtifactReconciler) checkArtifactGroup(ctx context.Context, obj *api.SwitchArtifact) error {
+	groups, err := readArtifactGroups(ctx, r.APIReader, time.Now(), nil)
+	if err != nil {
+		return fmt.Errorf("artifact spine and MLAG groups unavailable")
+	}
+	key := obj.Namespace + "/" + obj.Name
+	yield := func(a *api.SwitchArtifact) bool {
+		return artifactWaitingForGroup(a) && key < a.Namespace+"/"+a.Name
+	}
+	if why := groups.waitFor(obj.Spec.SwitchName, nil, yield); why != "" {
+		return &artifactGroupWait{why: "staging " + why}
+	}
+	return nil
+}
+
+// artifactWaitingForGroup is true when the artifact controller held the
+// SwitchArtifact's current generation back at the gate, which it does only
+// while the switch is not changing for it.
+func artifactWaitingForGroup(a *api.SwitchArtifact) bool {
+	c := meta.FindStatusCondition(a.Status.Conditions, "Ready")
+	return c != nil && c.Reason == artifactReasonWaitingForGroup && c.ObservedGeneration == a.Generation && a.Status.ObservedGeneration == a.Generation
 }
 
 // confirmedEarlierGeneration returns the declaration under the last confirmed
