@@ -617,7 +617,39 @@ removed, and so is the marker of another request of the same generation, whose
 denial would otherwise take back the access that certificate uses. Before it
 takes a generation back, the approver also checks without its cache that no
 other request of the switch's identity at that generation has, or may still
-get, a certificate; if one does, only the marker is removed. Only the
+get, a certificate; if one does, only the marker is removed. The switch's
+renewal request `sonic-switch-renewal-<name>` from that identity counts as
+well, in any state: kube-apiserver sets its requester from the switch's
+client certificate, so it shows that a certificate of the generation is in
+use even after kube's CSR cleaner removed the issued enrollment request (an
+hour after issuing), as after an outage of the approver of more than an
+hour. This relies on only the switch's client certificate (or a cluster
+admin impersonating it) being able to authenticate as a user `switch:*`
+in the group `sonic-operator:switches`. An OIDC or webhook authenticator
+configured without a username prefix could issue such a user name to
+someone else, whose renewal request would then keep a withdrawn generation
+enrolled; prefix the user names of such authenticators. If the cleaner
+removed the renewal request too, nothing shows the
+certificate any more and the generation is taken back: the switch's
+certificate loses its access until the switch enrolls again. A request can also be approved and issued between that check
+and the status write that takes the generation back: the approver checks
+again after the write and, before it removes any access, records the
+generation again if such a request shows up, raising an
+`EnrollmentGrantRestored` event. If this second check fails (kube-apiserver
+unavailable, for example), it is retried for a few seconds; if it still
+fails, the withdrawal stands and an `EnrollmentGrantRecheckFailed` warning
+says so: if the switch uses a certificate of that generation, reopen its
+enrollment window (`spec.enrollment.reopenWindow`) so that it enrolls
+again. One approved after the second
+check is granted by its own reconcile, which records the generation and
+writes the access again; the switch access controller may remove the access
+for that moment in between. The opposite case is kept on purpose: when
+another request of the generation is approved but the signer has not issued
+it yet, the generation stays and only the marker goes; if the signer then
+fails that request, the generation stays enrolled with a Role and
+RoleBinding that no certificate uses (stale state, never extra access, as
+above) until the switch's next enrollment or a bump of
+`spec.provisioningGeneration`. Only the
 request's `Subject.CommonName` counts as the identity it asks for, as for
 kube-apiserver. When a later request of the generation is granted while the
 marker names a request that no longer exists, the marker is removed rather
