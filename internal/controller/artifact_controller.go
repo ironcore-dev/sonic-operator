@@ -54,19 +54,19 @@ type ArtifactReconciler struct {
 const artifactReasonWaitingForGroup = "WaitingForGroup"
 
 // artifactStagingGate serializes the gate checks of the workers of this
-// manager, and guards artifactPassed. The gate relies on a single active
-// manager, as the SwitchArtifactRollout controller does.
+// manager, and guards artifactMarked.
 var artifactStagingGate sync.Mutex
 
-// artifactPassed holds the SwitchArtifacts, by UID, that passed the gate in
-// this manager and whose stored status may still carry the WaitingForGroup
-// marker of an earlier pass: the status is written only when the pass ends,
-// after the stage call. No gate yields to one of them. An entry is dropped
-// once a status write of the SwitchArtifact succeeds, which replaces the
-// marker. Kept in memory rather than written as a status marker before the
-// stage call, so that staging adds no write between the declaration read and
-// the stage call.
-var artifactPassed = map[types.UID]bool{}
+// artifactMarked holds the SwitchArtifacts, by UID, whose WaitingForGroup
+// marker this process wrote, and that have not passed the gate since. The
+// tie-break yields only to these: a stored marker this process did not
+// write may be stale (another worker, or a process that stopped between a
+// stage call and its status write, may have staged since), so it counts as
+// changing. After a restart nothing is yielded to until markers are written
+// again; by then a SwitchArtifact whose candidate is in flight observed it
+// and wrote a status that is not waiting. Two that wait for each other both
+// write markers, and the one first in namespace/name order goes first.
+var artifactMarked = map[types.UID]bool{}
 
 // artifactGroupWait is the error of a SwitchArtifact whose staging waits for
 // another member of its group.
@@ -140,10 +140,15 @@ func (r *ArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 			meta.SetStatusCondition(&obj.Status.Conditions, metav1.Condition{Type: c.name, Status: state, Reason: reason, Message: message, ObservedGeneration: obj.Generation})
 		}
 		patchErr := r.Status().Patch(ctx, obj, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))
-		if patchErr == nil && !waiting {
-			// The stored status no longer reads WaitingForGroup.
+		if patchErr == nil {
+			// The stored status is this pass's: a marker this process
+			// wrote, or none.
 			artifactStagingGate.Lock()
-			delete(artifactPassed, obj.UID)
+			if waiting {
+				artifactMarked[obj.UID] = true
+			} else {
+				delete(artifactMarked, obj.UID)
+			}
 			artifactStagingGate.Unlock()
 		}
 		retErr = errors.Join(retErr, patchErr)
@@ -308,15 +313,23 @@ func (r *ArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 	if err := r.checkAgentTLSUnique(ctx, obj); err != nil {
 		return result, err
 	}
-	// The same spine and MLAG gate as a rollout's release, and the record
-	// that this SwitchArtifact passed it, under one lock: see artifactPassed.
+	// The same spine and MLAG gate as a rollout's release, under one lock
+	// with the markers it yields to: see artifactMarked.
 	if err := r.enterStaging(ctx, obj); err != nil {
 		return result, err
 	}
 	if err := freshInputs(ctx); err != nil {
 		return result, err
 	}
-	staged, err := freshConnection.ArtifactFresh(ctx, artifact.Request{Operation: "stage", Bundle: bundle}, freshInputs)
+	// The TLS check again at the stage call's own admission, as the other
+	// inputs are.
+	stageFresh := func(ctx context.Context) error {
+		if err := freshInputs(ctx); err != nil {
+			return err
+		}
+		return r.checkAgentTLSUnique(ctx, original)
+	}
+	staged, err := freshConnection.ArtifactFresh(ctx, artifact.Request{Operation: "stage", Bundle: bundle}, stageFresh)
 	if err != nil {
 		return result, err
 	}
@@ -441,7 +454,7 @@ func (r *ArtifactReconciler) checkArtifactGroup(ctx context.Context, obj *api.Sw
 	key := obj.Namespace + "/" + obj.Name
 	// Called with artifactStagingGate held.
 	yield := func(a *api.SwitchArtifact) bool {
-		return artifactWaitingForGroup(a) && key < a.Namespace+"/"+a.Name && !artifactPassed[a.UID]
+		return artifactWaitingForGroup(a) && key < a.Namespace+"/"+a.Name && artifactMarked[a.UID]
 	}
 	if why := groups.waitFor(obj.Spec.SwitchName, nil, yield); why != "" {
 		return &artifactGroupWait{why: "staging " + why}
@@ -449,16 +462,15 @@ func (r *ArtifactReconciler) checkArtifactGroup(ctx context.Context, obj *api.Sw
 	return nil
 }
 
-// enterStaging runs the gate and, when it passes, records that the
-// SwitchArtifact passed it before the lock is released.
+// enterStaging runs the gate. Whatever the outcome, no other SwitchArtifact
+// yields to this one until it writes a new marker: when the gate passes it
+// is about to change its switch, and when it fails its marker is written at
+// the end of the pass, if the status write succeeds.
 func (r *ArtifactReconciler) enterStaging(ctx context.Context, obj *api.SwitchArtifact) error {
 	artifactStagingGate.Lock()
 	defer artifactStagingGate.Unlock()
-	if err := r.checkArtifactGroup(ctx, obj); err != nil {
-		return err
-	}
-	artifactPassed[obj.UID] = true
-	return nil
+	delete(artifactMarked, obj.UID)
+	return r.checkArtifactGroup(ctx, obj)
 }
 
 // artifactWaitingForGroup is true when the artifact controller held the

@@ -3,6 +3,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"io"
 	"slices"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -31,10 +33,15 @@ type gateSwitches struct {
 	awaiting map[string]bool
 	block    map[string]chan struct{}
 	entered  map[string]chan struct{}
+	// onStage runs during a stage call of the switch, without the lock; an
+	// error fails the call after the candidate was staged or not (stagedOK).
+	onStage  map[string]func() error
+	stagedOK map[string]bool
 }
 
 func newGateSwitches() *gateSwitches {
-	return &gateSwitches{staged: map[string]string{}, awaiting: map[string]bool{}, block: map[string]chan struct{}{}, entered: map[string]chan struct{}{}}
+	return &gateSwitches{staged: map[string]string{}, awaiting: map[string]bool{}, block: map[string]chan struct{}{}, entered: map[string]chan struct{}{},
+		onStage: map[string]func() error{}, stagedOK: map[string]bool{}}
 }
 
 // gateAgentFake is a switch whose candidates stay staged until confirmed.
@@ -71,6 +78,18 @@ func (f *gateAgentFake) Artifact(_ context.Context, q artifact.Request) (*artifa
 		f.sws.mu.Unlock()
 		<-b
 		f.sws.mu.Lock()
+	}
+	if hook := f.sws.onStage[f.sw]; hook != nil {
+		delete(f.sws.onStage, f.sw)
+		f.sws.mu.Unlock()
+		err := hook()
+		f.sws.mu.Lock()
+		if err != nil {
+			if f.sws.stagedOK[f.sw] {
+				f.sws.staged[f.sw] = q.Bundle.Identity()
+			}
+			return nil, err
+		}
 	}
 	f.sws.staged[f.sw] = q.Bundle.Identity()
 	return &artifact.Result{Phase: "Staged", Identity: q.Bundle.Identity()}, nil
@@ -376,5 +395,129 @@ var _ = Describe("SwitchArtifact staging gates", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(calls).To(ContainElement("confirm"))
 		Expect(calls).NotTo(ContainElement("stage"))
+	})
+
+	// touch changes the SwitchArtifact without changing its generation, so
+	// that a status patch read before it conflicts.
+	touch := func(a *api.SwitchArtifact) {
+		GinkgoHelper()
+		got := &api.SwitchArtifact{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(a), got)).To(Succeed())
+		if got.Labels == nil {
+			got.Labels = map[string]string{}
+		}
+		got.Labels["touched"] = time.Now().Format("150405.000000000")
+		Expect(k8sClient.Update(ctx, got)).To(Succeed())
+	}
+	// restart drops what this process remembers, as a new manager process
+	// or a new leader starts without it.
+	restart := func() {
+		artifactStagingGate.Lock()
+		artifactMarked = map[types.UID]bool{}
+		artifactStagingGate.Unlock()
+	}
+
+	// Re-review of #220, N1: a process stops after a stage call reached the
+	// switch and before its status write; the next process must not yield
+	// to the stale WaitingForGroup marker it finds.
+	It("does not yield to a waiting marker left by a process that stopped while staging", func() {
+		spines("artifact-gate-h", "spine-h")
+		newSwitch("ag-h-spine-1", map[string]string{"artifact-gate-role": "spine-h"})
+		newSwitch("ag-h-spine-2", map[string]string{"artifact-gate-role": "spine-h"})
+		x := newArtifact("ag-h-1", "ag-h-spine-1", false)
+		y := newArtifact("ag-h-2", "ag-h-spine-2", false)
+		bind(x)
+		bind(y)
+		setPhase(x, "AwaitingConfirmation")
+		_, ready, err := reconcile(y)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ready.Reason).To(Equal(artifactReasonWaitingForGroup))
+		setPhase(x, "Confirmed")
+
+		// Y's stage reaches the switch; the process stops before the status
+		// write (simulated: the write conflicts and the memory is lost).
+		switches.mu.Lock()
+		switches.onStage["ag-h-spine-2"] = func() error {
+			touch(y)
+			restart()
+			return ctx.Err() // the stage call itself succeeds
+		}
+		switches.mu.Unlock()
+		calls, _, err := reconcile(y)
+		Expect(calls).To(ContainElement("stage"))
+		Expect(err).To(HaveOccurred(), "the status write must have failed")
+		restart()
+		got := &api.SwitchArtifact{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(y), got)).To(Succeed())
+		Expect(artifactWaitingForGroup(got)).To(BeTrue(), "the stale marker is stored")
+
+		// The new process: X is edited, and is first in name order.
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(x), x)).To(Succeed())
+		x.Spec.Baseline = "base-2"
+		Expect(k8sClient.Update(ctx, x)).To(Succeed())
+		calls, ready, err = reconcile(x)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(calls).NotTo(ContainElement("stage"), "two spines staged at once")
+		Expect(ready.Reason).To(Equal(artifactReasonWaitingForGroup))
+
+		// Y observes its candidate in flight and writes a status that is not
+		// waiting; X keeps waiting for it.
+		calls, ready, err = reconcile(y)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(calls).NotTo(ContainElement("stage"))
+		Expect(ready.Reason).NotTo(Equal(artifactReasonWaitingForGroup))
+		calls, _, err = reconcile(x)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(calls).NotTo(ContainElement("stage"))
+	})
+
+	// Re-review of #220, N2: a pass that fails after the gate, and whose
+	// status write fails too, must not leave two SwitchArtifacts waiting for
+	// each other.
+	It("does not deadlock after a pass fails between the gate and its status write", func() {
+		spines("artifact-gate-i", "spine-i")
+		newSwitch("ag-i-spine-1", map[string]string{"artifact-gate-role": "spine-i"})
+		newSwitch("ag-i-spine-2", map[string]string{"artifact-gate-role": "spine-i"})
+		low := newArtifact("ag-i-1", "ag-i-spine-1", false)
+		high := newArtifact("ag-i-2", "ag-i-spine-2", false)
+		bind(low)
+		bind(high)
+		setPhase(low, "AwaitingConfirmation")
+		_, ready, err := reconcile(high)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ready.Reason).To(Equal(artifactReasonWaitingForGroup))
+		setPhase(low, "Confirmed")
+
+		// High passes the gate; its stage fails without reaching the switch,
+		// and its status write conflicts: the stored status still waits.
+		switches.mu.Lock()
+		switches.onStage["ag-i-spine-2"] = func() error {
+			touch(high)
+			return errors.New("connection reset")
+		}
+		switches.mu.Unlock()
+		_, _, err = reconcile(high)
+		Expect(err).To(HaveOccurred())
+
+		// Low changes again: both want to stage.
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(low), low)).To(Succeed())
+		low.Spec.Baseline = "base-2"
+		Expect(k8sClient.Update(ctx, low)).To(Succeed())
+		staged := func(a *api.SwitchArtifact) bool {
+			GinkgoHelper()
+			calls, _, err := reconcile(a)
+			Expect(err).NotTo(HaveOccurred())
+			return slices.Contains(calls, "stage")
+		}
+		stagedAny := false
+		for range 3 {
+			l, h := staged(low), staged(high)
+			Expect(l && h).To(BeFalse(), "two spines staged at once")
+			if l || h {
+				stagedAny = true
+				break
+			}
+		}
+		Expect(stagedAny).To(BeTrue(), "the two wait for each other forever")
 	})
 })

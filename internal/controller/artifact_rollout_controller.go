@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -683,6 +684,12 @@ func (r *ArtifactRolloutReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	next, writes, requeue := stepArtifactRollout(in, ro.Status)
 	next.ObservedGeneration = ro.Generation
+	if len(next.Stalled) >= artifactRolloutMaxList {
+		// appendBounded drops the oldest entries beyond this: a dropped
+		// release is no longer waited for, nor held in flight if its
+		// SwitchArtifact was deleted.
+		log.FromContext(ctx).Info("status.stalled is full; the oldest entries are dropped", "limit", artifactRolloutMaxList)
+	}
 	if !reflect.DeepEqual(ro.Status, next) {
 		ro.Status = next
 		// Update, not patch: the resourceVersion makes a decision based on an
