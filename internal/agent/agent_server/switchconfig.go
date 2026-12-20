@@ -5,7 +5,6 @@ package agent_server
 import (
 	"context"
 	"fmt"
-	"slices"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
 	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
@@ -105,9 +104,8 @@ func (s *proxyServer) dispatchSwitchConfig(ctx context.Context, request *pb.Appl
 		}
 		return r
 	}
-	// A refused VLAN is not written with the others.
-	vlans := slices.DeleteFunc(vlanEntries(request), func(i int) bool { return refuse(i).reason != "" })
-	resource := s.generationResources(ctx, request, "ensure", vlans)
+	// A refused entry is not written with the others of its group.
+	resource, handled := s.generationResources(ctx, request, "ensure", generationGroups(request), func(i int) bool { return refuse(i).reason == "" })
 	for i, entry := range request.GetEntries() {
 		result := &pb.SwitchConfigEntryResult{Source: entry.GetSource()}
 		out.Results = append(out.Results, result)
@@ -116,7 +114,9 @@ func (s *proxyServer) dispatchSwitchConfig(ctx context.Context, request *pb.Appl
 				interrupted = &pb.Status{Code: agenterrors.SERVER_ERROR, Message: fmt.Sprintf("generation interrupted before %s: %v", entry.GetSource(), err)}
 			}
 		}
-		if interrupted != nil {
+		// An entry written with its group before the interruption is
+		// reported with the group's result: it was attempted.
+		if interrupted != nil && !handled(i) {
 			result.Status = &pb.Status{Code: agenterrors.SERVER_ERROR, Message: "not attempted: " + interrupted.GetMessage()}
 			continue
 		}
