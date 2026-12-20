@@ -37,8 +37,9 @@
 # orphans the device configuration). Once it is gone, the agent and the
 # rollback watchdog (timer and a run in progress) are stopped, the
 # FRRMigration|* records and the migration's storage are taken out of the
-# network journal (the restore refuses if any other record changed during the
-# scenario), config_db.json from before the scenario is put back and reloaded,
+# network journal (the restore refuses if any other record, the host journal,
+# the ownership record's other claims changed during the scenario, or a
+# SwitchConfig transaction is in flight), config_db.json from before the scenario is put back and reloaded,
 # the watchdog's timer runs again, the IPv6 addresses and routes of eth0 and
 # the VM's other interfaces are replayed from a snapshot taken before the
 # scenario changed them (without SLAAC addresses and routes from router
@@ -48,13 +49,20 @@
 # they are, the backups are kept and the scenario fails. If the restore
 # refuses or fails, the agent stays stopped, the switch and the backups are
 # left as they are, the log names the manual steps, and the scenario fails.
-# A run that finds backups an earlier run left refuses before it changes
-# anything. The docker agent's log from before the scenario restarts it is
+# A run that finds backups an earlier run left, or a transaction in flight,
+# refuses before it changes anything. The docker agent's log from before the scenario restarts it is
 # kept in the artifacts.
 #
 # Needs the manager with --observe-only=false --allow-network-config
 # --allow-frr-migration and the agent with -write-ceiling and a network
 # journal; skipped otherwise.
+#
+# The cleanup can take about 15 minutes at most (resource deletion 180 s, the
+# restore with up to 60 s for a recovery run and the reload, bgp 300 s, the
+# IPv6 replay and the agent restart with its 60 s wait), so run.sh gives it
+# 1200 s after its SIGTERM before it kills the scenario. Each cleanup step is
+# written to scenarios/frr-migration-cleanup.log in the artifacts as it goes.
+# vlab-scenario-kill-after: 1200
 
 # A && B || vlab::die is meant: vlab::die exits.
 # shellcheck disable=SC2015
@@ -68,6 +76,7 @@ NAME="vlab-frr-migration"
 BACKUP="/root/vlab-085-config_db.json"
 JOURNAL_BACKUP="/root/vlab-085-network-journal"
 IPV6_STATE="/root/vlab-085-ipv6"
+CLEANUP_REPORT="${VLAB_ARTIFACTS_DIR}/scenarios/frr-migration-cleanup.log"
 
 for f in --observe-only=false --allow-network-config --allow-frr-migration; do
   [[ " ${VLAB_MANAGER_ARGS} " == *" ${f} "* ]] ||
@@ -109,6 +118,26 @@ for ((i = 0; i < ${#agent_args[@]}; i++)); do
   esac
 done
 [[ "${journal_dir}" =~ ^/[A-Za-z0-9._/-]+$ ]] || vlab::die "${sw}: unexpected network journal directory '${journal_dir}'"
+# agent_flag NAME prints the value of the agent's flag -NAME, or nothing.
+agent_flag() {
+  local i v=""
+  for ((i = 0; i < ${#agent_args[@]}; i++)); do
+    case "${agent_args[i]}" in
+    "-$1" | "--$1") v="${agent_args[i + 1]:-}" ;;
+    "-$1="* | "--$1="*) v="${agent_args[i]#*=}" ;;
+    esac
+  done
+  printf '%s' "${v}"
+}
+# The agent's other state, which the restore does not put back: it refuses
+# if any of it changed in a way the scenario does not explain (see
+# STATE_PY).
+txn_dir="$(agent_flag transaction-journal-dir)"
+ownership_file="$(agent_flag switchconfig-ownership-file)"
+host_dir="$(agent_flag host-journal-dir)"
+for p in "${txn_dir}" "${ownership_file}" "${host_dir}"; do
+  [[ -z "${p}" || "${p}" =~ ^/[A-Za-z0-9._/-]+$ ]] || vlab::die "${sw}: unexpected agent path '${p}'"
+done
 # The same flags with frr-migration in the write ceiling and SONiC container
 # access through the Docker socket.
 frr_args=()
@@ -198,38 +227,117 @@ fm_gone() {
 }
 bgp_running() { [[ "$(vlab::ssh "${ip}" "systemctl is-active bgp" | tr -d '\r')" == active ]]; }
 
+# STATE_PY, run on the switch with the transaction journal directory, the
+# ownership file and the host journal directory (each may be ""), prints the
+# agent's state the restore does not put back. "compare" lines must be the
+# same at the restore as before the scenario:
+# - host-journal: the host journal's files (names and contents, without lock
+#   files). The scenario writes no host resource.
+# - ownership-claims: the claims of the ownership record other than
+#   FRRMigration/*. The record's generation is not compared: with SwitchConfig
+#   delivery the migration itself arrives as SwitchConfig generations.
+# - txn-in-flight: whether the transaction journal holds a transaction that is
+#   not finished. journal.json itself changes with every generation, and the
+#   directory with every watchdog pass (watchdog.json), so they are not
+#   compared.
+# "sha256" lines record the raw files for the log.
+STATE_PY='
+import hashlib, json, os, sys
+txn, own, host = sys.argv[1:4]
+def tree(d):
+    if not d:
+        return "unset"
+    if not os.path.isdir(d):
+        return "absent"
+    h = hashlib.sha256()
+    for root, dirs, files in os.walk(d):
+        dirs.sort()
+        for n in sorted(files):
+            if n == ".lock":
+                continue
+            p = os.path.join(root, n)
+            h.update(os.path.relpath(p, d).encode() + b"\0")
+            if os.path.islink(p) or not os.path.isfile(p):
+                h.update(b"special")
+                continue
+            with open(p, "rb") as f:
+                h.update(hashlib.sha256(f.read()).digest())
+    return h.hexdigest()
+def filesum(p):
+    if not p:
+        return "unset"
+    if not os.path.exists(p):
+        return "absent"
+    with open(p, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+claims = "unset" if not own else "absent"
+if own and os.path.exists(own):
+    with open(own) as f:
+        c = sorted(x for x in json.load(f)["claims"] if not x.startswith("FRRMigration/"))
+    claims = hashlib.sha256(json.dumps(c).encode()).hexdigest()
+entry = "unset"
+if txn:
+    entry = "none"
+    p = os.path.join(txn, "journal.json")
+    if os.path.exists(p):
+        with open(p) as f:
+            e = json.load(f).get("entry")
+        if e:
+            entry = "in-flight:" + str(e.get("phase"))
+print("compare host-journal", tree(host))
+print("compare ownership-claims", claims)
+print("compare txn-in-flight", entry)
+print("sha256 txn-journal-dir", tree(txn))
+print("sha256 ownership-file", filesum(own))
+print("sha256 host-journal-dir", tree(host))
+'
+agent_state() {
+  vlab::ssh "${ip}" "sudo python3 -c $(printf '%q ' "${STATE_PY}" "${txn_dir}" "${ownership_file}" "${host_dir}")" | tr -d '\r'
+}
+
 # restore_config takes the migration's state out of the network journal and
 # puts config_db.json from before the scenario back and reloads it. The agent
 # (and a recovery the controller runs through it) and the rollback watchdog,
 # its timer and a run already in progress, are stopped first, and nothing is
 # changed unless both are confirmed stopped. The journal's records other than
-# FRRMigration|* must be those of the backup: another resource that wrote to
-# the switch's network journal during the scenario would no longer match the
-# configuration put back, and the restore refuses. The backup's network.json
-# and frr-migration directory then replace the journal's, which takes out only
-# the FRRMigration|* records and the migration's storage; the txn journal and
-# the ownership record are not touched. The script on the switch ignores
-# SIGHUP and SIGPIPE, so a dropped ssh session does not end it in the middle
-# of "config reload", and restarts the watchdog's timer when it exits, also
-# after a failure. The backups are removed only after the reload succeeded.
-# Exits 2 if it refused before changing anything, 1 if a step after that
-# failed.
+# FRRMigration|* must be those of the backup, and the agent state STATE_PY
+# compares must be as before the scenario: another resource that wrote to the
+# switch during the scenario would no longer match the configuration put
+# back, and the restore refuses and names what changed. The backup's
+# network.json and frr-migration directory then replace the journal's, which
+# takes out only the FRRMigration|* records and the migration's storage; the
+# txn journal and the ownership record are not touched. The script on the
+# switch ignores SIGHUP and SIGPIPE, so a dropped ssh session does not end it
+# in the middle of "config reload", and restarts the watchdog's timer when it
+# exits, also after a failure. The backups are removed only after the reload
+# succeeded. Exits 0 when restored, 2 if it refused before changing
+# anything, 1 if a step after that failed (the backups stay), and 3 if it
+# restored and removed the backups but could not start the watchdog's timer
+# again.
 restore_config() {
-  vlab::ssh "${ip}" "sudo bash -s -- $(printf '%q ' "${VLAB_AGENT_CONTAINER}" "${BACKUP}" "${JOURNAL_BACKUP}" "${journal_dir}")" <<'EOF'
+  vlab::ssh "${ip}" "sudo bash -s -- $(printf '%q ' "${VLAB_AGENT_CONTAINER}" "${BACKUP}" "${JOURNAL_BACKUP}" "${journal_dir}" "${STATE_PY}" "${state_before}" "${txn_dir}" "${ownership_file}" "${host_dir}")" <<'EOF'
 trap '' HUP PIPE
 # The whole script is read before it runs: a dropped session cannot cut it.
 main() {
   set -u
-  local name="$1" backup="$2" jbackup="$3" journal="$4"
+  local name="$1" backup="$2" jbackup="$3" journal="$4" state_py="$5" state_before="$6" txn="$7" own="$8" host="$9"
   # Global: the EXIT trap reads them.
-  unit=sonic-operator-host-recovery timer=""
-  restart_timer() {
+  unit=sonic-operator-host-recovery timer="" restored=""
+  # On exit, also after a failure: the timer runs again if this script
+  # stopped it. Exit 3 only after a restore that succeeded; a failure keeps
+  # its own exit code and message.
+  on_exit() {
+    local rc=$?
     if [ -n "${timer}" ] && ! systemctl start "${unit}.timer"; then
-      echo "cannot start ${unit}.timer again; start it by hand" >&2
-      return 1
+      if [ -n "${restored}" ]; then
+        echo "the configuration was restored and the backups removed, but ${unit}.timer did not start again; start it by hand" >&2
+        exit 3
+      fi
+      echo "${unit}.timer did not start again; start it by hand" >&2
     fi
+    exit "${rc}"
   }
-  trap 'restart_timer || exit 1' EXIT
+  trap on_exit EXIT
   if ! docker stop "${name}" >/dev/null; then
     echo "cannot stop the agent container ${name}; nothing was restored" >&2
     exit 2
@@ -243,7 +351,8 @@ main() {
     timer=yes
   fi
   # A recovery run already in progress: let it finish (its own start timeout
-  # is 45s), then stop the unit.
+  # is 45s). It is never stopped: a recovery cut short could leave the switch
+  # half rolled back.
   local i
   for i in $(seq 60); do
     case "$(systemctl is-active "${unit}.service")" in
@@ -251,13 +360,23 @@ main() {
     *) break ;;
     esac
   done
-  systemctl stop "${unit}.service" 2>/dev/null
   case "$(systemctl is-active "${unit}.service")" in
   active | activating | deactivating | reloading | refreshing)
-    echo "${unit}.service still runs; nothing was restored" >&2
+    echo "${unit}.service still runs after 60s; nothing was restored" >&2
     exit 2
     ;;
   esac
+  # The agent state the restore does not put back must be as before.
+  local state_now changed
+  if ! state_now="$(python3 -c "${state_py}" "${txn}" "${own}" "${host}")"; then
+    echo "cannot read the agent's transaction journal, ownership record or host journal; nothing was restored" >&2
+    exit 2
+  fi
+  changed="$(diff <(grep '^compare ' <<<"${state_before}") <(grep '^compare ' <<<"${state_now}") | sed -n 's/^> compare \([^ ]*\) \(.*\)/\1 (now \2)/p' | paste -sd' ')"
+  if [ -n "${changed}" ]; then
+    echo "changed during the scenario: ${changed}; nothing was restored" >&2
+    exit 2
+  fi
   # Only the FRRMigration|* records may differ from the backup's.
   if ! python3 - "${journal}" "${jbackup}" <<'PY'
 import json, os, sys
@@ -296,6 +415,7 @@ PY
   }
   if restore_journal && cp "${backup}" /etc/sonic/config_db.json && config reload -y >/dev/null 2>&1; then
     rm -rf "${backup}" "${jbackup}" "${jbackup}.absent"
+    restored=yes
   else
     echo "restoring the network journal or reloading the configuration failed; the backups stay in ${backup} and ${jbackup}" >&2
     exit 1
@@ -408,68 +528,143 @@ EOS
 }
 
 stripped=""
+state_before=""
 restarted=""
 eth0_changed=""
 eth0_ra_pinfo=""
 extra_ifs=""
 docker0_multicast=""
+# creport MESSAGE: one line of the cleanup report, written as the cleanup
+# goes, to the log and to CLEANUP_REPORT. run.sh prints the report if it
+# kills the scenario in its cleanup: the last line then names the step that
+# did not finish.
+creport() {
+  vlab::log "cleanup: $*" 2>/dev/null
+  printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*" >>"${CLEANUP_REPORT}" 2>/dev/null
+}
+# left MESSAGE: what the cleanup leaves on the switch, and the manual step.
+left() { creport "LEFT ON ${sw}: $*"; }
 cleanup() {
   local rc=$?
   set +e
+  # A further signal does not cut the cleanup short; run.sh kills it after
+  # the grace of the header line.
+  trap '' TERM INT HUP PIPE
+  creport "started (scenario exit ${rc})"
   ((rc == 0)) || diagnose
   local frozen=""
   if ! fm_gone; then
+    creport "deleting SwitchFRRMigration ${NAME}: started"
     kubectl delete switchfrrmigration "${NAME}" --wait=false >/dev/null
-    if ! vlab::wait_for 180 5 "SwitchFRRMigration ${NAME} deleted" fm_gone; then
-      vlab::log "SwitchFRRMigration ${NAME} is still present (a pending recovery keeps its finalizer): leaving the configuration, the network journal and the agent of ${sw} as they are; the backups stay in ${BACKUP} and ${JOURNAL_BACKUP} on the switch"
+    if vlab::wait_for 180 5 "SwitchFRRMigration ${NAME} deleted" fm_gone; then
+      creport "deleting SwitchFRRMigration ${NAME}: done"
+    else
+      creport "deleting SwitchFRRMigration ${NAME}: FAILED, it is still present (a pending recovery keeps its finalizer)"
+      if [[ -n "${stripped}" ]]; then
+        left "the configuration, the network journal and the agent (with frr-migration in its write ceiling) are as the scenario left them; the backups stay in ${BACKUP} and ${JOURNAL_BACKUP}. Manual step: once the recovery finished and SwitchFRRMigration ${NAME} is gone, restore as for a failed restore below"
+      fi
       frozen=yes
       rc=1
     fi
   fi
-  if [[ -n "${stripped}" && -z "${frozen}" ]]; then
-    vlab::log "stopping the agent and the rollback watchdog on ${sw}; removing the migration from its network journal and reloading its configuration from before the scenario"
+  if [[ -z "${stripped}" ]]; then
+    creport "nothing to restore: the configuration and the journals of ${sw} were not changed"
+  elif [[ -z "${frozen}" ]]; then
+    creport "restore (stop the agent and the watchdog, remove the migration from the network journal, reload config_db.json from before the scenario): started"
     local restore_rc=0
     restore_config || restore_rc=$?
-    if ((restore_rc == 0)); then
+    case "${restore_rc}" in
+    0 | 3)
+      if ((restore_rc == 0)); then
+        creport "restore: done"
+      else
+        creport "restore: done, the backups are removed, but sonic-operator-host-recovery.timer did not start again"
+        left "sonic-operator-host-recovery.timer is stopped. Manual step: sudo systemctl start sonic-operator-host-recovery.timer"
+        rc=1
+      fi
       # The reload applies the saved DEVICE_METADATA hostname to the VM; keep
       # the VM's own name, as the lab deployed it.
-      vlab::ssh "${ip}" "echo ${vm_hostname} | sudo tee /etc/hostname >/dev/null && sudo hostname ${vm_hostname}"
-      vlab::wait_for 300 10 "bgp on ${sw}" bgp_running || { vlab::log "bgp on ${sw} does not run after the reload"; rc=1; }
-    else
-      # Leave the switch as it is: the agent would act on a configuration
-      # that is not the one its journals describe.
+      if vlab::ssh "${ip}" "echo ${vm_hostname} | sudo tee /etc/hostname >/dev/null && sudo hostname ${vm_hostname}"; then
+        creport "VM hostname ${vm_hostname}: restored"
+      else
+        creport "VM hostname ${vm_hostname}: FAILED"
+        left "the VM hostname may be the one of DEVICE_METADATA. Manual step: echo ${vm_hostname} | sudo tee /etc/hostname; sudo hostname ${vm_hostname}"
+        rc=1
+      fi
+      if vlab::wait_for 300 10 "bgp on ${sw}" bgp_running; then
+        creport "bgp: running"
+      else
+        creport "bgp: FAILED, does not run after the reload"
+        rc=1
+      fi
+      ;;
+    *)
+      # The scenario changes nothing more on the switch's configuration, its
+      # journals or the agent: the agent would act on a configuration that
+      # is not the one its journals describe. The watchdog's timer runs again
+      # if it was running, and may still roll back a pending transaction.
       frozen=yes
       rc=1
       if ((restore_rc == 2)); then
-        vlab::log "the restore on ${sw} refused before it changed anything (see above)"
+        creport "restore: REFUSED before it changed anything (reason above)"
       else
-        vlab::log "the restore on ${sw} failed partway or its ssh session ended (exit ${restore_rc}); the switch may be half restored"
+        creport "restore: FAILED partway or its ssh session ended (exit ${restore_rc}); the switch may be half restored"
       fi
-      vlab::log "LEFT ON ${sw}: the agent container ${VLAB_AGENT_CONTAINER} stays stopped (or in the state the restore found it), the backups stay in ${BACKUP} and ${JOURNAL_BACKUP}, and config_db.json and the network journal ${journal_dir} are as the restore left them. Manual step: on the switch, with the agent stopped, check that ${journal_dir}/network.json differs from ${JOURNAL_BACKUP}/network.json only in FRRMigration|* records, copy it and ${JOURNAL_BACKUP}/frr-migration back (or remove both if ${JOURNAL_BACKUP}.absent exists), copy ${BACKUP} to /etc/sonic/config_db.json, run 'sudo config reload -y', remove the backups, start sonic-operator-host-recovery.timer if it is stopped, and redeploy the agent with redeploy_agent.sh"
+      left "the agent container ${VLAB_AGENT_CONTAINER} stays stopped (or as the restore found it), the backups stay in ${BACKUP} and ${JOURNAL_BACKUP}, and config_db.json and the network journal ${journal_dir} are as the restore left them. Manual steps on the switch, with the agent and sonic-operator-host-recovery.timer stopped and no recovery running: check that ${journal_dir}/network.json differs from ${JOURNAL_BACKUP}/network.json only in FRRMigration|* records; copy that network.json and ${JOURNAL_BACKUP}/frr-migration back (or remove both from ${journal_dir} if ${JOURNAL_BACKUP}.absent exists); copy ${BACKUP} to /etc/sonic/config_db.json; run 'sudo config reload -y'; set the VM hostname back with 'echo ${vm_hostname} | sudo tee /etc/hostname; sudo hostname ${vm_hostname}'; remove the backups; start sonic-operator-host-recovery.timer; redeploy the agent with redeploy_agent.sh"
+      ;;
+    esac
+  fi
+  if [[ -n "${eth0_changed}" ]]; then
+    if vlab::ssh "${ip}" "sudo sysctl -qw net.ipv6.conf.eth0.accept_ra_pinfo=${eth0_ra_pinfo:-1}"; then
+      creport "eth0 accept_ra_pinfo ${eth0_ra_pinfo:-1}: restored"
+    else
+      creport "eth0 accept_ra_pinfo: FAILED"
+      left "Manual step: sudo sysctl -w net.ipv6.conf.eth0.accept_ra_pinfo=${eth0_ra_pinfo:-1}"
+      rc=1
     fi
   fi
-  if [[ -n "${eth0_changed}" ]]; then
-    vlab::ssh "${ip}" "sudo sysctl -qw net.ipv6.conf.eth0.accept_ra_pinfo=${eth0_ra_pinfo:-1}" ||
-      { vlab::log "cannot restore accept_ra_pinfo on eth0 of ${sw}"; rc=1; }
-  fi
   if [[ -n "${docker0_multicast}" ]]; then
-    vlab::ssh "${ip}" "sudo ip -6 route replace multicast ff00::/8 dev docker0 table local proto kernel metric 256" ||
-      { vlab::log "cannot restore docker0's IPv6 multicast route on ${sw}"; rc=1; }
+    if vlab::ssh "${ip}" "sudo ip -6 route replace multicast ff00::/8 dev docker0 table local proto kernel metric 256"; then
+      creport "docker0 IPv6 multicast route: restored"
+    else
+      creport "docker0 IPv6 multicast route: FAILED"
+      left "Manual step: sudo ip -6 route replace multicast ff00::/8 dev docker0 table local proto kernel metric 256"
+      rc=1
+    fi
   fi
   for n in ${extra_ifs}; do
-    vlab::ssh "${ip}" "echo 0 | sudo tee /proc/sys/net/ipv6/conf/${n}/disable_ipv6 >/dev/null" ||
-      { vlab::log "cannot turn IPv6 on again on ${n} of ${sw}"; rc=1; }
+    if vlab::ssh "${ip}" "echo 0 | sudo tee /proc/sys/net/ipv6/conf/${n}/disable_ipv6 >/dev/null"; then
+      creport "IPv6 on ${n}: on again"
+    else
+      creport "IPv6 on ${n}: FAILED"
+      left "Manual step: echo 0 | sudo tee /proc/sys/net/ipv6/conf/${n}/disable_ipv6"
+      rc=1
+    fi
   done
   if [[ -n "${eth0_changed}" ]]; then
-    ipv6_replay || { vlab::log "the IPv6 addresses and routes of ${sw} are not all restored"; rc=1; }
+    creport "IPv6 addresses and routes from ${IPV6_STATE}: started"
+    if ipv6_replay; then
+      creport "IPv6 addresses and routes: restored"
+    else
+      creport "IPv6 addresses and routes: FAILED, not all restored (see above)"
+      left "the snapshot stays in ${IPV6_STATE}. Manual step: add what is missing by hand, then remove ${IPV6_STATE}"
+      rc=1
+    fi
   fi
   # restore_config stopped the agent. A switch frozen because the resource
   # stayed keeps the agent its pending recovery needs; one frozen because the
   # restore failed keeps it stopped.
   if [[ -z "${frozen}" && (-n "${restarted}" || -n "${stripped}") ]]; then
-    vlab::log "restarting the agent on ${sw} with its own flags"
-    (restart_agent "${agent_args[@]}") || rc=1
+    creport "agent restart with its own flags: started"
+    if (restart_agent "${agent_args[@]}"); then
+      creport "agent restart: done"
+    else
+      creport "agent restart: FAILED"
+      left "Manual step: redeploy the agent with redeploy_agent.sh"
+      rc=1
+    fi
   fi
+  creport "finished (exit ${rc})"
   exit "${rc}"
 }
 trap cleanup EXIT
@@ -489,6 +684,15 @@ EOF
 leftovers="$(tr -d '\r' <<<"${leftovers}" | paste -sd' ')"
 [[ -z "${leftovers}" ]] ||
   vlab::die "${sw}: ${leftovers} left from an earlier run that could not restore it; restore the switch from them (see that run's log) or remove them first"
+# The agent state the restore compares with (see STATE_PY), also before the
+# save below. A transaction in flight would be rolled back or confirmed
+# while the scenario runs: not started then.
+state_before="$(agent_state)" && grep -q '^compare txn-in-flight ' <<<"${state_before}" ||
+  vlab::die "${sw}: cannot read the agent's transaction journal, ownership record and host journal"
+vlab::log "agent state of ${sw} before the scenario:"
+while read -r line; do vlab::log "  ${line}"; done <<<"${state_before}"
+grep -q '^compare txn-in-flight in-flight' <<<"${state_before}" &&
+  vlab::die "${sw}: a SwitchConfig transaction is in flight; not starting"
 vlab::sync_saved_config "${ip}"
 vm_hostname="$(vlab::ssh "${ip}" hostname | tr -d '\r')"
 [[ "${vm_hostname}" =~ ^[A-Za-z0-9.-]+$ ]] || vlab::die "${sw}: unexpected hostname ${vm_hostname}"

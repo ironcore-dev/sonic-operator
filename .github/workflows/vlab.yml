@@ -4,7 +4,7 @@ name: VLAB
 # test/emulation/clos: kind, Clabernetes and SONiC VMs under KVM. It runs on
 # pull requests to main and feat/switchlet that are ready for review (not
 # drafts; a new push cancels the run of the older head), on demand, and every
-# night against feat/switchlet. A run takes about 75 minutes, so pull requests
+# night against feat/switchlet. A run takes about 95 minutes, so pull requests
 # that change only documentation skip it.
 #
 # Nightly: GitHub runs a schedule only from the workflow files of the default
@@ -29,7 +29,7 @@ on:
       - 'docs/**'
       - '**/*.md'
   schedule:
-    # 02:17 UTC; the run takes about an hour.
+    # 02:17 UTC; the run takes about 95 minutes.
     - cron: '17 2 * * *'
   workflow_dispatch:
     inputs:
@@ -87,7 +87,13 @@ jobs:
     # Draft pull requests do not run the lab; marking one ready for review does.
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
-    timeout-minutes: 120
+    # Setup takes about 22 minutes and the scenarios about 72 (December
+    # 2026). run.sh starts a scenario only if its timeout and kill grace fit
+    # before VLAB_RUN_DEADLINE, which is this limit minus 15 minutes (set in
+    # "Check the inputs"; keep both in step). 090, the last, may take 3600s
+    # plus a 900s kill grace: started around minute 95 it fits by minute
+    # 170, well before the deadline at 225. GitHub-hosted runners allow 360.
+    timeout-minutes: 240
     steps:
       - name: Check the inputs
         env:
@@ -99,9 +105,9 @@ jobs:
           fi
           # run.sh starts no scenario that could run past this deadline, kill
           # grace included, so that it prints its summary and the artifacts
-          # are collected and uploaded within the job's timeout-minutes: 105
-          # of its 120 minutes.
-          echo "VLAB_RUN_DEADLINE=$(($(date +%s) + 105 * 60))" >> "${GITHUB_ENV}"
+          # are collected and uploaded within the job's timeout-minutes: the
+          # last 15 of its 240 minutes are left for that.
+          echo "VLAB_RUN_DEADLINE=$(($(date +%s) + (240 - 15) * 60))" >> "${GITHUB_ENV}"
 
       - name: Clone the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

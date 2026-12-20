@@ -67,8 +67,8 @@ make vlab-down
 | `VLAB_MANAGER_ARGS` | empty | Extra manager flags, for example `--observe-only=false --allow-network-config` |
 | `VLAB_CONVERGE_TIMEOUT` | `600` | Seconds a scenario waits for a switch to converge |
 | `VLAB_SCENARIO_TIMEOUT` | `1800` | Seconds `run.sh` gives each scenario. A scenario that needs longer says so with a line `# vlab-scenario-timeout: SECONDS` (`080` asks for 2700). A scenario that times out gets `SIGTERM` and runs its cleanup, with its diagnostics, as for any other failure |
-| `VLAB_SCENARIO_KILL_AFTER` | `600` | Seconds a timed-out scenario has for its cleanup before `run.sh` kills it |
-| `VLAB_RUN_DEADLINE` | empty | Seconds since the epoch. `run.sh` shortens a scenario's timeout so that it ends, kill included, by then, and does not start a scenario that would get less than `VLAB_SCENARIO_MIN_TIME` (`300`) seconds; such a scenario counts as failed. The workflow sets it to 105 minutes after the job started |
+| `VLAB_SCENARIO_KILL_AFTER` | `600` | Seconds a timed-out scenario has for its cleanup before `run.sh` kills it. A scenario whose cleanup needs longer says so with a line `# vlab-scenario-kill-after: SECONDS` (`085` asks for 1200) |
+| `VLAB_RUN_DEADLINE` | empty | Seconds since the epoch. `run.sh` starts a scenario only if its timeout and kill grace both fit before then; otherwise the scenario is not started and counts as failed. A timeout is never shortened. The workflow sets it to its `timeout-minutes` minus 15 minutes |
 | `VLAB_ENROLLMENT` | empty | `1` sets up switch enrollment for `050` to `070` (see below) |
 | `VLAB_CERT_LIFETIME` | `10m` | Lifetime of enrolled switch certificates with `VLAB_ENROLLMENT=1` |
 | `VLAB_PROVISIONING_PORT` | `18090` | Port of the provisioning server with `VLAB_ENROLLMENT=1` |
@@ -127,7 +127,44 @@ keepalives (`ServerAliveInterval=15`, `ServerAliveCountMax=4`), so an ssh
 session to a hung switch ends after about a minute instead of holding up the
 scenario's cleanup. Scenarios run
 against the same lab in order, so each one must leave the lab converged for
-the next.
+the next. After a scenario ends, `run.sh` kills any local process it left
+running.
+
+A scenario that times out gets `SIGTERM` and runs its cleanup. If the cleanup
+does not finish within the kill grace, `run.sh` kills the scenario. The lab's
+state is then unknown, so the remaining scenarios are not started and count
+as failed. A scenario that writes a cleanup report to
+`artifacts/scenarios/NAME-cleanup.log` as it goes (`085`, `090`) has that
+report printed: its last line names the step that did not finish, and its
+`LEFT ON` lines name the manual steps.
+
+### Manual cleanup after a killed scenario
+
+If a killed scenario wrote no cleanup report, or its report ends in the middle
+of a step:
+
+1. Read the scenario's header and its log in `artifacts/scenarios/` for what
+   it changes, and how far it got.
+2. Delete the Kubernetes objects it created; they carry its name or a
+   `vlab.sonic.k8c.io/scenario` label. Wait until their finalizers are gone
+   and every `SwitchConfig` has `status.appliedGeneration` equal to
+   `metadata.generation`.
+3. If it restarted an agent with other flags, redeploy the agent with
+   `test/emulation/clos/redeploy_agent.sh`.
+4. If it kept backups on a switch (`/root/vlab-*`), restore from them as its
+   header describes. For `085`, follow the `LEFT ON` lines of
+   `frr-migration-cleanup.log`. If there are none, the restore did not start
+   or did not finish. With the agent and `sonic-operator-host-recovery.timer`
+   stopped and no recovery running:
+   - check that the network journal's `network.json` differs from the
+     backup's only in `FRRMigration|*` records;
+   - put back the backup's `network.json` and `frr-migration` directory;
+   - copy `/root/vlab-085-config_db.json` to `/etc/sonic/config_db.json` and
+     run `sudo config reload -y`;
+   - set the VM hostname back;
+   - remove the backups;
+   - start the timer and redeploy the agent.
+5. When in doubt, tear the lab down with `down.sh` and bring it up again.
 
 | Scenario | Status |
 | --- | --- |
@@ -146,7 +183,7 @@ the next.
 | `060-revocation` | Bumping `spec.provisioningGeneration` of the switchlet leaf cuts the old identity's access at once (403 for the switch's own SwitchConfig and Lease, no RBAC grant left). The switchlet logs the refused Lease renewal and the manager reports `SwitchletConnected` False. A generation written after the revocation does not reach the switch, and the other switches still apply new generations by push. ZTP in the new window lets the running switchlet re-enroll as the next identity, which applies the generation it missed |
 | `070-certificate-rotation` | With 10-minute certificates the switchlet renews its certificate through its renewal request before the old one expires; the manager reports it connected and the Lease renewed without a gap until a minute after the old certificate expired, and a new generation applies with the new certificate. Hands the leaf back to push delivery, revokes its switchlet identity and adds and removes a VRF by push, checked in CONFIG_DB |
 | `080-upgrade` | On a spine, the docker agent is replaced by the agent built from this checkout running natively from the unit the artifact lifecycle generates. A `SwitchArtifact` (`managementPolicy: Manage`, `AgentRestart`) declares the bootstrap (the supervisor and a baseline policy for the lab's image that accepts the agent builds A and B) and bundle A, which is confirmed. Declaring binary B restarts the agent under the supervisor and is confirmed over a fresh mTLS connection. A bundle with a TLS pair from another CA is installed, never confirmed and rolled back by the supervisor within the five-minute deadline; the switch serves B with the lab certificate again and the controller does not stage the candidate again. A new generation with the confirmed content is confirmed. Then the `SwitchArtifact` is handed over to a `SwitchArtifactRollout` that selects the spine (stage `canary`) and a second switch (with an `Observe` `SwitchArtifact` handed over as well), batch size 1, with the TLS pair retained per switch and a client CA the manager is not signed by in the template: the spine rolls it back, the rollout pauses with reason `Failed` naming the spine and the artifact identity, and the second switch's `SwitchArtifact` is never written. With the second switch out of the selection, the lab CA in the template and a resume, the spine is confirmed and the rollout is `Complete`. The switchlet as an artifact ([#167](https://github.com/kubermatic-labs/sonic-operator/issues/167)) and the watchdog upgraded separately ([#168](https://github.com/kubermatic-labs/sonic-operator/issues/168)) do not exist yet; the scenario logs a `SKIP part` line for each. At the end the docker agent runs again. Needs the manager with `--observe-only=false --allow-artifacts`; skipped otherwise |
-| `085-frr-migration` | On a spine, the routing configuration is removed (only empty routing migrates) and the agent is restarted with `frr-migration` in its write ceiling and `-sonic-container-socket /var/run/docker.sock`, so it runs the `bgp` container's commands through the Docker Engine API and restarts `bgp.service` over D-Bus. A `SwitchFRRMigration` migrates Traditional to Unified after its preview was approved (`frr_mgmt_framework_config` true, `docker_routing_config_mode` unified in CONFIG_DB and `config_db.json`, `frrcfgd` running, only `bgp.service` restarted) and back to Traditional with a fresh approval. At the end, once the resource is gone, the agent and the watchdog (its timer and a run in progress) are stopped, the migration's `FRRMigration|*` record and storage are taken out of the network journal (refused if any other record changed during the scenario), the configuration from before the scenario is put back and reloaded, the watchdog's timer is started again, the IPv6 addresses and routes of the VM's interfaces are replayed from a snapshot (without SLAAC addresses and routes from router advertisements) and checked, and the agent is restarted with its own flags. If the resource stays (a pending recovery), the switch is left as it is, the backups are kept and the scenario fails. If the restore refuses or fails, the agent stays stopped, the switch and the backups are left as they are, the log names the manual steps, and the scenario fails; the next run refuses to start while those backups exist. The agent's log from before the restart is kept in the artifacts. Needs the manager with `--allow-frr-migration`; skipped otherwise |
+| `085-frr-migration` | On a spine, the routing configuration is removed (only empty routing migrates) and the agent is restarted with `frr-migration` in its write ceiling and `-sonic-container-socket /var/run/docker.sock`, so it runs the `bgp` container's commands through the Docker Engine API and restarts `bgp.service` over D-Bus. A `SwitchFRRMigration` migrates Traditional to Unified after its preview was approved (`frr_mgmt_framework_config` true, `docker_routing_config_mode` unified in CONFIG_DB and `config_db.json`, `frrcfgd` running, only `bgp.service` restarted) and back to Traditional with a fresh approval. At the end, once the resource is gone, the agent and the watchdog (its timer and a run in progress) are stopped, the migration's `FRRMigration|*` record and storage are taken out of the network journal (refused if any other record changed during the scenario), the configuration from before the scenario is put back and reloaded, the watchdog's timer is started again, the IPv6 addresses and routes of the VM's interfaces are replayed from a snapshot (without SLAAC addresses and routes from router advertisements) and checked, and the agent is restarted with its own flags. If the resource stays (a pending recovery), the switch is left as it is, the backups are kept and the scenario fails. The restore refuses if any other network journal record, the host journal, or the ownership record's claims other than `FRRMigration/*` changed during the scenario, or if a SwitchConfig transaction is in flight. If the restore refuses or fails, the agent stays stopped, the switch and the backups are left as they are, the cleanup report names the manual steps, and the scenario fails; the next run refuses to start while those backups exist. Each cleanup step is written to `artifacts/scenarios/frr-migration-cleanup.log` as it goes. The agent's log from before the restart is kept in the artifacts. Needs the manager with `--allow-frr-migration`; skipped otherwise |
 | `090-staged-rollout` | A leaf (stage `canary`) and a spine join a `Fabric` with `spec.rollout.batchSize: 1`. A change that adds a VRF on both switches is applied batch by batch: the spine's `SwitchConfig` is not written before the leaf applied its generation with `Configured`, `Running` and `Persisted` True, and no batch lists two switches. A second change adds another VRF on both and a leaf port MTU the agent refuses: the leaf rolls it back (`status.failedGeneration`), the rollout pauses with reason `Failed` and lists the leaf in `status.rollout.failed`, and the spine keeps its previous `SwitchConfig` generation with the new revision in `status.pendingSwitchConfig`, its CONFIG_DB and saved configuration unchanged. `spec.rollout.abort` holds the leaf's fix as well; `spec.rollout.resume` releases the leaf, then the spine, and the rollout is `Complete`. At the end, also on failure, `spec.rollout` is removed, the scenario's objects, labels and the `Fabric` are deleted, and both `SwitchConfig`s are back on their spec from before the scenario and applied. Needs what `040` needs and the manager with `--switchconfig-staged-rollout`; skipped otherwise |
 
 A `Switch` is `Ready` as soon as the controller accepts it, also when its
