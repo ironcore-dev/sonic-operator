@@ -153,11 +153,22 @@ attempted again until it changes. A rollback that cannot finish within two
 minutes stops and reports what is left; the journal keeps the previous layout
 for inspection.
 
-The rollback changes only what the transition wrote. Before its first write
-it checks CONFIG_DB and stops with `rollback incomplete` when it finds any of
-the following. It has changed nothing at that point, and the report says so
-("changed nothing"). The report names the rows and the manual step, and the
-rollback is retried after that step:
+The rollback changes only what the transition wrote. Each attempt checks
+CONFIG_DB before its first write, and stops with `rollback incomplete` when
+it finds any of the following. The report names the rows and the manual
+step, and the rollback is retried after that step. Such a stop changes
+nothing in this attempt. The report also says what earlier attempts already
+did:
+
+- "this attempt changed nothing": no earlier rollback attempt changed
+  anything either.
+- "an earlier attempt may already have shut … down": an earlier attempt
+  stopped in the delete step, so the ports it deletes may be admin down.
+- "an earlier attempt already deleted the new ports … and set BREAKOUT_CFG|…
+  back to …, and the previous ports … are not added back yet": an earlier
+  attempt stopped in the restore step.
+
+The checks:
 
 - A row that refers to a port the rollback deletes, by name, short
   sub-interface name (`Eth0.10`) or alias, and that the transition did not
@@ -174,11 +185,12 @@ rollback is retried after that step:
 - A default row the rollback would restore that someone else wrote with
   other content since, such as a lossy `BUFFER_PG` on a port name that was
   absent meanwhile. Manual step: restore or remove the rows.
-- A `PORT` row of the previous layout that is still in place but differs
-  from its value before the breakout, from the value the transition wrote,
-  and from their admin-down forms. A port that keeps its lanes but that the
-  transition changed (its subport, speed or FEC) holds the value the
-  transition wrote and does not stop the rollback. Manual step: set the row
+- A `PORT` row of the previous layout that differs from its value before
+  the breakout and from its admin-down form. A port that keeps its lanes but
+  that the transition changed (its subport, speed or FEC) may also hold the
+  value the transition wrote, or its admin-down form, and does not stop the
+  rollback. A row with that content on other lanes does stop it: the
+  rollback does not rewrite a port's lanes in place. Manual step: set the row
   back to its value before the breakout, as listed in the report.
 
 The rollback repeats the checks in its later steps. Each write applies only

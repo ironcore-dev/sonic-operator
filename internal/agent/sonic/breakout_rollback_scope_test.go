@@ -420,3 +420,75 @@ func TestBreakoutAdoptionRecordWithoutDirtyFlag(t *testing.T) {
 		t.Fatalf("adoption record: %s", raw)
 	}
 }
+
+// onRollbackRemovalWait runs inject once, on the first removal wait of the
+// rollback (after it deleted the new ports, before the restore step).
+func onRollbackRemovalWait(t *testing.T, m *SonicAgent, inject func()) {
+	injected := false
+	m.breakoutRemoved = func(context.Context, []string, map[string]string) (bool, error) {
+		if !injected && readBreakoutJournalFile(t, m).Phase == breakoutPhaseRollingBack {
+			injected = true
+			inject()
+		}
+		return true, nil
+	}
+}
+
+// PR 217 re-review A: after a stop in the restore step, the pre-check of the
+// next attempt reports that the new ports are already deleted, not that the
+// rollback changed nothing.
+func TestBreakoutRollbackRetryReportsProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, db, _, _ := breakoutFixture(t)
+		withQoSDefaults(db)
+		before := cloneBreakoutDB(*db)
+		failVerification(m, "4x25G[10G]", nil)
+		onRollbackRemovalWait(t, m, func() {
+			(*db)["PORT_QOS_MAP|Ethernet0"] = map[string]string{"tc_to_queue_map": "FOREIGN"}
+		})
+		got, status := m.ReconcilePortBreakout(t.Context(), splitRequest())
+		if status == nil || !got.Pending || !strings.Contains(status.Message, "rollback incomplete: PORT_QOS_MAP|Ethernet0 appeared with other content") || !strings.Contains(status.Message, "the new ports are already deleted and BREAKOUT_CFG|Ethernet0 is set back to 1x100G[40G]") {
+			t.Fatalf("restore-step stop: %+v %+v", got, status)
+		}
+		if (*db)["PORT|Ethernet0"] != nil || (*db)["BREAKOUT_CFG|Ethernet0"]["brkout_mode"] != "1x100G[40G]" {
+			t.Fatalf("state after the restore-step stop: %v", *db)
+		}
+		// The retry stops in its pre-check, on the same row.
+		const progress = "an earlier attempt already deleted the new ports Ethernet0,Ethernet1,Ethernet2,Ethernet3 and set BREAKOUT_CFG|Ethernet0 back to 1x100G[40G], and the previous ports Ethernet0 are not added back yet"
+		_, err := m.RecoverBreakout(t.Context())
+		if err == nil || !strings.Contains(err.Error(), "rollback incomplete: PORT_QOS_MAP|Ethernet0 hold other content") || !strings.Contains(err.Error(), progress) {
+			t.Fatalf("retry after a restore-step stop: %v", err)
+		}
+		if r := readBreakoutJournalFile(t, m); !strings.Contains(r.RollbackError, progress) {
+			t.Fatalf("journaled rollback error: %q", r.RollbackError)
+		}
+		(*db)["PORT_QOS_MAP|Ethernet0"]["tc_to_queue_map"] = "AZURE"
+		if rolledBack, err := m.RecoverBreakout(t.Context()); err != nil || !rolledBack {
+			t.Fatalf("resumed rollback: %v %v", rolledBack, err)
+		}
+		if !reflect.DeepEqual(before, *db) {
+			t.Fatalf("previous layout not restored:\n%v\n%v", before, *db)
+		}
+	})
+}
+
+// PR 217 re-review B: a previous-layout PORT row re-created with the content
+// the transition wrote, but on other lanes, is not overwritten in place.
+func TestBreakoutRollbackKeepsRecreatedOtherLanesPort(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, db, _, _ := breakoutFixture(t)
+		failVerification(m, "4x25G[10G]", nil)
+		var recreated map[string]string
+		onRollbackRemovalWait(t, m, func() {
+			recreated = maps.Clone(readBreakoutJournalFile(t, m).After["PORT|Ethernet0"])
+			(*db)["PORT|Ethernet0"] = maps.Clone(recreated)
+		})
+		got, status := m.ReconcilePortBreakout(t.Context(), splitRequest())
+		if status == nil || !got.Pending || !strings.Contains(status.Message, "rollback incomplete: PORT|Ethernet0 changed since the breakout started (lanes,") || !strings.Contains(status.Message, `PORT|Ethernet0 lanes="49,50,51,52"`) {
+			t.Fatalf("restore over a re-created port on other lanes: %+v %+v", got, status)
+		}
+		if recreated == nil || !reflect.DeepEqual((*db)["PORT|Ethernet0"], recreated) {
+			t.Fatalf("re-created port overwritten: %v, want %v", (*db)["PORT|Ethernet0"], recreated)
+		}
+	})
+}
