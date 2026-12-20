@@ -93,7 +93,10 @@ in CONFIG_DB, a `DHCPRelay`): written without its checks it would be reported
 only as not verified, and a generation with it confirmed and saved. A
 generation with such a kind therefore fails and rolls back. Recovery of a
 pending write, a transaction's resave of an entry it already wrote, and the
-reads are not refused. The agent never waits for container access.
+reads are not refused. Such an entry is reported with a message that starts
+with `kept unverified`: an agent from before this refusal may have written it
+without a check, and a resave saves it again as it is, still unchecked. Turn
+on container access to check it. The agent never waits for container access.
 
 | Kind | Needs the container for |
 | --- | --- |
@@ -153,15 +156,37 @@ docker run ... -v /var/lib/sonic-operator-host-units:/var/lib/sonic-operator-hos
   (0700), removed afterwards. `--host-unit-host-dir` names that directory as
   the host sees it, when the agent mounts it elsewhere.
 - `--host-unit-dir` must be a directory of the agent's own. The agent refuses
-  to start with a shared system directory (`/tmp`, `/var/lib`, `/etc`, ...),
-  with a directory another user owns, and with an existing directory that is
-  not mode 0700 and holds files or has a sticky bit; it never changes the mode
-  of such a directory. A missing or empty directory is created or made 0700.
-  The generated ZTP script refuses a shared system directory as well.
+  to start with a shared system directory (`/tmp`, `/var/lib`, `/etc`, ...)
+  or any directory under `/etc`, `/home` or `/root`, with a link, with a
+  directory another user owns, and with an existing directory that is not
+  mode 0700 and holds files or has a sticky bit; it never changes the mode of
+  such a directory. A missing or empty directory is created or made 0700. It
+  checks, lists and changes the directory through one descriptor opened
+  without following a link, and refuses a directory replaced meanwhile.
+  `/var/lib/sonic-operator-host-units` is the directory to use.
+- The generated ZTP script refuses the same directories. On the switch it
+  also refuses an existing directory that is a link, is not root's, has a
+  special bit, or holds anything but the agent's files (`.config-save.lock`,
+  `.input-*`, `sonic-operator-host-*`; a directory that is not 0700 may hold
+  only `.config-save.lock`). It leaves such a directory unchanged and does not
+  start the container.
+- If the agent refuses its directory at start, it stops before it recovers
+  its host journal (`--host-journal-dir`). A host transaction pending there
+  stays pending, neither rolled back nor confirmed; the fatal message says so
+  and names the journal. Fix the directory and restart the agent, which then
+  recovers it.
 - The agent saves the running configuration (`config save` over D-Bus) only
   while it holds an flock on `.config-save.lock` in `--host-unit-dir`. The
   generated ZTP script holds the same lock while it writes the hostname into
   `config_db.json` (see [Provisioning](provisioning.md#generated-ztp-mode)).
+  A save that waits too long for the lock fails, naming either holder:
+  another save or the ZTP script's hostname save.
+- Upgrade the agent before you run the ZTP script again on a switch. An agent
+  from before the save lock does not take it, and an older script does not
+  either, so the agent's save and the script's hostname save are not
+  serialised then: an agent save that lands between the script's last check
+  of `config_db.json` and its rename is overwritten. The window is small, but
+  both sides must take the lock to close it.
 - `sonic-cfggen` renders only the switch's own templates and the agent's
   template input files (`.input-*` directly in `--host-unit-dir`), never
   another file in that directory.

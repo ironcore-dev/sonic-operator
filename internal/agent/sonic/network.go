@@ -853,7 +853,9 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	// is written when container access is off: written without them it
 	// would be confirmed and saved unverified (a StaticRoute, a BGPPeer
 	// created down, BGP fields already in CONFIG_DB) or fail only at its
-	// activation (DHCPRelay). Recovery and a resave write nothing new. The
+	// activation (DHCPRelay). Recovery and a resave write nothing new; a
+	// resave of such an entry is reported as KeptUnverifiedMessage
+	// (observeNetwork), since an older agent may have written it unchecked. The
 	// other container kinds are refused by their own preflight, which needs
 	// the container. A planner of a test (planNetwork) fakes the checks.
 	if needs := ContainerKinds[r.Kind]; needs != "" && uncheckedWithoutContainer[r.Kind] && m.planNetwork == nil && !resave && !containerChecksOn(ctx) {
@@ -1037,6 +1039,32 @@ func written(ctx context.Context) context.Context {
 	return context.WithValue(ctx, runtimeDeferredKey{}, true)
 }
 
+// KeptUnverifiedMessage starts the message of a network entry the agent
+// keeps (and a resave saves again) although it cannot check it: a kind
+// checked through a SONiC container while container access is off.
+const KeptUnverifiedMessage = "kept unverified"
+
+// reportKeptUnverified marks out for a completed entry of a kind that only a
+// container can check, while container access is off: an agent from before
+// the refusal of such writes may have written it unchecked, and a resave
+// confirms it again without a check. It says so, rather than only "not
+// verified". A planner of a test (planNetwork) fakes the checks.
+func (m *SonicAgent) reportKeptUnverified(ctx context.Context, out *agent.NetworkResult, p *networkPlan, r *networkRecord) {
+	if r == nil || m.planNetwork != nil || !uncheckedWithoutContainer[r.Kind] || r.Pending != nil || !reflect.DeepEqual(r.Fields, p.Desired) || containerChecksOn(ctx) {
+		return
+	}
+	needs := ContainerKinds[r.Kind]
+	if needs == "" {
+		return
+	}
+	out.RuntimeVerified = false
+	kept := KeptUnverifiedMessage + ": " + r.Kind + " is checked through " + needs + ", which " + ErrContainerAccessOff.Error() + "; the entry is kept and saved as it is, never checked by this agent"
+	if out.Message != "" {
+		kept += "; " + out.Message
+	}
+	out.Message = kept
+}
+
 func (m *SonicAgent) observeNetwork(ctx context.Context, db vlanChangeDB, p *networkPlan, r *networkRecord) (*agent.NetworkResult, *agent.Status) {
 	out := &agent.NetworkResult{ConfigurationVerified: networkSubset(db, p.Desired)}
 	for key := range p.Desired {
@@ -1086,6 +1114,7 @@ func (m *SonicAgent) observeNetwork(ctx context.Context, db vlanChangeDB, p *net
 		out.RuntimeVerified, out.PersistenceVerified = false, false
 		out.Message = "port layout differs from durable adoption; hardware qualification required"
 	}
+	m.reportKeptUnverified(ctx, out, p, r)
 	if probeError != nil {
 		out.BufferRepairEligible = false
 		return out, agenterrors.NewErrorStatus(agenterrors.SERVER_ERROR, "runtime observation failed: "+probeError.Error())

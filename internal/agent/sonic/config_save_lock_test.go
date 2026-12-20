@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -89,5 +90,26 @@ func TestConfigSaveHoldsTheZTPLock(t *testing.T) {
 	m.hostUnits = nil
 	if st := m.saveConfigLocked(t.Context()); st != nil || saves.Load() != 3 {
 		t.Fatalf("without host units: %v", st)
+	}
+}
+
+// The lock's holder can be another save of the agent as well as the ZTP
+// script's hostname save; the error names both (kubermatic-labs/sonic-operator#209).
+func TestConfigSaveLockErrorNamesEitherHolder(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "units")
+	m := &SonicAgent{}
+	if err := m.SetHostUnits(nativeprog.HostDir{Container: dir, Host: dir}); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := m.lockConfigSave(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	_, err = m.lockConfigSave(ctx)
+	if err == nil || !strings.Contains(err.Error(), "held by another save (another agent save or the ZTP script's hostname save)") {
+		t.Fatalf("error %v", err)
 	}
 }

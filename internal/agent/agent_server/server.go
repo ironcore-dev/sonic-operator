@@ -6,6 +6,7 @@ package agent_server
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -602,11 +603,11 @@ func StartServer() {
 	sonic.LogContainerAccess(swAgent.ContainerAccess())
 	units, err := hostUnitDirs(*hostUnitDir, *hostUnitHostDir)
 	if err != nil {
-		log.Fatalf("invalid host units: %v", err)
+		log.Fatal(hostUnitsFailure(err, *hostJournalDir, host.CheckPending))
 	}
 	if units != nil {
 		if err := swAgent.SetHostUnits(*units); err != nil {
-			log.Fatalf("invalid host units: %v", err)
+			log.Fatal(hostUnitsFailure(err, *hostJournalDir, host.CheckPending))
 		}
 	}
 	sonic.LogHostUnits(units)
@@ -697,6 +698,27 @@ func retryBreakoutRecovery(ctx context.Context, recover func(context.Context) (b
 		if backoff(ctx, wait) != nil {
 			return
 		}
+	}
+}
+
+// hostUnitsFailure is the fatal message for host units the agent refuses at
+// start (a host unit directory that is not the agent's own). The agent then
+// stops before it recovers its host journal, so a host transaction pending
+// there stays pending, neither rolled back nor confirmed, until the directory
+// is fixed: the message says so, and names the journal. pending is
+// host.CheckPending.
+func hostUnitsFailure(err error, hostJournal string, pending func(string) error) string {
+	msg := fmt.Sprintf("invalid host units: %v", err)
+	if hostJournal == "" {
+		return msg
+	}
+	switch perr := pending(hostJournal); {
+	case perr == nil:
+		return msg
+	case errors.Is(perr, host.ErrConflict):
+		return msg + fmt.Sprintf("; a host transaction is pending in the host journal %s and stays pending (not rolled back) while the agent does not start: fix the host unit directory and restart the agent, which then recovers it", hostJournal)
+	default:
+		return msg + fmt.Sprintf("; whether a host transaction is pending in the host journal %s is unknown (%v): one would stay pending (not rolled back) while the agent does not start; fix the host unit directory and restart the agent, which then recovers it", hostJournal, perr)
 	}
 }
 
