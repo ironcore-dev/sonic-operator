@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/artifactstate"
-	"github.com/ironcore-dev/sonic-operator/internal/agent/host"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
 )
 
 func (n *Native) WithHostFence(ctx context.Context, action func() error) error {

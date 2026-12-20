@@ -12,8 +12,8 @@ import (
 	"strconv"
 	"strings"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	"github.com/ironcore-dev/sonic-operator/internal/agent/host"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -159,7 +159,7 @@ func (r *HostReconciler) hostSecret(ctx context.Context, fresh *resolvedInputRea
 	return value, string(secret.UID) + "/" + secret.ResourceVersion, nil
 }
 
-const hostBindingAnnotation = "sonic.networking.metal.ironcore.dev/host-target"
+const hostBindingAnnotation = "sonic.k8c.io/host-target"
 
 type hostBinding struct {
 	UID, MAC, Host, Port string

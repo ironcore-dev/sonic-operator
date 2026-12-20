@@ -1,4 +1,4 @@
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchMLAG
 metadata:
   name: leaf-a-mlag
@@ -16,7 +16,7 @@ spec:
   keepaliveInterval: 1
   sessionTimeout: 30
 ---
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchMLAG
 metadata:
   name: leaf-b-mlag
@@ -34,7 +34,7 @@ spec:
   keepaliveInterval: 1
   sessionTimeout: 30
 ---
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchVXLANTunnel
 metadata:
   name: leaf-a-vtep
@@ -46,7 +46,7 @@ spec:
   sourceAddress: 192.0.2.1
   evpnNVO: nvo
 ---
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchVLANVNI
 metadata:
   name: leaf-a-vlan10-vni
@@ -61,7 +61,7 @@ spec:
   importRouteTargets: ["65000:10"]
   exportRouteTargets: ["65000:10"]
 ---
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchEVPNPeer
 metadata:
   name: leaf-a-evpn-peer

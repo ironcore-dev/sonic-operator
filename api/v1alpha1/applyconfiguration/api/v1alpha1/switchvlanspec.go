@@ -6,7 +6,7 @@
 package v1alpha1
 
 import (
-	apiv1alpha1 "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
+	apiv1alpha1 "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 )
 
 // SwitchVLANSpecApplyConfiguration represents a declarative configuration of the SwitchVLANSpec type for use
@@ -21,16 +21,27 @@ type SwitchVLANSpecApplyConfiguration struct {
 	// ManagementPolicy defaults to observation. Manage also requires both the
 	// controller's observe-only gate and the agent's read-only gate to be disabled.
 	ManagementPolicy *apiv1alpha1.VLANManagementPolicy `json:"managementPolicy,omitempty"`
-	// ReconcilePolicy defaults to Additive. Authoritative owns the entire VLAN
-	// membership, pruning omitted members and replacing tagging modes.
+	// ReconcilePolicy defaults to Additive, which never removes a member.
+	// Owned also removes members that the operator added itself and that are
+	// no longer declared; it never removes members that were there before or
+	// that others added, and needs the manager flag --deliver-switchconfig.
+	// Authoritative owns the entire VLAN membership, pruning omitted members
+	// and replacing tagging modes.
 	ReconcilePolicy *apiv1alpha1.VLANReconcilePolicy `json:"reconcilePolicy,omitempty"`
-	// DeletionPolicy defaults to Orphan. Delete applies only to agent-confirmed
-	// ownership by this CR UID, with all authoritative write gates enabled.
+	// DeletionPolicy defaults to Orphan, which leaves the VLAN and its members
+	// on the switch. Delete under Authoritative deletes the VLAN, and applies
+	// only to agent-confirmed ownership by this CR UID, with all authoritative
+	// write gates enabled. Delete under Owned removes the members and the VLAN
+	// that the operator added, once the SwitchVLAN is gone, and keeps a VLAN
+	// that still has other members or is still used; it needs the manager
+	// flags --deliver-switchconfig and --switchconfig-ownership. Under
+	// Additive it has no effect.
 	DeletionPolicy *apiv1alpha1.VLANDeletionPolicy `json:"deletionPolicy,omitempty"`
 	// AdoptionDigest approves the exact agent snapshot for first takeover of an
 	// existing VLAN. Review status.adoptionDigest; newly created VLANs need none.
 	AdoptionDigest *string `json:"adoptionDigest,omitempty"`
-	// Members are additive by default, or the complete set under Authoritative.
+	// Members are the members the VLAN must have; the complete set under
+	// Authoritative. ReconcilePolicy says what happens to a removed one.
 	Members []SwitchVLANMemberApplyConfiguration `json:"members,omitempty"`
 }
 

@@ -13,10 +13,10 @@ import (
 	"reflect"
 	"syscall"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/artifactstate"
-	"github.com/ironcore-dev/sonic-operator/internal/agent/host"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
 
 // Target fields only: unknown fields (including secrets on the same hash) stay
@@ -35,6 +35,10 @@ type networkRecord struct {
 	// Fixed port layout at adoption; a breakout cannot authorize restoring a
 	// previously qualified speed/FEC on a different set of physical lanes.
 	PortLayout string `json:"port_layout,omitempty"`
+	// DeletionPolicy "Delete" on a VLAN record: when a generation drops the
+	// claim, the switch removes the members and the VLAN that the record
+	// owns (see DeleteNetworkClaim). Empty: the configuration stays.
+	DeletionPolicy string `json:"deletion_policy,omitempty"`
 }
 
 type networkPending struct {
@@ -154,6 +158,9 @@ func loadNetworkJournal(j *vlanAuthorityJournal) (*networkJournalState, error) {
 		if identity == "" || len(identity) > 1024 || r == nil || r.OwnerID == "" || len(r.OwnerID) > 256 {
 			return nil, fmt.Errorf("invalid network journal identity")
 		}
+		if r.DeletionPolicy != "" && (r.DeletionPolicy != networkVLANDeletionDelete || r.Kind != networkKindVLAN) {
+			return nil, fmt.Errorf("invalid network journal deletion policy")
+		}
 		if r.PortLayout != "" && (r.Kind != "Port" || !vlanAuthorityDigestValid(r.PortLayout)) {
 			return nil, fmt.Errorf("invalid port layout journal")
 		}
@@ -189,6 +196,9 @@ func loadNetworkJournal(j *vlanAuthorityJournal) (*networkJournalState, error) {
 			}
 		}
 		if p := r.Pending; p != nil {
+			if r.Kind == networkKindVLAN {
+				return nil, fmt.Errorf("VLAN writes are never pending")
+			}
 			if r.BufferProof != nil && (p.BufferProof == nil || p.BufferProof.Fingerprint != r.BufferProof.Fingerprint) {
 				return nil, fmt.Errorf("pending buffer operation changed its qualified native identity")
 			}
@@ -263,6 +273,12 @@ func storeNetworkJournal(j *vlanAuthorityJournal, state *networkJournalState) er
 			}
 		}
 	}
+	return writeNetworkJournal(j, state)
+}
+
+// writeNetworkJournal replaces the journal without the admission checks of
+// storeNetworkJournal.
+func writeNetworkJournal(j *vlanAuthorityJournal, state *networkJournalState) error {
 	copy := *state
 	copy.Checksum = ""
 	data, err := json.Marshal(copy)
@@ -311,6 +327,9 @@ func (m *SonicAgent) guardNetworkWrites(ctx context.Context) (func(), error) {
 // Return the validated state under the same lock so specialized writers can
 // check confirmed ownership too. The caller must hold the lock through save.
 func (m *SonicAgent) guardNetworkWriteState(ctx context.Context) (*networkJournalState, func(), error) {
+	if err := m.checkTransactionGuard(ctx); err != nil {
+		return nil, nil, err
+	}
 	if err := m.artifactAdmission(ctx); err != nil {
 		return nil, nil, err
 	}

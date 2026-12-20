@@ -11,7 +11,7 @@ import (
 	"os"
 	"testing"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
 
 // The generic engine enforces immutable fields independently of planner checks.

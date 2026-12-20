@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/transport"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/transport"
 )
 
 func loadedTLSMatches(proof transport.LoadedTLS, pid int, boot, start, certificate, ca string) bool {

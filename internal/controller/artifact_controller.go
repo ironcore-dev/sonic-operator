@@ -10,15 +10,17 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	agentclient "github.com/ironcore-dev/sonic-operator/internal/agent/agent_client/client"
-	"github.com/ironcore-dev/sonic-operator/internal/artifact"
-	switchutil "github.com/ironcore-dev/sonic-operator/internal/switch_util"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	"github.com/kubermatic-labs/sonic-operator/internal/artifact"
+	switchutil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -40,9 +42,55 @@ type ArtifactReconciler struct {
 	MaxConcurrentReconciles int
 }
 
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchartifacts,verbs=get;list;watch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchartifacts/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchartifacts,verbs=get;list;watch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchartifacts/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=configmaps;secrets,verbs=get
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switches;switchmlags;switchartifactrollouts,verbs=get;list;watch
+
+// artifactReasonWaitingForGroup is the reason of the conditions of a
+// SwitchArtifact whose staging waits for another member of its spine or MLAG
+// group. It also tells the gate of the other members that this one is not
+// changing its switch (see artifactGroupWait).
+const artifactReasonWaitingForGroup = "WaitingForGroup"
+
+// artifactReasonTLSSecretShared is the reason of the Ready condition of a
+// SwitchArtifact that is not staged because a SwitchArtifact of another
+// switch declares the same agent TLS Secret (see artifactTLSShared).
+const artifactReasonTLSSecretShared = "TLSSecretShared"
+
+// artifactTLSSharedRetry is how often a SwitchArtifact refused for a shared
+// agent TLS Secret is checked again. An edit of the SwitchArtifact itself is
+// seen at once; the other declaration changing or going away is not watched.
+const artifactTLSSharedRetry = time.Minute
+
+// artifactStagingGate serializes the gate checks of the workers of this
+// manager, and guards artifactMarked.
+var artifactStagingGate sync.Mutex
+
+// artifactMarked holds the SwitchArtifacts, by UID, whose WaitingForGroup
+// marker this process wrote, and that have not passed the gate since. The
+// tie-break yields only to these: a stored marker this process did not
+// write may be stale (another worker, or a process that stopped between a
+// stage call and its status write, may have staged since), so it counts as
+// changing. After a restart nothing is yielded to until markers are written
+// again; by then a SwitchArtifact whose candidate is in flight observed it
+// and wrote a status that is not waiting. Two that wait for each other both
+// write markers, and the one first in namespace/name order goes first.
+var artifactMarked = map[types.UID]bool{}
+
+// artifactGroupWait is the error of a SwitchArtifact whose staging waits for
+// another member of its group.
+type artifactGroupWait struct{ why string }
+
+func (e *artifactGroupWait) Error() string { return e.why }
+
+// artifactTLSShared is the refusal of a SwitchArtifact whose agent TLS Secret
+// a SwitchArtifact of another switch also declares. It needs a change of
+// either declaration, so it is reported in the status and retried slowly,
+// not returned as a reconcile error.
+type artifactTLSShared struct{ why string }
+
+func (e *artifactTLSShared) Error() string { return e.why }
 
 func (r *ArtifactReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).For(&api.SwitchArtifact{}).
@@ -73,7 +121,29 @@ func (r *ArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 	obj.Status.RecoveryReason = ""
 	result.RequeueAfter = 15 * time.Second
 	defer func() {
-		ready := retErr == nil && obj.Spec.ManagementPolicy == "Manage" && obj.Status.ConfigurationVerified && obj.Status.RuntimeVerified && obj.Status.PersistenceVerified && obj.Status.RecoveryPhase == "Confirmed"
+		refused, isRefusal := switchletRefused(obj.Spec.SwitchName, retErr)
+		if isRefusal {
+			// A definite refusal, not an error: retried slowly.
+			retErr, result = nil, ctrl.Result{RequeueAfter: switchletRefusalRetry}
+		}
+		var wait *artifactGroupWait
+		waiting := errors.As(retErr, &wait)
+		if waiting {
+			// Not an error: retried at the poll interval. The switch is
+			// not changing for this SwitchArtifact, and it must not look
+			// confirmed to the gates of the others either.
+			retErr, result = nil, ctrl.Result{RequeueAfter: 15 * time.Second}
+			obj.Status.RecoveryPhase = "Unknown"
+			obj.Status.ConfigurationVerified, obj.Status.RuntimeVerified, obj.Status.PersistenceVerified = false, false, false
+		}
+		var shared *artifactTLSShared
+		tlsShared := errors.As(retErr, &shared)
+		if tlsShared {
+			// A refusal until either declaration changes: reported on
+			// Ready, and checked again slowly, without error backoff.
+			retErr, result = nil, ctrl.Result{RequeueAfter: artifactTLSSharedRetry}
+		}
+		ready := !isRefusal && !tlsShared && retErr == nil && obj.Spec.ManagementPolicy == "Manage" && obj.Status.ConfigurationVerified && obj.Status.RuntimeVerified && obj.Status.PersistenceVerified && obj.Status.RecoveryPhase == "Confirmed"
 		for _, c := range []struct {
 			name string
 			ok   bool
@@ -83,14 +153,32 @@ func (r *ArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 				state = metav1.ConditionTrue
 			}
 			reason, message := "Reconciling", "Declared artifact lifecycle verification"
-			if retErr != nil {
+			if isRefusal {
+				reason, message = networkReasonSwitchletRefusesPush, truncateMessage(refused)
+			} else if waiting {
+				reason, message = artifactReasonWaitingForGroup, truncateMessage(wait.why)
+			} else if tlsShared && !c.ok {
+				reason, message = artifactReasonTLSSecretShared, truncateMessage(shared.why)
+			} else if retErr != nil {
 				reason, message = "Blocked", artifactBlockedMessage(retErr)
 			} else if c.ok {
 				reason = "Verified"
 			}
 			meta.SetStatusCondition(&obj.Status.Conditions, metav1.Condition{Type: c.name, Status: state, Reason: reason, Message: message, ObservedGeneration: obj.Generation})
 		}
-		retErr = errors.Join(retErr, r.Status().Patch(ctx, obj, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})))
+		patchErr := r.Status().Patch(ctx, obj, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))
+		if patchErr == nil {
+			// The stored status is this pass's: a marker this process
+			// wrote, or none.
+			artifactStagingGate.Lock()
+			if waiting {
+				artifactMarked[obj.UID] = true
+			} else {
+				delete(artifactMarked, obj.UID)
+			}
+			artifactStagingGate.Unlock()
+		}
+		retErr = errors.Join(retErr, patchErr)
 	}()
 	sw := &api.Switch{}
 	if err := r.APIReader.Get(ctx, client.ObjectKey{Name: obj.Spec.SwitchName}, sw); err != nil {
@@ -181,6 +269,11 @@ func (r *ArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 		return result, fmt.Errorf("missing artifact observation")
 	}
 	artifactStatus(obj, current)
+	if current.Phase == "RolledBack" && current.Identity == bundle.Identity() {
+		// The switch rolled back exactly this declaration (the identity binds
+		// the generation). A SwitchArtifactRollout pauses on it.
+		obj.Status.RolledBackGeneration = obj.Generation
+	}
 	if previous, ok := confirmedEarlierGeneration(obj, bundle, current); ok {
 		// The switch already confirmed exactly this declaration under an earlier
 		// generation (e.g. only managementPolicy changed). Staging it again would
@@ -241,10 +334,29 @@ func (r *ArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 	if current.Configuration && current.Runtime && current.Persistence && current.Phase == "Confirmed" && current.Identity == bundle.Identity() {
 		return result, nil
 	}
+	// Staging would change the switch. The agent's TLS pair must be this
+	// switch's own; checked only here, so that it never blocks observing or
+	// confirming a candidate already in flight.
+	if err := r.checkAgentTLSUnique(ctx, obj); err != nil {
+		return result, err
+	}
+	// The same spine and MLAG gate as a rollout's release, under one lock
+	// with the markers it yields to: see artifactMarked.
+	if err := r.enterStaging(ctx, obj); err != nil {
+		return result, err
+	}
 	if err := freshInputs(ctx); err != nil {
 		return result, err
 	}
-	staged, err := freshConnection.ArtifactFresh(ctx, artifact.Request{Operation: "stage", Bundle: bundle}, freshInputs)
+	// The TLS check again at the stage call's own admission, as the other
+	// inputs are.
+	stageFresh := func(ctx context.Context) error {
+		if err := freshInputs(ctx); err != nil {
+			return err
+		}
+		return r.checkAgentTLSUnique(ctx, original)
+	}
+	staged, err := freshConnection.ArtifactFresh(ctx, artifact.Request{Operation: "stage", Bundle: bundle}, stageFresh)
 	if err != nil {
 		return result, err
 	}
@@ -297,6 +409,103 @@ func (r *ArtifactReconciler) checkArtifactClaims(ctx context.Context, obj *api.S
 		}
 	}
 	return nil
+}
+
+// checkAgentTLSUnique refuses to stage a SwitchArtifact whose agent TLS pair
+// is in a Secret that a SwitchArtifact of another switch also declares: both
+// switches would get the same identity.
+func (r *ArtifactReconciler) checkAgentTLSUnique(ctx context.Context, obj *api.SwitchArtifact) error {
+	claims := &api.SwitchArtifactList{}
+	if err := r.APIReader.List(ctx, claims); err != nil {
+		return fmt.Errorf("artifact ownership unavailable")
+	}
+	if obj.Spec.ManagementPolicy == "Manage" {
+		mine := agentTLSSecrets(obj)
+		for i := range claims.Items {
+			other := &claims.Items[i]
+			if other.UID == obj.UID || other.Spec.SwitchName == obj.Spec.SwitchName {
+				continue
+			}
+			for key, uid := range agentTLSSecrets(other) {
+				if _, same := mine[key]; !same && !mapHasValue(mine, uid) {
+					continue
+				}
+				return &artifactTLSShared{why: fmt.Sprintf("agent TLS Secret %s is also declared for switch %s by SwitchArtifact %s/%s; each switch needs its own TLS pair", key, other.Spec.SwitchName, other.Namespace, other.Name)}
+			}
+		}
+	}
+	return nil
+}
+
+// agentTLSSecrets returns the Secrets of the agent's TLS pair a SwitchArtifact
+// declares: UID by "namespace/name".
+func agentTLSSecrets(a *api.SwitchArtifact) map[string]string {
+	out := map[string]string{}
+	for _, f := range a.Spec.Files {
+		if f.Slot != "AgentCertificate" && f.Slot != "AgentKey" {
+			continue
+		}
+		for _, c := range f.Chunks {
+			if c.Kind == "Secret" {
+				out[a.Namespace+"/"+c.Name] = c.UID
+			}
+		}
+	}
+	return out
+}
+
+func mapHasValue(m map[string]string, v string) bool {
+	if v == "" {
+		return false
+	}
+	for _, x := range m {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// checkArtifactGroup applies the spine and MLAG gate of the
+// SwitchArtifactRollout to staging, for every SwitchArtifact, hand-written or
+// not: the SwitchArtifact waits while a SwitchArtifact of another member of
+// its groups may be changing its switch. Two that wait for each other at the
+// same time go in "namespace/name" order: one that waits records it
+// (artifactReasonWaitingForGroup), and a SwitchArtifact with a lower key
+// does not wait for it.
+func (r *ArtifactReconciler) checkArtifactGroup(ctx context.Context, obj *api.SwitchArtifact) error {
+	groups, err := readArtifactGroups(ctx, r.APIReader, nil)
+	if err != nil {
+		return fmt.Errorf("artifact spine and MLAG groups unavailable")
+	}
+	key := obj.Namespace + "/" + obj.Name
+	// Called with artifactStagingGate held.
+	yield := func(a *api.SwitchArtifact) bool {
+		return artifactWaitingForGroup(a) && key < a.Namespace+"/"+a.Name && artifactMarked[a.UID]
+	}
+	if why := groups.waitFor(obj.Spec.SwitchName, nil, yield); why != "" {
+		return &artifactGroupWait{why: "staging " + why}
+	}
+	return nil
+}
+
+// enterStaging runs the gate. Whatever the outcome, no other SwitchArtifact
+// yields to this one until it writes a new marker: when the gate passes it
+// is about to change its switch, and when it fails its marker is written at
+// the end of the pass, if the status write succeeds.
+func (r *ArtifactReconciler) enterStaging(ctx context.Context, obj *api.SwitchArtifact) error {
+	artifactStagingGate.Lock()
+	defer artifactStagingGate.Unlock()
+	delete(artifactMarked, obj.UID)
+	return r.checkArtifactGroup(ctx, obj)
+}
+
+// artifactWaitingForGroup is true when the artifact controller held the
+// SwitchArtifact's current generation back at the gate, which it does only
+// while the switch is not changing for it.
+func artifactWaitingForGroup(a *api.SwitchArtifact) bool {
+	c := meta.FindStatusCondition(a.Status.Conditions, "Ready")
+	return c != nil && c.Reason == artifactReasonWaitingForGroup && c.ObservedGeneration == a.Generation && a.Status.ObservedGeneration == a.Generation
 }
 
 // confirmedEarlierGeneration returns the declaration under the last confirmed

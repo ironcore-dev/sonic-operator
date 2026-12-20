@@ -6,7 +6,7 @@
 package v1alpha1
 
 import (
-	apiv1alpha1 "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
+	apiv1alpha1 "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 )
 
 // SwitchL3InterfaceSpecApplyConfiguration represents a declarative configuration of the SwitchL3InterfaceSpec type for use

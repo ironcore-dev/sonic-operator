@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
 
 func TestConfirmedBreakoutRepeatDoesNotSaveOrJournal(t *testing.T) {
@@ -40,7 +40,7 @@ func TestConfirmedBreakoutRepeatDoesNotSaveOrJournal(t *testing.T) {
 }
 
 func TestConfirmedBreakoutRepeatRequiresFreshEvidence(t *testing.T) {
-	for _, name := range []string{"saved", "truncated saved", "runtime", "native", "request", "platform", "admin", "native success", "drift during saved read"} {
+	for _, name := range []string{"saved", "truncated saved", "runtime", "request", "platform", "admin", "native success", "drift during saved read"} {
 		t.Run(name, func(t *testing.T) {
 			m, db, _, saves := populatedBreakoutFixture(t)
 			q := splitRequest()
@@ -55,8 +55,6 @@ func TestConfirmedBreakoutRepeatRequiresFreshEvidence(t *testing.T) {
 				m.readSavedPortConfig = func() ([]byte, error) { return []byte(`{"PORT":`), nil }
 			case "runtime":
 				m.verifyBreakoutRuntime = func(context.Context, *breakoutPlatform, vlanChangeDB) error { return fmt.Errorf("runtime drift") }
-			case "native":
-				m.validateBreakoutConfig = func(context.Context) error { return fmt.Errorf("native schema drift") }
 			case "request":
 				q.ChildAdminState = "up"
 			case "platform":

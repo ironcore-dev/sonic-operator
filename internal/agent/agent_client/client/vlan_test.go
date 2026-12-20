@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	agenterrors "github.com/ironcore-dev/sonic-operator/internal/agent/errors"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
-	pb "github.com/ironcore-dev/sonic-operator/pkg/agent/proto"
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
+	pb "github.com/kubermatic-labs/sonic-operator/pkg/agent/proto"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"

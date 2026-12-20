@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/artifactstate"
-	"github.com/ironcore-dev/sonic-operator/internal/agent/host"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
 
 // The production assembly calls this interface. Only native IO and privileged

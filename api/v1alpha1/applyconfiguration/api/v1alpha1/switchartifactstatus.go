@@ -24,8 +24,12 @@ type SwitchArtifactStatusApplyConfiguration struct {
 	// ConfirmedGeneration is the generation whose declaration the switch last
 	// confirmed. A later generation with identical content (for example only a
 	// managementPolicy change) is converged without staging again.
-	ConfirmedGeneration *int64                           `json:"confirmedGeneration,omitempty"`
-	Conditions          []v1.ConditionApplyConfiguration `json:"conditions,omitempty"`
+	ConfirmedGeneration *int64 `json:"confirmedGeneration,omitempty"`
+	// RolledBackGeneration is the generation whose declaration the switch
+	// last rolled back: it reported phase RolledBack for exactly the
+	// identity of that generation. The controller does not stage it again.
+	RolledBackGeneration *int64                           `json:"rolledBackGeneration,omitempty"`
+	Conditions           []v1.ConditionApplyConfiguration `json:"conditions,omitempty"`
 }
 
 // SwitchArtifactStatusApplyConfiguration constructs a declarative configuration of the SwitchArtifactStatus type for use with
@@ -103,6 +107,14 @@ func (b *SwitchArtifactStatusApplyConfiguration) WithIdentity(value string) *Swi
 // If called multiple times, the ConfirmedGeneration field is set to the value of the last call.
 func (b *SwitchArtifactStatusApplyConfiguration) WithConfirmedGeneration(value int64) *SwitchArtifactStatusApplyConfiguration {
 	b.ConfirmedGeneration = &value
+	return b
+}
+
+// WithRolledBackGeneration sets the RolledBackGeneration field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the RolledBackGeneration field is set to the value of the last call.
+func (b *SwitchArtifactStatusApplyConfiguration) WithRolledBackGeneration(value int64) *SwitchArtifactStatusApplyConfiguration {
+	b.RolledBackGeneration = &value
 	return b
 }
 

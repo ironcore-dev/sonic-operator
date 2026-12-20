@@ -6,12 +6,15 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 )
 
 var (
@@ -19,6 +22,8 @@ var (
 	ErrConflict     = errors.New("host ownership or pending transaction conflict")
 	ErrNative       = errors.New("native host configuration could not be verified")
 	ErrConfirmation = errors.New("fresh connection verification required before deadline")
+	// ErrFrozen refuses a host change while other writes are frozen.
+	ErrFrozen = fmt.Errorf("%w: host writes are frozen", ErrConflict)
 )
 
 type Backend interface {
@@ -251,7 +256,10 @@ func (e *Engine) Ensure(ctx context.Context, q Request, conn string) (out Result
 			out.Recovery = "Idle"
 			return nil
 		}
-		if e.backend.Validate(ctx, q) != nil {
+		if er = e.backend.Validate(ctx, q); er != nil {
+			if errors.Is(er, ErrFrozen) || errors.Is(er, ErrProgramsMissing) {
+				return er
+			}
 			return ErrNative
 		}
 		if q.Kind == "System" {
@@ -336,10 +344,8 @@ func (e *Engine) withExclusiveRecord(ctx context.Context, exclusive func(context
 		if entered || !errors.Is(err, ErrBusy) {
 			return err
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(5 * time.Millisecond):
+		if err := txn.Backoff(ctx, 5*time.Millisecond); err != nil {
+			return err
 		}
 	}
 }

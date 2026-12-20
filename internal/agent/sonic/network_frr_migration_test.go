@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
 
 // Sanitized actual show running-config from SONiC202511/FRR10.4.1 on

@@ -4,8 +4,6 @@ package sonic
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"net/netip"
 	"os/exec"
@@ -13,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/vishvananda/netlink"
 )
 
 // Exact installed SONiC 202511 consumer/schema reviewed read-only. A different
@@ -24,10 +24,11 @@ const evpnYANGHash = "827c1321e96690d9d49c3f8893f48bedaf00523c93a6ef36e24e08f9a2
 type evpnCommandRunnerKey struct{}
 type evpnCommandRunner func(*exec.Cmd) ([]byte, error)
 
-func evpnRead(ctx context.Context, program string, args ...string) ([]byte, error) {
+// evpnRead runs `docker exec` args: every EVPN read is in a SONiC container.
+func evpnRead(ctx context.Context, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, program, args...)
+	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.WaitDelay = time.Second
 	if run, ok := ctx.Value(evpnCommandRunnerKey{}).(evpnCommandRunner); ok {
 		data, err := run(cmd)
@@ -37,8 +38,7 @@ func evpnRead(ctx context.Context, program string, args ...string) ([]byte, erro
 		return data, err
 	}
 	var out routingBoundedOutput
-	cmd.Stdout = &out
-	err := cmd.Run()
+	err := runProgram(ctx, cmd.Args, &out)
 	if slices.Contains(args, "supervisorctl") {
 		err = evpnSupervisorError(out.buffer.Bytes(), err)
 	}
@@ -49,8 +49,7 @@ func evpnRead(ctx context.Context, program string, args ...string) ([]byte, erro
 }
 
 func evpnSupervisorError(data []byte, err error) error {
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.ExitCode() != 3 {
+	if code, ok := exitCode(err); !ok || code != 3 {
 		return err
 	}
 	seen := map[string]bool{}
@@ -78,7 +77,7 @@ func evpnNative(ctx context.Context) error {
 		{"bgp", "/usr/local/lib/python3.11/dist-packages/frrcfgd/frrcfgd.py", evpnFRRHash},
 		{"swss", "/usr/local/yang-models/sonic-vxlan.yang", evpnYANGHash},
 	} {
-		data, err := evpnRead(ctx, "docker", "exec", probe.container, "sha256sum", probe.path)
+		data, err := evpnRead(ctx, "exec", probe.container, "sha256sum", probe.path)
 		if err != nil {
 			return err
 		}
@@ -87,7 +86,7 @@ func evpnNative(ctx context.Context) error {
 			return fmt.Errorf("unreviewed native EVPN consumer/schema; unsupported release")
 		}
 	}
-	version, err := evpnRead(ctx, "docker", "exec", "bgp", "vtysh", "-c", "show version")
+	version, err := evpnRead(ctx, "exec", "bgp", "vtysh", "-c", "show version")
 	if err != nil {
 		return err
 	}
@@ -95,7 +94,7 @@ func evpnNative(ctx context.Context) error {
 		return fmt.Errorf("unreviewed FRR EVPN version")
 	}
 	for _, container := range []string{"bgp", "swss"} {
-		data, err := evpnRead(ctx, "docker", "exec", container, "supervisorctl", "status")
+		data, err := evpnRead(ctx, "exec", container, "supervisorctl", "status")
 		if err != nil {
 			return err
 		}
@@ -119,6 +118,18 @@ func evpnNative(ctx context.Context) error {
 	return nil
 }
 
+// networkNotReadyError is a failed check of a runtime state that recovers by
+// itself: the error is errNetworkNotReady too, with its own message.
+type networkNotReadyError struct{ error }
+
+func (e networkNotReadyError) Is(target error) bool { return target == errNetworkNotReady }
+func (e networkNotReadyError) Unwrap() error        { return e.error }
+
+// evpnUnderlay checks that the EVPN underlay is operational from source to
+// peer (or to every BGP neighbor of source's family). Configuration errors
+// fail it as they are; a link, route or carrier that is down fails it as
+// errNetworkNotReady, which a transaction does not latch.
+//
 //nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.
 func evpnUnderlay(ctx context.Context, db vlanChangeDB, source, peer string) error {
 	a, err := netip.ParseAddr(source)
@@ -129,29 +140,24 @@ func evpnUnderlay(ctx context.Context, db vlanChangeDB, source, peer string) err
 	if err != nil {
 		return err
 	}
-	family := "-4"
+	family := netlink.FAMILY_V4
 	if a.Is6() {
-		family = "-6"
+		family = netlink.FAMILY_V6
 	}
-	raw, err := evpnRead(ctx, "ip", "-j", family, "address", "show", "dev", iface)
+	link, addresses, err := kernelAddresses(ctx, iface, family)
 	if err != nil {
 		return err
 	}
-	var links []struct {
-		Name      string   `json:"ifname"`
-		Flags     []string `json:"flags"`
-		Master    string   `json:"master"`
-		Addresses []struct {
-			Local string `json:"local"`
-			Scope string `json:"scope"`
-		} `json:"addr_info"`
-	}
-	if json.Unmarshal(raw, &links) != nil || len(links) != 1 || links[0].Name != iface || links[0].Master != "" || !slices.Contains(links[0].Flags, "UP") {
+	state, err := kernelLinkOf(link)
+	if err != nil || state.Name != iface || state.Master != 0 {
 		return fmt.Errorf("source interface is not operational in default VRF")
 	}
+	if !state.Up {
+		return networkNotReadyError{fmt.Errorf("source interface is not operational in default VRF")}
+	}
 	found := false
-	for _, address := range links[0].Addresses {
-		if address.Local == source && address.Scope == "global" {
+	for _, address := range addresses {
+		if address.Prefix.Addr() == a && address.Global {
 			found = true
 		}
 	}
@@ -178,24 +184,22 @@ func evpnUnderlay(ctx context.Context, db vlanChangeDB, source, peer string) err
 	}
 	slices.Sort(peers)
 	for _, destination := range peers {
-		// Separate argv, validated addresses, and explicit source; a management
-		// default route or a route found with a different source is insufficient.
-		raw, err := evpnRead(ctx, "ip", "-j", family, "route", "get", destination, "from", source)
+		// Validated addresses and an explicit source; a management default
+		// route or a route found with a different source is insufficient.
+		target, err := netip.ParseAddr(destination)
 		if err != nil {
 			return err
 		}
-		var routes []struct {
-			Dev   string   `json:"dev"`
-			Type  string   `json:"type"`
-			From  string   `json:"from"`
-			Flags []string `json:"flags"`
+		r, err := kernelRouteFrom(ctx, target, a)
+		if err != nil {
+			// No route to the peer: the underlay is down, or not up yet.
+			return networkNotReadyError{fmt.Errorf("source-specific route evidence unavailable: %w", err)}
 		}
-		if json.Unmarshal(raw, &routes) != nil || len(routes) != 1 {
-			return fmt.Errorf("source-specific route evidence unavailable")
-		}
-		r := routes[0]
-		if !evpnInterface.MatchString(r.Dev) || strings.HasPrefix(r.Dev, "Loopback") || r.From != source || (r.Type != "" && r.Type != "unicast") || slices.Contains(r.Flags, "linkdown") {
-			return fmt.Errorf("underlay must use an operational data-plane route from the configured source")
+		if !evpnInterface.MatchString(r.Dev) || strings.HasPrefix(r.Dev, "Loopback") || !r.Unicast || r.LinkDown {
+			// While the underlay is down the route to the peer may be
+			// missing, use the management default route or a link that is
+			// down.
+			return networkNotReadyError{fmt.Errorf("underlay must use an operational data-plane route from the configured source")}
 		}
 		table := "INTERFACE|"
 		base := "PORT|"
@@ -206,17 +210,9 @@ func evpnUnderlay(ctx context.Context, db vlanChangeDB, source, peer string) err
 		if db[base+r.Dev]["admin_status"] != "up" || (vrf != "" && vrf != "default") {
 			return fmt.Errorf("underlay egress must be configured Up in default VRF")
 		}
-		data, err := evpnRead(ctx, "ip", "-j", "link", "show", "dev", r.Dev)
-		if err != nil {
-			return err
-		}
-		var egress []struct {
-			Name  string   `json:"ifname"`
-			State string   `json:"operstate"`
-			Flags []string `json:"flags"`
-		}
-		if json.Unmarshal(data, &egress) != nil || len(egress) != 1 || egress[0].Name != r.Dev || egress[0].State != "UP" || !slices.Contains(egress[0].Flags, "LOWER_UP") {
-			return fmt.Errorf("underlay egress has no actual carrier")
+		egress, err := kernelLinkState(ctx, r.Dev)
+		if err != nil || egress.OperState != "UP" || !egress.LowerUp {
+			return networkNotReadyError{fmt.Errorf("underlay egress has no actual carrier")}
 		}
 	}
 	return nil

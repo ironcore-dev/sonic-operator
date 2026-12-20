@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"reflect"
 	"sort"
 	"strconv"
@@ -17,9 +16,10 @@ import (
 	"time"
 
 	"github.com/godbus/dbus/v5"
-	errors "github.com/ironcore-dev/sonic-operator/internal/agent/errors"
-	"github.com/ironcore-dev/sonic-operator/internal/agent/host"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	errors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/nativeprog"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/vishvananda/netlink"
@@ -44,29 +44,54 @@ type SonicAgent struct {
 	clientPool       map[string]*redis.Client
 	poolMutex        sync.RWMutex
 	linkByName       func(string) (netlink.Link, error)
-	saveConfig       func(context.Context) *agent.Status
-	versionInfo      func() (map[string]string, error)
-	configMutex      sync.Mutex
-	configDirty      bool                 // A failed write/save may leave Redis and persisted config inconsistent.
-	journalDir       string               // Explicit persistent root-only VLAN authority journal.
-	journalSync      func(*os.File) error // Optional directory fsync implementation.
+	containers       *dockerClient // SONiC container access; nil when off (SetContainerAccess).
+	// hostUnits runs the switch's programs on the host as systemd
+	// transient units; nil when off (SetHostUnits).
+	hostUnits   *nativeprog.HostUnits
+	saveConfig  func(context.Context) *agent.Status
+	versionInfo func() (map[string]string, error)
+	configMutex sync.Mutex
+	configDirty bool                 // A failed write/save may leave Redis and persisted config inconsistent.
+	journalDir  string               // Explicit persistent root-only VLAN authority journal.
+	journalSync func(*os.File) error // Optional directory fsync implementation.
 
 	readSavedPortConfig func() ([]byte, error) // Optional local saved-file reader for tests.
 
 	verifyVLANRuntime func(context.Context, uint32, vlanChangeDB) error // Optional single APPL_DB observation, for tests.
 
-	breakoutJournalDir     string
-	resolveBreakout        func(context.Context, string, map[string]string) (*breakoutPlatform, error)
-	runBreakout            func(context.Context, *exec.Cmd) ([]byte, error)
-	validateBreakoutConfig func(context.Context) error
-	breakoutSnapshot       func(context.Context) (vlanChangeDB, string, error)
-	breakoutCAS            func(context.Context, string, vlanChangeDB, vlanChangeDB) (bool, error)
-	verifyBreakoutRuntime  func(context.Context, *breakoutPlatform, vlanChangeDB) error
+	breakoutJournalDir string
+	// breakoutDeviceRoot overrides /usr/share/sonic/device, for tests.
+	breakoutDeviceRoot    string
+	resolveBreakout       func(context.Context, string, map[string]string) (*breakoutPlatform, error)
+	breakoutSnapshot      func(context.Context) (vlanChangeDB, string, error)
+	breakoutCAS           func(context.Context, string, vlanChangeDB, vlanChangeDB) (bool, error)
+	verifyBreakoutRuntime func(context.Context, *breakoutPlatform, vlanChangeDB) error
+	// breakoutOIDs and breakoutRemoved replace the COUNTERS_DB, ASIC_DB and
+	// APPL_DB reads of the port removal wait, for tests.
+	breakoutOIDs    func(context.Context, []string) map[string]string
+	breakoutRemoved func(context.Context, []string, map[string]string) (bool, error)
+	// breakoutBusy replaces the APPL_DB and ASIC_DB reads of what still uses
+	// the ports before a transition, for tests.
+	breakoutBusy func(context.Context, []string, map[string]string) ([]string, error)
+
+	readDaemons    func(context.Context) (map[string]string, error) // Optional systemd reader, for tests.
+	daemonRestarts ownRestarts
 
 	networkJournalDir    string
 	hostJournalDir       string
 	hostRecoverySnapshot func(context.Context) (host.Snapshot, error)
 	planNetwork          func(vlanChangeDB, *agent.NetworkRequest) (*networkPlan, error)
+	// transactionGuard, when set, refuses writes outside an in-flight
+	// transaction of the transaction engine (SetTransactionGuard).
+	transactionGuard func(context.Context) error
+	// txnPersistChecks are the saved-configuration checks of network writes
+	// made inside the in-flight transaction. Those writes do not save; the
+	// network table group saves after confirmation and runs these checks.
+	// Guarded by configMutex.
+	txnPersistChecks []func(context.Context, *SonicAgent) (bool, error)
+	// txnPreflightWait is what is left of networkPreflightWait in the
+	// transaction in flight. Guarded by configMutex.
+	txnPreflightWait time.Duration
 }
 
 func getRedisDBIDByName(name string) int {
@@ -382,6 +407,12 @@ func (m *SonicAgent) saveConfigLocked(ctx context.Context) *agent.Status {
 	if err := ctx.Err(); err != nil {
 		return errors.NewErrorStatus(errors.SERVER_ERROR, err.Error())
 	}
+	// Nothing is saved while the ZTP script rewrites the saved file.
+	unlock, err := m.lockConfigSave(ctx)
+	if err != nil {
+		return errors.NewErrorStatus(errors.SERVER_ERROR, "config not saved: "+err.Error())
+	}
+	defer unlock()
 	if m.saveConfig != nil {
 		return m.saveConfig(ctx)
 	}

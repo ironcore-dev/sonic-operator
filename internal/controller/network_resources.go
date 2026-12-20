@@ -11,8 +11,8 @@ import (
 	"strconv"
 	"strings"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -192,7 +192,7 @@ func networkDesired(kind string, obj client.Object) (*agent.NetworkRequest, stri
 	target := ""
 	switch s := spec.(type) {
 	case *api.SwitchInterfaceSpec:
-		if len(s.NativeName) > 32 || !networkEthernet.MatchString(s.NativeName) || (s.Speed == nil && s.MTU == nil && s.FEC == "") {
+		if len(s.NativeName) > 32 || !networkEthernet.MatchString(s.NativeName) || (s.Speed == nil && s.MTU == nil && s.FEC == "" && !portAdminManaged(obj)) {
 			return nil, "", fmt.Errorf("port configuration requires canonical Ethernet name and at least one field")
 		}
 		if s.Speed != nil && *s.Speed != 1000 && *s.Speed != 10000 && *s.Speed != 25000 && *s.Speed != 100000 {
@@ -222,8 +222,11 @@ func networkDesired(kind string, obj client.Object) (*agent.NetworkRequest, stri
 		if s.AdminState != api.AdminStateDown && s.AdminState != api.AdminStateUp {
 			return nil, "", fmt.Errorf("invalid EVPN admin state")
 		}
-		if s.AdminState == api.AdminStateUp && len(s.MappingRefs) == 0 {
+		if s.AdminState == api.AdminStateUp && len(s.MappingRefs) == 0 && s.MappingSelector == nil {
 			return nil, "", fmt.Errorf("EVPN Up requires mappings")
+		}
+		if _, err := mappingSelector(s.MappingSelector); err != nil {
+			return nil, "", err
 		}
 		seen := map[string]bool{}
 		for _, ref := range s.MappingRefs {

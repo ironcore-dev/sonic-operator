@@ -11,10 +11,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/artifactstate"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 
-	agenterrors "github.com/ironcore-dev/sonic-operator/internal/agent/errors"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
 
 var _ agent.VLANAuthorityAgent = (*SonicAgent)(nil)
@@ -75,6 +76,7 @@ func (m *SonicAgent) GetVLANAuthority(ctx context.Context, id uint32) (*agent.VL
 	return result, nil
 }
 
+//nolint:gocyclo // One guarded sequence: journals, ownership, adoption, write, confirmation.
 func (m *SonicAgent) ReconcileVLANAuthority(ctx context.Context, request *agent.VLANAuthorityRequest) (*agent.VLANAuthorityResult, *agent.Status) {
 	if err := validateVLANAuthority(request); err != nil {
 		return nil, agenterrors.NewErrorStatus(agenterrors.BAD_REQUEST, err.Error())
@@ -98,6 +100,11 @@ func (m *SonicAgent) ReconcileVLANAuthority(ctx context.Context, request *agent.
 	}
 	if record != nil && record.Pending != nil {
 		ctx = context.WithValue(ctx, artifactRecoveryKey{}, true)
+	}
+	if record == nil {
+		if err := m.releaseNetworkVLANRecord(ctx, id, r.OwnerID); err != nil {
+			return nil, agenterrors.NewErrorStatus(agenterrors.ALREADY_EXISTS, err.Error())
+		}
 	}
 	breakoutUnlock, err := m.guardBreakoutWrites(ctx)
 	if err != nil {
@@ -375,10 +382,8 @@ func (j *vlanAuthorityJournal) checkPendingMode(id uint32, allowRecovery bool) e
 // but allow confirmed ownership on unrelated configuration.
 func (m *SonicAgent) lockOrdinaryConfig(ctx context.Context, id uint32) (func(), *agent.Status) {
 	for !m.configMutex.TryLock() {
-		select {
-		case <-ctx.Done():
-			return nil, agenterrors.NewErrorStatus(agenterrors.SERVER_ERROR, ctx.Err().Error())
-		case <-time.After(5 * time.Millisecond):
+		if err := txn.Backoff(ctx, 5*time.Millisecond); err != nil {
+			return nil, agenterrors.NewErrorStatus(agenterrors.SERVER_ERROR, err.Error())
 		}
 	}
 	if err := ctx.Err(); err != nil {

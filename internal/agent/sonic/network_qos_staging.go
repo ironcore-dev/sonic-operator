@@ -46,7 +46,9 @@ func (r qosRedisRead) schedulerStageSupport(ctx context.Context, fields map[stri
 	if run, ok := ctx.Value(qosStageRunnerKey{}).(qosStageRunner); ok {
 		data, err = run(cmd)
 	} else {
-		data, err = cmd.Output()
+		var out routingBoundedOutput
+		err = runProgram(ctx, cmd.Args, &out)
+		data = out.buffer.Bytes()
 	}
 	if err != nil {
 		return fmt.Errorf("scheduler consumer probe failed: %w", err)

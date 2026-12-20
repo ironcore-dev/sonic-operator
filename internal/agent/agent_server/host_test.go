@@ -5,7 +5,7 @@ import (
 	"context"
 	"testing"
 
-	hp "github.com/ironcore-dev/sonic-operator/internal/agent/hostproto"
+	hp "github.com/kubermatic-labs/sonic-operator/internal/agent/hostproto"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"

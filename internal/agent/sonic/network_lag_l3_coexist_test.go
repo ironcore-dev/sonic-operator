@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
 
 // These fixtures use the actual planners, not hand-written approximations of

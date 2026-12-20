@@ -31,4 +31,6 @@ resources:
 - switch_admin_role.yaml
 - switch_editor_role.yaml
 - switch_viewer_role.yaml
-
+- switchcommand_editor_role.yaml
+- switchcommand_viewer_role.yaml
+- switchcommand_reboot_role.yaml

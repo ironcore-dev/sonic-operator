@@ -10,12 +10,12 @@ import (
 	"strings"
 	"sync"
 
-	networkingv1alpha1 "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
+	networkingv1alpha1 "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	agentCli "github.com/ironcore-dev/sonic-operator/internal/agent/agent_client/client"
+	agentCli "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
 )
 
 // Shared clients are for the observation-only Switch and SwitchInterface
@@ -59,6 +59,12 @@ func tlsFingerprint(address string) string {
 
 // SharedAgentClientForSwitch returns a reused client for s. Closing it is a no-op.
 func SharedAgentClientForSwitch(ctx context.Context, s *networkingv1alpha1.Switch) (agentCli.SwitchAgentClient, error) {
+	if DeliveredBySwitchlet(s) {
+		// A switch that became a switchlet must not keep a cached
+		// connection either.
+		ForgetSwitch(s.UID)
+		return nil, ErrSwitchlet
+	}
 	// A deleting Switch must not repopulate the cache after ForgetSwitch.
 	if s.UID == "" || !s.DeletionTimestamp.IsZero() {
 		return NewAgentClientForSwitch(ctx, s)

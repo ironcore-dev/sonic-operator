@@ -13,10 +13,11 @@ import (
 	"strings"
 	"time"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	agentclient "github.com/ironcore-dev/sonic-operator/internal/agent/agent_client/client"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
-	switchutil "github.com/ironcore-dev/sonic-operator/internal/switch_util"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
+	switchutil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -31,9 +32,9 @@ import (
 )
 
 const (
-	networkTargetAnnotation  = "sonic.networking.metal.ironcore.dev/network-target"
-	networkRequestAnnotation = "sonic.networking.metal.ironcore.dev/network-request"
-	networkRecoveryFinalizer = "sonic.networking.metal.ironcore.dev/network-recovery"
+	networkTargetAnnotation  = "sonic.k8c.io/network-target"
+	networkRequestAnnotation = "sonic.k8c.io/network-request"
+	networkRecoveryFinalizer = "sonic.k8c.io/network-recovery"
 )
 
 // NetworkReconciler shares safety checks but accepts only allowlisted kinds.
@@ -47,28 +48,147 @@ type NetworkReconciler struct {
 	AllowFRRMigration  bool
 	AllowTrafficPolicy bool
 	AllowRedundancy    bool
-	NewAgentClient     func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error)
+	// DeliverThroughSwitchConfig hands the write of kinds that are delivered
+	// through SwitchConfig to the SwitchConfig delivery. The reconciler still
+	// runs recovery, every check and observation, and handles deletion, but
+	// for those kinds it neither calls Ensure nor rebinds the recorded
+	// request: only the delivery does, so the recorded request always matches
+	// what was last sent. Other kinds are unaffected.
+	DeliverThroughSwitchConfig bool
+	// evpnSelection holds, for the SwitchEVPN or SwitchEVPNPeer that the
+	// SwitchConfig delivery stages, the mappings its mappingSelector selected
+	// into the generation (compileOutcome.Mappings); nil elsewhere.
+	evpnSelection []selectedMapping
+	// RecoveryOnSwitch leaves recovery of the kinds that SwitchConfig
+	// delivers to the switch's transaction engine, which completes or rolls
+	// back its own journal (--switchconfig-recovery-on-switch). For those
+	// kinds, in a reconcile that does not write (the SwitchConfig stage),
+	// the reconciler then persists only the target binding: no recorded
+	// request and no recovery finalizer, and it calls no recovery RPC. An
+	// object that still carries the recovery finalizer from the per-kind
+	// path is drained once: its recorded operation is recovered, then the
+	// finalizer and the recorded request are removed. The delivery requires
+	// every generation to go through the switch's transaction engine. Every
+	// other kind, and every reconcile that writes through Ensure, keeps the
+	// controller-driven recovery.
+	RecoveryOnSwitch bool
+	NewAgentClient   func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error)
 }
 
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchportchannels;switchvrfs;switchl3interfaces;switchstaticroutes;switchbgps;switchbgppeers;switchdhcprelays;switchfrrmigrations,verbs=get;list;watch;patch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchportchannels/status;switchvrfs/status;switchl3interfaces/status;switchstaticroutes/status;switchbgps/status;switchbgppeers/status;switchdhcprelays/status;switchfrrmigrations/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchportchannels/finalizers;switchvrfs/finalizers;switchl3interfaces/finalizers;switchstaticroutes/finalizers;switchbgps/finalizers;switchbgppeers/finalizers;switchdhcprelays/finalizers;switchfrrmigrations/finalizers,verbs=update;patch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switches,verbs=get;list;watch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchbufferpools;switchbufferprofiles;switchbufferpgs;switchbufferqueues,verbs=get;list;watch;patch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchbufferpools/status;switchbufferprofiles/status;switchbufferpgs/status;switchbufferqueues/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchbufferpools/finalizers;switchbufferprofiles/finalizers;switchbufferpgs/finalizers;switchbufferqueues/finalizers,verbs=update;patch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchaclpolicies;switchaclbindings;switchqosmaps;switchschedulers;switchqosbindings,verbs=get;list;watch;patch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchaclpolicies/status;switchaclbindings/status;switchqosmaps/status;switchschedulers/status;switchqosbindings/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchaclpolicies/finalizers;switchaclbindings/finalizers;switchqosmaps/finalizers;switchschedulers/finalizers;switchqosbindings/finalizers,verbs=update;patch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchmlags;switchvxlantunnels;switchvlanvnis;switchevpnpeers,verbs=get;list;watch;patch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchmlags/status;switchvxlantunnels/status;switchvlanvnis/status;switchevpnpeers/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchmlags/finalizers;switchvxlantunnels/finalizers;switchvlanvnis/finalizers;switchevpnpeers/finalizers,verbs=update;patch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchevpns,verbs=get;list;watch;patch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchevpns/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchevpns/finalizers,verbs=update;patch
+// networkStage replaces the Ensure call of one reconcile.
+type networkStage struct {
+	// bind allows the reconcile to persist the target binding, the request
+	// annotation and the recovery finalizer before run.
+	bind bool
+	// run is called only after every pre-write check passed and the binding,
+	// request annotation and recovery finalizer are persisted. It must not
+	// write to the switch. It returns the reason and message reported on the
+	// object. fresh repeats the checks of other objects that the request
+	// depends on (the MLAG peer, the EVPN mappings, the shared BGP neighbor);
+	// it must pass immediately before the request is sent.
+	run func(obj client.Object, sw *api.Switch, target string, desired *agent.NetworkRequest, fresh func() error) (reason, message string)
+}
 
+// networkOutcome reports how one reconcile ended, for the SwitchConfig
+// delivery. It is filled when the reconcile returns.
+type networkOutcome struct {
+	// InSync is set when the observed configuration and persistence already
+	// match and no write was needed.
+	InSync  bool
+	Reason  string
+	Message string
+	Err     error
+	Status  api.NetworkResourceStatus
+}
+
+const (
+	networkReasonAwaitingSwitchConfig = "AwaitingSwitchConfig"
+	// networkReasonNotInSwitchConfig means the compiler left the object out
+	// of the switch's SwitchConfig, so nothing writes it.
+	networkReasonNotInSwitchConfig = "NotInSwitchConfig"
+	// networkReasonSwitchletRecoveryPending: the object carries the recovery
+	// finalizer of an operation recorded by push, and its switch is now
+	// delivered by its switchlet, which the manager never dials.
+	networkReasonSwitchletRecoveryPending = "SwitchletRecoveryPending"
+	// networkReasonSwitchletRefusesPush: the switch's agent runs as
+	// switchlet and refused the write or recovery; nothing was written.
+	networkReasonSwitchletRefusesPush = "SwitchletRefusesPush"
+)
+
+// switchletRefusalRetry is how often an object whose switch refused the
+// write as switchlet is tried again. The refusal persists until the agent
+// or the Switch is reconfigured, so it is retried slowly instead of with
+// error backoff.
+const switchletRefusalRetry = 5 * time.Minute
+
+// switchletRefusalMessage explains a write or recovery that the switch's
+// agent refused because it runs as switchlet.
+func switchletRefusalMessage(sw string, err error) string {
+	return fmt.Sprintf("The agent of Switch %s runs as switchlet (--switchlet) and refuses every write from the manager; nothing was written. "+
+		"Deliver the switch through its switchlet (spec.configDelivery: Switchlet with the manager flag --enable-switchlet-delivery), or run the agent without --switchlet. Agent: %v", sw, err)
+}
+
+// switchletRefused reports whether err is the refusal of a write by an
+// agent that runs as switchlet, and returns the status message for it. The
+// agent refuses before any write gate or handler runs, so the outcome is
+// known: nothing was written. A controller reports it with reason
+// SwitchletRefusesPush and retries after switchletRefusalRetry instead of
+// with error backoff.
+func switchletRefused(switchName string, err error) (string, bool) {
+	if err == nil || !agenterrors.IsSwitchletRefusal(err) {
+		return "", false
+	}
+	return switchletRefusalMessage(switchName, err), true
+}
+
+// awaitSwitchConfig is the stage of the per-kind reconciler for kinds that
+// SwitchConfig delivers: it leaves binding and write to the delivery. The
+// object's Compiled condition, written by the compiler, tells whether a
+// delivery will come at all: an object left out of the SwitchConfig (invalid,
+// over the size budget, or no supported schema version) is not written.
+var awaitSwitchConfig = &networkStage{run: func(obj client.Object, _ *api.Switch, _ string, _ *agent.NetworkRequest, _ func() error) (string, string) {
+	compiled := meta.FindStatusCondition(*compileSourceConditions(obj), ConditionCompiled)
+	switch {
+	case compiled == nil || compiled.ObservedGeneration != obj.GetGeneration():
+		return networkReasonAwaitingSwitchConfig, fmt.Sprintf("All checks passed; waiting for the SwitchConfig compiler to compile generation %d of this object", obj.GetGeneration())
+	case compiled.Status != metav1.ConditionTrue:
+		return networkReasonNotInSwitchConfig, fmt.Sprintf("Not written: the object is not part of the switch's SwitchConfig (Compiled=False, %s: %s). With SwitchConfig delivery only the delivery writes it", compiled.Reason, compiled.Message)
+	default:
+		return networkReasonAwaitingSwitchConfig, "All checks passed; the write is delivered with the switch's SwitchConfig generation"
+	}
+}}
+
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchportchannels;switchvrfs;switchl3interfaces;switchstaticroutes;switchbgps;switchbgppeers;switchdhcprelays;switchfrrmigrations,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchportchannels/status;switchvrfs/status;switchl3interfaces/status;switchstaticroutes/status;switchbgps/status;switchbgppeers/status;switchdhcprelays/status;switchfrrmigrations/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchportchannels/finalizers;switchvrfs/finalizers;switchl3interfaces/finalizers;switchstaticroutes/finalizers;switchbgps/finalizers;switchbgppeers/finalizers;switchdhcprelays/finalizers;switchfrrmigrations/finalizers,verbs=update;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switches,verbs=get;list;watch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchbufferpools;switchbufferprofiles;switchbufferpgs;switchbufferqueues,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchbufferpools/status;switchbufferprofiles/status;switchbufferpgs/status;switchbufferqueues/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchbufferpools/finalizers;switchbufferprofiles/finalizers;switchbufferpgs/finalizers;switchbufferqueues/finalizers,verbs=update;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchaclpolicies;switchaclbindings;switchqosmaps;switchschedulers;switchqosbindings,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchaclpolicies/status;switchaclbindings/status;switchqosmaps/status;switchschedulers/status;switchqosbindings/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchaclpolicies/finalizers;switchaclbindings/finalizers;switchqosmaps/finalizers;switchschedulers/finalizers;switchqosbindings/finalizers,verbs=update;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchmlags;switchvxlantunnels;switchvlanvnis;switchevpnpeers,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchmlags/status;switchvxlantunnels/status;switchvlanvnis/status;switchevpnpeers/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchmlags/finalizers;switchvxlantunnels/finalizers;switchvlanvnis/finalizers;switchevpnpeers/finalizers,verbs=update;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchevpns,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchevpns/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchevpns/finalizers,verbs=update;patch
+
+func (r *NetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var stage *networkStage
+	if r.DeliverThroughSwitchConfig && switchConfigDelivers(r.Kind) {
+		stage = awaitSwitchConfig
+	}
+	return r.reconcileNetwork(ctx, req, stage, nil)
+}
+
+// reconcileNetwork is the per-kind safety-check sequence. With a nil stage it
+// writes through EnsureNetworkResource; otherwise stage replaces that write.
+// out, when set, receives the outcome.
+//
 //nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.
-func (r *NetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
+func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Request, stage *networkStage, out *networkOutcome) (result ctrl.Result, retErr error) {
 	if r.APIReader == nil {
 		return result, fmt.Errorf("network resources require an uncached APIReader")
 	}
@@ -79,12 +199,18 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 	if err := r.APIReader.Get(ctx, req.NamespacedName, obj); err != nil {
 		return result, client.IgnoreNotFound(err)
 	}
-	if port, ok := obj.(*api.SwitchInterface); ok && port.Spec.Speed == nil && port.Spec.MTU == nil && port.Spec.FEC == "" && !controllerutil.ContainsFinalizer(obj, networkRecoveryFinalizer) {
+	if port, ok := obj.(*api.SwitchInterface); ok && port.Spec.Speed == nil && port.Spec.MTU == nil && port.Spec.FEC == "" && !controllerutil.ContainsFinalizer(obj, networkRecoveryFinalizer) && (stage == nil || !portAdminManaged(obj)) {
 		return result, nil
 	}
 	if !obj.GetDeletionTimestamp().IsZero() {
 		if !controllerutil.ContainsFinalizer(obj, networkRecoveryFinalizer) {
 			return result, nil
+		}
+		if message, held, err := r.switchletHoldsRecovery(ctx, obj); err != nil || held {
+			if err != nil {
+				return result, err
+			}
+			return ctrl.Result{RequeueAfter: time.Minute}, r.networkRecoveryHeld(ctx, obj, message)
 		}
 		if err := r.recoverNetwork(ctx, obj); err != nil {
 			return ctrl.Result{}, r.networkRecoveryFailed(ctx, obj, err)
@@ -101,6 +227,9 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 	status.Observed.Raw = nil
 	status.Observed.Object = nil
 	observed := false
+	// refusedWrite: a switchlet refused the write. Nothing was written and
+	// nothing was confirmed.
+	refusedWrite := false
 	reason, message := "ObservationFailed", "Network observation could not be verified"
 	defer func() {
 		if retErr != nil {
@@ -110,8 +239,8 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 			name     string
 			verified bool
 		}{
-			{"Ready", status.Exists && status.ConfigurationVerified && status.RuntimeVerified && status.PersistenceVerified},
-			{"Synced", status.ConfigurationVerified && status.PersistenceVerified},
+			{"Ready", !refusedWrite && status.Exists && status.ConfigurationVerified && status.RuntimeVerified && status.PersistenceVerified},
+			{"Synced", !refusedWrite && status.ConfigurationVerified && status.PersistenceVerified},
 			{"ConfigurationReady", status.ConfigurationVerified}, {"RuntimeReady", status.RuntimeVerified}, {"PersistenceReady", status.PersistenceVerified},
 		} {
 			state := metav1.ConditionUnknown
@@ -130,17 +259,61 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 				retErr = errors.Join(retErr, fmt.Errorf("update network status: %w", err))
 			}
 		}
+		if out != nil {
+			out.Reason, out.Message, out.Err = reason, message, retErr
+			status.DeepCopyInto(&out.Status)
+		}
 	}()
 	result.RequeueAfter = time.Minute
+	onSwitch := r.recoveryOnSwitch(stage)
 	// Resolve the recorded operation before validating a newer desired spec.
 	// Recovery never applies that newer spec or replaces durable ownership.
 	if controllerutil.ContainsFinalizer(obj, networkRecoveryFinalizer) {
+		if heldMessage, held, err := r.switchletHoldsRecovery(ctx, obj); err != nil || held {
+			if err != nil {
+				return result, err
+			}
+			reason, message = networkReasonSwitchletRecoveryPending, heldMessage
+			return result, nil
+		}
 		if err := r.recoverNetwork(ctx, obj); err != nil {
+			if agenterrors.IsSwitchletRefusal(err) {
+				reason, message = networkReasonSwitchletRefusesPush, switchletRefusalMessage(common.SwitchRef.Name, err)
+				return ctrl.Result{RequeueAfter: switchletRefusalRetry}, nil
+			}
 			reason = "RecoveryBlocked"
 			return result, err
 		}
+		if onSwitch {
+			// Drain: the operation recorded by the per-kind path is
+			// complete. From now on the switch's transaction engine
+			// recovers this object's writes. A pending record left behind
+			// would block every transaction on the switch, so the
+			// finalizer goes only after the recovery succeeded.
+			patch := client.MergeFromWithOptions(obj.DeepCopyObject().(client.Object), client.MergeFromWithOptimisticLock{})
+			annotations := obj.GetAnnotations()
+			delete(annotations, networkRequestAnnotation)
+			obj.SetAnnotations(annotations)
+			controllerutil.RemoveFinalizer(obj, networkRecoveryFinalizer)
+			if err := r.Patch(ctx, obj, patch); err != nil {
+				return result, err
+			}
+			original.SetResourceVersion(obj.GetResourceVersion())
+			reason, message = "RecoveryDrained", "Recorded operation recovered; recovery finalizer removed, the switch's transaction engine recovers further writes"
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
 	}
 	desired, target, err := networkDesired(r.Kind, obj)
+	if err == nil && r.Kind == "Port" && stage != nil && portAdminManaged(obj) {
+		// With SwitchConfig delivery the admin state is part of the Port
+		// entry, and so of the generation (#146).
+		desired, err = withManagedAdminState(desired, obj.(*api.SwitchInterface))
+		if err == nil {
+			manage := *common
+			manage.ManagementPolicy = api.NetworkManagementPolicyManage
+			common = &manage
+		}
+	}
 	if err != nil {
 		reason = "InvalidConfiguration"
 		return result, err
@@ -163,6 +336,12 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 		return result, err
 	}
 	dependenciesFresh, err := r.resolveEVPNRequest(ctx, obj, sw, desired)
+	if errors.Is(err, errSelectorAwaitsCompiler) && stage == awaitSwitchConfig {
+		// The SwitchConfig delivery checks and writes the object with the
+		// mappings the compiler selected (#147).
+		reason, message = networkReasonAwaitingSwitchConfig, "The mappings of the mappingSelector are resolved by the SwitchConfig compiler; the object is checked and written with the switch's SwitchConfig generation"
+		return result, nil
+	}
 	if err != nil {
 		reason = "DependencyNotReady"
 		return result, err
@@ -216,6 +395,11 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 				status.RuntimeVerified = false
 				return result, nil
 			}
+			if out != nil && current.Exists && current.ConfigurationVerified && current.PersistenceVerified {
+				// Nothing is left to write: the pair is not ready, but this
+				// side's configuration is applied and saved.
+				out.InSync = true
+			}
 			return result, err
 		}
 	}
@@ -233,10 +417,20 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 		runtimeManaged = bgp.Spec.Mode == "Traditional"
 	}
 	if !bufferRepair && current.Exists && current.ConfigurationVerified && current.PersistenceVerified && (!runtimeManaged || current.RuntimeVerified) {
+		if out != nil {
+			out.InSync = true
+		}
 		return result, nil
 	}
+	if why := networkUnderlayDown(current); why != "" {
+		// The switch's preflight would refuse the write and roll back the
+		// whole generation. The object waits; the rest of the generation is
+		// delivered without it.
+		reason = "UnderlayNotReady"
+		return result, fmt.Errorf("the EVPN underlay is down on the switch (%s); the write waits until it is up", why)
+	}
 	if evpn, ok := obj.(*api.SwitchEVPNPeer); ok {
-		peerFresh, err = r.checkEVPNStaged(ctx, evpn, sw, nc)
+		peerFresh, err = r.checkEVPNStaged(ctx, evpn, sw, nc, stage != nil && current.Exists && current.ConfigurationVerified)
 		if err != nil {
 			reason = "SharedNeighborNotReady"
 			return result, err
@@ -260,21 +454,35 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 		reason = "TargetChanged"
 		return result, err
 	}
-	if obj.GetAnnotations()[networkTargetAnnotation] == "" || !controllerutil.ContainsFinalizer(obj, networkRecoveryFinalizer) || obj.GetAnnotations()[networkRequestAnnotation] != string(desired.Spec) {
+	unbound := obj.GetAnnotations()[networkTargetAnnotation] == "" || !controllerutil.ContainsFinalizer(obj, networkRecoveryFinalizer) || obj.GetAnnotations()[networkRequestAnnotation] != string(desired.Spec)
+	if onSwitch {
+		// The switch's transaction engine recovers the write: only the
+		// target binding is persisted.
+		unbound = obj.GetAnnotations()[networkTargetAnnotation] == ""
+	}
+	if unbound {
+		if stage != nil && !stage.bind {
+			reason, message = stage.run(obj, sw, target, desired, nil)
+			return result, nil
+		}
 		patch := client.MergeFromWithOptions(obj.DeepCopyObject().(client.Object), client.MergeFromWithOptimisticLock{})
 		annotations := obj.GetAnnotations()
 		if annotations == nil {
 			annotations = map[string]string{}
 		}
 		annotations[networkTargetAnnotation] = binding
-		annotations[networkRequestAnnotation] = string(desired.Spec)
+		reason, message = "TargetBound", "Target, request and recovery finalizer persisted; retry before writing"
+		if onSwitch {
+			reason, message = "TargetBound", "Target persisted; retry before writing"
+		} else {
+			annotations[networkRequestAnnotation] = string(desired.Spec)
+			controllerutil.AddFinalizer(obj, networkRecoveryFinalizer)
+		}
 		obj.SetAnnotations(annotations)
-		controllerutil.AddFinalizer(obj, networkRecoveryFinalizer)
 		if err := r.Patch(ctx, obj, patch); err != nil {
 			return result, err
 		}
 		original.SetResourceVersion(obj.GetResourceVersion())
-		reason, message = "TargetBound", "Target, request and recovery finalizer persisted; retry before writing"
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	// Once Ensure starts, the pre-write snapshot no longer proves current state.
@@ -282,11 +490,17 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 		reason = "DependencyChanged"
 		return result, err
 	}
-	if peerFresh != nil {
-		if err := peerFresh(); err != nil {
-			reason = "PeerChanged"
-			return result, err
-		}
+	if peerFresh == nil {
+		peerFresh = func() error { return nil }
+	}
+	if err := peerFresh(); err != nil {
+		reason = "PeerChanged"
+		return result, err
+	}
+	if stage != nil {
+		// The write is delivered elsewhere; keep the fresh observation.
+		reason, message = stage.run(obj, sw, target, desired, func() error { return errors.Join(dependenciesFresh(), peerFresh()) })
+		return result, nil
 	}
 	observed = false
 	status.Exists, status.ConfigurationVerified, status.RuntimeVerified, status.PersistenceVerified = false, false, false, false
@@ -295,6 +509,14 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 	response, err := nc.EnsureNetworkResource(writeCtx, desired)
 	cancel()
 	if err != nil {
+		if agenterrors.IsSwitchletRefusal(err) {
+			// Refused before any handler ran: the outcome is known and
+			// nothing was written. Whatever came with the refusal is not
+			// evidence, and the refused write confirmed nothing.
+			refusedWrite = true
+			reason, message = networkReasonSwitchletRefusesPush, switchletRefusalMessage(sw.Name, err)
+			return ctrl.Result{RequeueAfter: switchletRefusalRetry}, nil
+		}
 		if response != nil && observeNetwork(status, response) == nil {
 			observed = true
 		}
@@ -310,6 +532,33 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 		message = "Agent completed additive reconciliation; verification results are independent"
 	}
 	return result, nil
+}
+
+// networkUnderlayDown returns why the switch reports the EVPN underlay of an
+// object down (observation field underlayReady false), or "". An agent that
+// does not report the underlay reports it up.
+func networkUnderlayDown(current *agent.NetworkResult) string {
+	if current == nil {
+		return ""
+	}
+	var observed struct {
+		Ready  *bool  `json:"underlayReady"`
+		Reason string `json:"underlayReason"`
+	}
+	if json.Unmarshal(current.Observed, &observed) != nil || observed.Ready == nil || *observed.Ready {
+		return ""
+	}
+	if observed.Reason == "" {
+		return "no reason given"
+	}
+	return observed.Reason
+}
+
+// recoveryOnSwitch reports whether this reconcile leaves recovery to the
+// switch's transaction engine: RecoveryOnSwitch is set, the kind is delivered
+// through SwitchConfig and the reconcile does not write (it has a stage).
+func (r *NetworkReconciler) recoveryOnSwitch(stage *networkStage) bool {
+	return r.RecoveryOnSwitch && stage != nil && switchConfigDelivers(r.Kind)
 }
 
 func observeNetwork(status *api.NetworkResourceStatus, result *agent.NetworkResult) error {

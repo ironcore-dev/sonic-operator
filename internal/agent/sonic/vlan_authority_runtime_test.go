@@ -16,7 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"github.com/redis/go-redis/v9"
 )
 

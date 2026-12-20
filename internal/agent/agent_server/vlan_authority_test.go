@@ -9,9 +9,9 @@ import (
 	"reflect"
 	"testing"
 
-	switchAgent "github.com/ironcore-dev/sonic-operator/internal/agent/interface"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
-	pb "github.com/ironcore-dev/sonic-operator/pkg/agent/proto"
+	switchAgent "github.com/kubermatic-labs/sonic-operator/internal/agent/interface"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
+	pb "github.com/kubermatic-labs/sonic-operator/pkg/agent/proto"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )

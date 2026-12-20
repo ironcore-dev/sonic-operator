@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	agentclient "github.com/ironcore-dev/sonic-operator/internal/agent/agent_client/client"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -50,6 +50,19 @@ type networkTestAgent struct {
 	recoverErr        error
 	onRecover         func()
 	nilRecovery       bool
+	// deviceErr is returned by GetDeviceInfo, the read-only call with which
+	// SwitchConfig delivery proves the agent reachable before a send.
+	deviceErr error
+	// deviceInfoCalls counts GetDeviceInfo calls.
+	deviceInfoCalls int
+}
+
+func (a *networkTestAgent) GetDeviceInfo(context.Context) (*agent.SwitchDevice, error) {
+	a.deviceInfoCalls++
+	if a.deviceErr != nil {
+		return nil, a.deviceErr
+	}
+	return &agent.SwitchDevice{LocalMacAddress: "aa:bb:cc:dd:ee:ff"}, nil
 }
 
 type networkUnsupportedAgent struct{ agentclient.SwitchAgentClient }

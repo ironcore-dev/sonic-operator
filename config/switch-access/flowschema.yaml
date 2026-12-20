@@ -1,0 +1,29 @@
+# Classifies every request of the switch group into the priority level in
+# prioritylevel.yaml.
+apiVersion: flowcontrol.apiserver.k8s.io/v1
+kind: FlowSchema
+metadata:
+  labels:
+    app.kubernetes.io/name: sonic-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: sonic-operator-switches
+spec:
+  matchingPrecedence: 500
+  priorityLevelConfiguration:
+    name: sonic-operator-switches
+  distinguisherMethod:
+    type: ByUser
+  rules:
+  - subjects:
+    - kind: Group
+      group:
+        name: sonic-operator:switches
+    resourceRules:
+    - verbs: ["*"]
+      apiGroups: ["*"]
+      resources: ["*"]
+      clusterScope: true
+      namespaces: ["*"]
+    nonResourceRules:
+    - verbs: ["*"]
+      nonResourceURLs: ["*"]

@@ -24,3 +24,26 @@ jobs:
         run: |
           go mod tidy
           make test-only
+
+  integration:
+    name: Integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      # A local redis-server instead of one container per test: it is faster
+      # and does not depend on Docker Hub, which rate-limits shared runners.
+      - name: Install Redis
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends redis-server
+          echo "SONIC_TEST_REDIS_SERVER=$(command -v redis-server)" >> "${GITHUB_ENV}"
+
+      - name: Running Tests
+        run: make test-integration

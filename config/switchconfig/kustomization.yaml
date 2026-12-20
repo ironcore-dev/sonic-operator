@@ -1,0 +1,14 @@
+# The sonic-switches namespace, the namespaced write access of the
+# SwitchConfig compiler (--enable-switchconfig-compiler) and the manager's
+# read access to the switchlets' Leases. Apply it next to
+# config/default:
+#
+#   kubectl apply -k config/switchconfig
+#
+# It is a separate kustomization because the namespace transformer of
+# config/default would move every resource into the manager's namespace.
+# The RoleBinding subject uses the names config/default produces.
+resources:
+- namespace.yaml
+- role.yaml
+- role_binding.yaml

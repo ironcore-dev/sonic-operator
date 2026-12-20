@@ -1,0 +1,140 @@
+# Compiled configuration for the VLAB leaf sonic-leaf1 (test/emulation/clos).
+# In a cluster this object is written by the compiler only; it is written by
+# hand here to show the model. SONiC-VS maps eth1, eth2 and eth3 to Ethernet0
+# (spine1), Ethernet4 (spine2) and Ethernet8 (client1).
+#
+# Secret values are never inlined. Fields ending in SecretKey name keys in the
+# Secret sonic-switches/sonic-leaf1, which only this switch can read.
+apiVersion: sonic.k8c.io/v1alpha1
+kind: SwitchConfig
+metadata:
+  name: sonic-leaf1
+  namespace: sonic-switches
+spec:
+  schemaVersion: 1
+  system:
+    hostname: sonic-leaf1
+    frrMode: Unified
+    ntp:
+      adminState: enabled
+      dhcp: disabled
+      serverRole: disabled
+      sourceInterface: eth0
+      servers: [192.0.2.123]
+    snmp:
+      location: vlab rack 1
+      communitySecretKey: snmp-community
+      users:
+        - name: monitor
+          securityLevel: authPriv
+          authProtocol: SHA
+          authPasswordSecretKey: snmp-monitor-auth
+          privProtocol: AES
+          privPasswordSecretKey: snmp-monitor-priv
+  ports:
+    - name: Ethernet0
+      adminState: Up
+      mtu: 9100
+    - name: Ethernet4
+      adminState: Up
+      mtu: 9100
+    - name: Ethernet8
+      adminState: Up
+      mtu: 9100
+      # Membership is stored per port as ranges, never one entry per VLAN.
+      vlans:
+        untagged: 10
+        tagged: ["20-21"]
+  vlans:
+    - id: 10
+      l2vni:
+        vni: 10010
+        routeDistinguisher: "10.0.0.11:10"
+        importRouteTargets: ["65000:10010"]
+        exportRouteTargets: ["65000:10010"]
+        advertise: true
+      dhcpRelay:
+        ipv4Servers: [192.168.100.10]
+    - id: 20
+      l2vni:
+        vni: 10020
+        routeDistinguisher: "10.0.0.11:20"
+        importRouteTargets: ["65000:10020"]
+        exportRouteTargets: ["65000:10020"]
+        advertise: true
+    - id: 21
+  l3Interfaces:
+    - name: Loopback0
+      vrf: default
+      addresses: [10.0.0.11/32]
+    - name: Ethernet0
+      vrf: default
+      addresses: [10.1.1.1/31]
+    - name: Ethernet4
+      vrf: default
+      addresses: [10.1.2.1/31]
+    - name: Vlan10
+      vrf: default
+      addresses: [192.168.10.1/24]
+  bgp:
+    - vrf: default
+      localASN: 65101
+      routerID: 10.0.0.11
+      prefixes: [10.0.0.11/32]
+  bgpPeers:
+    - vrf: default
+      address: 10.1.1.0
+      remoteASN: 65000
+      localAddress: 10.1.1.1
+      addressFamilies: [ipv4Unicast]
+      adminState: Up
+      maxPrefixes: 1000
+      importPrefixes: [10.0.0.12/32]
+      passwordSecretKey: bgp-spine1
+    - vrf: default
+      address: 10.1.2.0
+      remoteASN: 65000
+      localAddress: 10.1.2.1
+      addressFamilies: [ipv4Unicast]
+      adminState: Up
+      maxPrefixes: 1000
+      importPrefixes: [10.0.0.12/32]
+      passwordSecretKey: bgp-spine2
+  vxlan:
+    tunnelName: vtep
+    sourceAddress: 10.0.0.11
+    evpnNVO: nvo
+    evpnAdminState: Up
+  evpnPeers:
+    - address: 10.1.1.0
+      localAddress: 10.1.1.1
+      role: Leaf
+      adminState: Up
+      importRouteTargets: ["65000:10010", "65000:10020"]
+      exportRouteTargets: ["65000:10010", "65000:10020"]
+    - address: 10.1.2.0
+      localAddress: 10.1.2.1
+      role: Leaf
+      adminState: Up
+      importRouteTargets: ["65000:10010", "65000:10020"]
+      exportRouteTargets: ["65000:10010", "65000:10020"]
+  # Every key above is owned. Only the exceptions are listed: the management
+  # interface is observed, and on the shared keys below only the listed fields
+  # are owned. Everything else on the switch is foreign and left untouched.
+  ownership:
+    observed:
+      - table: MGMT_INTERFACE
+      - table: MGMT_PORT
+    shared:
+      - table: DEVICE_METADATA
+        key: localhost
+        fields: [hostname]
+      - table: PORT
+        key: Ethernet0
+        fields: [admin_status, mtu]
+      - table: PORT
+        key: Ethernet4
+        fields: [admin_status, mtu]
+      - table: PORT
+        key: Ethernet8
+        fields: [admin_status, mtu]

@@ -30,6 +30,9 @@ func (in *SwitchEVPNPeerSpec) DeepCopyInto(out *SwitchEVPNPeerSpec) {
 	if in.MappingRefs != nil {
 		out.MappingRefs = append([]NetworkSwitchReference{}, in.MappingRefs...)
 	}
+	if in.MappingSelector != nil {
+		out.MappingSelector = in.MappingSelector.DeepCopy()
+	}
 }
 
 func (in *SwitchMLAG) DeepCopyInto(out *SwitchMLAG) {

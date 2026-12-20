@@ -1,0 +1,71 @@
+# The CSR approver and the per-switch RBAC controller, in a process of their
+# own under the sonic-operator-csr-approver ServiceAccount. It runs the
+# manager image with --enable-csr-approver, which starts nothing else: no
+# provisioning or enrollment HTTP server and none of the manager's other
+# controllers, and refuses to start if asked for them.
+# --csr-approver-enrollment-requester names the provisioning server's
+# ServiceAccount, the only accepted creator of enrollment requests.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sonic-operator-csr-approver
+  namespace: sonic-operator-system
+  labels:
+    control-plane: csr-approver
+    app.kubernetes.io/name: sonic-operator
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  selector:
+    matchLabels:
+      control-plane: csr-approver
+      app.kubernetes.io/name: sonic-operator
+  replicas: 1
+  template:
+    metadata:
+      annotations:
+        kubectl.kubernetes.io/default-container: csr-approver
+      labels:
+        control-plane: csr-approver
+        app.kubernetes.io/name: sonic-operator
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - command:
+        - /manager
+        args:
+        - --enable-csr-approver
+        - --csr-approver-enrollment-requester=system:serviceaccount:sonic-operator-system:sonic-operator-controller-manager
+        - --leader-elect
+        - --health-probe-bind-address=:8081
+        image: controller:latest
+        name: csr-approver
+        securityContext:
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - "ALL"
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8081
+          initialDelaySeconds: 15
+          periodSeconds: 20
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 8081
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        resources:
+          limits:
+            cpu: 200m
+            memory: 128Mi
+          requests:
+            cpu: 10m
+            memory: 64Mi
+      serviceAccountName: sonic-operator-csr-approver
+      terminationGracePeriodSeconds: 10

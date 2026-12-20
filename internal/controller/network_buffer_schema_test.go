@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -23,7 +23,7 @@ import (
 func TestNetworkBufferSchema(t *testing.T) {
 	env := &envtest.Environment{ErrorIfCRDPathMissing: true}
 	for _, kind := range []string{"bufferpool", "bufferprofile", "bufferpg", "bufferqueue", "qosmap", "qosbinding"} {
-		env.CRDDirectoryPaths = append(env.CRDDirectoryPaths, filepath.Join("..", "..", "config", "crd", "bases", "sonic.networking.metal.ironcore.dev_switch"+kind+"s.yaml"))
+		env.CRDDirectoryPaths = append(env.CRDDirectoryPaths, filepath.Join("..", "..", "config", "crd", "bases", "sonic.k8c.io_switch"+kind+"s.yaml"))
 	}
 	cfg, err := env.Start()
 	if err != nil {

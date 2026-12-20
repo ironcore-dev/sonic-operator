@@ -47,7 +47,9 @@ func (r qosRedisRead) bufferConsumer(ctx context.Context) (map[string]string, er
 	if run, ok := ctx.Value(bufferConsumerRunnerKey{}).(bufferConsumerRunner); ok {
 		data, err = run(cmd)
 	} else {
-		data, err = cmd.Output()
+		var out routingBoundedOutput
+		err = runProgram(ctx, cmd.Args, &out)
+		data = out.buffer.Bytes()
 	}
 	if err != nil {
 		return nil, fmt.Errorf("native buffer consumer read failed: %w", err)

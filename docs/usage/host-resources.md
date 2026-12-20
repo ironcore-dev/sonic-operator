@@ -138,7 +138,7 @@ and users that are no longer declared are removed. Omitting the list declares no
 users. Every user is read-only.
 
 ```yaml
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchSystem
 metadata:
   name: sw-mgmt-001-system
@@ -233,6 +233,82 @@ host `cfggen` from a private temporary file.
   no container is created.
 - A failed start is retried in the next Get/Ensure cycle.
 - Unknown entrypoints, unqualified consumer bytes and malformed archives stay blocked.
+
+## Delivery through SwitchConfig
+
+With the manager flags `--enable-switchconfig-compiler --deliver-switchconfig`,
+a `SwitchManagement` or `SwitchSystem` in `Manage` policy is written as an entry
+of the switch's `SwitchConfig` generation, together with the network kinds, and
+the agent applies it only inside its transaction engine (snapshot, journal,
+rollback watchdog, apply, verify, confirm, persist). The host write path
+described in [Switch-local management recovery](#switch-local-management-recovery)
+(`EnsureHost`/`ConfirmHost` and its own pending record) is not used for it; the
+host reconciler only reads the switch and reports the object's status.
+
+Requirements:
+
+| Component | Required flags |
+| --- | --- |
+| Manager | `--observe-only=false --allow-host-config --enable-switchconfig-compiler --deliver-switchconfig` |
+| Agent | `host` in `--write-ceiling`, `--switchconfig-transactions`, `--host-journal-dir`, and the watchdog built from the same release (its heartbeat must cover the `management` and `system` table groups) |
+
+The entry carries the host request: the object UID, the Switch UID and the
+settings, SNMP credentials included. They are part of the transaction
+snapshot, like the saved configuration that holds the same values, so keep the
+transaction journal directory private (0700).
+
+Behavior:
+
+- **Deadline.** A generation with a management entry has a 120-second
+  commit-confirm deadline instead of the default 60 seconds (the longest deadline of
+  the generation's table groups wins). A changed MAC cycles the link, the
+  agent pings every gateway, and the manager must reach the switch again over
+  a new connection; 30 seconds of the 120 are kept for that confirmation.
+  `spec.rollbackSeconds` is not used on this path. A system-only generation keeps the
+  default deadline.
+- **Rollback.** An unconfirmed or failed generation restores the host tables the
+  generation's host kinds write (`MGMT_INTERFACE` rows of eth0; `NTP`, `NTP_SERVER`,
+  `SNMP`, `SNMP_COMMUNITY`, `SNMP_USER`), the native files
+  (`/etc/network/interfaces`, the boot MAC files, the NTP configuration and drop-in,
+  `/etc/sonic/snmp.yml`) byte for byte, the management addresses, routes and MAC,
+  restarts the NTP or SNMP daemon when it changed, and restores the object's claim
+  in the host record. Rows of other interfaces and every other table stay as they
+  are. Nothing is saved to `config_db.json` before the generation is confirmed.
+- **No address moves.** A management change that removes the switch's current
+  agent address (`Switch.spec.management.host`) is refused before anything is sent
+  (`Applied` reason `ManagementAddressChange`): the generation is confirmed by
+  reaching the switch again at that address, so it would always roll back. Add the
+  new address next to the old one, update `Switch.spec.management.host`, then
+  remove the old address in a later change.
+- **Binding.** Before its first entry is sent, the object is bound to the
+  switch (annotation `sonic.k8c.io/host-target`: Switch UID, MAC address,
+  agent port and credentials, endpoint), as the network kinds are. A replaced
+  switch under the same name (new UID or MAC address) is refused
+  (`TargetChanged`); it needs a new object. A moved endpoint is bound again
+  once the agent there reports the bound MAC address.
+- **Snapshot.** A management generation whose snapshot cannot read the
+  management runtime (addresses, routes, MAC) is refused before anything is
+  written. An SNMP rollback restarts the daemon only through the stop, scrub
+  and start of its persisted USM users; when that fails, the rollback is
+  retried until the daemon runs exactly the restored users.
+- **In place already.** A setting that the switch holds for the object and that is
+  verified (configuration, runtime, gateway, persistence) is not sent again.
+- **Claims.** A setting that the switch's host record holds for another object is
+  refused (`ConflictingClaim`). The configuration stays when its object is deleted,
+  as on the host write path; the manager never asks the agent to delete it.
+- **Pending host write path change.** While a management change of the host write
+  path awaits its confirmation or recovery, nothing is delivered for the object
+  (`HostOperationPending`) and the agent refuses the transaction.
+- **External programs.** The host kinds need the switch's programs
+  (`sonic-cfggen`, `python3` for the daemon check, `chronyd`, `chronyc` or
+  `ntpq`, and `ip` for the `eth0` writes) and the qualified host profile. The
+  published agent image has none of them; with `--host-unit-dir` the agent
+  runs them on the host as systemd transient units (see
+  [Host units](agent.md#host-units)). SNMP also needs
+  [SONiC container access](agent.md#sonic-container-access). When one is
+  missing, the change, and a rollback that needs it, is refused before
+  anything is written, naming what is missing, and the
+  generation is rolled back.
 
 ## Switch-local management recovery
 

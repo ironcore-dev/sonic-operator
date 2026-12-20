@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/ironcore-dev/sonic-operator/internal/artifact"
+	"github.com/kubermatic-labs/sonic-operator/internal/artifact"
 )
 
 type Metadata struct {

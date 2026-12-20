@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"testing"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 

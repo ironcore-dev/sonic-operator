@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
 
 // Native contract verified read-only on SONiC 202511 (4784cca11), and against

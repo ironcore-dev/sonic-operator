@@ -7,8 +7,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
-	"reflect"
 	"strings"
 	"testing"
 )
@@ -124,12 +122,9 @@ func TestRoutingRelayActivationSequence(t *testing.T) {
 
 func TestRoutingRestartExactArgv(t *testing.T) {
 	t.Parallel()
-	err := restartRoutingRelay(t.Context(), func(cmd *exec.Cmd) error {
-		if !reflect.DeepEqual(cmd.Args, []string{"systemctl", "restart", "dhcp_relay.service"}) {
-			t.Fatalf("argv: %v", cmd.Args)
-		}
-		if cmd.Stdin != nil {
-			t.Fatal("unexpected stdin")
+	err := restartRoutingRelay(t.Context(), func(_ context.Context, unit string) error {
+		if unit != "dhcp_relay.service" {
+			t.Fatalf("unit: %v", unit)
 		}
 		return nil
 	})

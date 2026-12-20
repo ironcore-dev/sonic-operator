@@ -1,0 +1,1770 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.21.0
+  name: switchconfigs.sonic.k8c.io
+spec:
+  group: sonic.k8c.io
+  names:
+    kind: SwitchConfig
+    listKind: SwitchConfigList
+    plural: switchconfigs
+    shortNames:
+    - swcfg
+    singular: switchconfig
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .metadata.generation
+      name: Generation
+      type: integer
+    - jsonPath: .status.appliedGeneration
+      name: Applied
+      type: integer
+    - jsonPath: .status.conditions[?(@.type=="Configured")].status
+      name: Configured
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Running")].status
+      name: Running
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Persisted")].status
+      name: Persisted
+      type: string
+    - jsonPath: .status.attemptedGeneration
+      name: Attempted
+      priority: 1
+      type: integer
+    - jsonPath: .status.failedGeneration
+      name: Failed
+      priority: 1
+      type: integer
+    - jsonPath: .spec.schemaVersion
+      name: Schema
+      priority: 1
+      type: integer
+    - jsonPath: .status.conditions[?(@.type=="Configured")].reason
+      name: Reason
+      priority: 1
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          SwitchConfig is the compiled configuration of one switch. There is one per
+          switch, named after the switch, in the sonic-switches namespace. It is
+          written by the compiler only; metadata.generation is its version.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec is the desired configuration of the switch.
+            properties:
+              aclTables:
+                description: |-
+                  ACLTables declares access control tables and the interfaces they are
+                  bound to.
+                items:
+                  description: |-
+                    SwitchConfigACLTable is an ACL table, its rules and its bindings. Rule
+                    priorities must be unique; the compiler checks this.
+                  properties:
+                    defaultAction:
+                      description: DefaultAction is the action of the priority-1 catchall
+                        rule.
+                      enum:
+                      - Permit
+                      - Drop
+                      type: string
+                    family:
+                      enum:
+                      - IPv4
+                      - IPv6
+                      type: string
+                    interfaces:
+                      description: Interfaces the table is bound to.
+                      items:
+                        maxLength: 32
+                        pattern: ^(Ethernet(0|[1-9][0-9]*)|PortChannel(0|[1-9][0-9]{0,3}))$
+                        type: string
+                      maxItems: 512
+                      type: array
+                      x-kubernetes-list-type: set
+                    name:
+                      description: TrafficPolicyName is a SONiC policy identifier,
+                        never a CONFIG_DB key.
+                      maxLength: 64
+                      pattern: ^[A-Za-z][A-Za-z0-9_-]{0,63}$
+                      type: string
+                    rules:
+                      items:
+                        description: ACLRule matches one IP family. Ports require
+                          an explicit TCP or UDP protocol.
+                        properties:
+                          action:
+                            enum:
+                            - Permit
+                            - Drop
+                            type: string
+                          destination:
+                            description: NetworkPrefix is a canonical network prefix,
+                              not an interface address.
+                            maxLength: 49
+                            type: string
+                            x-kubernetes-validations:
+                            - message: must be a canonical IPv4 or IPv6 network prefix
+                              rule: isCIDR(self) && self == string(cidr(self).masked())
+                          destinationPort:
+                            format: int32
+                            maximum: 65535
+                            minimum: 0
+                            type: integer
+                          name:
+                            description: TrafficPolicyName is a SONiC policy identifier,
+                              never a CONFIG_DB key.
+                            maxLength: 64
+                            pattern: ^[A-Za-z][A-Za-z0-9_-]{0,63}$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: DEFAULT is reserved for the catchall rule
+                              rule: self != 'DEFAULT'
+                          priority:
+                            format: int32
+                            maximum: 999999
+                            minimum: 2
+                            type: integer
+                          protocol:
+                            format: int32
+                            maximum: 143
+                            minimum: 1
+                            type: integer
+                          source:
+                            description: NetworkPrefix is a canonical network prefix,
+                              not an interface address.
+                            maxLength: 49
+                            type: string
+                            x-kubernetes-validations:
+                            - message: must be a canonical IPv4 or IPv6 network prefix
+                              rule: isCIDR(self) && self == string(cidr(self).masked())
+                          sourcePort:
+                            format: int32
+                            maximum: 65535
+                            minimum: 0
+                            type: integer
+                        required:
+                        - action
+                        - name
+                        - priority
+                        type: object
+                        x-kubernetes-validations:
+                        - message: ports require TCP (6) or UDP (17)
+                          rule: (!has(self.sourcePort) && !has(self.destinationPort))
+                            || (has(self.protocol) && self.protocol in [6, 17])
+                      maxItems: 2048
+                      type: array
+                      x-kubernetes-list-map-keys:
+                      - name
+                      x-kubernetes-list-type: map
+                    stage:
+                      enum:
+                      - Ingress
+                      - Egress
+                      type: string
+                  required:
+                  - defaultAction
+                  - family
+                  - name
+                  - rules
+                  - stage
+                  type: object
+                  x-kubernetes-validations:
+                  - message: source must match table family
+                    rule: 'self.rules.all(r, !has(r.source) || (isCIDR(r.source) &&
+                      cidr(r.source).ip().family() == (self.family == ''IPv4'' ? 4
+                      : 6)))'
+                  - message: destination must match table family
+                    rule: 'self.rules.all(r, !has(r.destination) || (isCIDR(r.destination)
+                      && cidr(r.destination).ip().family() == (self.family == ''IPv4''
+                      ? 4 : 6)))'
+                maxItems: 64
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              bgp:
+                description: BGP declares one BGP instance per VRF.
+                items:
+                  description: SwitchConfigBGP declares the BGP instance of one VRF.
+                  properties:
+                    localASN:
+                      format: int64
+                      maximum: 4294967295
+                      minimum: 1
+                      type: integer
+                    prefixes:
+                      description: Prefixes is the advertisement allowlist; empty
+                        advertises nothing.
+                      items:
+                        description: NetworkPrefix is a canonical network prefix,
+                          not an interface address.
+                        maxLength: 49
+                        type: string
+                        x-kubernetes-validations:
+                        - message: must be a canonical IPv4 or IPv6 network prefix
+                          rule: isCIDR(self) && self == string(cidr(self).masked())
+                      maxItems: 256
+                      type: array
+                      x-kubernetes-list-type: set
+                    routerID:
+                      maxLength: 15
+                      type: string
+                      x-kubernetes-validations:
+                      - message: routerID must be IPv4
+                        rule: isIP(self) && ip(self).family() == 4
+                    vrf:
+                      description: NetworkVRFName excludes management VRFs; default
+                        is the global routing table.
+                      maxLength: 15
+                      pattern: ^(default|Vrf[A-Za-z0-9_-]{1,12})$
+                      type: string
+                  required:
+                  - localASN
+                  - routerID
+                  - vrf
+                  type: object
+                maxItems: 256
+                type: array
+                x-kubernetes-list-map-keys:
+                - vrf
+                x-kubernetes-list-type: map
+              bgpPeers:
+                description: BGPPeers declares BGP neighbors. Each refers to the BGP
+                  instance of its VRF.
+                items:
+                  description: SwitchConfigBGPPeer declares one BGP neighbor.
+                  properties:
+                    address:
+                      description: NetworkIP is an unscoped IPv4 or IPv6 address,
+                        never an IPv4-mapped IPv6 address.
+                      maxLength: 45
+                      type: string
+                      x-kubernetes-validations:
+                      - message: must be an IPv4 or IPv6 address
+                        rule: isIP(self)
+                    addressFamilies:
+                      description: AddressFamilies lists the unicast families. EVPN
+                        is set in evpnPeers.
+                      items:
+                        enum:
+                        - ipv4Unicast
+                        - ipv6Unicast
+                        type: string
+                      maxItems: 2
+                      type: array
+                      x-kubernetes-list-type: set
+                    adminState:
+                      enum:
+                      - Up
+                      - Down
+                      type: string
+                    importPrefixes:
+                      description: ImportPrefixes is the inbound allowlist; empty
+                        accepts nothing.
+                      items:
+                        description: NetworkPrefix is a canonical network prefix,
+                          not an interface address.
+                        maxLength: 49
+                        type: string
+                        x-kubernetes-validations:
+                        - message: must be a canonical IPv4 or IPv6 network prefix
+                          rule: isCIDR(self) && self == string(cidr(self).masked())
+                      maxItems: 256
+                      type: array
+                      x-kubernetes-list-type: set
+                    localAddress:
+                      description: NetworkIP is an unscoped IPv4 or IPv6 address,
+                        never an IPv4-mapped IPv6 address.
+                      maxLength: 45
+                      type: string
+                      x-kubernetes-validations:
+                      - message: must be an IPv4 or IPv6 address
+                        rule: isIP(self)
+                    maxPrefixes:
+                      format: int64
+                      maximum: 4294967295
+                      minimum: 1
+                      type: integer
+                    passwordSecretKey:
+                      description: PasswordSecretKey refers to the session password
+                        in the switch's Secret.
+                      maxLength: 253
+                      minLength: 1
+                      pattern: ^[-._a-zA-Z0-9]+$
+                      type: string
+                    remoteASN:
+                      format: int64
+                      maximum: 4294967295
+                      minimum: 1
+                      type: integer
+                    vrf:
+                      description: NetworkVRFName excludes management VRFs; default
+                        is the global routing table.
+                      maxLength: 15
+                      pattern: ^(default|Vrf[A-Za-z0-9_-]{1,12})$
+                      type: string
+                  required:
+                  - address
+                  - adminState
+                  - remoteASN
+                  - vrf
+                  type: object
+                  x-kubernetes-validations:
+                  - message: localAddress must match the peer address family
+                    rule: '!has(self.localAddress) || ip(self.localAddress).family()
+                      == ip(self.address).family()'
+                maxItems: 512
+                type: array
+                x-kubernetes-list-map-keys:
+                - vrf
+                - address
+                x-kubernetes-list-type: map
+              breakouts:
+                description: Breakouts set the layout of parent ports. They are applied
+                  before Ports.
+                items:
+                  description: SwitchConfigBreakout sets the layout of one parent
+                    port.
+                  properties:
+                    childAdminState:
+                      description: |-
+                        ChildAdminState is the admin state given to child ports this breakout
+                        creates. Child ports that already exist keep their state.
+                      enum:
+                      - Up
+                      - Down
+                      type: string
+                    mode:
+                      description: Mode is a breakout mode supported by the switch
+                        profile, e.g. 4x25G.
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                    port:
+                      maxLength: 32
+                      pattern: ^Ethernet(0|[1-9][0-9]*)$
+                      type: string
+                  required:
+                  - childAdminState
+                  - mode
+                  - port
+                  type: object
+                maxItems: 256
+                type: array
+                x-kubernetes-list-map-keys:
+                - port
+                x-kubernetes-list-type: map
+              buffers:
+                description: Buffers declares buffer pools and profiles. Ports bind
+                  profiles.
+                properties:
+                  pools:
+                    items:
+                      description: SwitchConfigBufferPool is one buffer pool. Sizes
+                        are in bytes.
+                      properties:
+                        mode:
+                          enum:
+                          - static
+                          - dynamic
+                          type: string
+                        name:
+                          description: BufferName is a literal native buffer name,
+                            not a Kubernetes object reference.
+                          maxLength: 32
+                          pattern: ^[A-Za-z0-9][-A-Za-z0-9_]{0,31}$
+                          type: string
+                        size:
+                          format: int64
+                          minimum: 1
+                          type: integer
+                        type:
+                          enum:
+                          - ingress
+                          - egress
+                          type: string
+                        xoff:
+                          description: Xoff is shared headroom.
+                          format: int64
+                          minimum: 0
+                          type: integer
+                      required:
+                      - mode
+                      - name
+                      - size
+                      - type
+                      type: object
+                      x-kubernetes-validations:
+                      - message: shared headroom requires ingress pool and cannot
+                          exceed size
+                        rule: '!has(self.xoff) || (self.type == ''ingress'' && self.xoff
+                          <= self.size)'
+                    maxItems: 16
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  profiles:
+                    items:
+                      description: SwitchConfigBufferProfile is one buffer profile.
+                        Sizes are in bytes.
+                      properties:
+                        dynamicThreshold:
+                          format: int32
+                          maximum: 7
+                          minimum: -8
+                          type: integer
+                        name:
+                          description: BufferName is a literal native buffer name,
+                            not a Kubernetes object reference.
+                          maxLength: 32
+                          pattern: ^[A-Za-z0-9][-A-Za-z0-9_]{0,31}$
+                          type: string
+                        pool:
+                          description: BufferName is a literal native buffer name,
+                            not a Kubernetes object reference.
+                          maxLength: 32
+                          pattern: ^[A-Za-z0-9][-A-Za-z0-9_]{0,31}$
+                          type: string
+                        size:
+                          description: Size is reserved buffer, including an explicit
+                            zero.
+                          format: int64
+                          minimum: 0
+                          type: integer
+                        staticThreshold:
+                          format: int64
+                          minimum: 0
+                          type: integer
+                        xoff:
+                          format: int64
+                          minimum: 0
+                          type: integer
+                        xon:
+                          format: int64
+                          minimum: 0
+                          type: integer
+                        xonOffset:
+                          format: int64
+                          minimum: 0
+                          type: integer
+                      required:
+                      - name
+                      - pool
+                      - size
+                      type: object
+                      x-kubernetes-validations:
+                      - message: exactly one threshold is required
+                        rule: has(self.dynamicThreshold) != has(self.staticThreshold)
+                    maxItems: 64
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                type: object
+              evpnPeers:
+                description: |-
+                  EVPNPeers enables the L2VPN EVPN address family on BGP neighbors of the
+                  default VRF.
+                items:
+                  description: |-
+                    SwitchConfigEVPNPeer enables the EVPN address family on a BGP neighbor of
+                    the default VRF, which must also be listed in bgpPeers.
+                  properties:
+                    address:
+                      description: NetworkIP is an unscoped IPv4 or IPv6 address,
+                        never an IPv4-mapped IPv6 address.
+                      maxLength: 45
+                      type: string
+                      x-kubernetes-validations:
+                      - message: must be an IPv4 or IPv6 address
+                        rule: isIP(self)
+                    adminState:
+                      enum:
+                      - Up
+                      - Down
+                      type: string
+                    exportRouteTargets:
+                      items:
+                        description: RouteIdentifier accepts the two-octet ASN, four-octet
+                          ASN, and IPv4 forms.
+                        maxLength: 21
+                        pattern: ^((0|[1-9][0-9]{0,9})|([0-9]{1,3}\.){3}[0-9]{1,3}):(0|[1-9][0-9]{0,9})$
+                        type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid ASN:number or IPv4:number RD/RT
+                          rule: 'self.split('':'').size() == 2 && (self.split('':'')[0].contains(''.'')
+                            ? (isIP(self.split('':'')[0]) && ip(self.split('':'')[0]).family()
+                            == 4 && int(self.split('':'')[1]) <= 65535) : (int(self.split('':'')[0])
+                            <= 4294967295 && int(self.split('':'')[1]) <= (int(self.split('':'')[0])
+                            <= 65535 ? 4294967295 : 65535)))'
+                      maxItems: 16
+                      type: array
+                      x-kubernetes-list-type: set
+                    importRouteTargets:
+                      items:
+                        description: RouteIdentifier accepts the two-octet ASN, four-octet
+                          ASN, and IPv4 forms.
+                        maxLength: 21
+                        pattern: ^((0|[1-9][0-9]{0,9})|([0-9]{1,3}\.){3}[0-9]{1,3}):(0|[1-9][0-9]{0,9})$
+                        type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid ASN:number or IPv4:number RD/RT
+                          rule: 'self.split('':'').size() == 2 && (self.split('':'')[0].contains(''.'')
+                            ? (isIP(self.split('':'')[0]) && ip(self.split('':'')[0]).family()
+                            == 4 && int(self.split('':'')[1]) <= 65535) : (int(self.split('':'')[0])
+                            <= 4294967295 && int(self.split('':'')[1]) <= (int(self.split('':'')[0])
+                            <= 65535 ? 4294967295 : 65535)))'
+                      maxItems: 16
+                      type: array
+                      x-kubernetes-list-type: set
+                    localAddress:
+                      description: NetworkIP is an unscoped IPv4 or IPv6 address,
+                        never an IPv4-mapped IPv6 address.
+                      maxLength: 45
+                      type: string
+                      x-kubernetes-validations:
+                      - message: must be an IPv4 or IPv6 address
+                        rule: isIP(self)
+                    role:
+                      description: Role distinguishes local VTEP participation from
+                        spine transit.
+                      enum:
+                      - Leaf
+                      - Transit
+                      type: string
+                  required:
+                  - address
+                  - adminState
+                  - localAddress
+                  - role
+                  type: object
+                  x-kubernetes-validations:
+                  - message: localAddress must match peer address family
+                    rule: ip(self.address).family() == ip(self.localAddress).family()
+                maxItems: 256
+                type: array
+                x-kubernetes-list-map-keys:
+                - address
+                x-kubernetes-list-type: map
+              l3Interfaces:
+                description: |-
+                  L3Interfaces binds Ethernet, PortChannel, VLAN and Loopback interfaces to
+                  a VRF and assigns addresses.
+                items:
+                  description: SwitchConfigL3Interface binds an interface to a VRF
+                    and assigns addresses.
+                  properties:
+                    addresses:
+                      description: Addresses keep their host bits.
+                      items:
+                        description: NetworkInterfaceAddress deliberately retains
+                          host bits.
+                        maxLength: 49
+                        type: string
+                        x-kubernetes-validations:
+                        - message: must be an IPv4 or IPv6 CIDR address
+                          rule: isCIDR(self)
+                      maxItems: 64
+                      type: array
+                      x-kubernetes-list-type: set
+                    name:
+                      maxLength: 32
+                      pattern: ^(Ethernet(0|[1-9][0-9]*)|PortChannel(0|[1-9][0-9]{0,3})|Vlan[1-9][0-9]{0,3}|Loopback(0|[1-9][0-9]{0,3}))$
+                      type: string
+                      x-kubernetes-validations:
+                      - message: VLAN interface ID must be 1..4094
+                        rule: '!self.startsWith(''Vlan'') || int(self.substring(4))
+                          <= 4094'
+                      - message: Loopback interface ID must be 0..4095
+                        rule: '!self.startsWith(''Loopback'') || int(self.substring(8))
+                          <= 4095'
+                    vrf:
+                      description: NetworkVRFName excludes management VRFs; default
+                        is the global routing table.
+                      maxLength: 15
+                      pattern: ^(default|Vrf[A-Za-z0-9_-]{1,12})$
+                      type: string
+                  required:
+                  - name
+                  - vrf
+                  type: object
+                maxItems: 2048
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              management:
+                description: Management configures the out-of-band management interface.
+                properties:
+                  addresses:
+                    items:
+                      properties:
+                        gateway:
+                          description: Gateway is on-link and of the same address
+                            family as Prefix.
+                          maxLength: 45
+                          type: string
+                          x-kubernetes-validations:
+                          - message: must be an IPv4 or IPv6 address
+                            rule: isIP(self)
+                        prefix:
+                          description: NetworkInterfaceAddress deliberately retains
+                            host bits.
+                          maxLength: 49
+                          type: string
+                          x-kubernetes-validations:
+                          - message: must be an IPv4 or IPv6 CIDR address
+                            rule: isCIDR(self)
+                      required:
+                      - prefix
+                      type: object
+                    maxItems: 8
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - prefix
+                    x-kubernetes-list-type: map
+                  interface:
+                    enum:
+                    - eth0
+                    type: string
+                  mac:
+                    description: MAC overrides the management interface MAC only.
+                    pattern: ^([0-9a-f]{2}:){5}[0-9a-f]{2}$
+                    type: string
+                  rollbackSeconds:
+                    description: |-
+                      RollbackSeconds is the commit-confirm deadline of a management change:
+                      the switch rolls the change back unless it is confirmed in time.
+                    format: int32
+                    maximum: 600
+                    minimum: 30
+                    type: integer
+                required:
+                - addresses
+                - interface
+                - rollbackSeconds
+                type: object
+              mlag:
+                description: MLAG configures the multi-chassis LAG domain shared with
+                  one peer switch.
+                properties:
+                  domainID:
+                    format: int32
+                    maximum: 4095
+                    minimum: 1
+                    type: integer
+                  keepaliveInterval:
+                    description: KeepaliveInterval is in seconds.
+                    format: int32
+                    maximum: 60
+                    minimum: 1
+                    type: integer
+                  localAddress:
+                    maxLength: 15
+                    type: string
+                    x-kubernetes-validations:
+                    - message: must be an IPv4 address
+                      rule: isIP(self) && ip(self).family() == 4
+                  members:
+                    items:
+                      maxLength: 32
+                      pattern: ^PortChannel(0|[1-9][0-9]{0,3})$
+                      type: string
+                    maxItems: 256
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-type: set
+                  peerAddress:
+                    maxLength: 15
+                    type: string
+                    x-kubernetes-validations:
+                    - message: must be an IPv4 address
+                      rule: isIP(self) && ip(self).family() == 4
+                  peerLink:
+                    maxLength: 32
+                    pattern: ^PortChannel(0|[1-9][0-9]{0,3})$
+                    type: string
+                  sessionTimeout:
+                    description: SessionTimeout is in seconds.
+                    format: int32
+                    maximum: 3600
+                    minimum: 2
+                    type: integer
+                required:
+                - domainID
+                - keepaliveInterval
+                - localAddress
+                - members
+                - peerAddress
+                - peerLink
+                - sessionTimeout
+                type: object
+                x-kubernetes-validations:
+                - message: peer and local addresses must differ
+                  rule: self.localAddress != self.peerAddress
+                - message: peerLink cannot be an MLAG member
+                  rule: self.members.all(m, m != self.peerLink)
+                - message: sessionTimeout must be at least three keepalive intervals
+                  rule: self.sessionTimeout >= 3 * self.keepaliveInterval
+              ownership:
+                description: |-
+                  Ownership lists the keys that are observed rather than owned, and the
+                  owned fields of keys shared with foreign configuration. Every other key
+                  present in this spec is owned; anything else on the device is foreign.
+                properties:
+                  observed:
+                    description: Observed tables and keys are reported, never changed.
+                    items:
+                      description: SwitchConfigObservedTable marks a whole table,
+                        or some of its keys, observed.
+                      properties:
+                        keys:
+                          description: Keys limits the observation to these keys.
+                            Empty means the whole table.
+                          items:
+                            description: |-
+                              OwnershipKey is a key within an ownership table, such as Ethernet0 or
+                              Vlan10|Ethernet0.
+                            maxLength: 256
+                            minLength: 1
+                            pattern: ^[^\s]+$
+                            type: string
+                          maxItems: 4096
+                          type: array
+                          x-kubernetes-list-type: set
+                        table:
+                          description: OwnershipTable is a table name in the driver's
+                            native key space, such as PORT.
+                          maxLength: 64
+                          minLength: 1
+                          pattern: ^[A-Z][A-Z0-9_]*$
+                          type: string
+                      required:
+                      - table
+                      type: object
+                    maxItems: 128
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - table
+                    x-kubernetes-list-type: map
+                  shared:
+                    description: |-
+                      Shared keys are owned only in the listed fields; all other fields of the
+                      key are foreign.
+                    items:
+                      description: |-
+                        SwitchConfigSharedKey lists the owned fields of a key shared with foreign
+                        configuration.
+                      properties:
+                        fields:
+                          description: Fields are the owned fields, such as mtu.
+                          items:
+                            maxLength: 64
+                            pattern: ^[A-Za-z0-9_.@-]+$
+                            type: string
+                          maxItems: 64
+                          minItems: 1
+                          type: array
+                          x-kubernetes-list-type: set
+                        key:
+                          description: |-
+                            OwnershipKey is a key within an ownership table, such as Ethernet0 or
+                            Vlan10|Ethernet0.
+                          maxLength: 256
+                          minLength: 1
+                          pattern: ^[^\s]+$
+                          type: string
+                        table:
+                          description: OwnershipTable is a table name in the driver's
+                            native key space, such as PORT.
+                          maxLength: 64
+                          minLength: 1
+                          pattern: ^[A-Z][A-Z0-9_]*$
+                          type: string
+                      required:
+                      - fields
+                      - key
+                      - table
+                      type: object
+                    maxItems: 4096
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - table
+                    - key
+                    x-kubernetes-list-type: map
+                type: object
+              portChannels:
+                description: PortChannels configures LACP link aggregation groups.
+                items:
+                  description: SwitchConfigPortChannel configures one LACP link aggregation
+                    group.
+                  properties:
+                    adminState:
+                      enum:
+                      - Up
+                      - Down
+                      type: string
+                    fastRate:
+                      type: boolean
+                    lacpMode:
+                      enum:
+                      - active
+                      type: string
+                    members:
+                      items:
+                        maxLength: 32
+                        pattern: ^Ethernet(0|[1-9][0-9]*)$
+                        type: string
+                      maxItems: 64
+                      minItems: 1
+                      type: array
+                      x-kubernetes-list-type: set
+                    minLinks:
+                      format: int32
+                      maximum: 64
+                      minimum: 1
+                      type: integer
+                    mtu:
+                      format: int32
+                      maximum: 9216
+                      minimum: 1280
+                      type: integer
+                    name:
+                      maxLength: 15
+                      pattern: ^PortChannel(0|[1-9][0-9]{0,3})$
+                      type: string
+                    vlans:
+                      description: VLANs is the port channel's VLAN membership.
+                      properties:
+                        tagged:
+                          description: Tagged lists VLAN IDs and ranges carried tagged.
+                          items:
+                            description: VLANRange is one VLAN ID or an inclusive
+                              ascending range such as 100-599.
+                            maxLength: 9
+                            pattern: ^(409[0-4]|40[0-8][0-9]|[1-3][0-9]{3}|[1-9][0-9]{0,2})(-(409[0-4]|40[0-8][0-9]|[1-3][0-9]{3}|[1-9][0-9]{0,2}))?$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: VLAN range must be ascending
+                              rule: '!self.contains(''-'') || int(self.split(''-'')[0])
+                                < int(self.split(''-'')[1])'
+                          maxItems: 256
+                          type: array
+                          x-kubernetes-list-type: set
+                        untagged:
+                          description: Untagged is the access or native VLAN.
+                          format: int32
+                          maximum: 4094
+                          minimum: 1
+                          type: integer
+                      type: object
+                      x-kubernetes-validations:
+                      - message: at least one untagged or tagged VLAN is required
+                        rule: has(self.untagged) || (has(self.tagged) && size(self.tagged)
+                          > 0)
+                  required:
+                  - members
+                  - name
+                  type: object
+                  x-kubernetes-validations:
+                  - message: minLinks must not exceed the member count
+                    rule: '!has(self.minLinks) || self.minLinks <= size(self.members)'
+                maxItems: 512
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              ports:
+                description: Ports configures front-panel Ethernet interfaces.
+                items:
+                  description: SwitchConfigPort configures one front-panel Ethernet
+                    interface.
+                  properties:
+                    adminState:
+                      enum:
+                      - Up
+                      - Down
+                      type: string
+                    buffers:
+                      description: Buffers binds buffer profiles to priority groups
+                        and queues.
+                      properties:
+                        priorityGroups:
+                          description: PriorityGroups binds ingress profiles to priority
+                            groups.
+                          items:
+                            description: SwitchConfigPriorityGroupBuffer binds a profile
+                              to a priority group range.
+                            properties:
+                              profile:
+                                description: BufferName is a literal native buffer
+                                  name, not a Kubernetes object reference.
+                                maxLength: 32
+                                pattern: ^[A-Za-z0-9][-A-Za-z0-9_]{0,31}$
+                                type: string
+                              range:
+                                description: Range is one index or an inclusive ascending
+                                  range, e.g. 3-4.
+                                maxLength: 3
+                                pattern: ^[0-7](-[0-7])?$
+                                type: string
+                                x-kubernetes-validations:
+                                - message: range must be ascending
+                                  rule: '!self.contains(''-'') || int(self.split(''-'')[0])
+                                    < int(self.split(''-'')[1])'
+                            required:
+                            - profile
+                            - range
+                            type: object
+                          maxItems: 8
+                          type: array
+                          x-kubernetes-list-map-keys:
+                          - range
+                          x-kubernetes-list-type: map
+                        queues:
+                          description: Queues binds egress profiles to queues.
+                          items:
+                            description: SwitchConfigQueueBuffer binds a profile to
+                              a queue range.
+                            properties:
+                              profile:
+                                description: BufferName is a literal native buffer
+                                  name, not a Kubernetes object reference.
+                                maxLength: 32
+                                pattern: ^[A-Za-z0-9][-A-Za-z0-9_]{0,31}$
+                                type: string
+                              range:
+                                description: Range is one index or an inclusive ascending
+                                  range, e.g. 0-2.
+                                maxLength: 7
+                                pattern: ^(0|[1-9][0-9]{0,2})(-(0|[1-9][0-9]{0,2}))?$
+                                type: string
+                                x-kubernetes-validations:
+                                - message: queue schema ceiling is 255
+                                  rule: self.split('-').all(n, int(n) <= 255)
+                                - message: range must be ascending
+                                  rule: '!self.contains(''-'') || int(self.split(''-'')[0])
+                                    < int(self.split(''-'')[1])'
+                            required:
+                            - profile
+                            - range
+                            type: object
+                          maxItems: 16
+                          type: array
+                          x-kubernetes-list-map-keys:
+                          - range
+                          x-kubernetes-list-type: map
+                      type: object
+                    fec:
+                      enum:
+                      - none
+                      - rs
+                      - fc
+                      type: string
+                    mtu:
+                      format: int32
+                      maximum: 9216
+                      minimum: 1280
+                      type: integer
+                    name:
+                      description: Name is the canonical native interface name.
+                      maxLength: 32
+                      pattern: ^Ethernet(0|[1-9][0-9]*)$
+                      type: string
+                    qos:
+                      description: QoS binds classification maps and queue schedulers.
+                      properties:
+                        dot1pToTC:
+                          description: QoSPolicyName is the native map or scheduler
+                            identifier.
+                          maxLength: 32
+                          pattern: ^[A-Za-z0-9][-A-Za-z0-9_]{0,31}$
+                          type: string
+                        dscpToTC:
+                          description: QoSPolicyName is the native map or scheduler
+                            identifier.
+                          maxLength: 32
+                          pattern: ^[A-Za-z0-9][-A-Za-z0-9_]{0,31}$
+                          type: string
+                        queues:
+                          items:
+                            properties:
+                              index:
+                                format: int64
+                                maximum: 4294967295
+                                minimum: 0
+                                type: integer
+                              scheduler:
+                                description: QoSPolicyName is the native map or scheduler
+                                  identifier.
+                                maxLength: 32
+                                pattern: ^[A-Za-z0-9][-A-Za-z0-9_]{0,31}$
+                                type: string
+                            required:
+                            - index
+                            - scheduler
+                            type: object
+                          maxItems: 16
+                          type: array
+                          x-kubernetes-list-map-keys:
+                          - index
+                          x-kubernetes-list-type: map
+                        tcToPriorityGroup:
+                          description: QoSPolicyName is the native map or scheduler
+                            identifier.
+                          maxLength: 32
+                          pattern: ^[A-Za-z0-9][-A-Za-z0-9_]{0,31}$
+                          type: string
+                        tcToQueue:
+                          description: QoSPolicyName is the native map or scheduler
+                            identifier.
+                          maxLength: 32
+                          pattern: ^[A-Za-z0-9][-A-Za-z0-9_]{0,31}$
+                          type: string
+                      type: object
+                    speed:
+                      description: Speed is in Mbit/s and must be supported by the
+                        switch profile.
+                      format: int32
+                      maximum: 1600000
+                      minimum: 1
+                      type: integer
+                    vlans:
+                      description: |-
+                        VLANs is the port's VLAN membership. A port that is a port channel
+                        member or an L3 interface has none.
+                      properties:
+                        tagged:
+                          description: Tagged lists VLAN IDs and ranges carried tagged.
+                          items:
+                            description: VLANRange is one VLAN ID or an inclusive
+                              ascending range such as 100-599.
+                            maxLength: 9
+                            pattern: ^(409[0-4]|40[0-8][0-9]|[1-3][0-9]{3}|[1-9][0-9]{0,2})(-(409[0-4]|40[0-8][0-9]|[1-3][0-9]{3}|[1-9][0-9]{0,2}))?$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: VLAN range must be ascending
+                              rule: '!self.contains(''-'') || int(self.split(''-'')[0])
+                                < int(self.split(''-'')[1])'
+                          maxItems: 256
+                          type: array
+                          x-kubernetes-list-type: set
+                        untagged:
+                          description: Untagged is the access or native VLAN.
+                          format: int32
+                          maximum: 4094
+                          minimum: 1
+                          type: integer
+                      type: object
+                      x-kubernetes-validations:
+                      - message: at least one untagged or tagged VLAN is required
+                        rule: has(self.untagged) || (has(self.tagged) && size(self.tagged)
+                          > 0)
+                  required:
+                  - name
+                  type: object
+                maxItems: 512
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              qos:
+                description: QoS declares classification maps and schedulers. Ports
+                  bind them.
+                properties:
+                  maps:
+                    items:
+                      description: SwitchConfigQoSMap is one classification or queue
+                        map.
+                      properties:
+                        entries:
+                          items:
+                            properties:
+                              from:
+                                format: int64
+                                maximum: 4294967295
+                                minimum: 0
+                                type: integer
+                              to:
+                                format: int64
+                                maximum: 4294967295
+                                minimum: 0
+                                type: integer
+                            required:
+                            - from
+                            - to
+                            type: object
+                          maxItems: 64
+                          minItems: 1
+                          type: array
+                          x-kubernetes-list-map-keys:
+                          - from
+                          x-kubernetes-list-type: map
+                        name:
+                          description: QoSPolicyName is the native map or scheduler
+                            identifier.
+                          maxLength: 32
+                          pattern: ^[A-Za-z0-9][-A-Za-z0-9_]{0,31}$
+                          type: string
+                        type:
+                          enum:
+                          - DSCPToTC
+                          - Dot1pToTC
+                          - TCToQueue
+                          - TCToPriorityGroup
+                          type: string
+                      required:
+                      - entries
+                      - name
+                      - type
+                      type: object
+                      x-kubernetes-validations:
+                      - message: DSCP inputs must be 0..63 and dot1p inputs 0..7
+                        rule: 'self.entries.all(e, self.type == ''DSCPToTC'' ? e.from
+                          <= 63 : (self.type == ''Dot1pToTC'' ? e.from <= 7 : true))'
+                      - message: TC-to-PG schema ceilings are TC 15 and PG 7
+                        rule: self.type != 'TCToPriorityGroup' || self.entries.all(e,
+                          e.from <= 15 && e.to <= 7)
+                    maxItems: 64
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  schedulers:
+                    items:
+                      description: |-
+                        SwitchConfigScheduler configures scheduling and optional shaping. Rates and
+                        bursts are bytes or packets per second according to meterType.
+                      properties:
+                        algorithm:
+                          enum:
+                          - STRICT
+                          - WRR
+                          - DWRR
+                          type: string
+                        committedBurst:
+                          format: int64
+                          minimum: 1
+                          type: integer
+                        committedRate:
+                          format: int64
+                          minimum: 1
+                          type: integer
+                        meterType:
+                          enum:
+                          - Bytes
+                          - Packets
+                          type: string
+                        name:
+                          description: QoSPolicyName is the native map or scheduler
+                            identifier.
+                          maxLength: 32
+                          pattern: ^[A-Za-z0-9][-A-Za-z0-9_]{0,31}$
+                          type: string
+                        peakBurst:
+                          format: int64
+                          minimum: 1
+                          type: integer
+                        peakRate:
+                          format: int64
+                          minimum: 1
+                          type: integer
+                        weight:
+                          format: int32
+                          maximum: 100
+                          minimum: 1
+                          type: integer
+                      required:
+                      - algorithm
+                      - name
+                      type: object
+                      x-kubernetes-validations:
+                      - message: STRICT forbids weight; WRR and DWRR require weight
+                        rule: 'self.algorithm == ''STRICT'' ? !has(self.weight) :
+                          has(self.weight)'
+                      - message: peakRate requires committedRate and must be >= committedRate
+                        rule: '!has(self.peakRate) || (has(self.committedRate) &&
+                          self.peakRate >= self.committedRate)'
+                      - message: committedBurst requires committedRate
+                        rule: '!has(self.committedBurst) || has(self.committedRate)'
+                      - message: peakBurst requires peakRate
+                        rule: '!has(self.peakBurst) || has(self.peakRate)'
+                    maxItems: 64
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                type: object
+              schemaVersion:
+                description: SchemaVersion is the version of this spec's schema, set
+                  by the compiler.
+                format: int32
+                minimum: 1
+                type: integer
+              staticRoutes:
+                description: StaticRoutes declares static routes per VRF.
+                items:
+                  description: SwitchConfigStaticRoute declares one static route.
+                  properties:
+                    nextHops:
+                      items:
+                        properties:
+                          address:
+                            description: NetworkIP is an unscoped IPv4 or IPv6 address,
+                              never an IPv4-mapped IPv6 address.
+                            maxLength: 45
+                            type: string
+                            x-kubernetes-validations:
+                            - message: must be an IPv4 or IPv6 address
+                              rule: isIP(self)
+                          distance:
+                            default: 1
+                            format: int32
+                            maximum: 255
+                            minimum: 1
+                            type: integer
+                          interfaceName:
+                            maxLength: 32
+                            pattern: ^(Ethernet(0|[1-9][0-9]*)|PortChannel(0|[1-9][0-9]{0,3})|Vlan[1-9][0-9]{0,3})$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: VLAN interface ID must be 1..4094
+                              rule: '!self.startsWith(''Vlan'') || int(self.substring(4))
+                                <= 4094'
+                        required:
+                        - address
+                        type: object
+                      maxItems: 64
+                      minItems: 1
+                      type: array
+                      x-kubernetes-list-map-keys:
+                      - address
+                      x-kubernetes-list-type: map
+                    prefix:
+                      description: NetworkPrefix is a canonical network prefix, not
+                        an interface address.
+                      maxLength: 49
+                      type: string
+                      x-kubernetes-validations:
+                      - message: must be a canonical IPv4 or IPv6 network prefix
+                        rule: isCIDR(self) && self == string(cidr(self).masked())
+                    vrf:
+                      description: NetworkVRFName excludes management VRFs; default
+                        is the global routing table.
+                      maxLength: 15
+                      pattern: ^(default|Vrf[A-Za-z0-9_-]{1,12})$
+                      type: string
+                  required:
+                  - nextHops
+                  - prefix
+                  - vrf
+                  type: object
+                  x-kubernetes-validations:
+                  - message: next hops must match the prefix address family
+                    rule: self.nextHops.all(n, ip(n.address).family() == cidr(self.prefix).ip().family())
+                maxItems: 2048
+                type: array
+                x-kubernetes-list-map-keys:
+                - vrf
+                - prefix
+                x-kubernetes-list-type: map
+              system:
+                description: System holds host-level settings.
+                properties:
+                  frrMode:
+                    description: |-
+                      FRRMode is the routing configuration framework: Unified (frrcfgd) or
+                      Traditional (bgpcfgd).
+                    enum:
+                    - Unified
+                    - Traditional
+                    type: string
+                  hostname:
+                    description: Hostname is the switch's host name.
+                    maxLength: 253
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
+                  ntp:
+                    description: NTP configures time synchronisation.
+                    properties:
+                      adminState:
+                        default: enabled
+                        enum:
+                        - enabled
+                        - disabled
+                        type: string
+                      dhcp:
+                        default: enabled
+                        enum:
+                        - enabled
+                        - disabled
+                        type: string
+                      makeStep:
+                        description: |-
+                          MakeStep lets chronyd step the clock instead of slewing it when the offset
+                          exceeds ThresholdSeconds during its first Limit clock updates after start.
+                          Use it on platforms whose RTC cannot be read at boot. Omission removes the
+                          operator-owned drop-in. Supported only by the chrony backend.
+                        properties:
+                          limit:
+                            maximum: 10
+                            minimum: 1
+                            type: integer
+                          thresholdSeconds:
+                            maximum: 86400
+                            minimum: 1
+                            type: integer
+                        required:
+                        - limit
+                        - thresholdSeconds
+                        type: object
+                      serverRole:
+                        default: disabled
+                        enum:
+                        - enabled
+                        - disabled
+                        type: string
+                      servers:
+                        description: |-
+                          Servers owns the configured NTP_SERVER membership. Empty removes all
+                          configured servers; DHCP/vendor-generated sources remain separately checked.
+                        items:
+                          type: string
+                        maxItems: 16
+                        type: array
+                        x-kubernetes-list-type: set
+                      sourceInterface:
+                        default: eth0
+                        enum:
+                        - eth0
+                        type: string
+                    required:
+                    - servers
+                    type: object
+                  snmp:
+                    description: SNMP configures the read-only SNMP agent.
+                    properties:
+                      communitySecretKey:
+                        description: |-
+                          CommunitySecretKey supplies the sole read-only community. Omission
+                          declares no communities.
+                        maxLength: 253
+                        minLength: 1
+                        pattern: ^[-._a-zA-Z0-9]+$
+                        type: string
+                      contact:
+                        maxLength: 256
+                        type: string
+                      location:
+                        maxLength: 256
+                        type: string
+                      users:
+                        description: Users is the complete set of read-only SNMPv3
+                          USM users.
+                        items:
+                          description: SwitchConfigSNMPUser is a read-only SNMPv3
+                            user.
+                          properties:
+                            authPasswordSecretKey:
+                              description: |-
+                                SwitchSecretKey names a key in the switch's own Secret: the Secret in the
+                                SwitchConfig's namespace with the SwitchConfig's name. Secret values are
+                                never inlined in a SwitchConfig.
+                              maxLength: 253
+                              minLength: 1
+                              pattern: ^[-._a-zA-Z0-9]+$
+                              type: string
+                            authProtocol:
+                              enum:
+                              - SHA
+                              type: string
+                            name:
+                              maxLength: 32
+                              minLength: 4
+                              pattern: ^[A-Za-z0-9._-]+$
+                              type: string
+                            privPasswordSecretKey:
+                              description: |-
+                                SwitchSecretKey names a key in the switch's own Secret: the Secret in the
+                                SwitchConfig's namespace with the SwitchConfig's name. Secret values are
+                                never inlined in a SwitchConfig.
+                              maxLength: 253
+                              minLength: 1
+                              pattern: ^[-._a-zA-Z0-9]+$
+                              type: string
+                            privProtocol:
+                              enum:
+                              - AES
+                              type: string
+                            securityLevel:
+                              enum:
+                              - authNoPriv
+                              - authPriv
+                              type: string
+                          required:
+                          - authPasswordSecretKey
+                          - authProtocol
+                          - name
+                          - securityLevel
+                          type: object
+                          x-kubernetes-validations:
+                          - message: authPriv requires privPasswordSecretKey
+                            rule: self.securityLevel != 'authPriv' || has(self.privPasswordSecretKey)
+                          - message: authNoPriv must not declare privacy settings
+                            rule: self.securityLevel != 'authNoPriv' || (!has(self.privPasswordSecretKey)
+                              && !has(self.privProtocol))
+                        maxItems: 8
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                    required:
+                    - location
+                    type: object
+                type: object
+              vlans:
+                description: |-
+                  VLANs declares the VLANs on the switch. Membership is set per port and
+                  port channel, as VLAN ranges.
+                items:
+                  description: SwitchConfigVLAN declares one VLAN.
+                  properties:
+                    dhcpRelay:
+                      description: DHCPRelay relays DHCP from the VLAN interface.
+                      properties:
+                        ipv4Servers:
+                          items:
+                            maxLength: 15
+                            type: string
+                          maxItems: 16
+                          type: array
+                          x-kubernetes-list-type: set
+                          x-kubernetes-validations:
+                          - message: ipv4Servers must contain IPv4 addresses
+                            rule: self.all(a, isIP(a) && ip(a).family() == 4)
+                        ipv6Servers:
+                          items:
+                            maxLength: 45
+                            type: string
+                          maxItems: 16
+                          type: array
+                          x-kubernetes-list-type: set
+                          x-kubernetes-validations:
+                          - message: ipv6Servers must contain IPv6 addresses
+                            rule: self.all(a, isIP(a) && ip(a).family() == 6)
+                      type: object
+                      x-kubernetes-validations:
+                      - message: at least one relay server is required
+                        rule: (has(self.ipv4Servers) && size(self.ipv4Servers) > 0)
+                          || (has(self.ipv6Servers) && size(self.ipv6Servers) > 0)
+                    id:
+                      format: int32
+                      maximum: 4094
+                      minimum: 1
+                      type: integer
+                    l2vni:
+                      description: L2VNI maps the VLAN to a VXLAN network identifier.
+                      properties:
+                        advertise:
+                          description: Advertise includes this VNI in EVPN advertisement
+                            when vxlan.evpnAdminState is Up.
+                          type: boolean
+                        exportRouteTargets:
+                          items:
+                            description: RouteIdentifier accepts the two-octet ASN,
+                              four-octet ASN, and IPv4 forms.
+                            maxLength: 21
+                            pattern: ^((0|[1-9][0-9]{0,9})|([0-9]{1,3}\.){3}[0-9]{1,3}):(0|[1-9][0-9]{0,9})$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid ASN:number or IPv4:number RD/RT
+                              rule: 'self.split('':'').size() == 2 && (self.split('':'')[0].contains(''.'')
+                                ? (isIP(self.split('':'')[0]) && ip(self.split('':'')[0]).family()
+                                == 4 && int(self.split('':'')[1]) <= 65535) : (int(self.split('':'')[0])
+                                <= 4294967295 && int(self.split('':'')[1]) <= (int(self.split('':'')[0])
+                                <= 65535 ? 4294967295 : 65535)))'
+                          maxItems: 8
+                          minItems: 1
+                          type: array
+                          x-kubernetes-list-type: set
+                        importRouteTargets:
+                          items:
+                            description: RouteIdentifier accepts the two-octet ASN,
+                              four-octet ASN, and IPv4 forms.
+                            maxLength: 21
+                            pattern: ^((0|[1-9][0-9]{0,9})|([0-9]{1,3}\.){3}[0-9]{1,3}):(0|[1-9][0-9]{0,9})$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid ASN:number or IPv4:number RD/RT
+                              rule: 'self.split('':'').size() == 2 && (self.split('':'')[0].contains(''.'')
+                                ? (isIP(self.split('':'')[0]) && ip(self.split('':'')[0]).family()
+                                == 4 && int(self.split('':'')[1]) <= 65535) : (int(self.split('':'')[0])
+                                <= 4294967295 && int(self.split('':'')[1]) <= (int(self.split('':'')[0])
+                                <= 65535 ? 4294967295 : 65535)))'
+                          maxItems: 8
+                          minItems: 1
+                          type: array
+                          x-kubernetes-list-type: set
+                        routeDistinguisher:
+                          description: RouteIdentifier accepts the two-octet ASN,
+                            four-octet ASN, and IPv4 forms.
+                          maxLength: 21
+                          pattern: ^((0|[1-9][0-9]{0,9})|([0-9]{1,3}\.){3}[0-9]{1,3}):(0|[1-9][0-9]{0,9})$
+                          type: string
+                          x-kubernetes-validations:
+                          - message: must be a valid ASN:number or IPv4:number RD/RT
+                            rule: 'self.split('':'').size() == 2 && (self.split('':'')[0].contains(''.'')
+                              ? (isIP(self.split('':'')[0]) && ip(self.split('':'')[0]).family()
+                              == 4 && int(self.split('':'')[1]) <= 65535) : (int(self.split('':'')[0])
+                              <= 4294967295 && int(self.split('':'')[1]) <= (int(self.split('':'')[0])
+                              <= 65535 ? 4294967295 : 65535)))'
+                        vni:
+                          format: int32
+                          maximum: 16777215
+                          minimum: 1
+                          type: integer
+                      required:
+                      - exportRouteTargets
+                      - importRouteTargets
+                      - routeDistinguisher
+                      - vni
+                      type: object
+                  required:
+                  - id
+                  type: object
+                maxItems: 4094
+                type: array
+                x-kubernetes-list-map-keys:
+                - id
+                x-kubernetes-list-type: map
+              vrfs:
+                description: VRFs declares the non-default VRFs.
+                items:
+                  description: SwitchConfigVRF declares one non-default VRF.
+                  properties:
+                    name:
+                      maxLength: 15
+                      pattern: ^Vrf[A-Za-z0-9_-]{1,12}$
+                      type: string
+                  required:
+                  - name
+                  type: object
+                maxItems: 512
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              vxlan:
+                description: VXLAN configures the local VTEP and global EVPN advertisement.
+                properties:
+                  evpnAdminState:
+                    description: EVPNAdminState enables EVPN advertisement of the
+                      VNIs marked advertise.
+                    enum:
+                    - Up
+                    - Down
+                    type: string
+                  evpnNVO:
+                    description: RedundancyName is a native SONiC identifier, never
+                      a table key or command.
+                    maxLength: 32
+                    minLength: 1
+                    pattern: ^[A-Za-z][A-Za-z0-9_-]*$
+                    type: string
+                  sourceAddress:
+                    maxLength: 15
+                    type: string
+                    x-kubernetes-validations:
+                    - message: must be an IPv4 address
+                      rule: isIP(self) && ip(self).family() == 4
+                  tunnelName:
+                    description: RedundancyName is a native SONiC identifier, never
+                      a table key or command.
+                    maxLength: 32
+                    minLength: 1
+                    pattern: ^[A-Za-z][A-Za-z0-9_-]*$
+                    type: string
+                required:
+                - evpnAdminState
+                - evpnNVO
+                - sourceAddress
+                - tunnelName
+                type: object
+            required:
+            - schemaVersion
+            type: object
+            x-kubernetes-validations:
+            - message: VLANs with an L2VNI require vxlan
+              rule: '!has(self.vlans) || !self.vlans.exists(v, has(v.l2vni)) || has(self.vxlan)'
+            - message: evpnPeers require vxlan
+              rule: '!has(self.evpnPeers) || size(self.evpnPeers) == 0 || has(self.vxlan)'
+          status:
+            description: status is reported by the switch.
+            properties:
+              appliedGeneration:
+                description: |-
+                  AppliedGeneration is the last generation that was applied, verified,
+                  confirmed and persisted. The switch has converged when it equals
+                  metadata.generation.
+                format: int64
+                type: integer
+              attemptedGeneration:
+                description: |-
+                  AttemptedGeneration is the generation the switch is applying or last
+                  tried to apply. Writing it over a fresh connection confirms the apply.
+                  The manager's push delivery (--deliver-switchconfig) raises it to N
+                  only immediately before its first call for N that can change the
+                  switch (ApplySwitchConfig), after the agent answered a read-only call
+                  on the same connection, and persists it before that call goes out; it
+                  also raises it when it finds N applied without a send. It never lowers
+                  it. So attemptedGeneration >= N if and only if such a call for N may
+                  have been issued (or N is applied): a round that provably sent nothing
+                  (no connection, the agent did not answer the read-only call, the Switch
+                  could not be read, the switch is blocked as not transactional) leaves
+                  it unchanged, while a call the agent refused (it runs as switchlet, or
+                  does not serve ApplySwitchConfig) or whose outcome is unknown counts.
+                format: int64
+                type: integer
+              conditions:
+                description: |-
+                  Conditions are Configured, Running and Persisted, each for
+                  attemptedGeneration.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              driver:
+                description: Driver describes the driver and its capabilities.
+                properties:
+                  capabilities:
+                    description: Capabilities lists the driver's capabilities, such
+                      as evpn-l2vni.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                  name:
+                    description: Name is the driver name, such as sonic-community.
+                    type: string
+                  version:
+                    description: Version is the driver version.
+                    type: string
+                type: object
+              failedGeneration:
+                description: |-
+                  FailedGeneration is the last generation that was rolled back or crashed
+                  the switch twice. It is not retried until the generation changes.
+                format: int64
+                type: integer
+              ownershipAcceptedGeneration:
+                description: |-
+                  OwnershipAcceptedGeneration is the last generation whose ownership
+                  claims the switch's agent accepted in a push delivery with
+                  --switchconfig-ownership: it answered the delivery without a
+                  generation error and did not report its ownership record lost. Only a
+                  resend of the claims of a generation recorded here, after a manager
+                  restart, may fail without an answer and leave the generation reported
+                  applied.
+                format: int64
+                type: integer
+              supportedSchemaVersions:
+                description: |-
+                  SupportedSchemaVersions lists the spec.schemaVersion values the switch
+                  can apply.
+                items:
+                  format: int32
+                  type: integer
+                type: array
+                x-kubernetes-list-type: set
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

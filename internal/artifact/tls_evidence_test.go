@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/transport"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/transport"
 )
 
 func signedIdentity(t *testing.T, ca Bundle, server bool) ([]byte, []byte) {

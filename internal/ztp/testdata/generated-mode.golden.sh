@@ -39,9 +39,137 @@ systemctl enable --now onieboot.mount
 systemctl enable --now sonic-operator-onie-install.service
 
 config hostname 'switch-1.lab.example'
-config save -y
+# Persist only the hostname. Saving the whole running configuration would also
+# write a SwitchConfig generation that is applied but not confirmed yet, and a
+# rollback would then not undo it after a reboot. A running agent saves the
+# running configuration only while it holds the save lock in its host
+# unit directory; the script holds it too, so neither puts back what the other
+# just saved.
+python3 - 'switch-1.lab.example' '/var/lib/sonic-operator-host-units/.config-save.lock' <<'EOF'
+import fcntl, json, os, stat, sys, time
+path, hostname = "/etc/sonic/config_db.json", sys.argv[1]
+lock = sys.argv[2] if len(sys.argv) > 2 else ""
+def fail(message):
+    sys.exit("sonic-operator: " + message + "; the hostname is not saved and enrollment does not start; run the script again once fixed")
+def agents_own(dir_fd):
+    # The host unit directory as the agent leaves it: the script's user's
+    # (root's), no special bit, not writable by others, holding only the
+    # agent's files (only the lock unless it is 0700). The lock is never
+    # created in another directory, nor through a link.
+    st = os.fstat(dir_fd)
+    mode = stat.S_IMODE(st.st_mode)
+    if st.st_uid != os.geteuid() or mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX | stat.S_IWGRP | stat.S_IWOTH):
+        return False
+    for name in os.listdir(dir_fd):
+        if name != ".config-save.lock" and (mode != 0o700 or not name.startswith((".input-", "sonic-operator-host-"))):
+            return False
+    return True
+dir_fd = -1
+if lock:
+    try:
+        dir_fd = os.open(os.path.dirname(lock), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        pass  # Without the directory no agent that takes the lock has run.
+    except OSError:
+        print("sonic-operator: " + os.path.dirname(lock) + " is not a directory; the save lock is not taken", file=sys.stderr)
+if dir_fd >= 0 and not agents_own(dir_fd):
+    print("sonic-operator: " + os.path.dirname(lock) + " is not the agent's own directory; the save lock is not taken there", file=sys.stderr)
+    os.close(dir_fd)
+    dir_fd = -1
+if dir_fd >= 0:
+    fd = os.open(os.path.basename(lock), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+    os.close(dir_fd)
+    deadline = time.monotonic() + 120
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() > deadline:
+                fail("the agent's save lock " + lock + " is still held after 120s")
+            time.sleep(0.05)
+try:
+    f = open(path)
+except FileNotFoundError:
+    fail(path + " does not exist: the switch has no saved configuration to add the hostname to (restore it, for example by saving the running configuration while no sonic-operator change is pending)")
+with f:
+    before = os.fstat(f.fileno())
+    try:
+        data = json.load(f)
+    except ValueError:
+        data = None
+if not isinstance(data, dict):
+    fail(path + " is not a saved configuration (not a JSON object)")
+meta = data.setdefault("DEVICE_METADATA", {}).setdefault("localhost", {})
+if meta.get("hostname") == hostname:
+    sys.exit(0)
+meta["hostname"] = hostname
+tmp = path + ".sonic-operator-ztp"
+with open(tmp, "w") as f:
+    json.dump(data, f, indent=4, sort_keys=True)
+    f.flush()
+    os.fsync(f.fileno())
+os.chmod(tmp, before.st_mode & 0o7777)
+os.chown(tmp, before.st_uid, before.st_gid)
+now = os.stat(path)
+if (now.st_ino, now.st_size, now.st_mtime_ns) != (before.st_ino, before.st_size, before.st_mtime_ns):
+    os.unlink(tmp)
+    sys.exit("sonic-operator: " + path + " changed while the hostname was persisted; run the script again")
+os.rename(tmp, path)
+dir_fd = os.open(os.path.dirname(path), os.O_RDONLY)
+os.fsync(dir_fd)
+os.close(dir_fd)
+EOF
 
 # containers
+# A host unit directory refused below is named in this file, and the script
+# exits non-zero at its end; other container failures only print a message.
+rm -f '/var/lib/sonic-operator/ztp-host-unit-refused'
+# The host unit directory must be the agent's own. A missing one is created
+# root's and private. An existing one is used only when it is a directory (not
+# a link) of the script's user (root) and holds only the agent's files; one
+# with another mode is made private only when it is empty (but for the save
+# lock the hostname save above took) and has no special bit, as a container
+# runtime creates a missing bind-mount source. Anything
+# else (a home, a shared directory) is refused and left unchanged.
+sonic_operator_host_unit_dir() {
+  if ! sonic_operator_check_host_unit_dir "$1"; then
+    install -d -m 0700 /var/lib/sonic-operator &&
+      printf '%s\n' "$1" >>'/var/lib/sonic-operator/ztp-host-unit-refused'
+    return 1
+  fi
+  install -d -m 0700 -o root -g root -- "$1"
+}
+sonic_operator_check_host_unit_dir() {
+  local dir="$1" owner mode entry
+  if [ -L "${dir}" ] || { [ -e "${dir}" ] && [ ! -d "${dir}" ]; }; then
+    echo "sonic-operator: host unit directory ${dir} exists and is not a directory; give the agent a directory of its own" >&2
+    return 1
+  fi
+  if [ -d "${dir}" ]; then
+    owner="$(stat -c %u -- "${dir}")" && mode="$(stat -c %a -- "${dir}")" || return 1
+    if [ "${owner}" != "$(id -u)" ]; then
+      echo "sonic-operator: host unit directory ${dir} is owned by uid ${owner}, not by root; give the agent a directory of its own (left unchanged)" >&2
+      return 1
+    fi
+    for entry in "${dir}"/* "${dir}"/.[!.]* "${dir}"/..?*; do
+      if [ ! -e "${entry}" ] && [ ! -L "${entry}" ]; then
+        continue
+      fi
+      case "${mode}:${entry##*/}" in
+        *:.config-save.lock | 700:.input-* | 700:sonic-operator-host-*) ;;
+        *)
+          echo "sonic-operator: host unit directory ${dir} (mode ${mode}) holds ${entry##*/}, which is not the agent's; give the agent a directory of its own (left unchanged)" >&2
+          return 1
+          ;;
+      esac
+    done
+    if [ "${#mode}" -gt 3 ]; then
+      echo "sonic-operator: host unit directory ${dir} has mode ${mode}; give the agent a directory of its own (left unchanged)" >&2
+      return 1
+    fi
+  fi
+}
 if ! (
 install -d -m 0700 /etc/sonic-operator/credentials &&
 install -d -m 0700 '/etc/sonic-operator/credentials/wirelet' &&
@@ -55,10 +183,15 @@ docker run -d --name 'wirelet' --network host --pid host --privileged --restart 
   echo 'sonic-operator: container wirelet failed; continuing' >&2
 fi
 if ! (
+sonic_operator_host_unit_dir '/var/lib/sonic-operator-host-units' &&
 docker pull 'ghcr.io/giluerre/sonic-agent:latest' &&
 (docker rm -f 'sonic-agent' >/dev/null 2>&1 || true) &&
-docker run -d --name 'sonic-agent' --network host --restart unless-stopped --user '0' -v '/var/run/dbus:/var/run/dbus:rw' -v '/etc/sonic/sonic_version.yml:/etc/sonic/sonic_version.yml:ro' --entrypoint '/switch-agent-server' 'ghcr.io/giluerre/sonic-agent:latest' '-port' '57400'
+docker run -d --name 'sonic-agent' --network host --restart unless-stopped --user '0' -v '/var/run/dbus:/var/run/dbus:rw' -v '/etc/sonic/sonic_version.yml:/etc/sonic/sonic_version.yml:ro' -v '/var/lib/sonic-operator-host-units:/var/lib/sonic-operator-host-units:rw' --entrypoint '/switch-agent-server' 'ghcr.io/giluerre/sonic-agent:latest' '-port' '57400' '-host-unit-dir' '/var/lib/sonic-operator-host-units'
 ); then
   echo 'sonic-operator: container sonic-agent failed; continuing' >&2
 fi
 sync
+if [ -e '/var/lib/sonic-operator/ztp-host-unit-refused' ]; then
+  echo "sonic-operator: host unit directory refused, its container is not started (see /var/lib/sonic-operator/ztp-host-unit-refused)" >&2
+  exit 1
+fi

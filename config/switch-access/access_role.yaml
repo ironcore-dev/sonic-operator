@@ -1,0 +1,83 @@
+# What the per-switch RBAC controller needs in sonic-switches, and nothing
+# wider. The controller runs in the CSR approver (approver_deployment.yaml),
+# not in the manager, so this Role is bound to the approver's ServiceAccount.
+# RBAC lets the approver grant only permissions it holds, so this Role
+# holds every verb the per-switch Role grants (without resourceNames), plus
+# the writes of the per-switch Roles, RoleBindings and Lease, and list on
+# Roles and RoleBindings to find those of every identity of a switch by
+# their name, and the bindings that refer to them. The switch can
+# never create its Lease, because create cannot be restricted by
+# resourceNames; the approver creates it before the RoleBinding. RBAC alone
+# would let the approver bind this Role, which reads every Secret here, to
+# any subject, or write and delete any Role and RoleBinding here;
+# approver_rbac_policy.yaml admits its Role, RoleBinding and Lease writes
+# only in the shape of the per-switch objects. It may still delete the
+# per-switch objects of every switch: that is how access is revoked.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  labels:
+    app.kubernetes.io/name: sonic-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: sonic-operator-switch-access
+  namespace: sonic-switches
+rules:
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - roles
+  - rolebindings
+  verbs:
+  - get
+  - list
+  - create
+  - update
+  - delete
+- apiGroups:
+  - coordination.k8s.io
+  resources:
+  - leases
+  verbs:
+  - get
+  - create
+  - update
+- apiGroups:
+  - sonic.k8c.io
+  resources:
+  - switchconfigs
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - sonic.k8c.io
+  resources:
+  - switchconfigs/status
+  verbs:
+  - get
+  - update
+  - patch
+- apiGroups:
+  - sonic.k8c.io
+  resources:
+  - switchcommands
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - sonic.k8c.io
+  resources:
+  - switchcommands/status
+  verbs:
+  - get
+  - update
+  - patch
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+  - list
+  - watch

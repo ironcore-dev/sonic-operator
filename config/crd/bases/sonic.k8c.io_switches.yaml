@@ -1,0 +1,669 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.21.0
+  name: switches.sonic.k8c.io
+spec:
+  group: sonic.k8c.io
+  names:
+    kind: Switch
+    listKind: SwitchList
+    plural: switches
+    singular: switch
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.management.host
+      name: Host
+      type: string
+    - jsonPath: .status.macAddress
+      name: MACAddress
+      type: string
+    - jsonPath: .status.sku
+      name: SKU
+      type: string
+    - jsonPath: .status.firmwareVersion
+      name: Firmware
+      type: string
+    - jsonPath: .status.state
+      name: Status
+      type: string
+    - jsonPath: .spec.hostname
+      name: Hostname
+      priority: 1
+      type: string
+    - jsonPath: .spec.ztp.sourceAddress
+      name: ZTPSource
+      priority: 1
+      type: string
+    - jsonPath: .spec.nextBootMode
+      name: NextBoot
+      priority: 1
+      type: string
+    - jsonPath: .status.switchConfigGeneration
+      name: Config
+      type: integer
+    - jsonPath: .status.appliedSwitchConfigGeneration
+      name: Applied
+      type: integer
+    - jsonPath: .status.pendingSwitchConfig.revision
+      name: Pending
+      type: string
+    - jsonPath: .metadata.labels.sonic\.k8c\.io/fabric
+      name: Fabric
+      priority: 1
+      type: string
+    - jsonPath: .spec.provisioningGeneration
+      name: ProvGen
+      priority: 1
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Switch is the Schema for the switch API
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of Switch
+            properties:
+              configDelivery:
+                description: |-
+                  ConfigDelivery selects how the switch receives its configuration.
+                  Push (the default) lets the manager dial the switch's agent. Switchlet
+                  means the switch's agent watches its own SwitchConfig in kube-apiserver
+                  with its enrolled client certificate: the manager then opens no
+                  connection to the switch, neither to deliver SwitchConfig generations
+                  nor for any per-kind write or observation. The manager honours
+                  Switchlet only when it runs with --enable-switchlet-delivery (off by
+                  default); without it the switch is delivered by push.
+                enum:
+                - Push
+                - Switchlet
+                type: string
+              containers:
+                description: |-
+                  Containers are started with host networking and Docker's unless-stopped
+                  restart policy by --ztp-mode=generated.
+                items:
+                  description: |-
+                    Container declares a Docker container that the provisioning server starts on
+                    the switch during generated ZTP provisioning.
+                  properties:
+                    args:
+                      description: Args are appended after Command, or after the image
+                        entrypoint when Command is empty.
+                      items:
+                        type: string
+                      type: array
+                    command:
+                      description: Command overrides the image entrypoint.
+                      items:
+                        type: string
+                      type: array
+                    hostPID:
+                      description: HostPID controls whether the container shares the
+                        SONiC host PID namespace.
+                      type: boolean
+                    image:
+                      description: Image is the container image pulled by Docker on
+                        the switch.
+                      minLength: 1
+                      type: string
+                    injectControlKubeconfig:
+                      description: |-
+                        InjectControlKubeconfig mounts the operator's configured control kubeconfig
+                        into this container and sets KUBECONFIG to its in-container path. A
+                        securityContext with runAsUser is required so the generated script can
+                        grant access to a private, per-container credential file.
+                      type: boolean
+                    name:
+                      description: Name is both the Docker container name and its
+                        stable identity on the switch.
+                      maxLength: 63
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    securityContext:
+                      description: SecurityContext configures the Unix identity used
+                        to run the container.
+                      properties:
+                        privileged:
+                          description: Privileged runs the container with full access
+                            to the SONiC host.
+                          type: boolean
+                        runAsGroup:
+                          description: |-
+                            RunAsGroup is the numeric Unix group ID used by the container. It requires
+                            runAsUser to be set as well.
+                          format: int64
+                          minimum: 0
+                          type: integer
+                        runAsUser:
+                          description: RunAsUser is the numeric Unix user ID used
+                            by the container.
+                          format: int64
+                          minimum: 0
+                          type: integer
+                      type: object
+                    volumeMounts:
+                      description: |-
+                        VolumeMounts describes the volumes mounted into the container. Each mount
+                        name must refer to an entry in SwitchSpec.Volumes.
+                      items:
+                        description: |-
+                          VolumeMount describes a volume mounted into a Switch container. It follows
+                          the Kubernetes Pod volumeMount API.
+                        properties:
+                          mountPath:
+                            type: string
+                          name:
+                            type: string
+                          readOnly:
+                            type: boolean
+                        required:
+                        - mountPath
+                        - name
+                        type: object
+                      type: array
+                  required:
+                  - image
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              enrollment:
+                description: Enrollment configures how the switch enrolls.
+                properties:
+                  approval:
+                    default: Automatic
+                    description: |-
+                      Approval selects how the switch's enrollment certificate request is
+                      approved. Automatic (the default) approves only inside an open
+                      provisioning window; Manual holds every request for an operator.
+                    enum:
+                    - Automatic
+                    - Manual
+                    type: string
+                  reopenWindow:
+                    description: |-
+                      ReopenWindow reopens the provisioning window for the current
+                      provisioningGeneration when it is set to a new value, for example a
+                      timestamp. The switch can then re-enroll with its existing key, without
+                      an ONIE reinstall, after its certificate has expired. The identity
+                      stays the same; bump provisioningGeneration to replace it.
+                    maxLength: 63
+                    type: string
+                type: object
+              hostname:
+                description: |-
+                  Hostname is configured on the switch by --ztp-mode=generated. If omitted,
+                  the generated script uses the Switch object name.
+                maxLength: 253
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                type: string
+              macAddress:
+                description: MacAddress is the MAC address assigned to this interface.
+                type: string
+              management:
+                properties:
+                  credentials:
+                    description: ObjectReference contains enough information to let
+                      you inspect or modify the referred object.
+                    properties:
+                      apiVersion:
+                        description: API version of the referent.
+                        type: string
+                      fieldPath:
+                        description: |-
+                          If referring to a piece of an object instead of an entire object, this string
+                          should contain a valid JSON/Go field access statement, such as desiredState.manifest.containers[2].
+                          For example, if the object reference is to a container within a pod, this would take on a value like:
+                          "spec.containers{name}" (where "name" refers to the name of the container that triggered
+                          the event) or if no container name is specified "spec.containers[2]" (container with
+                          index 2 in this pod). This syntax is chosen only to have some well-defined way of
+                          referencing a part of an object.
+                        type: string
+                      kind:
+                        description: |-
+                          Kind of the referent.
+                          More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+                        type: string
+                      name:
+                        description: |-
+                          Name of the referent.
+                          More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                        type: string
+                      namespace:
+                        description: |-
+                          Namespace of the referent.
+                          More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/namespaces/
+                        type: string
+                      resourceVersion:
+                        description: |-
+                          Specific resourceVersion to which this reference is made, if any.
+                          More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#concurrency-control-and-consistency
+                        type: string
+                      uid:
+                        description: |-
+                          UID of the referent.
+                          More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#uids
+                        type: string
+                    type: object
+                    x-kubernetes-map-type: atomic
+                  host:
+                    type: string
+                  port:
+                    type: string
+                required:
+                - credentials
+                - host
+                - port
+                type: object
+              nextBootMode:
+                description: |-
+                  NextBootMode declares the desired behavior of the next boot. The default
+                  is None. It is configured by --ztp-mode=generated.
+                enum:
+                - None
+                - InstallOS
+                type: string
+              ports:
+                description: Ports the physical ports available on the Switch.
+                items:
+                  properties:
+                    name:
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+              provisioningGeneration:
+                description: |-
+                  ProvisioningGeneration identifies the switch's current enrolled
+                  identity. Setting it to a positive value, or increasing it, opens a
+                  provisioning window in which the switch can redeem a single-use join
+                  token for a client certificate named switch:<name>:<tag>:<generation>,
+                  where tag is derived from the Switch's UID (see SwitchIdentityTag), so
+                  an identity never outlives the Switch object it was issued for. Zero,
+                  the default, leaves the switch out of enrollment. It must not decrease.
+                  Enrollment is active only when the manager runs with --enable-enrollment.
+                format: int64
+                minimum: 0
+                type: integer
+              serialNumber:
+                description: |-
+                  SerialNumber is the hardware serial number of the switch. Enrollment
+                  binds the join token to it and to MacAddress, so both are required
+                  once provisioningGeneration is set.
+                maxLength: 128
+                type: string
+              volumes:
+                description: |-
+                  Volumes are named storage sources available to containers. Generated ZTP
+                  currently supports hostPath volumes only.
+                items:
+                  description: |-
+                    Volume represents a named storage volume made available to Switch containers.
+                    It follows the Kubernetes Pod volume model. Generated ZTP currently supports
+                    hostPath volumes only.
+                  properties:
+                    hostPath:
+                      description: HostPath represents a pre-existing file or directory
+                        on the SONiC host.
+                      properties:
+                        path:
+                          description: Path is the absolute path on the SONiC host.
+                          type: string
+                        type:
+                          description: |-
+                            Type describes the expected host-path type, following the Kubernetes Pod
+                            hostPath API. Generated ZTP does not create missing paths.
+                          type: string
+                      required:
+                      - path
+                      type: object
+                    name:
+                      description: Name is the stable volume identity referenced by
+                        Container.VolumeMounts.
+                      maxLength: 63
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              ztp:
+                description: ZTP identifies the switch while it requests its initial
+                  provisioning script.
+                properties:
+                  scriptRef:
+                    description: |-
+                      ScriptRef identifies the complete script served when --ztp-mode=configmap.
+                      It is not used by --ztp-mode=generated.
+                    properties:
+                      key:
+                        type: string
+                      name:
+                        type: string
+                      namespace:
+                        type: string
+                    required:
+                    - key
+                    - name
+                    - namespace
+                    type: object
+                  sourceAddress:
+                    type: string
+                required:
+                - sourceAddress
+                type: object
+            required:
+            - macAddress
+            type: object
+            x-kubernetes-validations:
+            - message: provisioningGeneration must not decrease
+              rule: '!has(oldSelf.provisioningGeneration) || (has(self.provisioningGeneration)
+                && self.provisioningGeneration >= oldSelf.provisioningGeneration)'
+          status:
+            description: status defines the observed state of Switch
+            properties:
+              appliedSwitchConfigGeneration:
+                description: |-
+                  AppliedSwitchConfigGeneration is the last SwitchConfig generation the
+                  switch applied completely. It is written only while SwitchConfig
+                  delivery is enabled.
+                format: int64
+                type: integer
+              conditions:
+                description: The status of each condition is one of True, False, or
+                  Unknown.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              enrolledProvisioningGeneration:
+                description: |-
+                  EnrolledProvisioningGeneration is the provisioning generation whose
+                  enrollment certificate request was approved, by the manager's approver
+                  or by an operator. While it equals spec.provisioningGeneration, the
+                  manager grants the identity switch:<name>:<generation> access to the
+                  switch's own objects in sonic-switches. Bumping
+                  spec.provisioningGeneration or deleting the Switch removes that access.
+                  It is written only while the CSR approver is enabled.
+                format: int64
+                type: integer
+              enrollment:
+                description: |-
+                  Enrollment reports the provisioning window and enrollment of the
+                  current provisioning generation. It is written only while enrollment
+                  is enabled.
+                properties:
+                  certificateSigningRequest:
+                    description: |-
+                      CertificateSigningRequest is the name of the CertificateSigningRequest
+                      created when the join token was redeemed.
+                    type: string
+                  provisioningGeneration:
+                    description: ProvisioningGeneration is the generation the current
+                      window was opened for.
+                    format: int64
+                    type: integer
+                  redeemedAt:
+                    description: RedeemedAt is when the join token of this window
+                      was redeemed.
+                    format: date-time
+                    type: string
+                  reopenWindow:
+                    description: |-
+                      ReopenWindow is the spec.enrollment.reopenWindow value the current
+                      window was opened for.
+                    type: string
+                  tokenIssuedAt:
+                    description: |-
+                      TokenIssuedAt is when the provisioning server last issued a join token
+                      in this window.
+                    format: date-time
+                    type: string
+                  windowExpiresAt:
+                    description: |-
+                      WindowExpiresAt is when the current provisioning window closes. No join
+                      token is issued or redeemed after it.
+                    format: date-time
+                    type: string
+                  windowOpenedAt:
+                    description: WindowOpenedAt is when the current provisioning window
+                      opened.
+                    format: date-time
+                    type: string
+                type: object
+              firmwareVersion:
+                description: FirmwareVersion is the firmware version running on this
+                  switch.
+                type: string
+              macAddress:
+                description: MACAddress is the MAC address assigned to this switch.
+                type: string
+              pendingEnrollmentGrant:
+                description: |-
+                  PendingEnrollmentGrant is set while enrolledProvisioningGeneration was
+                  recorded for an enrollment certificate request that is not approved
+                  yet: the approver records it, and writes the identity's access, just
+                  before it approves the request. If the request is denied, fails or is
+                  deleted before a certificate was issued for it (the approver restarted
+                  in between and the request no longer passes its checks, someone else
+                  denied or deleted it, or the signer failed it after its approval),
+                  enrolledProvisioningGeneration is set back, so that it never names a
+                  generation for which no certificate was issued. It is removed once the
+                  request is approved, denied, failed or deleted; a request for which a
+                  certificate was issued keeps the generation. It is written only while
+                  the CSR approver is enabled.
+                properties:
+                  certificateSigningRequest:
+                    description: CertificateSigningRequest is the name of the request.
+                    maxLength: 253
+                    type: string
+                  previousEnrolledProvisioningGeneration:
+                    description: |-
+                      PreviousEnrolledProvisioningGeneration is
+                      status.enrolledProvisioningGeneration before it was recorded for the
+                      request; it is set back to it if the request is denied.
+                    format: int64
+                    type: integer
+                  provisioningGeneration:
+                    description: ProvisioningGeneration is the generation recorded
+                      for the request.
+                    format: int64
+                    type: integer
+                  uid:
+                    description: UID is the UID of the request.
+                    maxLength: 128
+                    type: string
+                required:
+                - certificateSigningRequest
+                - provisioningGeneration
+                - uid
+                type: object
+              pendingSwitchConfig:
+                description: |-
+                  PendingSwitchConfig is set while the compiler holds back a newer
+                  revision of the switch's SwitchConfig until the switch's batch of the
+                  Fabric's staged rollout is released. The switch keeps its current
+                  SwitchConfig meanwhile.
+                properties:
+                  fabric:
+                    description: Fabric is the Fabric whose rollout holds it.
+                    maxLength: 253
+                    type: string
+                  revision:
+                    description: Revision is the held revision.
+                    maxLength: 64
+                    type: string
+                  since:
+                    description: Since is when the compiler first held this revision.
+                    format: date-time
+                    type: string
+                required:
+                - fabric
+                - revision
+                - since
+                type: object
+              ports:
+                description: Ports represents the status of each port on the Switch.
+                items:
+                  description: PortStatus defines the observed state of a port on
+                    the Switch.
+                  properties:
+                    interfaceRefs:
+                      description: InterfaceRefs lists the references to Interfaces
+                        connected to this port.
+                      items:
+                        description: |-
+                          LocalObjectReference contains enough information to let you locate the
+                          referenced object inside the same namespace.
+                        properties:
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      type: array
+                    name:
+                      description: Name is the name of the port.
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+              sku:
+                description: SKU is the stock keeping unit of this switch.
+                type: string
+              state:
+                description: State represents the high-level state of the Switch.
+                type: string
+              switchConfigGeneration:
+                description: |-
+                  SwitchConfigGeneration is the generation of the switch's SwitchConfig.
+                  It is written only while SwitchConfig delivery is enabled.
+                format: int64
+                type: integer
+              switchConfigInputs:
+                description: |-
+                  SwitchConfigInputs is a digest of the inputs the compiler last
+                  compiled for this switch (its device objects and the schema version),
+                  whether it wrote the result or holds it as pendingSwitchConfig. The
+                  staged rollout compares it with the digest of the current inputs to
+                  tell a switch the compiler has not reached yet from one without a
+                  change. It is written only while switchConfigRevision is.
+                maxLength: 64
+                type: string
+              switchConfigRevision:
+                description: |-
+                  SwitchConfigRevision is the revision of the spec of the switch's
+                  SwitchConfig: a hash the staged rollout uses to track releases. It is
+                  written only while the switch belongs to a Fabric with spec.rollout and
+                  the manager runs with --switchconfig-staged-rollout.
+                maxLength: 64
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: 'the switch identity switch:<name>:<tag>:<provisioningGeneration>
+            must fit the 64 characters of a certificate common name: metadata.name
+            and the digits of spec.provisioningGeneration may have at most 43 characters
+            together (42 for generations 1 to 9)'
+          optionalOldSelf: true
+          rule: (oldSelf.hasValue() && oldSelf.value().?spec.?provisioningGeneration.orValue(0)
+            == self.?spec.?provisioningGeneration.orValue(0)) || self.?spec.?provisioningGeneration.orValue(0)
+            == 0 || size(self.metadata.name) + size(string(self.spec.provisioningGeneration))
+            <= 43
+    served: true
+    storage: true
+    subresources:
+      status: {}

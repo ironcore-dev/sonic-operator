@@ -12,7 +12,7 @@ sonic-operator is a Kubernetes-native, declarative operator for onboarding and m
 2. The controller connects to the switch agent and observes device state.
 3. The controller creates or updates `SwitchInterface` resources for the discovered interfaces.
 4. Status fields on `Switch` and `SwitchInterface` are updated from the observed state.
-5. When writes are enabled, desired state is applied to the device. For example, interface admin state from `SwitchInterface.spec` is enforced for interfaces annotated with `sonic.networking.metal.ironcore.dev/manage-admin-state=true`.
+5. When writes are enabled, desired state is applied to the device. For example, interface admin state from `SwitchInterface.spec` is enforced for interfaces annotated with `sonic.k8c.io/manage-admin-state=true`.
 
 ## Safe defaults
 The controller starts in observe-only mode (`--observe-only=true`) and the agent in read-only mode (`--read-only=true`). In this mode nothing is written to the device and no ZTP/ONIE provisioning is served. Writing configuration requires explicit opt-ins on the controller, the agent and, for most features, on each resource (`managementPolicy: Manage`). See the usage pages for the gates each feature needs.

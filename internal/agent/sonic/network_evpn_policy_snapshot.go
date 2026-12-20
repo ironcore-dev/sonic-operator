@@ -9,7 +9,7 @@ import (
 	"reflect"
 	"slices"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 

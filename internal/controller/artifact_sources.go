@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	"github.com/ironcore-dev/sonic-operator/internal/artifact"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	"github.com/kubermatic-labs/sonic-operator/internal/artifact"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )

@@ -15,7 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -37,7 +37,7 @@ func TestNetworkSchema(t *testing.T) {
 		if resource.kind == "ACLPolicy" {
 			plural = "aclpolicies"
 		}
-		env.CRDDirectoryPaths = append(env.CRDDirectoryPaths, filepath.Join(crdDir, "sonic.networking.metal.ironcore.dev_switch"+plural+".yaml"))
+		env.CRDDirectoryPaths = append(env.CRDDirectoryPaths, filepath.Join(crdDir, "sonic.k8c.io_switch"+plural+".yaml"))
 	}
 	cfg, err := env.Start()
 	if err != nil {

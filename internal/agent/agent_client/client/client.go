@@ -12,11 +12,11 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 
-	agenterrors "github.com/ironcore-dev/sonic-operator/internal/agent/errors"
-	hp "github.com/ironcore-dev/sonic-operator/internal/agent/hostproto"
-	"github.com/ironcore-dev/sonic-operator/internal/agent/transport"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
-	pb "github.com/ironcore-dev/sonic-operator/pkg/agent/proto"
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
+	hp "github.com/kubermatic-labs/sonic-operator/internal/agent/hostproto"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/transport"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
+	pb "github.com/kubermatic-labs/sonic-operator/pkg/agent/proto"
 )
 
 type SwitchAgentClient interface {
@@ -105,6 +105,10 @@ func rpcTimeoutInterceptor(timeout time.Duration) grpc.UnaryClientInterceptor {
 		if method == pb.SwitchAgentService_GetNetworkResource_FullMethodName {
 			callTimeout = 15 * time.Second
 		}
+		if method == pb.SwitchAgentService_ApplySwitchConfig_FullMethodName {
+			// ApplySwitchConfig sets its own deadline from the entry count.
+			callTimeout = switchConfigTimeout(agent.MaxSwitchConfigEntries)
+		}
 		ctx, cancel := context.WithTimeout(ctx, callTimeout)
 		defer cancel()
 		return invoker(ctx, method, req, reply, cc, opts...)
@@ -148,6 +152,7 @@ func (c *defaultSwitchAgentClient) GetDeviceInfo(ctx context.Context) (*agent.Sw
 		SonicOSVersion:  resp.GetSonicOsVersion(),
 		AsicType:        resp.GetAsicType(),
 		Readiness:       resp.GetReadiness(),
+		PushDelivery:    resp.GetPushDelivery(),
 		Status:          agent.ProtoStatusToStatus(resp.GetStatus()),
 	}
 

@@ -59,11 +59,25 @@ make install
 # Return to original directory
 popd || exit 1
 
-HELM="docker run --network host -ti --rm -v $(pwd):/apps -w /apps \
+# Helm only gets a terminal when there is one, so the script also runs from CI
+# and other non-interactive callers.
+HELM_TTY=""
+if [ -t 0 ] && [ -t 1 ]; then
+  HELM_TTY="-ti"
+fi
+HELM="docker run --network host ${HELM_TTY} --rm -v $(pwd):/apps -w /apps \
     -v $HOME/.kube:/root/.kube -v $HOME/.helm:/root/.helm \
     -v $HOME/.config/helm:/root/.config/helm \
     -v $HOME/.cache/helm:/root/.cache/helm \
     alpine/helm:3.12.3"
+
+# The topology to deploy, relative to this directory. clos-small.clab.yml has
+# one spine and one leaf for hosts with less memory.
+CLOS_TOPOLOGY="${CLOS_TOPOLOGY:-clos.clab.yml}"
+if [ ! -f "${SCRIPT_DIR}/${CLOS_TOPOLOGY}" ]; then
+  echo "Topology ${SCRIPT_DIR}/${CLOS_TOPOLOGY} does not exist."
+  exit 1
+fi
 
 CLABVERTER="sudo docker run --user $(id -u) -v ${SCRIPT_DIR}:/clabernetes/work --rm  ghcr.io/srl-labs/clabernetes/clabverter"
 
@@ -80,8 +94,14 @@ kubectl create configmap --namespace kube-system kubevip \
   --from-literal range-global="${KIND_PREFIX}.1.10-${KIND_PREFIX}.1.250" || true
 
 #set up the kube-vip CLI
-KVVERSION=$(curl -sL https://api.github.com/repos/kube-vip/kube-vip/releases | \
-  jq -r ".[0].name")
+# The unauthenticated GitHub API is rate limited and then answers with an
+# error object instead of the release list, so fall back to a known release.
+KVVERSION="${KVVERSION:-$(curl -sL https://api.github.com/repos/kube-vip/kube-vip/releases | \
+  jq -r 'if type == "array" and length > 0 then .[0].name else empty end' 2>/dev/null || true)}"
+if [ -z "${KVVERSION}" ]; then
+  KVVERSION="v1.3.2"
+  echo "Could not read the latest kube-vip release from the GitHub API; using ${KVVERSION}."
+fi
 KUBEVIP="docker run --network host \
   --rm ghcr.io/kube-vip/kube-vip:$KVVERSION"
 #install kube-vip load balancer daemonset in ARP mode
@@ -101,7 +121,7 @@ kubectl create secret generic launcher-docker-daemon --namespace c9s-clos \
   --from-literal=daemon.json="{\"storage-driver\":\"overlay2\",\"insecure-registries\":[\"${REGISTRY}\"]}" \
   --dry-run=client -o yaml | kubectl apply -f -
 
-CONFIG=$($CLABVERTER --stdout --naming non-prefixed --insecureRegistries "${REGISTRY}" | sed \
+CONFIG=$($CLABVERTER --topologyFile "${CLOS_TOPOLOGY}" --stdout --naming non-prefixed --insecureRegistries "${REGISTRY}" | sed \
   -e "s#image: vrnetlab/sonic_sonic-vs:#image: ${REGISTRY}/vrnetlab/sonic_sonic-vs:#" \
   -e "s#^  imagePull:\$#  imagePull:\n    pullThroughOverride: never\n    dockerDaemonConfig: launcher-docker-daemon#")
 
@@ -117,6 +137,21 @@ else
   # so the wait below does not trip over a pod that is being deleted.
   kubectl rollout status --namespace c9s deployment --timeout=300s
   kubectl wait --namespace c9s --for=condition=ready --timeout=300s pods --all
+  # Clabernetes creates the launcher pods some time after the Topology is
+  # applied. "kubectl wait pods --all" fails at once with "no matching
+  # resources found" while there is no pod yet, and would return early if only
+  # some exist, so first wait until there is one pod for every topology node.
+  EXPECTED_PODS=$(grep -cE '^[[:space:]]+kind:' "${SCRIPT_DIR}/${CLOS_TOPOLOGY}")
+  POD_DEADLINE=$(( $(date +%s) + 300 ))
+  until PODS=$(kubectl get pods --namespace c9s-clos --no-headers 2>/dev/null | wc -l) && [ "${PODS}" -ge "${EXPECTED_PODS}" ]; do
+    if [ "$(date +%s)" -ge "${POD_DEADLINE}" ]; then
+      echo "Timed out waiting for ${EXPECTED_PODS} launcher pods in c9s-clos (found ${PODS})."
+      kubectl get pods,deployments --namespace c9s-clos || true
+      exit 1
+    fi
+    echo "Waiting for launcher pods (${PODS}/${EXPECTED_PODS})..."
+    sleep 5
+  done
   kubectl wait --namespace c9s-clos --for=condition=ready --timeout=300s pods --all
 
 
@@ -168,7 +203,7 @@ for service in $(kubectl get -n c9s-clos svc -o jsonpath='{.items[*].metadata.na
 
     if [[ "$service" == *sonic* ]]; then
       cat <<EOF | kubectl apply -f -
-      apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+      apiVersion: sonic.k8c.io/v1alpha1
       kind: Switch
       metadata:
         labels:

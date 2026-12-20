@@ -10,15 +10,12 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
-	"github.com/redis/go-redis/v9"
-	"github.com/vishvananda/netlink"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
 
 func TestBreakoutTypedPortOwnership(t *testing.T) {
@@ -45,15 +42,8 @@ func TestBreakoutTypedPortOwnership(t *testing.T) {
 			}
 			(*initial)["PORT|Ethernet4"]["mtu"] = "9100"
 			(*initial)["BREAKOUT_CFG|Ethernet0"]["brkout_mode"] = "4x25G[10G]"
-			m.clientPool = map[string]*redis.Client{"CONFIG_DB": db}
-			for name, index := range map[string]int{"APPL_DB": 0, "ASIC_DB": 1, "COUNTERS_DB": 2} {
-				opts := *db.Options()
-				opts.DB = index
-				rdb := redis.NewClient(&opts)
-				t.Cleanup(func() { _ = rdb.Close() })
-				m.clientPool[name] = rdb
-			}
-			m.breakoutSnapshot, m.breakoutCAS, m.verifyBreakoutRuntime = nil, nil, nil
+			m.clientPool = breakoutRedisPool(t, db)
+			m.breakoutSnapshot, m.breakoutCAS, m.verifyBreakoutRuntime, m.breakoutOIDs, m.breakoutRemoved, m.breakoutBusy = nil, nil, nil, nil, nil, nil
 			m.networkJournalDir = t.TempDir()
 			if err := os.Chmod(m.networkJournalDir, 0700); err != nil {
 				t.Fatal(err)
@@ -71,10 +61,8 @@ func TestBreakoutTypedPortOwnership(t *testing.T) {
 						db, key string
 						fields  map[string]string
 					}{
-						{"APPL_DB", "PORT_TABLE:" + port, fields},
 						{"COUNTERS_DB", "COUNTERS_PORT_NAME_MAP", map[string]string{port: oid}},
 						{"ASIC_DB", "VIDTORID", map[string]string{oid: rid}},
-						{"ASIC_DB", "ASIC_STATE:SAI_OBJECT_TYPE_PORT:" + oid, map[string]string{"SAI_PORT_ATTR_SPEED": fields["speed"], "SAI_PORT_ATTR_MTU": "9122"}},
 					} {
 						if err := m.clientPool[row.db].HSet(t.Context(), row.key, row.fields).Err(); err != nil {
 							t.Fatal(err)
@@ -82,13 +70,11 @@ func TestBreakoutTypedPortOwnership(t *testing.T) {
 					}
 				}
 			}
-			m.clientPool["APPL_DB"].AddHook(&breakoutAPPLConsumer{rdb: db, appl: m.clientPool["APPL_DB"], platform: p})
-			m.linkByName = func(name string) (netlink.Link, error) {
-				if db.Exists(t.Context(), "PORT|"+name).Val() == 0 {
-					return nil, netlink.LinkNotFoundError{}
-				}
-				return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}, nil
+			names := []string{"Ethernet4"}
+			for name := range breakoutNames(p) {
+				names = append(names, name)
 			}
+			o := startFakeOrchagent(t, m, names...)
 			var saved []byte
 			saves, calls := 0, 0
 			m.saveConfig = func(ctx context.Context) *agent.Status {
@@ -101,12 +87,7 @@ func TestBreakoutTypedPortOwnership(t *testing.T) {
 				return nil
 			}
 			m.readSavedPortConfig = func() ([]byte, error) { return saved, nil }
-			ctx := context.WithValue(t.Context(), routingCommandRunnerKey{}, routingCommandRunner(func(cmd *exec.Cmd) ([]byte, error) {
-				if !reflect.DeepEqual(cmd.Args, []string{"cat", "/etc/sonic/config_db.json"}) {
-					t.Fatalf("unexpected command: %v", cmd.Args)
-				}
-				return saved, nil
-			}))
+			ctx := noCommands(t)
 			request := &agent.NetworkRequest{Kind: "Port", OwnerID: "typed-interface-uid", Spec: json.RawMessage(fmt.Sprintf(`{"nativeName":%q,"speed":%s,"mtu":9100}`, tc.port, (*initial)["PORT|"+tc.port]["speed"]))}
 			if got, st := m.EnsureNetworkResource(ctx, request); st != nil || !got.ConfigurationVerified || !got.RuntimeVerified || !got.PersistenceVerified {
 				t.Fatalf("typed adoption: %+v %+v", got, st)
@@ -132,23 +113,16 @@ func TestBreakoutTypedPortOwnership(t *testing.T) {
 				if err := db.HSet(ctx, "BREAKOUT_CFG|Ethernet0", "brkout_mode", mode).Err(); err != nil {
 					t.Fatal(err)
 				}
+				o.sync(ctx)
 			}
-			m.runBreakout = func(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
-				calls++
-				if !reflect.DeepEqual(cmd.Args, []string{"config", "interface", "breakout", "Ethernet0", desired, "-y"}) {
-					t.Fatal(cmd.Args)
-				}
-				for name := range breakoutNames(p) {
-					if err := db.Del(ctx, "PORT|"+name).Err(); err != nil {
-						t.Fatal(err)
+			m.breakoutCAS = func(ctx context.Context, raw string, before, after vlanChangeDB) (bool, error) {
+				for key := range before {
+					if strings.HasPrefix(key, "PORT|") && after[key] == nil {
+						calls++
+						break
 					}
 				}
-				for name, fields := range p.NativeModes[desired] {
-					if err := db.HSet(ctx, "PORT|"+name, fields).Err(); err != nil {
-						t.Fatal(err)
-					}
-				}
-				return nil, db.HSet(ctx, "BREAKOUT_CFG|Ethernet0", "brkout_mode", desired).Err()
+				return m.casVLANChange(ctx, raw, before, after)
 			}
 			before, _, err := m.readBreakoutDB(ctx)
 			if err != nil {
@@ -199,8 +173,8 @@ func TestBreakoutTypedPortOwnership(t *testing.T) {
 				// Reconstruct the writer from its persistent paths; no in-memory
 				// ownership or surviving API declaration can supply this guard.
 				m = &SonicAgent{networkJournalDir: m.networkJournalDir, breakoutJournalDir: m.breakoutJournalDir,
-					clientPool: m.clientPool, resolveBreakout: m.resolveBreakout, validateBreakoutConfig: m.validateBreakoutConfig,
-					linkByName: m.linkByName, runBreakout: m.runBreakout, saveConfig: m.saveConfig, readSavedPortConfig: m.readSavedPortConfig}
+					clientPool: m.clientPool, resolveBreakout: m.resolveBreakout,
+					linkByName: m.linkByName, breakoutCAS: m.breakoutCAS, saveConfig: m.saveConfig, readSavedPortConfig: m.readSavedPortConfig}
 			}
 			got, st := m.ReconcilePortBreakout(ctx, &agent.PortBreakoutRequest{Port: "Ethernet0", Mode: desired, ChildAdminState: "down"})
 			if tc.unrelated {

@@ -1,7 +1,7 @@
 # Observation-only buffer declarations. Applying them does not configure a switch;
 # set managementPolicy: Manage only after the native qualification described in
 # docs/usage/buffers.md is available for your SONiC build.
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchBufferPool
 metadata:
   name: leaf-01-ingress-lossless-pool
@@ -14,7 +14,7 @@ spec:
   mode: dynamic
   size: 10875072
 ---
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchBufferProfile
 metadata:
   name: leaf-01-ingress-lossy-profile
@@ -27,7 +27,7 @@ spec:
   size: 0
   dynamicThreshold: 3
 ---
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchBufferPG
 metadata:
   name: leaf-01-ethernet8-pg0
@@ -39,7 +39,7 @@ spec:
   range: "0"
   profile: ingress_lossy_profile
 ---
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchBufferQueue
 metadata:
   name: leaf-01-ethernet8-queue0-2

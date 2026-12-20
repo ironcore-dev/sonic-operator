@@ -6,12 +6,13 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -577,6 +578,126 @@ func TestSwitchVLANAuthorityUnknownOwnership(t *testing.T) {
 			}
 			if (len(a.releases) == 1) != (name == "release confirmation") {
 				t.Fatal("unknown ownership permitted release")
+			}
+		})
+	}
+}
+
+// An authoritative VLAN is not part of the SwitchConfig generation. While the
+// staged rollout holds back the switch, its writes wait too, and resume once
+// the switch is released (#141).
+func TestSwitchVLANAuthorityWaitsForTheStagedRollout(t *testing.T) {
+	t.Parallel()
+	v, s, a, c, r := authorityFixture(t)
+	hold := func(held bool) {
+		t.Helper()
+		sw := &api.Switch{}
+		if err := c.Get(t.Context(), client.ObjectKeyFromObject(s), sw); err != nil {
+			t.Fatal(err)
+		}
+		sw.Status.PendingSwitchConfig = nil
+		if held {
+			sw.Status.PendingSwitchConfig = &api.PendingSwitchConfig{Revision: "rev-2", Fabric: "fabric-a", Since: metav1.Now()}
+		}
+		if err := c.Update(t.Context(), sw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hold(true)
+	for range 4 {
+		if err := authorityReconcile(t, r, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(a.requests) != 0 {
+		t.Fatalf("an authoritative write reached a switch the rollout holds back: %#v", a.requests)
+	}
+	ready := meta.FindStatusCondition(getAuthorityVLAN(t, c, v).Status.Conditions, "Ready")
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != vlanReasonRolloutHeld || !strings.Contains(ready.Message, "fabric-a") {
+		t.Fatalf("Ready = %#v, want False with reason %s", ready, vlanReasonRolloutHeld)
+	}
+	hold(false)
+	acquireAuthority(t, r, v, a)
+	if !meta.IsStatusConditionTrue(getAuthorityVLAN(t, c, v).Status.Conditions, "Ready") {
+		t.Fatal("not ready after the rollout released the switch")
+	}
+
+	// Deletion with deletionPolicy Delete changes the switch and waits too.
+	hold(true)
+	got := getAuthorityVLAN(t, c, v)
+	got.Spec.DeletionPolicy = api.VLANDeletionPolicyDelete
+	if err := c.Update(t.Context(), got); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(t.Context(), got); err != nil {
+		t.Fatal(err)
+	}
+	requests := len(a.requests)
+	if err := authorityReconcile(t, r, v); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.requests) != requests || len(a.releases) != 0 {
+		t.Fatalf("deleting wrote to a switch the rollout holds back: %#v %#v", a.requests, a.releases)
+	}
+	hold(false)
+	if err := authorityReconcile(t, r, v); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.requests) != requests+1 || !a.requests[requests].Delete || len(a.releases) != 1 {
+		t.Fatalf("the deletion did not resume after the release: %#v %#v", a.requests, a.releases)
+	}
+}
+
+// A hold that the staged rollout sets while the agent is read is seen before
+// the write (#177).
+func TestSwitchVLANAuthorityRereadsTheHoldBeforeTheWrite(t *testing.T) {
+	t.Parallel()
+	for _, deleting := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deleting=%t", deleting), func(t *testing.T) {
+			t.Parallel()
+			v, s, a, c, r := authorityFixture(t)
+			if deleting {
+				acquireAuthority(t, r, v, a)
+				got := getAuthorityVLAN(t, c, v)
+				got.Spec.DeletionPolicy = api.VLANDeletionPolicyDelete
+				if err := c.Update(t.Context(), got); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Delete(t.Context(), got); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// Up to the first write: the finalizer and binding are set.
+				if err := authorityReconcile(t, r, v); err != nil {
+					t.Fatal(err)
+				}
+				if len(a.requests) != 0 {
+					t.Fatal("written before the test")
+				}
+			}
+			requests := len(a.requests)
+			a.onAuthorityRead = func() {
+				a.onAuthorityRead = nil
+				sw := &api.Switch{}
+				if err := c.Get(t.Context(), client.ObjectKeyFromObject(s), sw); err != nil {
+					t.Fatal(err)
+				}
+				sw.Status.PendingSwitchConfig = &api.PendingSwitchConfig{Revision: "rev-3", Fabric: "fabric-b", Since: metav1.Now()}
+				if err := c.Update(t.Context(), sw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := authorityReconcile(t, r, v); err != nil {
+				t.Fatal(err)
+			}
+			if len(a.requests) != requests || len(a.releases) != 0 {
+				t.Fatalf("written although the rollout held the switch back meanwhile: %#v %#v", a.requests[requests:], a.releases)
+			}
+			if !deleting {
+				ready := meta.FindStatusCondition(getAuthorityVLAN(t, c, v).Status.Conditions, "Ready")
+				if ready == nil || ready.Reason != vlanReasonRolloutHeld {
+					t.Fatalf("Ready = %#v, want reason %s", ready, vlanReasonRolloutHeld)
+				}
 			}
 		})
 	}

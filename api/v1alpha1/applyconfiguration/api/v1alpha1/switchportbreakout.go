@@ -6,8 +6,8 @@
 package v1alpha1
 
 import (
-	apiv1alpha1 "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	internal "github.com/ironcore-dev/sonic-operator/api/v1alpha1/applyconfiguration/internal"
+	apiv1alpha1 "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	internal "github.com/kubermatic-labs/sonic-operator/api/v1alpha1/applyconfiguration/internal"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	types "k8s.io/apimachinery/pkg/types"
 	managedfields "k8s.io/apimachinery/pkg/util/managedfields"
@@ -32,7 +32,7 @@ func SwitchPortBreakout(name string) *SwitchPortBreakoutApplyConfiguration {
 	b := &SwitchPortBreakoutApplyConfiguration{}
 	b.WithName(name)
 	b.WithKind("SwitchPortBreakout")
-	b.WithAPIVersion("sonic.networking.metal.ironcore.dev/v1alpha1")
+	b.WithAPIVersion("sonic.k8c.io/v1alpha1")
 	return b
 }
 
@@ -45,14 +45,14 @@ func SwitchPortBreakout(name string) *SwitchPortBreakoutApplyConfiguration {
 // applied if another fieldManager has updated or force applied any of the previously applied fields.
 func ExtractSwitchPortBreakoutFrom(switchPortBreakout *apiv1alpha1.SwitchPortBreakout, fieldManager string, subresource string) (*SwitchPortBreakoutApplyConfiguration, error) {
 	b := &SwitchPortBreakoutApplyConfiguration{}
-	err := managedfields.ExtractInto(switchPortBreakout, internal.Parser().Type("com.github.ironcore-dev.sonic-operator.api.v1alpha1.SwitchPortBreakout"), fieldManager, b, subresource)
+	err := managedfields.ExtractInto(switchPortBreakout, internal.Parser().Type("com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchPortBreakout"), fieldManager, b, subresource)
 	if err != nil {
 		return nil, err
 	}
 	b.WithName(switchPortBreakout.Name)
 
 	b.WithKind("SwitchPortBreakout")
-	b.WithAPIVersion("sonic.networking.metal.ironcore.dev/v1alpha1")
+	b.WithAPIVersion("sonic.k8c.io/v1alpha1")
 	return b, nil
 }
 

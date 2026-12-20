@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
 
 func TestEVPNMappingSnapshotRequiresDurableOwner(t *testing.T) {

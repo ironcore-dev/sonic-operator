@@ -10,9 +10,9 @@ import (
 	"slices"
 	"testing"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	agentclient "github.com/ironcore-dev/sonic-operator/internal/agent/agent_client/client"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -403,5 +403,56 @@ func TestVLANVNIIsolationClaims(t *testing.T) {
 				t.Fatalf("isolation claim %s: %v", mode, err)
 			}
 		})
+	}
+}
+
+// While the switch reports the EVPN underlay down, the object is not
+// written (or staged for a generation): the switch's preflight would refuse
+// it and roll back the whole generation (#145). Once it is up again, the
+// write goes ahead.
+func TestEVPNUnderlayDownHoldsTheWrite(t *testing.T) {
+	obj, _, a, c, r := networkFixture(t, "VXLANTunnel", redundancyTestSpecs[1].spec)
+	r.AllowRedundancy = true
+	a.current = &agent.NetworkResult{Observed: json.RawMessage(`{"applied":false,"underlayReady":false,"underlayReason":"source-specific route evidence unavailable"}`)}
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+	if err == nil {
+		t.Fatal("a write was not held back while the underlay is down")
+	}
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(obj), obj); err != nil {
+		t.Fatal(err)
+	}
+	_, status, _ := networkFields(obj)
+	if len(a.requests) != 0 || len(status.Conditions) == 0 || status.Conditions[0].Reason != "UnderlayNotReady" {
+		t.Fatalf("requests=%d conditions=%+v", len(a.requests), status.Conditions)
+	}
+	if obj.GetAnnotations()[networkTargetAnnotation] != "" {
+		t.Fatal("the target was bound while the underlay is down")
+	}
+	a.current = &agent.NetworkResult{Observed: json.RawMessage(`{"applied":false,"underlayReady":true}`)}
+	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(obj), obj); err != nil {
+		t.Fatal(err)
+	}
+	if obj.GetAnnotations()[networkTargetAnnotation] == "" {
+		t.Fatal("the write did not go ahead once the underlay is up")
+	}
+}
+
+func TestNetworkUnderlayDown(t *testing.T) {
+	for observed, want := range map[string]string{
+		`{}`:                      "",
+		`{"underlayReady":true}`:  "",
+		`{"underlayReady":false}`: "no reason given",
+		`{"underlayReady":false,"underlayReason":"x"}`: "x",
+		`[1]`: "",
+	} {
+		if got := networkUnderlayDown(&agent.NetworkResult{Observed: json.RawMessage(observed)}); got != want {
+			t.Fatalf("%s: %q, want %q", observed, got, want)
+		}
+	}
+	if networkUnderlayDown(nil) != "" {
+		t.Fatal("nil result")
 	}
 }

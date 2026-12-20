@@ -17,7 +17,7 @@ import (
 	"strconv"
 	"strings"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
 
 // Native consumer: sonic-swss 7917e3d7c70dfdde6a34c6f5886118dab316f187,

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -45,6 +46,10 @@ prefix=ipaddress.ip_interface(addresses[0]); assert prefix.version==4 and prefix
 result['setsrc.conf']=TemplateFabric().from_file('zebra/zebra.set_src.conf.j2').render(rm_name='RM_SET_SRC',lo_ip=str(prefix.ip),ip_proto='')
 print(json.dumps(result,sort_keys=True))`
 
+// traditionalCommand runs one evidence command. The bgp container commands
+// go to the Docker Engine API and start no program; the host script runs on
+// the host as a host unit, or, without host units, as a program, which the
+// agent image does not have.
 func traditionalCommand(ctx context.Context, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
@@ -54,7 +59,21 @@ func traditionalCommand(ctx context.Context, args ...string) ([]byte, error) {
 	var err error
 	if run, ok := ctx.Value(routingCommandRunnerKey{}).(routingCommandRunner); ok {
 		data, err = run(cmd)
+	} else if args[0] == "docker" {
+		var out routingBoundedOutput
+		err = runProgram(ctx, args, &out)
+		data = out.buffer.Bytes()
+		if errors.Is(err, ErrContainerAccessOff) {
+			return nil, fmt.Errorf("traditional BGP evidence: %w", ErrContainerAccessOff)
+		}
+	} else if h := hostUnitsOf(ctx); h != nil {
+		var out routingBoundedOutput
+		err = h.Run(ctx, args, nil, &out)
+		data = out.buffer.Bytes()
 	} else {
+		if errors.Is(cmd.Err, exec.ErrNotFound) {
+			return nil, fmt.Errorf("traditional BGP needs %s on the switch, which the agent image does not have", args[0])
+		}
 		var out routingBoundedOutput
 		cmd.Stdout = &out
 		err = cmd.Run()
@@ -81,7 +100,7 @@ func traditionalQualified(ctx context.Context) error {
 	if strings.TrimSpace(string(data)) != traditionalBundleDigest {
 		return fmt.Errorf("unqualified traditional startup/consumer bundle")
 	}
-	data, err = traditionalCommand(ctx, "docker", "inspect", "bgp", "--format", "{{json .Mounts}}")
+	data, err = traditionalCommand(ctx, "docker", "inspect", "--format", "{{json .Mounts}}", "bgp")
 	if err != nil {
 		return err
 	}
@@ -163,10 +182,10 @@ func traditionalSavedDB(data []byte) (vlanChangeDB, error) {
 	return db, nil
 }
 
-func traditionalPersistence(ctx context.Context, s routingBGPSpec) (bool, error) {
-	data, err := traditionalCommand(ctx, "cat", "/etc/sonic/config_db.json")
+func traditionalPersistence(ctx context.Context, m *SonicAgent, s routingBGPSpec) (bool, error) {
+	data, err := m.savedConfigFile()
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("cannot read the saved configuration")
 	}
 	db, err := traditionalSavedDB(data)
 	if err != nil {
@@ -186,9 +205,9 @@ func traditionalPersistence(ctx context.Context, s routingBGPSpec) (bool, error)
 	if err != nil || !matched {
 		return false, err
 	}
-	latest, err := traditionalCommand(ctx, "cat", "/etc/sonic/config_db.json")
+	latest, err := m.savedConfigFile()
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("cannot read the saved configuration")
 	}
 	return bytes.Equal(data, latest), nil
 }

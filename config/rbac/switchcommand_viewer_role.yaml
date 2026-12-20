@@ -1,0 +1,25 @@
+# This rule is not used by the project sonic-operator itself.
+# It is provided to allow the cluster admin to help manage permissions for users.
+#
+# Grants kubectl sonic status and the results of earlier commands (kubectl
+# sonic result), without running any command: it holds no write on
+# SwitchCommand.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    app.kubernetes.io/name: sonic-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: switchcommand-viewer-role
+rules:
+- apiGroups:
+  - sonic.k8c.io
+  resources:
+  - switchcommands
+  - switchcommands/status
+  - switchconfigs
+  - switches
+  verbs:
+  - get
+  - list
+  - watch

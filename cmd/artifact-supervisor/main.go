@@ -12,9 +12,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/releaseinfo"
-	"github.com/ironcore-dev/sonic-operator/internal/agent/sonic"
-	"github.com/ironcore-dev/sonic-operator/internal/artifact"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/releaseinfo"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/sonic"
+	"github.com/kubermatic-labs/sonic-operator/internal/artifact"
 )
 
 //nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.

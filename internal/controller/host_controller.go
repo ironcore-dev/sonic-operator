@@ -10,10 +10,10 @@ import (
 	"strings"
 	"time"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	agentclient "github.com/ironcore-dev/sonic-operator/internal/agent/agent_client/client"
-	"github.com/ironcore-dev/sonic-operator/internal/agent/host"
-	switchutil "github.com/ironcore-dev/sonic-operator/internal/switch_util"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
+	switchutil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -28,12 +28,17 @@ type HostReconciler struct {
 	Kind            string
 	ObserveOnly     bool
 	AllowHostConfig bool
-	NewAgentClient  func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error)
+	// DeliverThroughSwitchConfig: the SwitchConfig delivery writes managed
+	// objects of this kind through the switch's transaction engine (the
+	// manager runs with --deliver-switchconfig). The reconciler then only
+	// reads the switch and reports status; it never writes or confirms.
+	DeliverThroughSwitchConfig bool
+	NewAgentClient             func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error)
 }
 
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchmanagements;switchsystems,verbs=get;list;watch;patch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchmanagements/status;switchsystems/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switches,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchmanagements;switchsystems,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchmanagements/status;switchsystems/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switches,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get
 
 //nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.
@@ -59,6 +64,11 @@ func (r *HostReconciler) Reconcile(ctx context.Context, key ctrl.Request) (resul
 	observed := host.Result{}
 	managed := false
 	defer func() {
+		refused, isRefusal := switchletRefused(common.SwitchRef.Name, retErr)
+		if isRefusal {
+			// A definite refusal, not an error: retried slowly.
+			retErr, result = nil, ctrl.Result{RequeueAfter: switchletRefusalRetry}
+		}
 		st.ConfigurationVerified = observed.ConfigurationVerified
 		st.RuntimeVerified = observed.RuntimeVerified
 		st.PersistenceVerified = observed.PersistenceVerified
@@ -70,7 +80,9 @@ func (r *HostReconciler) Reconcile(ctx context.Context, key ctrl.Request) (resul
 		}{{"Ready", managed && observed.Ready()}, {"ConfigurationReady", observed.ConfigurationVerified}, {"RuntimeReady", observed.RuntimeVerified}, {"PersistenceReady", observed.PersistenceVerified}, {"RecoveryReady", observed.Recovery != "Pending" && observed.Recovery != "RollbackRequired" && observed.Recovery != ""}} {
 			state := metav1.ConditionFalse
 			reason, message := "Unverified", "Host evidence is incomplete"
-			if retErr != nil {
+			if isRefusal {
+				reason, message = networkReasonSwitchletRefusesPush, truncateMessage(refused)
+			} else if retErr != nil {
 				reason = "HostOperationFailed"
 				message = "Typed host configuration could not be verified"
 			} else if v.ok {
@@ -101,7 +113,7 @@ func (r *HostReconciler) Reconcile(ctx context.Context, key ctrl.Request) (resul
 	if err != nil {
 		return result, err
 	}
-	write := r.AllowHostConfig && !r.ObserveOnly && common.ManagementPolicy == api.NetworkManagementPolicyManage
+	write := r.AllowHostConfig && !r.ObserveOnly && common.ManagementPolicy == api.NetworkManagementPolicyManage && !r.DeliverThroughSwitchConfig
 	if err = r.checkHostClaims(ctx, obj, common.SwitchRef.Name); err != nil {
 		return result, err
 	}
@@ -158,16 +170,30 @@ func (r *HostReconciler) Reconcile(ctx context.Context, key ctrl.Request) (resul
 	if err != nil {
 		return result, err
 	}
+	if r.DeliverThroughSwitchConfig && common.ManagementPolicy == api.NetworkManagementPolicyManage {
+		// The delivery wrote it; Ready reports whether the switch holds it
+		// for this object.
+		managed = observed.Owner == q.Owner && observed.Ready()
+		return result, nil
+	}
 	if !write {
 		return result, nil
 	}
 	if err = fresh(); err != nil {
 		return result, err
 	}
-	observed, err = nc.EnsureHost(ctx, q)
+	ensured, err := nc.EnsureHost(ctx, q)
 	if err != nil {
+		if _, refusal := switchletRefused(common.SwitchRef.Name, err); refusal {
+			// Nothing was written: what GetHost read before the refused
+			// write is still the switch's state and stays in the status.
+			// Ready stays False (managed is not set).
+			return result, err
+		}
+		observed = ensured
 		return result, err
 	}
+	observed = ensured
 	if observed.Recovery == "Pending" {
 		// The first transport must close before obtaining native readback and
 		// confirmation on a newly authenticated connection at the desired address.
@@ -189,10 +215,16 @@ func (r *HostReconciler) Reconcile(ctx context.Context, key ctrl.Request) (resul
 		if e = fresh(); e != nil {
 			return result, e
 		}
-		observed, e = freshHost.ConfirmHost(ctx, host.Confirmation{Owner: q.Owner, Target: q.Target, Transaction: observed.Transaction, Challenge: observed.Challenge})
+		confirmed, e := freshHost.ConfirmHost(ctx, host.Confirmation{Owner: q.Owner, Target: q.Target, Transaction: observed.Transaction, Challenge: observed.Challenge})
 		if e != nil {
+			if _, refusal := switchletRefused(common.SwitchRef.Name, e); !refusal {
+				observed = confirmed
+			}
+			// A refused confirmation confirmed nothing: what GetHost read
+			// over the fresh connection stays in the status.
 			return result, e
 		}
+		observed = confirmed
 	}
 	managed = observed.Owner == q.Owner && observed.Ready()
 	if managed && q.Kind == hostKindManagement && candidateHost(q, sw.Spec.Management.Host) != sw.Spec.Management.Host {

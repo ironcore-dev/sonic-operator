@@ -10,11 +10,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/artifactstate"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
 
 // One record serializes the whole switch. Only target PORT fields are stored;
@@ -30,7 +31,46 @@ type breakoutRecord struct {
 	UnrelatedHash   string                    `json:"unrelated_hash"`
 	Pending         bool                      `json:"pending"`
 	NativeSucceeded bool                      `json:"native_succeeded"`
+
+	// From version 2, written by the native (CONFIG_DB) apply.
+
+	// Phase is breakoutPhaseApplying until the transition is verified and
+	// confirmed (breakoutPhaseConfirmed); a pending record before
+	// confirmation is rolled back, never finished.
+	Phase string `json:"phase,omitempty"`
+	// Defaults are the per-port default rows the transition removes and
+	// creates; DefaultsBefore is the default scope before it.
+	Defaults       *breakoutDefaults `json:"defaults,omitempty"`
+	DefaultsBefore vlanChangeDB      `json:"defaults_before,omitempty"`
+	// OIDs are the SAI OIDs of the deleted ports, for the removal wait.
+	OIDs map[string]string `json:"oids,omitempty"`
+	// RollbackOIDs are the ports the rollback deletes (the new ports that
+	// are not in the previous layout) with their SAI OIDs, "" where
+	// COUNTERS_DB has none. They are journaled before the rollback's first
+	// write, so that a rollback resumed after a crash still waits until
+	// orchagent has removed them, by OID, before it adds the previous ports.
+	RollbackOIDs map[string]string `json:"rollback_oids,omitempty"`
+	// Failure latches a request that was rolled back.
+	Failure *breakoutFailure `json:"failure,omitempty"`
+	// RollbackError is why the last rollback attempt did not finish; it is
+	// reported while the record is pending.
+	RollbackError string `json:"rollback_error,omitempty"`
+	// WasDirty is the configDirty flag of before the transition, which a
+	// rollback restores, also when an earlier attempt set the flag. Only a
+	// transition (a mode change) journals it, not an adoption, and it is
+	// cleared when the record stops being pending.
+	//
+	// RollbackError and WasDirty are written only while a transition record
+	// is pending. An older agent rejects a record with fields it does not know,
+	// and then refuses all writes, so downgrading the agent while a breakout
+	// record is pending is not supported: let the agent finish or roll it
+	// back first (GetPortBreakout no longer reports it pending).
+	WasDirty *bool `json:"was_dirty,omitempty"`
 }
+
+// breakoutRecordVersion is the record format written. Version 1 records,
+// written by the former CLI path, are still read.
+const breakoutRecordVersion = 2
 
 // ConfigureBreakoutJournal is a startup-only opt-in, not the RPC allow-breakout
 // gate. Configure BOTH journal paths on EVERY cooperating writer, even after
@@ -113,13 +153,32 @@ func loadBreakoutRecord(j *vlanAuthorityJournal) (*breakoutRecord, error) {
 		return nil, fmt.Errorf("breakout journal checksum mismatch")
 	}
 	r.Checksum = checksum
-	if r.Version != 1 || validateBreakoutRequest(&r.Request) != nil || validateBreakoutPlatform(&r.Platform) != nil || r.Platform.Port != r.Request.Port || !vlanAuthorityDigestValid(r.UnrelatedHash) || r.Before == nil || r.Native == nil || r.After == nil {
-		return nil, fmt.Errorf("invalid breakout journal identity or targets")
-	}
-	if err := breakoutConfigMatches(r.After, &r.Platform, r.Request.Mode); err != nil {
-		return nil, fmt.Errorf("invalid breakout journal desired target: %w", err)
+	if err := validateBreakoutRecord(&r); err != nil {
+		return nil, err
 	}
 	return &r, nil
+}
+
+// validateBreakoutRecord checks a decoded record: version and phase, the
+// request and platform, and that the previous and desired layouts are
+// complete layouts of the parent.
+func validateBreakoutRecord(r *breakoutRecord) error {
+	switch {
+	case r.Version == 1 && r.Phase == "" && r.Defaults == nil && r.DefaultsBefore == nil && r.OIDs == nil && r.RollbackOIDs == nil && r.Failure == nil && r.RollbackError == "" && r.WasDirty == nil:
+	case r.Version == breakoutRecordVersion && slices.Contains([]string{breakoutPhaseApplying, breakoutPhaseConfirmed, breakoutPhaseRollingBack, breakoutPhaseRolledBack}, r.Phase):
+	default:
+		return fmt.Errorf("invalid breakout journal version or phase")
+	}
+	if validateBreakoutRequest(&r.Request) != nil || validateBreakoutPlatform(&r.Platform) != nil || r.Platform.Port != r.Request.Port || !vlanAuthorityDigestValid(r.UnrelatedHash) || r.Before == nil || r.Native == nil || r.After == nil {
+		return fmt.Errorf("invalid breakout journal identity or targets")
+	}
+	if err := breakoutConfigMatches(r.Before, &r.Platform, breakoutMode(r.Before, &r.Platform)); r.Version == breakoutRecordVersion && err != nil {
+		return fmt.Errorf("invalid breakout journal previous layout: %w", err)
+	}
+	if err := breakoutConfigMatches(r.After, &r.Platform, r.Request.Mode); err != nil {
+		return fmt.Errorf("invalid breakout journal desired target: %w", err)
+	}
+	return nil
 }
 
 func storeBreakoutRecord(j *vlanAuthorityJournal, r *breakoutRecord) error {

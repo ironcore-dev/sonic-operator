@@ -5,8 +5,8 @@ import (
 	"encoding/pem"
 	"fmt"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/transport"
-	"github.com/ironcore-dev/sonic-operator/internal/artifact"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/transport"
+	"github.com/kubermatic-labs/sonic-operator/internal/artifact"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
 )

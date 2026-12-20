@@ -644,7 +644,7 @@ const file_pkg_agent_proto_artifact_proto_rawDesc = "" +
 	"\tBootstrap\x12\x19.artifact.ArtifactRequest\x1a\x1a.artifact.ArtifactResponse\x12@\n" +
 	"\aObserve\x12\x19.artifact.ArtifactRequest\x1a\x1a.artifact.ArtifactResponse\x12>\n" +
 	"\x05Stage\x12\x19.artifact.ArtifactRequest\x1a\x1a.artifact.ArtifactResponse\x12@\n" +
-	"\aConfirm\x12\x19.artifact.ArtifactRequest\x1a\x1a.artifact.ArtifactResponseBIZGgithub.com/ironcore-dev/sonic-operator/pkg/agent/proto;switchagentprotob\x06proto3"
+	"\aConfirm\x12\x19.artifact.ArtifactRequest\x1a\x1a.artifact.ArtifactResponseBLZJgithub.com/kubermatic-labs/sonic-operator/pkg/agent/proto;switchagentprotob\x06proto3"
 
 var (
 	file_pkg_agent_proto_artifact_proto_rawDescOnce sync.Once

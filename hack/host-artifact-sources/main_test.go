@@ -5,8 +5,8 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/ironcore-dev/sonic-operator/internal/artifact"
-	"github.com/ironcore-dev/sonic-operator/internal/releasebundle"
+	"github.com/kubermatic-labs/sonic-operator/internal/artifact"
+	"github.com/kubermatic-labs/sonic-operator/internal/releasebundle"
 )
 
 func TestChunkSourcesImmutableOrderedAndUnbound(t *testing.T) {

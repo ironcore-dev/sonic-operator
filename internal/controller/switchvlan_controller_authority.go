@@ -15,10 +15,11 @@ import (
 	"strconv"
 	"time"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	agentclient "github.com/ironcore-dev/sonic-operator/internal/agent/agent_client/client"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
-	switchUtil "github.com/ironcore-dev/sonic-operator/internal/switch_util"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
+	switchUtil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -28,9 +29,46 @@ import (
 )
 
 const (
-	vlanAuthorityFinalizer        = "sonic.networking.metal.ironcore.dev/vlan-authority"
-	vlanAuthorityTargetAnnotation = "sonic.networking.metal.ironcore.dev/vlan-authority-target"
+	vlanAuthorityFinalizer        = "sonic.k8c.io/vlan-authority"
+	vlanAuthorityTargetAnnotation = "sonic.k8c.io/vlan-authority-target"
+	// vlanReasonSwitchletAuthorityPending: the VLAN holds authority on a
+	// switch that is now delivered by its switchlet, which the manager
+	// never dials.
+	vlanReasonSwitchletAuthorityPending = "SwitchletAuthorityPending"
+	// vlanReasonRolloutHeld: the staged rollout of the switch's Fabric holds
+	// back the switch, so an authoritative write waits as well.
+	vlanReasonRolloutHeld = "RolloutHeld"
 )
+
+// vlanAuthorityRolloutHeld returns why an authoritative write to the switch
+// must wait, or "". An authoritative VLAN is not part of the SwitchConfig
+// generation (#141): it is written by its own agent RPC and journal, outside
+// the generation's verification and rollback. While the staged rollout of
+// the switch's Fabric holds back a SwitchConfig revision of the switch, no
+// authoritative write is made either, so that a change does not reach a
+// switch that the rollout has not released yet. A release (Orphan deletion)
+// changes no configuration and is not held.
+func vlanAuthorityRolloutHeld(s *api.Switch) string {
+	p := s.Status.PendingSwitchConfig
+	if p == nil {
+		return ""
+	}
+	return fmt.Sprintf("The staged rollout of Fabric %s holds back SwitchConfig revision %s of Switch %s since %s; authoritative VLAN writes to the switch wait until its batch is released. "+
+		"If the rollout halted, resume it; a deleted SwitchVLAN can also be released without deleting the VLAN (deletionPolicy Orphan), which is not held",
+		p.Fabric, p.Revision, s.Name, p.Since.UTC().Format(time.RFC3339))
+}
+
+// vlanAuthorityRolloutHeldNow is vlanAuthorityRolloutHeld on the Switch as
+// the API server has it now. The remaining window, between this read and the
+// agent's write, is one RPC: an authoritative write is not part of the
+// generation (#177).
+func (r *SwitchVLANReconciler) vlanAuthorityRolloutHeldNow(ctx context.Context, s *api.Switch) (string, error) {
+	current := &api.Switch{}
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(s), current); err != nil {
+		return "", err
+	}
+	return vlanAuthorityRolloutHeld(current), nil
+}
 
 var vlanAuthorityDigest = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
@@ -57,6 +95,11 @@ func (r *SwitchVLANReconciler) reconcileVLANAuthority(ctx context.Context, req c
 	defer func() {
 		if removed {
 			return
+		}
+		if refused, ok := switchletRefused(v.Spec.SwitchRef.Name, retErr); ok {
+			// A definite refusal, not an error: retried slowly.
+			retErr, result = nil, ctrl.Result{RequeueAfter: switchletRefusalRetry}
+			reason, message, synced = networkReasonSwitchletRefusesPush, truncateMessage(refused), false
 		}
 		state := metav1.ConditionFalse
 		if retErr != nil {
@@ -101,6 +144,20 @@ func (r *SwitchVLANReconciler) reconcileVLANAuthority(ctx context.Context, req c
 	s := &api.Switch{}
 	if err := r.APIReader.Get(ctx, client.ObjectKey{Name: v.Spec.SwitchRef.Name}, s); err != nil {
 		return result, err
+	}
+	if switchUtil.DeliveredBySwitchlet(s) && controllerutil.ContainsFinalizer(v, vlanAuthorityFinalizer) {
+		// The authority was taken while the switch was delivered by push.
+		// Only the switch knows whether it still holds the ownership or a
+		// pending save, and the manager never dials a switchlet: the
+		// finalizer stays until the switch is delivered by push again, or an
+		// operator releases it after reprovisioning the switch.
+		reason = vlanReasonSwitchletAuthorityPending
+		message = fmt.Sprintf("The finalizer %s holds the VLAN authority the manager took on Switch %s while it delivered the switch by push. "+
+			"The switch is now delivered by its switchlet (spec.configDelivery: Switchlet), which the manager never dials, so it can neither confirm nor release that ownership, and the finalizer stays. "+
+			"To release it, set spec.configDelivery of Switch %s back to Push: the manager then releases the authority (or deletes the VLAN with deletionPolicy Delete) and removes the finalizer. "+
+			"Or reprovision the switch, which clears its journals (the switchlet refuses a switch holding push-delivery state with reason PushDeliveryState), and then remove the finalizer by hand",
+			vlanAuthorityFinalizer, s.Name, s.Name)
+		return result, nil
 	}
 	port, portErr := strconv.Atoi(s.Spec.Management.Port)
 	if s.UID == "" || !s.DeletionTimestamp.IsZero() || s.Spec.Management.Host == "" || portErr != nil || port < 1 || port > 65535 {
@@ -161,7 +218,17 @@ func (r *SwitchVLANReconciler) reconcileVLANAuthority(ctx context.Context, req c
 				return result, err
 			}
 			if v.Spec.DeletionPolicy == api.VLANDeletionPolicyDelete {
+				// Read again right before the write: a hold set during the
+				// agent reads above is not missed (#177).
+				if held, err := r.vlanAuthorityRolloutHeldNow(ctx, s); err != nil || held != "" {
+					reason, message = vlanReasonRolloutHeld, held
+					return ctrl.Result{RequeueAfter: 30 * time.Second}, err
+				}
 				response, err := vc.ReconcileVLANAuthority(ctx, &agent.VLANAuthorityRequest{OwnerID: owner, VLAN: &agent.VLAN{ID: v.Spec.VLANID}, Delete: true})
+				if agenterrors.IsSwitchletRefusal(err) {
+					// Nothing was written: the observation stands.
+					return result, err
+				}
 				v.Status.Exists, v.Status.Members = nil, nil
 				v.Status.RuntimeVerified, v.Status.PersistenceVerified = false, false
 				if err != nil {
@@ -239,10 +306,27 @@ func (r *SwitchVLANReconciler) reconcileVLANAuthority(ctx context.Context, req c
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	v.Status.TargetIdentity = identity
+	if held := vlanAuthorityRolloutHeld(s); held != "" {
+		reason, message = vlanReasonRolloutHeld, held
+		// Nothing to write is nothing to hold back.
+		synced = match && snapshot.OwnerID == owner && snapshot.PersistenceVerified
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	}
 	if err := r.checkVLANAuthorityCurrent(ctx, v, s); err != nil {
 		return result, err
 	}
+	// Read again right before the write: a hold set during the agent reads
+	// above is not missed (#177).
+	if held, err := r.vlanAuthorityRolloutHeldNow(ctx, s); err != nil || held != "" {
+		reason, message = vlanReasonRolloutHeld, held
+		synced = match && snapshot.OwnerID == owner && snapshot.PersistenceVerified
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, err
+	}
 	response, err := vc.ReconcileVLANAuthority(ctx, &agent.VLANAuthorityRequest{OwnerID: owner, VLAN: desired, AdoptionDigest: v.Spec.AdoptionDigest})
+	if agenterrors.IsSwitchletRefusal(err) {
+		// Nothing was written: the observation stands.
+		return result, err
+	}
 	v.Status.Exists, v.Status.Members = nil, nil
 	v.Status.RuntimeVerified, v.Status.PersistenceVerified = false, false
 	if err != nil {

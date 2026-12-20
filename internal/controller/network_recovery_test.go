@@ -11,9 +11,9 @@ import (
 	"slices"
 	"testing"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	agentclient "github.com/ironcore-dev/sonic-operator/internal/agent/agent_client/client"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -72,7 +72,7 @@ func TestNetworkRecoveryDeletion(t *testing.T) {
 				if err := c.Get(t.Context(), key, obj); err != nil {
 					t.Fatal(err)
 				}
-				if !slices.Contains(obj.GetFinalizers(), "sonic.networking.metal.ironcore.dev/network-recovery") {
+				if !slices.Contains(obj.GetFinalizers(), "sonic.k8c.io/network-recovery") {
 					t.Fatal("missing pre-Ensure finalizer")
 				}
 				if len(a.requests) != 0 {
@@ -174,7 +174,7 @@ func TestNetworkRecoveryDeletion(t *testing.T) {
 							t.Fatal(err)
 						}
 						annotations := obj.GetAnnotations()
-						annotations["sonic.networking.metal.ironcore.dev/network-request"] = "{}"
+						annotations["sonic.k8c.io/network-request"] = "{}"
 						obj.SetAnnotations(annotations)
 						if err := c.Update(t.Context(), obj); err != nil {
 							t.Fatal(err)
@@ -191,7 +191,7 @@ func TestNetworkRecoveryDeletion(t *testing.T) {
 				}
 				getErr := c.Get(t.Context(), key, obj)
 				if wantHold {
-					if getErr != nil || !slices.Contains(obj.GetFinalizers(), "sonic.networking.metal.ironcore.dev/network-recovery") {
+					if getErr != nil || !slices.Contains(obj.GetFinalizers(), "sonic.k8c.io/network-recovery") {
 						t.Fatalf("uncertain recovery lost finalizer: %v", getErr)
 					}
 					_, status, _ := networkFields(obj)

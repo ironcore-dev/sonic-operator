@@ -1,0 +1,34 @@
+# API Priority and Fairness for switches (docs/design/spikes/k8s-mechanics.md,
+# Q6). Every request from the group sonic-operator:switches, including those
+# of revoked switches (APF runs before authorization), goes to its own
+# priority level:
+# - matchingPrecedence 500 is below service-accounts (9000) and
+#   global-default (9900), so it matches first.
+# - ByUser: each switch has its own user name, so shuffle sharding keeps one
+#   flooding switch from starving the others.
+# - Queue, not Reject, so short bursts wait instead of failing.
+# - lendablePercent and borrowingLimitPercent 0: the level neither lends nor
+#   borrows seats, so the cap is a cap.
+# Seats are per kube-apiserver replica and a share of its
+# --max-requests-inflight plus --max-mutating-requests-inflight. Size
+# nominalConcurrencyShares for 500 switches renewing Leases and re-listing
+# after an outage on the target cluster; open watches hold no seats.
+apiVersion: flowcontrol.apiserver.k8s.io/v1
+kind: PriorityLevelConfiguration
+metadata:
+  labels:
+    app.kubernetes.io/name: sonic-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: sonic-operator-switches
+spec:
+  type: Limited
+  limited:
+    nominalConcurrencyShares: 10
+    lendablePercent: 0
+    borrowingLimitPercent: 0
+    limitResponse:
+      type: Queue
+      queuing:
+        queues: 64
+        handSize: 4
+        queueLengthLimit: 50

@@ -102,6 +102,12 @@ A confirmed CONFIG_DB no-op still checks APPL_DB. Stale runtime membership is
 reported as unverified, not repaired by silently replaying the change. Do not erase the
 ownership journal to force recovery.
 
+An authoritative VLAN is not part of the SwitchConfig delivery and is not held by
+a staged rollout. The agent refuses authoritative ownership of a VLAN that a
+generation delivers for another `SwitchVLAN`, and the other way round. To remove
+only the members the operator added itself, use
+[`reconcilePolicy: Owned`](vlans.md#removing-members-owned).
+
 ## Deletion and recovery
 
 - `Orphan` (default): release this UID's ownership only. No VLAN/member mutation

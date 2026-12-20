@@ -8,9 +8,9 @@ import (
 	"errors"
 	"fmt"
 
-	agenterrors "github.com/ironcore-dev/sonic-operator/internal/agent/errors"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
-	pb "github.com/ironcore-dev/sonic-operator/pkg/agent/proto"
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
+	pb "github.com/kubermatic-labs/sonic-operator/pkg/agent/proto"
 )
 
 // VLANClient is an optional capability separate from SwitchAgentClient.

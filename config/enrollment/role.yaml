@@ -1,0 +1,22 @@
+# Join token Secrets are written only in sonic-enrollment: the provisioning
+# server creates and updates them, the enrollment controller deletes those of
+# earlier provisioning windows, and both delete one left over from an earlier
+# Switch object of the same name. Reads use the cluster-wide get on Secrets in
+# config/rbac/role.yaml.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  labels:
+    app.kubernetes.io/name: sonic-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: sonic-operator-enrollment
+  namespace: sonic-enrollment
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
+  - update
+  - delete

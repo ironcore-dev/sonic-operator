@@ -1,6 +1,6 @@
 syntax = "proto3";
 package switchagent.host.v1;
-option go_package = "github.com/ironcore-dev/sonic-operator/internal/agent/hostproto";
+option go_package = "github.com/kubermatic-labs/sonic-operator/internal/agent/hostproto";
 
 // Closed typed JSON is decoded with duplicate/unknown-field rejection. It is
 // private mTLS input only; responses never contain desired/observed credentials.

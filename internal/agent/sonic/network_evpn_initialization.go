@@ -11,7 +11,7 @@ import (
 	"reflect"
 	"strings"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
 
 // Validate declared mapping intent even before native objects exist. Build a

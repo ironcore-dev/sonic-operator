@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -19,9 +19,9 @@ import (
 func TestNetworkPortLoopbackSchema(t *testing.T) {
 	root := filepath.Join("..", "..", "config", "crd", "bases")
 	env := &envtest.Environment{BinaryAssetsDirectory: getFirstFoundEnvTestBinaryDir(), CRDDirectoryPaths: []string{
-		filepath.Join(root, "sonic.networking.metal.ironcore.dev_switchinterfaces.yaml"),
-		filepath.Join(root, "sonic.networking.metal.ironcore.dev_switchl3interfaces.yaml"),
-		filepath.Join(root, "sonic.networking.metal.ironcore.dev_switchbgps.yaml"),
+		filepath.Join(root, "sonic.k8c.io_switchinterfaces.yaml"),
+		filepath.Join(root, "sonic.k8c.io_switchl3interfaces.yaml"),
+		filepath.Join(root, "sonic.k8c.io_switchbgps.yaml"),
 	}, ErrorIfCRDPathMissing: true}
 	cfg, err := env.Start()
 	if err != nil {

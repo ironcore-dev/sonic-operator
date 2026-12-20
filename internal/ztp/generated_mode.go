@@ -8,11 +8,13 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"text/template"
 
-	networkingv1alpha1 "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
+	networkingv1alpha1 "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/nativeprog"
 )
 
 var generatedModeTemplate = template.Must(
@@ -25,16 +27,32 @@ type generatedModeTemplateData struct {
 	SwitchName    string
 	Hostname      string
 	ConfigureONIE bool
-	Containers    []generatedModeContainerData
+	Enrollment    *generatedModeEnrollmentData
+	// EnrollmentSkipped says why a switch that enrolls gets no bootstrap.
+	EnrollmentSkipped string
+	Containers        []generatedModeContainerData
+	// ConfigSaveLock is the host path of the agent's config save lock (in
+	// its host unit directory), which the hostname save holds; empty when
+	// no container has a host unit directory.
+	ConfigSaveLock string
+}
+
+type generatedModeEnrollmentData struct {
+	Dir              string
+	Path             string
+	EncodedBootstrap string
 }
 
 type generatedModeContainerData struct {
-	Name                     string
-	Image                    string
-	HostPID                  bool
-	Privileged               bool
-	DockerUser               string
-	VolumeMounts             []string
+	Name         string
+	Image        string
+	HostPID      bool
+	Privileged   bool
+	DockerUser   string
+	VolumeMounts []string
+	// HostUnitDir is the host directory of the agent's host units
+	// (-host-unit-dir), created private before the container starts.
+	HostUnitDir              string
 	InjectControlKubeconfig  bool
 	EncodedControlKubeconfig string
 	ControlKubeconfigPath    string
@@ -49,7 +67,10 @@ func renderGeneratedScript(switchObject *networkingv1alpha1.Switch, controlKubec
 	if err != nil {
 		return "", err
 	}
+	return executeGeneratedScript(data)
+}
 
+func executeGeneratedScript(data *generatedModeTemplateData) (string, error) {
 	var output bytes.Buffer
 	if err := generatedModeTemplate.ExecuteTemplate(&output, "generated-mode.sh.gotmpl", data); err != nil {
 		return "", fmt.Errorf("executing generated mode template: %w", err)
@@ -118,6 +139,10 @@ func buildGeneratedModeTemplateData(
 		if err != nil {
 			return nil, err
 		}
+		unitDir, err := hostUnitDir(container, volumes)
+		if err != nil {
+			return nil, fmt.Errorf("container %q: %w", container.Name, err)
+		}
 
 		containerData := generatedModeContainerData{
 			Name:                     container.Name,
@@ -125,6 +150,7 @@ func buildGeneratedModeTemplateData(
 			HostPID:                  container.HostPID,
 			DockerUser:               dockerUser,
 			VolumeMounts:             volumeMounts,
+			HostUnitDir:              unitDir,
 			InjectControlKubeconfig:  container.InjectControlKubeconfig,
 			EncodedControlKubeconfig: encodedControlKubeconfig,
 			Args:                     container.Args,
@@ -144,6 +170,9 @@ func buildGeneratedModeTemplateData(
 			containerData.ControlKubeconfigPath = "/etc/sonic-operator/credentials/" + container.Name + "/control-kubeconfig"
 		}
 		data.Containers = append(data.Containers, containerData)
+		if data.ConfigSaveLock == "" && unitDir != "" {
+			data.ConfigSaveLock = path.Join(unitDir, nativeprog.ConfigSaveLock)
+		}
 	}
 
 	return data, nil
@@ -211,6 +240,50 @@ func containerVolumeMounts(container networkingv1alpha1.Container, volumes map[s
 		result = append(result, hostPath+":"+mount.MountPath+":"+mode)
 	}
 	return result, nil
+}
+
+// hostUnitDir returns the host directory of the container's -host-unit-dir:
+// -host-unit-host-dir when given, else the host path of the volume mounted
+// at -host-unit-dir, else -host-unit-dir itself. Empty without the flag or
+// with a path that is not absolute. A shared system directory (/tmp,
+// /var/lib, ...) or one under /etc, /home or /root (a user's home) is an
+// error: the script would make it root's and private (install -d -m 0700 -o
+// root) and the agent removes its own entries there, so it must be a
+// directory of the agent's own; the agent refuses one as well. The script
+// also refuses, on the switch, an existing directory that is not root's or
+// holds files that are not the agent's.
+func hostUnitDir(container networkingv1alpha1.Container, volumes map[string]string) (string, error) {
+	flag := func(name string) string {
+		value := ""
+		for i, a := range container.Args {
+			for _, prefix := range []string{"-" + name, "--" + name} {
+				if a == prefix && i+1 < len(container.Args) {
+					value = container.Args[i+1]
+				} else if v, ok := strings.CutPrefix(a, prefix+"="); ok {
+					value = v
+				}
+			}
+		}
+		return value
+	}
+	dir, hostDir := flag("host-unit-dir"), flag("host-unit-host-dir")
+	if hostDir == "" {
+		hostDir = dir
+		for _, mount := range container.VolumeMounts {
+			if path.Clean(mount.MountPath) == path.Clean(dir) && volumes[mount.Name] != "" {
+				hostDir = volumes[mount.Name]
+			}
+		}
+	}
+	if dir == "" || !path.IsAbs(hostDir) || path.Clean(hostDir) == "/" {
+		return "", nil
+	}
+	for _, p := range []string{dir, hostDir} {
+		if path.IsAbs(p) && nativeprog.SharedDir(path.Clean(p)) {
+			return "", fmt.Errorf("host unit directory %s is a shared system directory, or one under /etc, /home or /root; give the agent a directory of its own, for example /var/lib/sonic-operator-host-units", path.Clean(p))
+		}
+	}
+	return path.Clean(hostDir), nil
 }
 
 func shellQuote(value string) string {

@@ -22,7 +22,7 @@ COPY . .
 FROM builder AS manager-builder
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg \
-    CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o manager cmd/main.go
+    CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o manager ./cmd
 
 # Use distroless as minimal base image to package the manager binary
 # Refer to https://github.com/GoogleContainerTools/distroless for more details
@@ -41,7 +41,10 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o switch-agent-server cmd/agent/main.go && \
     CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o switch-agent-client cmd/agent_cli/main.go
 
-# Stage 2: Final image based on SONiC VS (Arm only right now)
+# Stage 2: Final agent image. It holds only the agent binaries: the agent
+# starts no program on the switch. Kernel state comes from netlink, daemon
+# state from Redis, and checks inside SONiC containers use the Docker Engine
+# API when the agent has container access (docs/usage/agent.md).
 FROM gcr.io/distroless/static:nonroot AS sonic-agent
 
 WORKDIR /

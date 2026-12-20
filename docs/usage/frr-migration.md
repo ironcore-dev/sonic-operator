@@ -32,7 +32,7 @@ kubectl get switchfrrmigration switch-a-unified -o yaml
 ```
 
 ```yaml
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchFRRMigration
 metadata:
   name: switch-a-unified
@@ -106,10 +106,10 @@ Reverse migration has the same empty-routing restriction, approval requirement, 
 
 3. Set `mode: Traditional` and remove the old `approvedDigest`. Keep `managementPolicy: Manage`: the recovery finalizer requires Manage to finish the previous journal entry before a new preview is published. Without approval, no new Ensure runs, but recovery can still finish already approved work.
 
-   [`config/samples/frr-reverse-migration.yaml`](https://github.com/ironcore-dev/sonic-operator/blob/main/config/samples/frr-reverse-migration.yaml) shows the target fields for this edit:
+   [`config/samples/frr-reverse-migration.yaml`](https://github.com/kubermatic-labs/sonic-operator/blob/main/config/samples/frr-reverse-migration.yaml) shows the target fields for this edit:
 
    ```yaml
-   apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+   apiVersion: sonic.k8c.io/v1alpha1
    kind: SwitchFRRMigration
    metadata:
      name: switch-a-unified
@@ -148,6 +148,12 @@ To migrate forward again, edit the same resource to `mode: Unified`, remove the 
 - If `mode` changed while a restart or save was pending, recovery uses the recorded **old** mode and approval. Successful recovery of the old mode does not prove or authorize the new target; the new transition waits for its own fresh approval.
 - After metadata has changed, the original preflight digest may no longer match current state. Recovery of the original journal entry does not need fresh approval and does not replace the recorded digest with a newly edited one.
 - Recovery still requires all write gates, including `--allow-frr-migration`, and `managementPolicy: Manage`. Disabling a gate blocks recovery and keeps the finalizer.
+
+### The bgp.service start limit
+
+SONiC lets systemd start `bgp.service` at most 3 times in 20 minutes. Each transition restarts it once, and so does each recovery, so a forward and a reverse migration within 20 minutes, together with any other restart of `bgp` in that window, can exhaust the limit. systemd then refuses the start and `bgp.service` stays stopped.
+
+The agent reports this as `BGPServiceStartLimitHit` (in the activation or recovery error, and as `preflightReason` when a preflight finds `bgp.service` stopped by the limit), with the limit and the latest time systemd allows another start. Recovery stays blocked until then. The agent does not reset the host's limit itself; run `systemctl reset-failed bgp` on the switch to allow a start at once. systemd does not expose how many starts are left, so the agent cannot refuse a migration up front for the limit. Leave 20 minutes between transitions to be safe.
 
 ### Deletion
 

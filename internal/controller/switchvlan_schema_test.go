@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -23,7 +23,7 @@ import (
 func TestSwitchVLANSchema(t *testing.T) {
 	env := &envtest.Environment{
 		BinaryAssetsDirectory: getFirstFoundEnvTestBinaryDir(),
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases", "sonic.networking.metal.ironcore.dev_switchvlans.yaml")},
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases", "sonic.k8c.io_switchvlans.yaml")},
 		ErrorIfCRDPathMissing: true,
 	}
 	cfg, err := env.Start()

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/artifactstate"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
 )
 
 func TestArtifactGuardUsesRealPendingWithoutRewriting(t *testing.T) {
@@ -111,7 +111,7 @@ func TestArtifactGuardMACAuthorityMatchesNativeRecovery(t *testing.T) {
 			// the native IO boundary; invalid authority must never reach it.
 			boundary := errors.New("native mutation boundary")
 			mutations := 0
-			n := &Native{WithMutation: func(context.Context, func() error) error { mutations++; return boundary }}
+			n := &Native{WithMutation: func(context.Context, func() error) error { mutations++; return boundary }, LookPath: func(p string) (string, error) { return "/usr/bin/" + p, nil }}
 			nativeErr := n.RestoreManagement(t.Context(), RecoveryScope{Before: r.Pending.Before, Candidate: r.Pending.Candidate, ObservedActiveMAC: r.Pending.ObservedActiveMAC})
 			if tc.valid {
 				if !errors.Is(nativeErr, boundary) || mutations != 1 {

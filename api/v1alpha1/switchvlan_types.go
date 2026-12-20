@@ -17,12 +17,15 @@ const (
 	VLANManagementPolicyManage  VLANManagementPolicy = "Manage"
 )
 
-// VLANReconcilePolicy selects additive assertions or entire VLAN membership.
-// +kubebuilder:validation:Enum=Additive;Authoritative
+// VLANReconcilePolicy selects which members the operator may remove: none
+// (Additive), those it added itself (Owned), or all undeclared ones
+// (Authoritative).
+// +kubebuilder:validation:Enum=Additive;Owned;Authoritative
 type VLANReconcilePolicy string
 
 const (
 	VLANReconcilePolicyAdditive      VLANReconcilePolicy = "Additive"
+	VLANReconcilePolicyOwned         VLANReconcilePolicy = "Owned"
 	VLANReconcilePolicyAuthoritative VLANReconcilePolicy = "Authoritative"
 )
 
@@ -73,13 +76,23 @@ type SwitchVLANSpec struct {
 	// +optional
 	// +kubebuilder:default=Observe
 	ManagementPolicy VLANManagementPolicy `json:"managementPolicy,omitempty"`
-	// ReconcilePolicy defaults to Additive. Authoritative owns the entire VLAN
-	// membership, pruning omitted members and replacing tagging modes.
+	// ReconcilePolicy defaults to Additive, which never removes a member.
+	// Owned also removes members that the operator added itself and that are
+	// no longer declared; it never removes members that were there before or
+	// that others added, and needs the manager flag --deliver-switchconfig.
+	// Authoritative owns the entire VLAN membership, pruning omitted members
+	// and replacing tagging modes.
 	// +optional
 	// +kubebuilder:default=Additive
 	ReconcilePolicy VLANReconcilePolicy `json:"reconcilePolicy,omitempty"`
-	// DeletionPolicy defaults to Orphan. Delete applies only to agent-confirmed
-	// ownership by this CR UID, with all authoritative write gates enabled.
+	// DeletionPolicy defaults to Orphan, which leaves the VLAN and its members
+	// on the switch. Delete under Authoritative deletes the VLAN, and applies
+	// only to agent-confirmed ownership by this CR UID, with all authoritative
+	// write gates enabled. Delete under Owned removes the members and the VLAN
+	// that the operator added, once the SwitchVLAN is gone, and keeps a VLAN
+	// that still has other members or is still used; it needs the manager
+	// flags --deliver-switchconfig and --switchconfig-ownership. Under
+	// Additive it has no effect.
 	// +optional
 	// +kubebuilder:default=Orphan
 	DeletionPolicy VLANDeletionPolicy `json:"deletionPolicy,omitempty"`
@@ -88,7 +101,8 @@ type SwitchVLANSpec struct {
 	// +optional
 	// +kubebuilder:validation:Pattern=`^[a-f0-9]{64}$`
 	AdoptionDigest string `json:"adoptionDigest,omitempty"`
-	// Members are additive by default, or the complete set under Authoritative.
+	// Members are the members the VLAN must have; the complete set under
+	// Authoritative. ReconcilePolicy says what happens to a removed one.
 	// +optional
 	// +listType=map
 	// +listMapKey=interfaceName

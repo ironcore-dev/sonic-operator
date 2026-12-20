@@ -1,0 +1,19 @@
+# A smaller variant of clos.clab.yml: one spine, one leaf and one client. It
+# needs about half the memory and fits a host with 16 GB of RAM. The name stays
+# "clos" so the lab scripts find it in the same namespace (c9s-clos).
+name: clos
+
+topology:
+  nodes:
+    sonic-spine1:
+      kind: sonic-vm
+      image: vrnetlab/sonic_sonic-vs:202511
+    sonic-leaf1:
+      kind: sonic-vm
+      image: vrnetlab/sonic_sonic-vs:202511
+    client1:
+      kind: linux
+      image: ghcr.io/hellt/network-multitool:latest
+  links:
+    - endpoints: ["sonic-spine1:eth1", "sonic-leaf1:eth1"]
+    - endpoints: ["sonic-leaf1:eth3", "client1:eth1"]

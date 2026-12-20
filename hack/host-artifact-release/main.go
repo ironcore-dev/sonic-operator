@@ -8,7 +8,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/ironcore-dev/sonic-operator/internal/releasebundle"
+	"github.com/kubermatic-labs/sonic-operator/internal/releasebundle"
 )
 
 func main() {

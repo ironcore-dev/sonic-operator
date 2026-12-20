@@ -1,5 +1,5 @@
 # Preview only. This sample never enables writes or approves adoption.
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchVLAN
 metadata:
   name: switch-sample-vlan200

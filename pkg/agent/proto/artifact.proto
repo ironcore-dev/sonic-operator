@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 syntax = "proto3";
 package artifact;
-option go_package = "github.com/ironcore-dev/sonic-operator/pkg/agent/proto;switchagentproto";
+option go_package = "github.com/kubermatic-labs/sonic-operator/pkg/agent/proto;switchagentproto";
 
 // Bundle JSON is decoded with unknown-field rejection into the bounded artifact
 // model. It cannot contain destinations, commands or activation scripts.

@@ -13,10 +13,11 @@ import (
 	"strings"
 	"time"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	agentclient "github.com/ironcore-dev/sonic-operator/internal/agent/agent_client/client"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
-	switchutil "github.com/ironcore-dev/sonic-operator/internal/switch_util"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
+	switchutil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -28,8 +29,8 @@ import (
 const reasonBreakoutPrepared = "BreakoutPrepared"
 
 const (
-	breakoutTargetAnnotation      = "sonic.networking.metal.ironcore.dev/breakout-target"
-	breakoutManageAdminAnnotation = "sonic.networking.metal.ironcore.dev/manage-admin-state"
+	breakoutTargetAnnotation      = "sonic.k8c.io/breakout-target"
+	breakoutManageAdminAnnotation = "sonic.k8c.io/manage-admin-state"
 )
 
 // SwitchPortBreakoutReconciler changes layouts only with explicit write opt-ins.
@@ -41,10 +42,10 @@ type SwitchPortBreakoutReconciler struct {
 	NewAgentClient func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error)
 }
 
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchportbreakouts,verbs=get;list;watch;update;patch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchportbreakouts/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switches;switchvlans,verbs=get;list;watch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchinterfaces,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchportbreakouts,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchportbreakouts/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switches;switchvlans,verbs=get;list;watch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchinterfaces,verbs=get;list;watch;create;delete
 
 //nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.
 func (r *SwitchPortBreakoutReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
@@ -65,6 +66,12 @@ func (r *SwitchPortBreakoutReconciler) Reconcile(ctx context.Context, req ctrl.R
 	b.Status.Mode, b.Status.Children, b.Status.SupportedModes = "", nil, nil
 	b.Status.Message = ""
 	defer func() {
+		refused, isRefusal := switchletRefused(b.Spec.SwitchRef.Name, retErr)
+		if isRefusal {
+			// A definite refusal, not an error: retried slowly.
+			retErr, result = nil, ctrl.Result{RequeueAfter: switchletRefusalRetry}
+			reason, message = networkReasonSwitchletRefusesPush, truncateMessage(refused)
+		}
 		if retErr != nil {
 			message = retErr.Error()
 		}
@@ -76,7 +83,10 @@ func (r *SwitchPortBreakoutReconciler) Reconcile(ctx context.Context, req ctrl.R
 			name     string
 			verified bool
 		}{
-			{"Ready", retErr == nil && b.Status.ConfigurationVerified && b.Status.RuntimeVerified && b.Status.PersistenceVerified && !b.Status.Pending},
+			// A refused write confirmed nothing: an adoption is confirmed
+			// only by the agent's answer to it, never by the observation
+			// before it.
+			{"Ready", !isRefusal && retErr == nil && b.Status.ConfigurationVerified && b.Status.RuntimeVerified && b.Status.PersistenceVerified && !b.Status.Pending},
 			{"ConfigurationReady", b.Status.ConfigurationVerified}, {"RuntimeReady", b.Status.RuntimeVerified},
 			{"PersistenceReady", b.Status.PersistenceVerified}, {"Progressing", b.Status.Pending},
 		} {
@@ -195,6 +205,7 @@ func (r *SwitchPortBreakoutReconciler) Reconcile(ctx context.Context, req ctrl.R
 		reason, message = reasonBreakoutPrepared, "Prior children recorded; retry before the operation"
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
+	observed := b.Status.DeepCopy()
 	b.Status.Pending = true
 	b.Status.ConfigurationVerified, b.Status.RuntimeVerified, b.Status.PersistenceVerified = false, false, false
 	b.Status.Mode, b.Status.Children = "", nil
@@ -202,6 +213,12 @@ func (r *SwitchPortBreakoutReconciler) Reconcile(ctx context.Context, req ctrl.R
 	writeCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	response, err := bc.ReconcilePortBreakout(writeCtx, &agent.PortBreakoutRequest{Port: b.Spec.Port, Mode: b.Spec.Mode, ChildAdminState: string(state), AdoptOnly: adoptOnly})
 	cancel()
+	if agenterrors.IsSwitchletRefusal(err) {
+		// Refused before any handler ran: nothing was written, nothing is
+		// pending, and the observation of this pass stands.
+		b.Status = *observed
+		return result, err
+	}
 	if err != nil {
 		// Keep pending on an unknown outcome; the agent's durable journal decides
 		// whether the next request can finish saving or needs manual recovery.

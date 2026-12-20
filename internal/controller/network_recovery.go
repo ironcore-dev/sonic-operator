@@ -12,9 +12,9 @@ import (
 	"reflect"
 	"time"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	agentclient "github.com/ironcore-dev/sonic-operator/internal/agent/agent_client/client"
-	switchutil "github.com/ironcore-dev/sonic-operator/internal/switch_util"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	switchutil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,6 +27,14 @@ import (
 //nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.
 func (r *NetworkReconciler) recoverNetwork(ctx context.Context, obj client.Object) (retErr error) {
 	_, _, common := networkFields(obj)
+	recordedAdmin := r.Kind == "Port" && recordedManagedAdminState(obj.GetAnnotations()[networkRequestAnnotation])
+	if recordedAdmin {
+		// The recorded request manages the port's admin state, whatever
+		// the object's managementPolicy (withManagedAdminState).
+		manage := *common
+		manage.ManagementPolicy = api.NetworkManagementPolicyManage
+		common = &manage
+	}
 	if r.networkWritesDisabled(common) {
 		return fmt.Errorf("network recovery requires all manager and resource write gates; retaining finalizer")
 	}
@@ -39,6 +47,10 @@ func (r *NetworkReconciler) recoverNetwork(ctx context.Context, obj client.Objec
 		return fmt.Errorf("missing recorded network request; retaining finalizer")
 	}
 	saved.SetUID(obj.GetUID())
+	if recordedAdmin {
+		// The recorded request may manage only the admin state.
+		saved.SetAnnotations(map[string]string{interfaceManageAdminAnnotation: "true"})
+	}
 	spec, _, _ := networkFields(saved)
 	if err := json.Unmarshal([]byte(raw), spec); err != nil {
 		return fmt.Errorf("invalid recorded request: %w", err)
@@ -48,6 +60,11 @@ func (r *NetworkReconciler) recoverNetwork(ctx context.Context, obj client.Objec
 	request, target, err := networkDesired(r.Kind, saved)
 	if err != nil {
 		return fmt.Errorf("invalid recorded request: %w", err)
+	}
+	if recordedAdmin {
+		// The API type has no managedAdminState: recover the recorded
+		// request as it was sent.
+		request.Spec = json.RawMessage(raw)
 	}
 	if r.Kind == "EVPNPeer" || r.Kind == "EVPN" {
 		// Preserve the originally resolved mapping snapshot. Recovery must not
@@ -187,6 +204,71 @@ func (r *NetworkReconciler) recoverNetwork(ctx context.Context, obj client.Objec
 	return checkCurrent()
 }
 
+// switchletHoldsRecovery reports whether the recorded operation of obj, which
+// carries the recovery finalizer, targets a Switch the manager delivers by
+// switchlet (spec.configDelivery: Switchlet with --enable-switchlet-delivery).
+// The manager never dials such a switch, so it cannot recover the operation,
+// and only the switch knows whether the operation is still pending in its
+// network journal: the finalizer then stays, and the returned message says
+// why and how to release it. Without --enable-switchlet-delivery it reports
+// false without reading anything, so recovery is unchanged.
+//
+// The finalizer and the recorded request come only from the per-kind push
+// path: a switchlet switch is never bound, so the object was written while
+// the switch was delivered by push (the switch was moved, or the manager ran
+// without the flag).
+func (r *NetworkReconciler) switchletHoldsRecovery(ctx context.Context, obj client.Object) (string, bool, error) {
+	if !switchutil.SwitchletDeliveryEnabled() {
+		return "", false, nil
+	}
+	// Recovery dials the switch of the recorded request.
+	_, _, common := networkFields(obj)
+	name := common.SwitchRef.Name
+	if raw := obj.GetAnnotations()[networkRequestAnnotation]; raw != "" {
+		if saved, _, err := networkObjects(r.Kind); err == nil {
+			spec, _, _ := networkFields(saved)
+			if json.Unmarshal([]byte(raw), spec) == nil {
+				if _, _, savedCommon := networkFields(saved); savedCommon.SwitchRef.Name != "" {
+					name = savedCommon.SwitchRef.Name
+				}
+			}
+		}
+	}
+	sw := &api.Switch{}
+	if err := r.APIReader.Get(ctx, client.ObjectKey{Name: name}, sw); err != nil {
+		// Recovery reports a missing Switch itself.
+		return "", false, client.IgnoreNotFound(err)
+	}
+	if !switchutil.DeliveredBySwitchlet(sw) {
+		return "", false, nil
+	}
+	return fmt.Sprintf("The recovery finalizer %s holds the operation the manager recorded (annotation %s) while it delivered Switch %s by push. "+
+		"The switch is now delivered by its switchlet (spec.configDelivery: Switchlet), which the manager never dials, and only the switch knows whether that operation is still pending in its network journal, so the finalizer stays. "+
+		"To release it, set spec.configDelivery of Switch %s back to Push: the manager then recovers the operation and removes the finalizer. "+
+		"Or reprovision the switch, which clears its journals (the switchlet refuses a switch holding push-delivery state with reason PushDeliveryState), and then remove the finalizer by hand",
+		networkRecoveryFinalizer, networkRequestAnnotation, sw.Name, sw.Name), true, nil
+}
+
+// networkRecoveryHeld reports on a deleted object that switchletHoldsRecovery
+// holds its finalizer. It is not an error: nothing changes until the Switch
+// does, and the Switch watch requeues the object then.
+func (r *NetworkReconciler) networkRecoveryHeld(ctx context.Context, obj client.Object, message string) error {
+	before := obj.DeepCopyObject().(client.Object)
+	_, status, _ := networkFields(obj)
+	status.ObservedGeneration = obj.GetGeneration()
+	status.Exists, status.ConfigurationVerified, status.RuntimeVerified, status.PersistenceVerified = false, false, false, false
+	status.Observed.Raw = nil
+	status.Observed.Object = nil
+	for _, name := range []string{"Ready", "Synced", "ConfigurationReady", "RuntimeReady", "PersistenceReady"} {
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{Type: name, Status: metav1.ConditionUnknown, Reason: networkReasonSwitchletRecoveryPending, Message: message, ObservedGeneration: obj.GetGeneration()})
+	}
+	_, beforeStatus, _ := networkFields(before)
+	if reflect.DeepEqual(beforeStatus, status) {
+		return nil
+	}
+	return r.Status().Patch(ctx, obj, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}
+
 func (r *NetworkReconciler) networkRecoveryFailed(ctx context.Context, obj client.Object, cause error) error {
 	before := obj.DeepCopyObject().(client.Object)
 	_, status, _ := networkFields(obj)
@@ -198,4 +280,15 @@ func (r *NetworkReconciler) networkRecoveryFailed(ctx context.Context, obj clien
 		meta.SetStatusCondition(&status.Conditions, metav1.Condition{Type: name, Status: metav1.ConditionUnknown, Reason: "RecoveryBlocked", Message: cause.Error(), ObservedGeneration: obj.GetGeneration()})
 	}
 	return errors.Join(cause, r.Status().Patch(ctx, obj, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})))
+}
+
+// recordedManagedAdminState reports whether a recorded Port request carries a
+// managed admin state.
+func recordedManagedAdminState(raw string) bool {
+	var recorded map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &recorded) != nil {
+		return false
+	}
+	_, ok := recorded["managedAdminState"]
+	return ok
 }

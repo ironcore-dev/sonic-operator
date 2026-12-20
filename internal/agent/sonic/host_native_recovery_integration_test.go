@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/host"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"github.com/redis/go-redis/v9"
 )
 

@@ -52,7 +52,7 @@ Ownership and activation:
 - Binding `interfaces` are unique `EthernetN` or `PortChannel0..9999` names, up to 256.
 
 ```yaml
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchACLPolicy
 metadata:
   name: example-ingress
@@ -71,7 +71,7 @@ spec:
       protocol: 6
       destinationPort: 443
 ---
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchACLBinding
 metadata:
   name: example-ingress-port
@@ -134,7 +134,7 @@ Shaping rules:
 A QoS binding targets one physical `EthernetN` port. It must set at least one of `dscpToTC`, `dot1pToTC`, `tcToQueue`, `tcToPriorityGroup`, or a non-empty `queues` list. Queue indices are unique (up to 256 entries) and each queue references a named scheduler. Referenced maps and schedulers must already exist and be verified as applied.
 
 ```yaml
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchQoSMap
 metadata:
   name: example-dscp
@@ -150,7 +150,7 @@ spec:
     - from: 46
       to: 5
 ---
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchQoSMap
 metadata:
   name: example-tc-queue
@@ -166,7 +166,7 @@ spec:
     - from: 5
       to: 5
 ---
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchScheduler
 metadata:
   name: example-scheduler
@@ -179,7 +179,7 @@ spec:
   weight: 10
   meterType: Bytes
 ---
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchQoSBinding
 metadata:
   name: example-qos-port

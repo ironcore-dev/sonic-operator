@@ -8,7 +8,7 @@ import (
 	"os"
 	"reflect"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
 
 func evpnParentActivation(ctx context.Context, m *SonicAgent, db vlanChangeDB, peer string) error {

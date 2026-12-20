@@ -73,7 +73,7 @@ func (n *Native) containerFile(ctx context.Context, path string) ([]byte, error)
 	return data, nil
 }
 func (n *Native) renderStoppedSNMP(ctx context.Context, template string, input []byte) ([]byte, error) {
-	if n.stateDir == "" || !slices.Contains([]string{snmpTemplate, "/usr/share/sonic/templates/supervisord.conf.j2"}, template) {
+	if (n.Host == nil && n.stateDir == "") || !slices.Contains([]string{snmpTemplate, "/usr/share/sonic/templates/supervisord.conf.j2"}, template) {
 		return nil, ErrStorage
 	}
 	data, e := n.containerFile(ctx, template)
@@ -91,25 +91,43 @@ func (n *Native) renderStoppedSNMP(ctx context.Context, template string, input [
 	if !hashMatches(data, digest) {
 		return nil, ErrNative
 	}
-	f, e := os.CreateTemp(n.stateDir, ".snmp-template-")
+	path, remove, e := n.templateFile(data)
 	if e != nil {
-		return nil, ErrStorage
+		return nil, e
 	}
-	defer func() { _ = os.Remove(f.Name()) }()
-	if _, e = f.Write(data); e != nil {
-		_ = f.Close()
-		return nil, ErrStorage
-	}
-	if e = f.Close(); e != nil {
-		return nil, ErrStorage
-	}
-	run := n.Run
-	if run == nil {
-		run = boundedRun
-	}
-	out, e := run(ctx, []string{"sonic-cfggen", "-j", "/dev/stdin", "-t", f.Name()}, input)
+	defer remove()
+	run := n.runner()
+	out, e := run(ctx, []string{"sonic-cfggen", "-j", "/dev/stdin", "-t", path}, input)
 	if e != nil {
 		return nil, ErrNative
 	}
 	return out, nil
+}
+
+// templateFile writes a qualified template to a private file that host
+// cfggen reads: in Host's directory, whose path Host maps to the host's,
+// or in the native state directory without Host.
+func (n *Native) templateFile(data []byte) (string, func(), error) {
+	if n.Host != nil {
+		path, remove, err := n.Host.InputFile(data)
+		if err != nil {
+			return "", nil, ErrStorage
+		}
+		return path, remove, nil
+	}
+	f, e := os.CreateTemp(n.stateDir, ".snmp-template-")
+	if e != nil {
+		return "", nil, ErrStorage
+	}
+	remove := func() { _ = os.Remove(f.Name()) }
+	if _, e = f.Write(data); e != nil {
+		_ = f.Close()
+		remove()
+		return "", nil, ErrStorage
+	}
+	if e = f.Close(); e != nil {
+		remove()
+		return "", nil, ErrStorage
+	}
+	return f.Name(), remove, nil
 }

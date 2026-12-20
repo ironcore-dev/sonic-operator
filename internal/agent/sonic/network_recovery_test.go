@@ -15,7 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -360,5 +360,46 @@ func (networkUncertainHook) ProcessHook(next redis.ProcessHook) redis.ProcessHoo
 			return errors.New("CAS reply lost")
 		}
 		return err
+	}
+}
+
+// A write whose save failed leaves a pending record that blocks a
+// transaction of the network group. PendingNetworkRequests returns its
+// recorded request; recovering it with that request completes it, and the
+// group can snapshot again.
+func TestPendingNetworkRequestsCompleteWithRecordedRequest(t *testing.T) {
+	m, db, req, _ := networkEngineFixture(t)
+	saves := 0
+	withSavedFile(m, &saves)
+	if got, err := m.PendingNetworkRequests(t.Context()); err != nil || len(got) != 0 {
+		t.Fatalf("no record yet: %v %v", got, err)
+	}
+	m.saveConfig = func(context.Context) *agent.Status { return &agent.Status{Code: 500} }
+	if _, st := m.EnsureNetworkResource(t.Context(), req); st == nil {
+		t.Fatal("save should fail")
+	}
+	group, err := m.NetworkTransactionGroup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := group.Snapshot(t.Context()); err == nil {
+		t.Fatal("a pending record must block the snapshot")
+	}
+	pending, err := m.PendingNetworkRequests(t.Context())
+	if err != nil || len(pending) != 1 || pending[0].Kind != req.Kind || pending[0].OwnerID != req.OwnerID || string(pending[0].Spec) != string(req.Spec) {
+		t.Fatalf("pending: %+v %v", pending, err)
+	}
+	m.saveConfig = func(context.Context) *agent.Status { return nil }
+	if out, st := m.RecoverNetworkResource(t.Context(), &pending[0]); st != nil || out == nil || !out.PersistenceVerified {
+		t.Fatalf("recover: %+v %v", out, st)
+	}
+	if got, err := m.PendingNetworkRequests(t.Context()); err != nil || len(got) != 0 {
+		t.Fatalf("still pending: %v %v", got, err)
+	}
+	if _, err := group.Snapshot(t.Context()); err != nil {
+		t.Fatalf("snapshot after completion: %v", err)
+	}
+	if db.Exists(t.Context(), "VRF|VrfTest").Val() != 1 {
+		t.Fatal("the recorded write must stay applied")
 	}
 }

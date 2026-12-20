@@ -6,8 +6,8 @@
 package v1alpha1
 
 import (
-	apiv1alpha1 "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	internal "github.com/ironcore-dev/sonic-operator/api/v1alpha1/applyconfiguration/internal"
+	apiv1alpha1 "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	internal "github.com/kubermatic-labs/sonic-operator/api/v1alpha1/applyconfiguration/internal"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	types "k8s.io/apimachinery/pkg/types"
 	managedfields "k8s.io/apimachinery/pkg/util/managedfields"
@@ -29,7 +29,7 @@ func SwitchQoSBinding(name string) *SwitchQoSBindingApplyConfiguration {
 	b := &SwitchQoSBindingApplyConfiguration{}
 	b.WithName(name)
 	b.WithKind("SwitchQoSBinding")
-	b.WithAPIVersion("sonic.networking.metal.ironcore.dev/v1alpha1")
+	b.WithAPIVersion("sonic.k8c.io/v1alpha1")
 	return b
 }
 
@@ -42,14 +42,14 @@ func SwitchQoSBinding(name string) *SwitchQoSBindingApplyConfiguration {
 // applied if another fieldManager has updated or force applied any of the previously applied fields.
 func ExtractSwitchQoSBindingFrom(switchQoSBinding *apiv1alpha1.SwitchQoSBinding, fieldManager string, subresource string) (*SwitchQoSBindingApplyConfiguration, error) {
 	b := &SwitchQoSBindingApplyConfiguration{}
-	err := managedfields.ExtractInto(switchQoSBinding, internal.Parser().Type("com.github.ironcore-dev.sonic-operator.api.v1alpha1.SwitchQoSBinding"), fieldManager, b, subresource)
+	err := managedfields.ExtractInto(switchQoSBinding, internal.Parser().Type("com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchQoSBinding"), fieldManager, b, subresource)
 	if err != nil {
 		return nil, err
 	}
 	b.WithName(switchQoSBinding.Name)
 
 	b.WithKind("SwitchQoSBinding")
-	b.WithAPIVersion("sonic.networking.metal.ironcore.dev/v1alpha1")
+	b.WithAPIVersion("sonic.k8c.io/v1alpha1")
 	return b, nil
 }
 

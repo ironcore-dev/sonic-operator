@@ -1,9 +1,15 @@
 name: VLAB
 
 # Runs the SONiC-VS virtual lab (test/vlab) on the CLOS lab from
-# test/emulation/clos: kind, Clabernetes and SONiC VMs under KVM. Manual only
-# for now: the lab is too slow for every pull request, and this workflow is not
-# a required check.
+# test/emulation/clos: kind, Clabernetes and SONiC VMs under KVM. It runs on
+# pull requests to main that are ready for review (not drafts; a new push
+# cancels the run of the older head), on demand, and every night against main.
+# A run takes about 95 minutes, so pull requests that change only
+# documentation skip it.
+#
+# Nightly: GitHub runs a schedule only from the workflow files of the default
+# branch (main). A failed nightly run fails, and the report job opens an
+# issue, or comments on the open one, with the run's link.
 #
 # Sizing: every SONiC VM takes 4 GB of RAM and 2 vCPUs. The default "small"
 # topology (two switches) fits a standard 4 vCPU / 16 GB runner; the full
@@ -11,8 +17,28 @@ name: VLAB
 # 32 GB. The first deployment needs about 25 GB of free disk.
 
 on:
+  pull_request:
+    branches:
+      - main
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+  schedule:
+    # 02:17 UTC; the run takes about 95 minutes.
+    - cron: '17 2 * * *'
   workflow_dispatch:
     inputs:
+      ref:
+        description: 'Branch, tag or commit to test. Empty tests the ref the workflow runs on.'
+        required: false
+        default: ''
+        type: string
+      report-failures:
+        description: 'Open or update the nightly failure issue if the run fails (for the nightly dispatch).'
+        required: false
+        default: false
+        type: boolean
       scenarios:
         description: 'Space-separated scenario names, for example "convergence". Empty runs all.'
         required: false
@@ -26,31 +52,67 @@ on:
         options:
           - small
           - clos
+      # A choice, so that a dispatch cannot pick an arbitrary runner. Add a
+      # larger runner's label here once the organization has one.
       runner:
         description: 'Runner label. Use a larger runner for the clos topology.'
         required: false
         default: 'ubuntu-latest'
-        type: string
+        type: choice
+        options:
+          - ubuntu-latest
 
 permissions:
   contents: read
 
+# A pull request runs one lab at a time: a new push cancels the run of the
+# older head. Nightly and dispatched runs are never cancelled.
 concurrency:
-  group: vlab-${{ github.ref }}
-  cancel-in-progress: false
+  group: vlab-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'schedule' && 'refs/heads/main' || inputs.ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  # What the nightly schedule tests.
+  VLAB_NIGHTLY_REF: 'main'
   KIND_VERSION: 'v0.33.0'
   KIND_SHA256: 'aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d'
 
 jobs:
   vlab:
     name: Virtual lab
+    # Draft pull requests do not run the lab; marking one ready for review does.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
-    timeout-minutes: 120
+    # Setup takes about 22 minutes and the scenarios about 72 (December
+    # 2026). run.sh starts a scenario only if its timeout and kill grace fit
+    # before VLAB_RUN_DEADLINE, which is this limit minus 15 minutes (set in
+    # "Check the inputs"; keep both in step). 090, the last, may take 3600s
+    # plus a 900s kill grace: started around minute 95 it fits by minute
+    # 170, well before the deadline at 225. GitHub-hosted runners allow 360.
+    timeout-minutes: 240
     steps:
+      - name: Check the inputs
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          if [[ -n "${REF}" && ! "${REF}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::invalid ref: only letters, digits and . _ / - are allowed"
+            exit 1
+          fi
+          # run.sh starts no scenario that could run past this deadline, kill
+          # grace included, so that it prints its summary and the artifacts
+          # are collected and uploaded within the job's timeout-minutes: the
+          # last 15 of its 240 minutes are left for that.
+          echo "VLAB_RUN_DEADLINE=$(($(date +%s) + (240 - 15) * 60))" >> "${GITHUB_ENV}"
+
       - name: Clone the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Empty checks out the ref the workflow runs on.
+          ref: ${{ github.event_name == 'schedule' && env.VLAB_NIGHTLY_REF || inputs.ref }}
+          # The lab and scenario code, from whatever ref is tested, does not
+          # need the token.
+          persist-credentials: false
 
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -67,6 +129,34 @@ jobs:
             clos) echo "VLAB_TOPOLOGY=clos.clab.yml" >> "${GITHUB_ENV}" ;;
             *) echo "unknown topology ${TOPOLOGY}"; exit 1 ;;
           esac
+          # The rollback and adoption scenarios (020, 030, 040, 042, 044, 046)
+          # skip unless the agent runs its transaction engine with an ownership
+          # record and the manager delivers SwitchConfig with network writes;
+          # 046 also needs host writes in the manager (it restarts the agent
+          # with host in its write ceiling itself: the agent refuses host
+          # writes before the watchdog is installed). Every flag here is off
+          # by default in the product; this is lab-only.
+          # 047 needs --allow-breakout in the manager; it restarts the agent
+          # with breakout in its write ceiling and a breakout journal itself.
+          # VLAB_ENROLLMENT=1 runs the switchlet scenarios (050, 060, 070):
+          # up.sh applies the manager's and the CSR approver's RBAC, runs
+          # the approver as a second process, and runs the manager under its
+          # ServiceAccount with enrollment, the provisioning server and
+          # switchlet delivery, with 10-minute switch certificates.
+          # --allow-frr-migration runs the FRR migration scenario (085); it
+          # restarts the agent of one switch with frr-migration in its write
+          # ceiling and the Docker socket itself.
+          # --allow-artifacts runs the upgrade scenario (080): it declares a
+          # SwitchArtifact for one switch; no other scenario declares one.
+          # --switchconfig-staged-rollout runs the staged rollout scenario
+          # (090). It acts only on switches labelled with a Fabric that has
+          # spec.rollout; only 090 creates one, so the other scenarios see
+          # SwitchConfig compiled and delivered as without the flag.
+          {
+            echo "VLAB_ENROLLMENT=1"
+            echo "AGENT_ARGS=-write-ceiling=base,network -network-journal-dir /var/lib/sonic-operator-network -switchconfig-transactions -transaction-journal-dir /var/lib/sonic-operator-txn -host-journal-dir /var/lib/sonic-operator-host-journal -host-unit-dir /var/lib/sonic-operator-host-units -switchconfig-ownership-file /var/lib/sonic-operator-txn/ownership.json"
+            echo "VLAB_MANAGER_ARGS=--observe-only=false --allow-network-config --enable-switchconfig-compiler --deliver-switchconfig --switchconfig-ownership --switchconfig-recovery-on-switch --allow-host-config --allow-frr-migration --allow-breakout --allow-artifacts --switchconfig-staged-rollout"
+          } >> "${GITHUB_ENV}"
 
       # The SONiC image download, its build and every switch's copy of it need
       # about 25 GB; a standard runner starts with less free space on /.
@@ -103,8 +193,14 @@ jobs:
       - name: Bring up the lab
         run: test/vlab/up.sh
 
+      # With -switchconfig-transactions the agent refuses to apply unless the
+      # independent rollback watchdog has run recently.
+      - name: Install the rollback watchdog
+        run: test/emulation/clos/install_watchdog.sh
+
       - name: Run scenarios
         env:
+          # The nightly schedule runs every scenario.
           SCENARIOS: ${{ inputs.scenarios }}
         # SCENARIOS is split into words on purpose; run.sh validates each name.
         run: |
@@ -127,3 +223,48 @@ jobs:
       - name: Tear down the lab
         if: always()
         run: test/vlab/down.sh
+
+  # Makes a failed nightly run visible beyond the red run: opens an issue, or
+  # comments on the open one, with the run's link. Only this job may write
+  # issues; the lab job keeps contents: read. A lab job that hit its
+  # timeout-minutes or was cancelled ends "cancelled", for which failure() is
+  # false: every result but success and skipped is reported.
+  report:
+    name: Report nightly failure
+    needs: vlab
+    if: >-
+      always() && needs.vlab.result != 'success' && needs.vlab.result != 'skipped' &&
+      (github.event_name == 'schedule' || inputs.report-failures)
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the nightly failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TESTED_REF: ${{ github.event_name == 'schedule' && env.VLAB_NIGHTLY_REF || inputs.ref || github.ref_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULT: ${{ needs.vlab.result }}
+        run: |
+          set -euo pipefail
+          # The ref ends up in a search query and an issue title.
+          if [[ ! "${TESTED_REF}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::invalid ref: only letters, digits and . _ / - are allowed"
+            exit 1
+          fi
+          # failure or cancelled (also a job that hit its timeout).
+          if [[ ! "${RESULT}" =~ ^[a-z]+$ ]]; then
+            RESULT=unknown
+          fi
+          title="Nightly VLAB fails on ${TESTED_REF}"
+          body="The nightly VLAB run ended with \`${RESULT}\` on \`${TESTED_REF}\` ($(date -u +%Y-%m-%d)): ${RUN_URL}"
+          number="$(gh issue list --state open --search "in:title \"${title}\"" --json number,title |
+            jq -r --arg title "${title}" 'map(select(.title == $title)) | .[0].number // empty')"
+          if [[ -n "${number}" ]]; then
+            gh issue comment "${number}" --body "${body}"
+          else
+            gh issue create --title "${title}" --body "${body}
+
+          This issue is updated by every failed nightly run. Close it once the lab passes again."
+          fi

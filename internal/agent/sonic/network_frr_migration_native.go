@@ -35,11 +35,21 @@ const (
 	frrMigrationContainer
 	frrMigrationSeparatedCandidate
 	frrMigrationAddresses
+	frrMigrationStartLimitProbe
 )
 
 // Fixed commands only. No spec field, approval, hostname or DB content is ever
 // interpolated into a shell/program. Candidate rendering prints to stdout only.
 func runFRRMigration(ctx context.Context, command frrMigrationCommand) ([]byte, error) {
+	argv := frrMigrationArgv(command)
+	if argv == nil {
+		return nil, fmt.Errorf("unsupported FRR migration probe")
+	}
+	return runFRRMigrationArgv(ctx, command, argv)
+}
+
+// frrMigrationArgv is the fixed argv of command; nil when there is none.
+func frrMigrationArgv(command frrMigrationCommand) []string {
 	var argv []string
 	switch command {
 	case frrMigrationConfig:
@@ -72,35 +82,50 @@ func runFRRMigration(ctx context.Context, command frrMigrationCommand) ([]byte, 
 		argv = []string{"docker", "exec", "bgp", "python3", "-c", frrMigrationStartupScript}
 	case frrMigrationRestart:
 		argv = []string{"systemctl", "restart", "bgp.service"}
+	case frrMigrationStartLimitProbe:
+		argv = []string{"systemctl", "show", "bgp.service", "-p", "Result", "-p", "StartLimitBurst", "-p", "StartLimitIntervalUSec"}
 	case frrMigrationContainer:
 		argv = []string{"docker", "inspect", "--format", `{"id":{{json .Id}},"running":{{json .State.Running}},"startedAt":{{json .State.StartedAt}}}`, "bgp"}
-	default:
-		return nil, fmt.Errorf("unsupported FRR migration probe")
 	}
+	return argv
+}
+
+func runFRRMigrationArgv(ctx context.Context, command frrMigrationCommand, argv []string) ([]byte, error) {
 	timeout := 8 * time.Second
 	if command == frrMigrationRestart {
 		timeout = 60 * time.Second
 	}
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.WaitDelay = time.Second
 	var output []byte
 	var err error
 	if run, ok := ctx.Value(routingCommandRunnerKey{}).(routingCommandRunner); ok {
+		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+		cmd.WaitDelay = time.Second
 		output, err = run(cmd)
 	} else {
+		// No program is started: the bgp container through the Docker
+		// Engine API, systemctl through D-Bus, ip through netlink.
 		var stdout routingBoundedOutput
-		cmd.Stdout = &stdout
-		err = cmd.Run()
+		err = runProgram(ctx, argv, &stdout)
 		output = stdout.buffer.Bytes()
 	}
 	// Even fixture/execution errors may contain FRR passwords. Fixed errors only.
-	var exitErr *exec.ExitError
-	if command == frrMigrationDaemons && errors.As(err, &exitErr) && exitErr.ExitCode() == 3 && frrMigrationSupervisorReport(output) {
+	if code, ok := exitCode(err); command == frrMigrationDaemons && ok && code == 3 && frrMigrationSupervisorReport(output) {
 		err = nil
 	}
+	if errors.Is(err, ErrContainerAccessOff) {
+		return nil, fmt.Errorf("%w: %w", frrMigrationCommandReason(command), ErrContainerAccessOff)
+	}
 	if err != nil || ctx.Err() != nil || len(output) > 4<<20 {
+		// A restart that systemd refused for bgp.service's start limit
+		// says so, with when another start is allowed.
+		if command == frrMigrationRestart && parent.Err() == nil {
+			if limit := frrMigrationStartLimit(parent); limit != nil {
+				return nil, limit
+			}
+		}
 		return nil, frrMigrationCommandReason(command)
 	}
 	return output, nil
@@ -353,6 +378,11 @@ func inspectFRRMigration(ctx context.Context, db vlanChangeDB, modes ...string) 
 	}
 	evidence.StartHash, err = frrMigrationStart(service)
 	if err != nil {
+		// bgp.service stopped by its start limit (an earlier restart was
+		// refused) is reported as such, not as a service that is not ready.
+		if limit := frrMigrationStartLimit(ctx); limit != nil {
+			return evidence, limit
+		}
 		return evidence, err
 	}
 	stage = "ContainerNotReady"

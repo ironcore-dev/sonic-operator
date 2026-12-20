@@ -1,4 +1,4 @@
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchInterface
 metadata:
   labels:

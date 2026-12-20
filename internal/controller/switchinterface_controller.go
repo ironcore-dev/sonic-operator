@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"time"
 
-	agentclient "github.com/ironcore-dev/sonic-operator/internal/agent/agent_client/client"
+	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/go-logr/logr"
@@ -21,10 +21,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	networkingv1alpha1 "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	agenterrors "github.com/ironcore-dev/sonic-operator/internal/agent/errors"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
-	switchUtil "github.com/ironcore-dev/sonic-operator/internal/switch_util"
+	networkingv1alpha1 "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
+	switchUtil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
 )
 
 // SwitchInterfaceReconciler reconciles a SwitchInterface object
@@ -35,11 +35,20 @@ type SwitchInterfaceReconciler struct {
 	ObserveOnly bool
 	// NewAgentClient optionally overrides agent construction.
 	NewAgentClient func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error)
+	// DeliverThroughSwitchConfig leaves the write of a managed admin state to
+	// the SwitchConfig delivery, which writes it inside the generation
+	// (manager flag --deliver-switchconfig). The reconciler then only
+	// observes the port.
+	DeliverThroughSwitchConfig bool
 }
 
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchinterfaces,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchinterfaces/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=sonic.networking.metal.ironcore.dev,resources=switchinterfaces/finalizers,verbs=update
+// interfaceReasonAdminDelivered: the managed admin state is written with the
+// switch's SwitchConfig generation.
+const interfaceReasonAdminDelivered = "DeliveredThroughSwitchConfig"
+
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchinterfaces,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchinterfaces/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchinterfaces/finalizers,verbs=update
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -87,12 +96,27 @@ func (r *SwitchInterfaceReconciler) reconcile(ctx context.Context, log logr.Logg
 	i.Status.AdminStateDigest = interfaceAdminDigest(i, r.ObserveOnly)
 	persistenceVerified := false
 	defer func() {
+		refused, isRefusal := "", false
+		if i.Spec.SwitchRef != nil {
+			refused, isRefusal = switchletRefused(i.Spec.SwitchRef.Name, retErr)
+		}
+		if isRefusal {
+			// A definite refusal, not an error: retried slowly.
+			retErr, result = nil, ctrl.Result{RequeueAfter: switchletRefusalRetry}
+			i.Status.State = networkingv1alpha1.SwitchInterfaceStateFailed
+		}
 		if retErr != nil {
 			i.Status.State = networkingv1alpha1.SwitchInterfaceStateFailed
 		}
 		condition := metav1.Condition{Type: "AdminPersistenceReady", Status: metav1.ConditionFalse, Reason: "NotVerified", Message: "Managed admin persistence has not been verified", ObservedGeneration: i.Generation}
-		if !i.Status.AdminStateManaged {
+		switch {
+		case isRefusal:
+			condition.Reason, condition.Message = networkReasonSwitchletRefusesPush, truncateMessage(refused)
+		case !i.Status.AdminStateManaged:
 			condition.Reason, condition.Message = "WritesDisabled", "Admin state is observed only; explicit admin opt-in and manager write gate are required"
+		case r.DeliverThroughSwitchConfig:
+			condition.Status, condition.Reason = metav1.ConditionUnknown, interfaceReasonAdminDelivered
+			condition.Message = "The admin state is written, verified and saved with the switch's SwitchConfig generation; see status.portConfiguration and the Applied condition"
 		}
 		if persistenceVerified && retErr == nil {
 			condition.Status, condition.Reason, condition.Message = metav1.ConditionTrue, "SavedStateVerified", "Desired admin state verified in live and saved PORT configuration"
@@ -179,7 +203,7 @@ func (r *SwitchInterfaceReconciler) reconcile(ctx context.Context, log logr.Logg
 		}
 	}
 
-	if i.Status.AdminStateManaged {
+	if i.Status.AdminStateManaged && !r.DeliverThroughSwitchConfig {
 		desiredState, err := agent.APIAdminStateToAgentDeviceStatus(i.Spec.AdminState)
 		if err != nil {
 			return ctrl.Result{}, err

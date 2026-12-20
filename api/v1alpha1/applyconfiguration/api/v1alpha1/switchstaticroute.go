@@ -6,8 +6,8 @@
 package v1alpha1
 
 import (
-	apiv1alpha1 "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	internal "github.com/ironcore-dev/sonic-operator/api/v1alpha1/applyconfiguration/internal"
+	apiv1alpha1 "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	internal "github.com/kubermatic-labs/sonic-operator/api/v1alpha1/applyconfiguration/internal"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	types "k8s.io/apimachinery/pkg/types"
 	managedfields "k8s.io/apimachinery/pkg/util/managedfields"
@@ -29,7 +29,7 @@ func SwitchStaticRoute(name string) *SwitchStaticRouteApplyConfiguration {
 	b := &SwitchStaticRouteApplyConfiguration{}
 	b.WithName(name)
 	b.WithKind("SwitchStaticRoute")
-	b.WithAPIVersion("sonic.networking.metal.ironcore.dev/v1alpha1")
+	b.WithAPIVersion("sonic.k8c.io/v1alpha1")
 	return b
 }
 
@@ -42,14 +42,14 @@ func SwitchStaticRoute(name string) *SwitchStaticRouteApplyConfiguration {
 // applied if another fieldManager has updated or force applied any of the previously applied fields.
 func ExtractSwitchStaticRouteFrom(switchStaticRoute *apiv1alpha1.SwitchStaticRoute, fieldManager string, subresource string) (*SwitchStaticRouteApplyConfiguration, error) {
 	b := &SwitchStaticRouteApplyConfiguration{}
-	err := managedfields.ExtractInto(switchStaticRoute, internal.Parser().Type("com.github.ironcore-dev.sonic-operator.api.v1alpha1.SwitchStaticRoute"), fieldManager, b, subresource)
+	err := managedfields.ExtractInto(switchStaticRoute, internal.Parser().Type("com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchStaticRoute"), fieldManager, b, subresource)
 	if err != nil {
 		return nil, err
 	}
 	b.WithName(switchStaticRoute.Name)
 
 	b.WithKind("SwitchStaticRoute")
-	b.WithAPIVersion("sonic.networking.metal.ironcore.dev/v1alpha1")
+	b.WithAPIVersion("sonic.k8c.io/v1alpha1")
 	return b, nil
 }
 

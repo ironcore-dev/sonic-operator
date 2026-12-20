@@ -6,8 +6,8 @@
 package v1alpha1
 
 import (
-	apiv1alpha1 "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	internal "github.com/ironcore-dev/sonic-operator/api/v1alpha1/applyconfiguration/internal"
+	apiv1alpha1 "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	internal "github.com/kubermatic-labs/sonic-operator/api/v1alpha1/applyconfiguration/internal"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	types "k8s.io/apimachinery/pkg/types"
 	managedfields "k8s.io/apimachinery/pkg/util/managedfields"
@@ -30,7 +30,7 @@ func SwitchArtifact(name, namespace string) *SwitchArtifactApplyConfiguration {
 	b.WithName(name)
 	b.WithNamespace(namespace)
 	b.WithKind("SwitchArtifact")
-	b.WithAPIVersion("sonic.networking.metal.ironcore.dev/v1alpha1")
+	b.WithAPIVersion("sonic.k8c.io/v1alpha1")
 	return b
 }
 
@@ -43,7 +43,7 @@ func SwitchArtifact(name, namespace string) *SwitchArtifactApplyConfiguration {
 // applied if another fieldManager has updated or force applied any of the previously applied fields.
 func ExtractSwitchArtifactFrom(switchArtifact *apiv1alpha1.SwitchArtifact, fieldManager string, subresource string) (*SwitchArtifactApplyConfiguration, error) {
 	b := &SwitchArtifactApplyConfiguration{}
-	err := managedfields.ExtractInto(switchArtifact, internal.Parser().Type("com.github.ironcore-dev.sonic-operator.api.v1alpha1.SwitchArtifact"), fieldManager, b, subresource)
+	err := managedfields.ExtractInto(switchArtifact, internal.Parser().Type("com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchArtifact"), fieldManager, b, subresource)
 	if err != nil {
 		return nil, err
 	}
@@ -51,7 +51,7 @@ func ExtractSwitchArtifactFrom(switchArtifact *apiv1alpha1.SwitchArtifact, field
 	b.WithNamespace(switchArtifact.Namespace)
 
 	b.WithKind("SwitchArtifact")
-	b.WithAPIVersion("sonic.networking.metal.ironcore.dev/v1alpha1")
+	b.WithAPIVersion("sonic.k8c.io/v1alpha1")
 	return b, nil
 }
 

@@ -9,8 +9,8 @@ import (
 	"os"
 	"strings"
 
-	client "github.com/ironcore-dev/sonic-operator/internal/agent/agent_client/client"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	client "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 
 	"github.com/spf13/cobra"
 )

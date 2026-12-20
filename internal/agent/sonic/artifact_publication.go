@@ -4,7 +4,7 @@ package sonic
 import (
 	"context"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/artifactstate"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
 )
 
 type artifactRecoveryKey struct{}

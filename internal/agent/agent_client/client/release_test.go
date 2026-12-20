@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	pb "github.com/ironcore-dev/sonic-operator/pkg/agent/proto"
+	pb "github.com/kubermatic-labs/sonic-operator/pkg/agent/proto"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/releaseinfo"
-	"github.com/ironcore-dev/sonic-operator/internal/artifact"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/releaseinfo"
+	"github.com/kubermatic-labs/sonic-operator/internal/artifact"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )

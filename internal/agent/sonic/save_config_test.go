@@ -10,8 +10,8 @@ import (
 	"testing"
 
 	"github.com/godbus/dbus/v5"
-	agenterrors "github.com/ironcore-dev/sonic-operator/internal/agent/errors"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
 
 func TestSaveConfigViaDBus(t *testing.T) {

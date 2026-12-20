@@ -261,7 +261,7 @@ const file_internal_agent_hostproto_host_proto_rawDesc = "" +
 	"\vHostService\x12H\n" +
 	"\x03Get\x12 .switchagent.host.v1.HostRequest\x1a\x1f.switchagent.host.v1.HostResult\x12K\n" +
 	"\x06Ensure\x12 .switchagent.host.v1.HostRequest\x1a\x1f.switchagent.host.v1.HostResult\x12Q\n" +
-	"\aConfirm\x12%.switchagent.host.v1.HostConfirmation\x1a\x1f.switchagent.host.v1.HostResultBAZ?github.com/ironcore-dev/sonic-operator/internal/agent/hostprotob\x06proto3"
+	"\aConfirm\x12%.switchagent.host.v1.HostConfirmation\x1a\x1f.switchagent.host.v1.HostResultBDZBgithub.com/kubermatic-labs/sonic-operator/internal/agent/hostprotob\x06proto3"
 
 var (
 	file_internal_agent_hostproto_host_proto_rawDescOnce sync.Once

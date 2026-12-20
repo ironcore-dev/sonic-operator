@@ -6,8 +6,8 @@ import (
 	"io"
 	"testing"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	"github.com/ironcore-dev/sonic-operator/internal/artifact"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	"github.com/kubermatic-labs/sonic-operator/internal/artifact"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -186,5 +186,58 @@ func TestArtifactReconcilerConvergesPolicyOnlyGenerationWithoutStaging(t *testin
 	}
 	if len(calls) == 0 || calls[len(calls)-1] != "stage" {
 		t.Fatalf("content change did not stage: %v", calls)
+	}
+}
+
+// A SwitchArtifactRollout pauses on status.rolledBackGeneration, so it must
+// name exactly the generation whose identity the switch rolled back.
+func TestArtifactReconcilerRecordsRolledBackGeneration(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = api.AddToScheme(scheme)
+	yes := true
+	data := []byte(`{"ports":[]}`)
+	obj := &api.SwitchArtifact{ObjectMeta: metav1.ObjectMeta{Name: "site", Namespace: "fleet", UID: "owner", Generation: 2}, Spec: api.SwitchArtifactSpec{SwitchName: "switch", ManagementPolicy: "Manage", Baseline: "base", Files: []api.ArtifactFile{{Slot: "PlatformJSON", SHA256: artifact.Digest(data), Chunks: []api.ArtifactContentRef{{Kind: "ConfigMap", Name: "source", UID: "source-uid", Key: "file"}}}}}}
+	ref := obj.Spec.Files[0].Chunks[0]
+	obj.Spec.Bootstrap = &api.ArtifactBootstrapSpec{SupervisorSHA256: artifact.Digest(data), SupervisorChunks: []api.ArtifactContentRef{ref}, PolicySHA256: artifact.Digest(data), PolicyRef: ref, UnitSHA256: artifact.Digest([]byte(artifact.SupervisorUnit))}
+	sw := &api.Switch{ObjectMeta: metav1.ObjectMeta{Name: "switch", UID: "switch-uid"}}
+	sw.Spec.Management.Host = "10.1.2.3"
+	sw.Spec.Management.Port = "50051"
+	source := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "source", Namespace: "fleet", UID: "source-uid"}, Immutable: &yes, BinaryData: map[string][]byte{"file": data, "policy": []byte("{}")}}
+	obj.Spec.Bootstrap.PolicyRef.Key = "policy"
+	obj.Spec.Bootstrap.PolicySHA256 = artifact.Digest(source.BinaryData["policy"])
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(obj).WithObjects(obj, sw, source).Build()
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)}
+	ctx := context.Background()
+	calls := []string{}
+	observed := artifact.Result{Phase: "Unowned"}
+	r := &ArtifactReconciler{Client: c, APIReader: c, AllowArtifacts: true, NewClient: func(context.Context, client.Reader, *api.Switch) (artifactRPC, io.Closer, error) {
+		f := &artifactBoundaryFake{artifactFake: artifactFake{calls: &calls, observe: observed}}
+		return f, f, nil
+	}}
+	if _, err := r.Reconcile(ctx, req); err != nil { // binds the target
+		t.Fatal(err)
+	}
+	current := &api.SwitchArtifact{}
+	_ = c.Get(ctx, req.NamespacedName, current)
+	bundle, err := resolveArtifactSources(ctx, c, current, current.Status.Target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	earlier := bundle
+	earlier.Generation = 1
+
+	// The switch rolled back an earlier generation: not this one.
+	observed = artifact.Result{Phase: "RolledBack", Identity: earlier.Identity()}
+	_, _ = r.Reconcile(ctx, req)
+	_ = c.Get(ctx, req.NamespacedName, current)
+	if current.Status.RolledBackGeneration != 0 {
+		t.Fatalf("rolled back generation %d recorded for another identity", current.Status.RolledBackGeneration)
+	}
+	observed = artifact.Result{Phase: "RolledBack", Identity: bundle.Identity()}
+	_, _ = r.Reconcile(ctx, req)
+	_ = c.Get(ctx, req.NamespacedName, current)
+	if current.Status.RolledBackGeneration != 2 {
+		t.Fatalf("rolled back generation %d, want 2", current.Status.RolledBackGeneration)
 	}
 }

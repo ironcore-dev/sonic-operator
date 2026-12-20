@@ -7,13 +7,11 @@ package sonic
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"maps"
-	"os/exec"
 	"reflect"
 	"testing"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -55,12 +53,7 @@ func TestNetworkPortAdminPersistenceAndPendingRecovery(t *testing.T) {
 		return json.Marshal(map[string]any{"PORT": map[string]any{"Ethernet0": savedFields}})
 	}
 	m.readSavedPortConfig = readSaved
-	ctx := context.WithValue(t.Context(), routingCommandRunnerKey{}, routingCommandRunner(func(cmd *exec.Cmd) ([]byte, error) {
-		if !reflect.DeepEqual(cmd.Args, []string{"cat", "/etc/sonic/config_db.json"}) {
-			return nil, fmt.Errorf("unexpected native command %v", cmd.Args)
-		}
-		return readSaved()
-	}))
+	ctx := noCommands(t)
 	saves, wrongSavedSpeed := 0, false
 	m.saveConfig = func(context.Context) *agent.Status {
 		saves++

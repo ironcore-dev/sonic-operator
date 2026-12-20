@@ -54,8 +54,8 @@ else
     echo "Kind is not installed, skipping cluster cleanup."
 fi
 
-# Remove the local SONiC image registry and the lab's TLS material. The image
-# build cache (~/.cache/sonic-operator-lab) stays, so the next deploy does not
-# download SONiC again.
-docker rm -f "${REGISTRY_NAME:-clos-lab-registry}" > /dev/null 2>&1 || true
+# Remove the local SONiC image registry with its storage volume, and the lab's
+# TLS material. The image build cache (~/.cache/sonic-operator-lab) stays, so
+# the next deploy does not download SONiC again.
+docker rm -f -v "${REGISTRY_NAME:-clos-lab-registry}" > /dev/null 2>&1 || true
 rm -rf "$(readlink -f "$(dirname "$0")")/.lab-tls"

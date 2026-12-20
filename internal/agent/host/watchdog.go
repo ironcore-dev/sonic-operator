@@ -14,6 +14,11 @@ type RecoveryConfig struct {
 	VLANJournalDir     string `json:"vlanJournalDir,omitempty"`
 	BreakoutJournalDir string `json:"breakoutJournalDir,omitempty"`
 	NetworkJournalDir  string `json:"networkJournalDir,omitempty"`
+	// TransactionJournalDir is the agent's transaction journal
+	// (--transaction-journal-dir). When set, every run is also a pass of the
+	// independent rollback watchdog for that journal. It requires
+	// NetworkJournalDir. The fleet layout does not set it yet.
+	TransactionJournalDir string `json:"transactionJournalDir,omitempty"`
 }
 
 func ReadRecoveryConfig() (RecoveryConfig, error) {
@@ -29,10 +34,13 @@ func ReadRecoveryConfig() (RecoveryConfig, error) {
 	if !filepath.IsAbs(cfg.JournalDir) || cfg.RedisAddress == "" {
 		return cfg, ErrStorage
 	}
-	for _, p := range []string{cfg.VLANJournalDir, cfg.BreakoutJournalDir, cfg.NetworkJournalDir} {
+	for _, p := range []string{cfg.VLANJournalDir, cfg.BreakoutJournalDir, cfg.NetworkJournalDir, cfg.TransactionJournalDir} {
 		if p != "" && !filepath.IsAbs(p) {
 			return cfg, ErrStorage
 		}
+	}
+	if cfg.TransactionJournalDir != "" && cfg.NetworkJournalDir == "" {
+		return cfg, ErrStorage
 	}
 	return cfg, nil
 }

@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"github.com/vishvananda/netlink"
 )
 
@@ -140,12 +140,12 @@ func TestNetworkLAGBreakoutDependency(t *testing.T) {
 	db["PORTCHANNEL|PortChannel10"] = map[string]string{"admin_status": "up"}
 	db["PORTCHANNEL_MEMBER|PortChannel10|Ethernet4"] = map[string]string{"NULL": "NULL"}
 	db["VLAN_MEMBER|Vlan100|PortChannel10"] = map[string]string{"tagging_mode": "tagged"}
-	p := &breakoutPlatform{Modes: map[string]vlanChangeDB{"mode": {"Ethernet0": {}}}}
-	if err := breakoutDependencies(db, p); err != nil {
+	p := &breakoutPlatform{Port: "Ethernet0", Modes: map[string]vlanChangeDB{"mode": {"Ethernet0": {}}}}
+	if _, err := breakoutDependencies(db, p, "mode", "mode", nil); err != nil {
 		t.Fatalf("unrelated LAG blocks breakout: %v", err)
 	}
 	db["PORTCHANNEL_MEMBER|PortChannel10|Ethernet0"] = map[string]string{"NULL": "NULL"}
-	if err := breakoutDependencies(db, p); err == nil {
+	if _, err := breakoutDependencies(db, p, "mode", "mode", nil); err == nil {
 		t.Fatal("affected LAG must block breakout")
 	}
 }
@@ -278,8 +278,14 @@ func TestNetworkLAGL3PortChannelRuntime(t *testing.T) {
 	for _, tc := range []struct {
 		name                               string
 		wrongMaster, wrongRate, missingApp bool
+		teamd                              func(map[string]string)
 	}{
-		{"valid", false, false, false}, {"wrong master", true, false, false}, {"wrong rate", false, true, false}, {"missing APPL", false, false, true},
+		{"valid", false, false, false, nil}, {"wrong master", true, false, false, nil}, {"wrong rate", false, true, false, nil}, {"missing APPL", false, false, true, nil},
+		{"no teamd row", false, false, false, func(row map[string]string) { clear(row) }},
+		{"passive runner", false, false, false, func(row map[string]string) { row["runner.active"] = "false" }},
+		{"not LACP", false, false, false, func(row map[string]string) { delete(row, "runner.active"); delete(row, "runner.fast_rate") }},
+		{"earlier device", false, false, false, func(row map[string]string) { row["team_device.ifinfo.ifindex"] = "9" }},
+		{"other kernel mode", false, false, false, func(row map[string]string) { row["setup.kernel_team_mode_name"] = "activebackup" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ok, _, err := lagL3PortChannelRuntime(t.Context(), "PortChannel10", []string{"Ethernet0"}, map[string]string{"mtu": "9100", "admin_status": "up", "min_links": "1", "fast_rate": "true"},
@@ -288,6 +294,18 @@ func TestNetworkLAGL3PortChannelRuntime(t *testing.T) {
 						return nil, nil
 					}
 					return map[string]string{"mtu": "9100"}, nil
+				},
+				func(_ context.Context, key string) (map[string]string, error) {
+					if key != "LAG_TABLE|PortChannel10" {
+						t.Fatalf("STATE_DB key: %s", key)
+					}
+					// As tlm_teamd writes it (SONiC 202511 tlm_teamd/values_store.h).
+					row := map[string]string{"state": "ok", "setup.kernel_team_mode_name": "loadbalance", "setup.pid": "42", "runner.active": "true", "runner.fallback": "false",
+						"runner.fast_rate": fmt.Sprint(!tc.wrongRate), "team_device.ifinfo.dev_addr": "52:54:00:12:34:56", "team_device.ifinfo.ifindex": "10"}
+					if tc.teamd != nil {
+						tc.teamd(row)
+					}
+					return row, nil
 				},
 				func(name string) (netlink.Link, error) {
 					if name == "PortChannel10" {
@@ -298,12 +316,6 @@ func TestNetworkLAGL3PortChannelRuntime(t *testing.T) {
 						master = 20
 					}
 					return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{MasterIndex: master}}, nil
-				},
-				func(_ context.Context, args ...string) ([]byte, error) {
-					if !reflect.DeepEqual(args, []string{"docker", "exec", "teamd", "teamdctl", "PortChannel10", "config", "dump"}) {
-						t.Fatalf("command: %v", args)
-					}
-					return []byte(fmt.Sprintf(`{"device":"PortChannel10","runner":{"name":"lacp","active":true,"min_ports":1,"fast_rate":%t}}`, !tc.wrongRate)), nil
 				})
 			if err != nil || ok != (tc.name == "valid") {
 				t.Fatalf("runtime: %v %v", ok, err)
@@ -330,7 +342,7 @@ func TestNetworkLAGL3CancelledRuntime(t *testing.T) {
 	if ok, _, err := lagL3InterfaceRuntime(ctx, "Ethernet0", "default", nil, read, link); ok || err == nil {
 		t.Fatal("L3 cancellation")
 	}
-	if ok, _, err := lagL3PortChannelRuntime(ctx, "PortChannel10", nil, nil, read, link, run); ok || err == nil {
+	if ok, _, err := lagL3PortChannelRuntime(ctx, "PortChannel10", nil, nil, read, read, link); ok || err == nil {
 		t.Fatal("LAG cancellation")
 	}
 	if ok, _, err := lagL3RouteRuntime(ctx, "default", "192.0.2.0/24", nil, 2, run); ok || err == nil {

@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	agentclient "github.com/ironcore-dev/sonic-operator/internal/agent/agent_client/client"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -22,7 +22,7 @@ import (
 // fake-client JSON tests alone cannot detect the API pruning new status fields.
 func TestAdminAdoptionStatusAPIRoundTrip(t *testing.T) {
 	env := &envtest.Environment{BinaryAssetsDirectory: getFirstFoundEnvTestBinaryDir(), ErrorIfCRDPathMissing: true,
-		CRDDirectoryPaths: []string{filepath.Join("..", "..", "config", "crd", "bases", "sonic.networking.metal.ironcore.dev_switchinterfaces.yaml")},
+		CRDDirectoryPaths: []string{filepath.Join("..", "..", "config", "crd", "bases", "sonic.k8c.io_switchinterfaces.yaml")},
 	}
 	cfg, err := env.Start()
 	if err != nil {

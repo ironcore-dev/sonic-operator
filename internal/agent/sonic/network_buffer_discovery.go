@@ -10,7 +10,7 @@ import (
 	"slices"
 	"strings"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 )
 
 type bufferDiscovery struct {

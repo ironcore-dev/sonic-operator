@@ -1,0 +1,49 @@
+# Roll agent build B out to the leaves and spines of site-a, a canary first,
+# then in batches of four. The agent's TLS pair stays per switch (retained
+# from each switch's existing SwitchArtifact). Hashes and UIDs are
+# placeholders: publish the content as immutable ConfigMaps and fill them in
+# (see docs/site-artifacts.md).
+apiVersion: sonic.k8c.io/v1alpha1
+kind: SwitchArtifactRollout
+metadata:
+  name: agents
+spec:
+  # Create it paused to review the first batch in the status first.
+  paused: true
+  selector:
+    matchLabels:
+      site: site-a
+  stages:
+  - name: canary
+    selector:
+      matchLabels:
+        rollout.example.com/canary: "true"
+  # Required and not empty ({} would match every Switch). Spines are released
+  # one at a time. For a fabric without spines, select a label no Switch
+  # carries, e.g. matchLabels: {sonic.k8c.io/no-spines: "true"}.
+  spineSelector:
+    matchLabels:
+      role: spine
+  batchSize: 4
+  retainSlots: [AgentCertificate, AgentKey]
+  template:
+    managementPolicy: Manage
+    activation: AgentRestart
+    baseline: site-a
+    bootstrap:
+      supervisorSHA256: "1111111111111111111111111111111111111111111111111111111111111111"
+      supervisorChunks:
+      - {kind: ConfigMap, name: supervisor-000, uid: "00000000-0000-0000-0000-000000000001", key: data}
+      policySHA256: "2222222222222222222222222222222222222222222222222222222222222222"
+      policyRef: {kind: ConfigMap, name: policy, uid: "00000000-0000-0000-0000-000000000002", key: data}
+      unitSHA256: "3333333333333333333333333333333333333333333333333333333333333333"
+    agent:
+      bindAddress: 0.0.0.0
+      port: 57400
+      artifacts: true
+      hostGuard: true
+    files:
+    - slot: AgentBinary
+      sha256: "4444444444444444444444444444444444444444444444444444444444444444"
+      chunks:
+      - {kind: ConfigMap, name: agent-b-000, uid: "00000000-0000-0000-0000-000000000003", key: data}

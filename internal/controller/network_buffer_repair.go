@@ -5,8 +5,8 @@ package controller
 import (
 	"fmt"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 

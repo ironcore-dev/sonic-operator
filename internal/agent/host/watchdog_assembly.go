@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/artifactstate"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
 )
 
 // RecoveryBackend is configured by the same assembly used by the standalone
@@ -32,7 +32,7 @@ func NewRecoveryNative(cfg RecoveryConfig, backend RecoveryBackend) (*Native, er
 	if backend == nil || cfg.JournalDir == "" {
 		return nil, ErrStorage
 	}
-	if err := ValidateJournalPaths(cfg.JournalDir, cfg.VLANJournalDir, cfg.BreakoutJournalDir, cfg.NetworkJournalDir, artifactstate.DefaultDir); err != nil {
+	if err := ValidateJournalPaths(cfg.JournalDir, cfg.VLANJournalDir, cfg.BreakoutJournalDir, cfg.NetworkJournalDir, cfg.TransactionJournalDir, artifactstate.DefaultDir); err != nil {
 		return nil, err
 	}
 	// The dependency-recovery callback closes over the backend, not Engine.dir.

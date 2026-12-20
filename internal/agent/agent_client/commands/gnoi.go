@@ -10,7 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	client "github.com/ironcore-dev/sonic-operator/internal/agent/agent_client/client"
+	client "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
 )
 
 func Gnoi() *cobra.Command {

@@ -4,7 +4,7 @@
 # BGP requires unified frrcfgd already provisioned out of band; these resources
 # never change the switch's FRR management mode.
 # IPv6 relay supports only the default VRF. LACP supports only active mode.
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchPortChannel
 metadata:
   name: leaf-portchannel10
@@ -20,7 +20,7 @@ spec:
   mtu: 9100
   adminState: Up
 ---
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchL3Interface
 metadata:
   name: leaf-vlan10-l3
@@ -32,7 +32,7 @@ spec:
   vrf: default
   addresses: [192.0.2.1/24, '2001:db8:10::1/64']
 ---
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchStaticRoute
 metadata:
   name: leaf-default-route-v4
@@ -47,7 +47,7 @@ spec:
       interfaceName: Vlan10
       distance: 1
 ---
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchStaticRoute
 metadata:
   name: leaf-default-route-v6
@@ -62,7 +62,7 @@ spec:
       interfaceName: Vlan10
       distance: 1
 ---
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchBGP
 metadata:
   name: leaf-default-bgp
@@ -75,7 +75,7 @@ spec:
   routerID: 192.0.2.1
   prefixes: []
 ---
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchBGPPeer
 metadata:
   name: leaf-default-peer
@@ -91,7 +91,7 @@ spec:
   adminState: Down
   maxPrefixes: 1000
 ---
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchDHCPRelay
 metadata:
   name: leaf-vlan10-relay
@@ -107,7 +107,7 @@ spec:
 # Independent named-VRF example. No SVI, route, peer or relay above uses VrfBlue.
 # In particular, do not bind the dual-stack relay SVI to this VRF:
 # named-VRF relay is supported only for native DHCPv4, not IPv6 or legacy IPv4.
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchVRF
 metadata:
   name: leaf-blue

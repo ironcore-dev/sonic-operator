@@ -1,0 +1,47 @@
+# This rule is not used by the project sonic-operator itself.
+# It is provided to allow the cluster admin to help manage permissions for users.
+#
+# Grants running commands on switches with kubectl sonic: writing a switch's
+# SwitchCommand is what runs a command on it, so bind this role only to
+# operators who may do that, in the sonic-switches namespace (a RoleBinding)
+# or everywhere (a ClusterRoleBinding). It also reads what kubectl sonic
+# status and diff show. Reboot additionally needs the write ceiling group
+# reboot on the switch itself. Every write is recorded in the API audit log
+# with the user who made it.
+#
+# WARNING: RBAC cannot see the spec of a SwitchCommand. On its own this role
+# grants every command, Reboot included, on every switch whose write ceiling
+# includes the group reboot; kubectl sonic's refusal of "run SWITCH Reboot"
+# is client-side only. To require a separate permission for Reboot, apply
+# the optional admission policy config/switchcommand-reboot (Kubernetes 1.30
+# or later) and bind switchcommand-reboot-role to those who may reboot.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    app.kubernetes.io/name: sonic-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: switchcommand-editor-role
+rules:
+- apiGroups:
+  - sonic.k8c.io
+  resources:
+  - switchcommands
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - sonic.k8c.io
+  resources:
+  - switchcommands/status
+  - switchconfigs
+  - switches
+  verbs:
+  - get
+  - list
+  - watch

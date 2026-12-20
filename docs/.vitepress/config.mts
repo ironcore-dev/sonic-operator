@@ -31,7 +31,7 @@ export default withMermaid({
 
     editLink: {
       // Assumption: repo is published under ironcore-dev on branch main.
-      pattern: 'https://github.com/ironcore-dev/sonic-operator/blob/main/docs/:path',
+      pattern: 'https://github.com/kubermatic-labs/sonic-operator/blob/main/docs/:path',
       text: 'Edit this page on GitHub'
     },
 
@@ -75,7 +75,11 @@ export default withMermaid({
         items: [
           { text: 'Getting started', link: '/usage/getting-started' },
           { text: 'Provisioning', link: '/usage/provisioning' },
+          { text: 'Switchlet', link: '/usage/switchlet' },
+          { text: 'Commands and kubectl sonic', link: '/usage/switchcommand' },
           { text: 'Agent', link: '/usage/agent' },
+          { text: 'Staged rollout', link: '/usage/staged-rollout' },
+          { text: 'Tenant intent', link: '/usage/intent' },
           { text: 'Host resources', link: '/usage/host-resources' },
           { text: 'Site artifacts', link: '/site-artifacts' },
           { text: 'Layer-2 VLANs', link: '/usage/vlans' },
@@ -105,7 +109,7 @@ export default withMermaid({
     ],
 
     socialLinks: [
-      { icon: 'github', link: 'https://github.com/ironcore-dev/sonic-operator' }
+      { icon: 'github', link: 'https://github.com/kubermatic-labs/sonic-operator' }
     ],
   }
 })

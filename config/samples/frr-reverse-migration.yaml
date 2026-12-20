@@ -2,7 +2,7 @@
 # second CR or delete/recreate the original. Preserve its UID, binding and finalizer.
 # Remove its old approvedDigest explicitly when editing; omission from an apply
 # may retain an approval set by another field manager.
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchFRRMigration
 metadata:
   name: switch-a-unified

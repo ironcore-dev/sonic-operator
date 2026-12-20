@@ -2,7 +2,7 @@
 IMG ?= controller:latest
 
 # Docker image name for the VitePress based local development setup
-DOCS_IMAGE ?= ironcore-dev/sonic-operator-docs
+DOCS_IMAGE ?= kubermatic-labs/sonic-operator-docs
 DOCS_PORT ?= 5173
 
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
@@ -71,7 +71,15 @@ check-gen: generate manifests docs fmt ## Run code generation, manifests generat
 
 .PHONY: test-only
 test-only: setup-envtest ## Run tests without generating manifests or code.
-	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
+	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test -timeout 30m $$(go list ./... | grep -v /e2e) -coverprofile cover.out
+
+# The integration-tagged tests run against a real Redis and, for the CRD schema
+# tests, envtest. SONIC_TEST_REDIS_SERVER is the absolute path of a redis-server;
+# without it every test starts a Redis container with Docker.
+.PHONY: test-integration
+test-integration: setup-envtest controller-gen ## Run the integration-tagged tests.
+	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test -tags integration -timeout 30m ./internal/agent/...
+	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test -tags integration -timeout 30m -run '(Schema|APIRoundTrip)$$' ./internal/controller
 
 .PHONY: test
 test: manifests generate fmt vet setup-envtest test-only ## Run tests.
@@ -104,6 +112,34 @@ test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expect
 .PHONY: cleanup-test-e2e
 cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
 	@$(KIND) delete cluster --name $(KIND_CLUSTER)
+
+# Virtual lab: the operator against the CLOS lab in test/emulation/clos (SONiC-VS
+# on Clabernetes in kind), see test/vlab/README.md.
+# Space-separated scenario names; empty runs all.
+VLAB_SCENARIOS ?=
+VLAB_LINT_FILES = test/vlab/*.sh test/vlab/scenarios/*.sh
+
+.PHONY: vlab-up
+vlab-up: ## Bring up the virtual lab (CLOS lab, agents, CRDs and the manager from this checkout).
+	test/vlab/up.sh
+
+.PHONY: vlab-test
+vlab-test: ## Run virtual lab scenarios (VLAB_SCENARIOS selects them).
+	test/vlab/run.sh $(VLAB_SCENARIOS)
+
+.PHONY: vlab-collect
+vlab-collect: ## Collect virtual lab logs and object state.
+	test/vlab/collect.sh
+
+.PHONY: vlab-down
+vlab-down: ## Tear down the virtual lab.
+	test/vlab/down.sh
+
+.PHONY: vlab-lint
+vlab-lint: ## Check the virtual lab scripts with bash -n, and shellcheck and actionlint when installed.
+	@for f in $(VLAB_LINT_FILES); do bash -n "$$f" || exit 1; done
+	@if command -v shellcheck >/dev/null 2>&1; then shellcheck -x $(VLAB_LINT_FILES); else echo "shellcheck not installed, skipped"; fi
+	@if command -v actionlint >/dev/null 2>&1; then actionlint .github/workflows/vlab.yml; else echo "actionlint not installed, skipped"; fi
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
@@ -188,14 +224,18 @@ build-agent: fmt vet ## Build agent binary.
 provisioning-server: fmt vet ## Build provisioning-server binary.
 	go build -o bin/provisioning-server cmd/provisioning-server/main.go
 
+.PHONY: kubectl-sonic
+kubectl-sonic: fmt vet ## Build the kubectl sonic plugin.
+	go build -o bin/kubectl-sonic ./cmd/kubectl-sonic
+
 .PHONY: build
-build: manifests generate fmt vet build-agent provisioning-server ## Build manager binary.
-	go build -o bin/manager cmd/main.go
+build: manifests generate fmt vet build-agent provisioning-server kubectl-sonic ## Build manager binary.
+	go build -o bin/manager ./cmd
 
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
-	go run ./cmd/main.go
+	go run ./cmd
 
 # If you wish to build the manager image targeting other platforms you can use the --platform flag.
 # (i.e. docker build --platform linux/arm64). However, you must enable docker buildKit for it.

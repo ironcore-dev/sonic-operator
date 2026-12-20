@@ -18,9 +18,11 @@ import (
 	"strings"
 	"time"
 
-	agenterrors "github.com/ironcore-dev/sonic-operator/internal/agent/errors"
-	"github.com/ironcore-dev/sonic-operator/internal/agent/host"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
 
 type networkPlan struct {
@@ -36,9 +38,18 @@ type networkPlan struct {
 	Persisted func(context.Context, *SonicAgent) (bool, error)
 	// Preflight is read-only and repeatable; called before CAS (also on recovery).
 	Preflight func(context.Context, *SonicAgent) error
+	// AdoptNeedsContainer marks a plan whose target already exists and can
+	// be proven only inside a SONiC container. Without container access such
+	// an entry is adopted only by the owner that created it.
+	AdoptNeedsContainer bool
 	// Activate is an allowlisted planner closure, after CAS and durable dispatch.
 	// Keep it present in post-state plans; it is never replayed after Dispatched.
 	Activate func(context.Context, *SonicAgent) error
+	// Underlay, if set, is the read-only check of the EVPN underlay that
+	// Preflight also runs. Observations report its result as underlayReady
+	// (and underlayReason), so that the manager does not stage a write that
+	// the preflight would refuse while the underlay is down.
+	Underlay func(context.Context) error
 }
 
 var _ agent.NetworkAgent = (*SonicAgent)(nil)
@@ -133,6 +144,11 @@ func networkIdentity(r *agent.NetworkRequest) (string, error) {
 	case "VXLANTunnel":
 		if evpnName.MatchString(name) {
 			return r.Kind + "|" + name, nil
+		}
+	case networkKindVLAN:
+		var id uint32
+		if json.Unmarshal(fields["vlanID"], &id) == nil && id > 0 && id <= 4094 {
+			return fmt.Sprintf("VLAN|%d", id), nil
 		}
 	case "VLANVNI":
 		var id uint32
@@ -268,10 +284,11 @@ func bgpDefaultShutdownMigration(kind, key, field, old, value string) bool {
 //nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.
 func validateNetworkFields(kind string, desired vlanChangeDB) error {
 	allowed := map[string]map[string]string{
-		"Port":         {"PORT": "speed mtu fec"},
+		"Port":         {"PORT": "speed mtu fec admin_status"},
 		"FRRMigration": {"DEVICE_METADATA": "frr_mgmt_framework_config docker_routing_config_mode"},
 		"PortChannel":  {"PORTCHANNEL": "admin_status mtu min_links fast_rate", "PORTCHANNEL_MEMBER": "NULL"},
 		"VRF":          {"VRF": "NULL"},
+		"VLAN":         {"VLAN": "vlanid", "VLAN_MEMBER": "tagging_mode"},
 		"L3Interface":  {"INTERFACE": "NULL vrf_name", "PORTCHANNEL_INTERFACE": "NULL vrf_name", "VLAN_INTERFACE": "NULL vrf_name", "LOOPBACK_INTERFACE": "NULL vrf_name"},
 		"StaticRoute":  {"STATIC_ROUTE": "nexthop ifname distance advertise"},
 		"BGP":          {"DEVICE_METADATA": "bgp_asn type", "BGP_GLOBALS": "local_asn router_id default_ipv4_unicast default_shutdown", "BGP_GLOBALS_AF_NETWORK": "backdoor", "PREFIX_SET": "mode", "PREFIX": "action"},
@@ -299,6 +316,11 @@ func validateNetworkFields(kind string, desired vlanChangeDB) error {
 	}
 	if kind == "FRRMigration" && !reflect.DeepEqual(desired, frrMigrationDesired()) && !reflect.DeepEqual(desired, frrMigrationDesired("Traditional")) {
 		return fmt.Errorf("FRR migration requires exactly the target mode metadata")
+	}
+	if kind == networkKindVLAN {
+		if err := validateNetworkVLANFields(desired); err != nil {
+			return err
+		}
 	}
 	for key, fields := range desired {
 		if kind == "BGP" && strings.HasPrefix(key, "DEVICE_METADATA|") {
@@ -516,6 +538,10 @@ func (m *SonicAgent) RecoverNetworkResource(ctx context.Context, r *agent.Networ
 
 //nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.
 func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkRequest, operation string) (*agent.NetworkResult, *agent.Status) {
+	if r != nil && r.Kind == networkKindVLAN {
+		return m.networkVLAN(ctx, r, operation)
+	}
+	ctx = withHostUnits(withContainerAccess(ctx, m.containers), m.hostUnits)
 	write := operation != "get"
 	if err := agent.ValidateNetworkRequest(r, write); err != nil {
 		return nil, agenterrors.NewErrorStatus(agenterrors.BAD_REQUEST, err.Error())
@@ -533,16 +559,28 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	m.configMutex.Lock()
-	defer m.configMutex.Unlock()
 	failure := func(err error) (*agent.NetworkResult, *agent.Status) {
 		return nil, agenterrors.NewErrorStatus(agenterrors.SERVER_ERROR, err.Error())
 	}
+	// waited answers a wait for a lock or for an artifact operation that did
+	// not end in time; nothing has been written then.
+	waited := func(err error) (*agent.NetworkResult, *agent.Status) {
+		if networkNotReady(err) {
+			return nil, agenterrors.NewErrorStatus(agenterrors.NOT_READY, "not written, the switch is busy: "+err.Error())
+		}
+		return failure(err)
+	}
+	// The wait for other calls ends with the request's (or the
+	// transaction's apply) time, like the waits for the journal locks.
+	if err := m.lockConfigMutex(ctx); err != nil {
+		return waited(fmt.Errorf("waiting for other configuration writes: %w", err))
+	}
+	defer m.configMutex.Unlock()
 	// Every cooperating writer acquires exactly this order, including recovery.
 	if m.journalDir != "" {
 		j, err := m.lockVLANAuthorityJournal(ctx)
 		if err != nil {
-			return failure(err)
+			return waited(err)
 		}
 		defer j.close()
 		if write {
@@ -554,7 +592,7 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	if m.breakoutJournalDir != "" {
 		j, err := m.lockBreakoutJournal(ctx)
 		if err != nil {
-			return failure(err)
+			return waited(err)
 		}
 		defer j.close()
 		record, err := loadBreakoutRecord(j)
@@ -571,7 +609,7 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 		var err error
 		journal, err = m.lockNetworkJournal(ctx)
 		if err != nil {
-			return failure(err)
+			return waited(err)
 		}
 		defer journal.close()
 		state, err = loadNetworkJournal(journal)
@@ -581,11 +619,14 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	}
 	record := state.Records[identity]
 	if write {
+		if err := m.checkTransactionGuard(ctx); err != nil {
+			return failure(err)
+		}
 		if record != nil && record.Pending != nil {
 			ctx = context.WithValue(ctx, artifactRecoveryKey{}, true)
 		}
 		if err := m.artifactAdmission(ctx); err != nil {
-			return failure(err)
+			return waited(err)
 		}
 	}
 	if r.Kind == "EVPN" && record != nil && len(record.EVPNMappings) > 0 && operation != "recover" {
@@ -689,7 +730,7 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 			for key, fields := range p.Desired {
 				for field := range fields {
 					if _, ok := other.Fields[key][field]; ok {
-						return fail("network field already tracked by another identity")
+						return fail(TrackedFieldMessage)
 					}
 				}
 			}
@@ -698,7 +739,7 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	if record != nil {
 		for key, fields := range record.Fields {
 			for field := range fields {
-				if _, ok := p.Desired[key][field]; !ok {
+				if _, ok := p.Desired[key][field]; !ok && !portAdminField(r.Kind, field) {
 					return fail("network field removal is outside additive scope; orphan/manual cleanup required")
 				}
 			}
@@ -719,6 +760,14 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	if record != nil {
 		for key, fields := range record.Owned {
 			owned[key] = maps.Clone(fields)
+			if _, kept := p.Desired[key][portAdminStatus]; r.Kind == "Port" && !kept {
+				// A port whose admin state is no longer managed keeps it;
+				// it is foreign from now on.
+				delete(owned[key], portAdminStatus)
+				if len(owned[key]) == 0 {
+					delete(owned, key)
+				}
+			}
 		}
 	}
 	// Only this migration may replace mode scalars. Approval,
@@ -738,7 +787,7 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 			old, exists := db[key][field]
 			portRepair := r.Kind == "Port" && record != nil && record.Fields[key][field] == value
 			traditionalRepair := r.Kind == "BGP" && traditionalPlan(p) && record != nil && record.Fields[key][field] == value
-			if previous, ours := owned[key][field]; exists && ours && previous != old && !portRepair && !traditionalRepair && !(bufferRepair && previous == value) {
+			if previous, ours := owned[key][field]; exists && ours && previous != old && !portRepair && !portAdminField(r.Kind, field) && !traditionalRepair && !(bufferRepair && previous == value) {
 				return fail("owned network field drifted; inspect before reconciliation")
 			}
 			if exists && old != value {
@@ -751,9 +800,11 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 				evpnAdmin := r.Kind == "EVPNPeer" && strings.HasPrefix(key, "BGP_NEIGHBOR_AF|default|") && strings.HasSuffix(key, "|l2vpn_evpn") && field == "admin_status" && (old == "up" || old == "down") && (value == "up" || value == "down")
 				globalEVPNAdmin := r.Kind == "EVPN" && key == evpnGlobalKey && field == "advertise-all-vni" && (old == "true" || old == "false") && (value == "true" || value == "false")
 				relayServers := r.Kind == "DHCPRelay" && routingRelayMutableField(key, field)
+				// The managed admin state of a port is set, not adopted.
+				portAdmin := portAdminField(r.Kind, field) && (old == "up" || old == "down") && (value == "up" || value == "down")
 				modeUpdate := migrationUpdate && frrMigrationModeUpdate(key, field, old, value) && (record == nil || (ours && previous == old))
-				if !portRepair && !traditionalRepair && !modeUpdate && !(bufferRepair && ours && previous == value) && (!ours || previous != old || (!peerAdmin && !evpnAdmin && !globalEVPNAdmin && !relayServers && !bgpDefaultShutdown)) {
-					return fail("conflicting network field; only qualified owned-field updates, approved mode changes, recorded Port/Traditional BGP repairs or qualified buffer restoration are allowed")
+				if !portRepair && !portAdmin && !traditionalRepair && !modeUpdate && !(bufferRepair && ours && previous == value) && (!ours || previous != old || (!peerAdmin && !evpnAdmin && !globalEVPNAdmin && !relayServers && !bgpDefaultShutdown)) {
+					return fail(ConflictingFieldMessage + "; only qualified owned-field updates, approved mode changes, recorded Port/Traditional BGP repairs or qualified buffer restoration are allowed")
 				}
 			}
 			if !exists || (exists && old != value) {
@@ -773,7 +824,7 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	}
 	if !reapply && record != nil && (!bufferProofKind(r.Kind, p.Desired) || record.BufferProof != nil) && reflect.DeepEqual(record.Fields, p.Desired) && networkSubset(db, p.Desired) && record.Fingerprint == vlanAuthorityHash(db) {
 		if p.Persisted == nil {
-			return m.observeNetwork(ctx, db, p, record)
+			return m.observeNetwork(written(ctx), db, p, record)
 		}
 		verified, err := p.Persisted(ctx, m)
 		if err != nil {
@@ -789,13 +840,39 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 				}
 			}
 			if runtimeReady {
-				return m.observeNetwork(ctx, db, p, record)
+				return m.observeNetwork(written(ctx), db, p, record)
 			}
 		}
 	}
-	if p.Preflight != nil && !migrationUpdate {
-		if err := p.Preflight(ctx, m); err != nil {
-			return fail("network preflight failed: " + err.Error())
+	// A transaction sends a completed entry again only to save it: nothing is
+	// written for it, so there is nothing to check. A check that fails because
+	// a link or neighbor is down would roll back and latch the generation.
+	resave := txn.IsWithin(ctx) && record != nil && p.Activate == nil && p.BufferProof == nil && !reapply &&
+		reflect.DeepEqual(record.Fields, p.Desired) && networkSubset(db, p.Desired)
+	// A kind whose checks need a SONiC container is refused before anything
+	// is written when container access is off: written without them it
+	// would be confirmed and saved unverified (a StaticRoute, a BGPPeer
+	// created down, BGP fields already in CONFIG_DB) or fail only at its
+	// activation (DHCPRelay). Recovery and a resave write nothing new; a
+	// resave of such an entry is reported as KeptUnverifiedMessage
+	// (observeNetwork), since an older agent may have written it unchecked. The
+	// other container kinds are refused by their own preflight, which needs
+	// the container. A planner of a test (planNetwork) fakes the checks.
+	if needs := ContainerKinds[r.Kind]; needs != "" && uncheckedWithoutContainer[r.Kind] && m.planNetwork == nil && !resave && !containerChecksOn(ctx) {
+		return fail("network preflight failed: nothing written: " + r.Kind + " is checked through " + needs + ", which " + ErrContainerAccessOff.Error())
+	}
+	if record == nil && p.AdoptNeedsContainer && !containerAccessOn(ctx) {
+		return fail("network preflight failed: adopting the existing " + p.Identity + " needs teamd's min_links: " + ErrContainerAccessOff.Error())
+	}
+	if !migrationUpdate && !resave {
+		if err := m.networkPreflight(ctx, p); err != nil {
+			out, st := fail("network preflight failed: " + err.Error())
+			if errors.Is(err, errNetworkNotReady) {
+				// A runtime precondition, such as the EVPN underlay, that
+				// holds again later; nothing was written.
+				st = agenterrors.NewErrorStatus(agenterrors.NOT_READY, st.Message)
+			}
+			return out, st
 		}
 	}
 	if p.BufferProof != nil {
@@ -829,6 +906,12 @@ func (m *SonicAgent) networkResource(ctx context.Context, r *agent.NetworkReques
 	}
 	record.Pending = &networkPending{Request: *r, Activation: activation, Before: before, After: p.Desired, Owned: owned, PreHash: vlanAuthorityHash(db), PostHash: vlanAuthorityHash(post), BufferProof: p.BufferProof, BufferReapply: reapply}
 	if err := storeNetworkJournal(journal, state); err != nil {
+		if errors.Is(err, artifactstate.ErrReserved) {
+			// Refused before anything was written: an artifact operation
+			// started after the admission check above.
+			out, _ := fail(err.Error())
+			return out, agenterrors.NewErrorStatus(agenterrors.NOT_READY, "not written, an artifact operation started: "+err.Error())
+		}
 		return fail("pending network journal durability uncertain: " + err.Error())
 	}
 	return m.finishNetwork(ctx, journal, state, record, p, db, raw)
@@ -862,6 +945,126 @@ func (m *SonicAgent) finishRecordedNetwork(ctx context.Context, j *vlanAuthority
 	return m.finishNetwork(ctx, j, state, r, original, db, raw)
 }
 
+// networkRecordSaved reports whether the record's completed write of the
+// desired fields was saved with the current CONFIG_DB. Nothing counts as
+// saved while a transaction may hold unsaved writes.
+func (m *SonicAgent) networkRecordSaved(ctx context.Context, db vlanChangeDB, p *networkPlan, r *networkRecord) bool {
+	return r != nil && r.Pending == nil && reflect.DeepEqual(r.Fields, p.Desired) && r.Fingerprint == vlanAuthorityHash(db) && !m.transactionUnsaved(ctx)
+}
+
+// networkPreflightWait is how long the checks before the writes of one
+// transaction may wait in total for the switch to converge, and
+// networkPreflightRetry the time between two attempts.
+const (
+	networkPreflightWait  = 15 * time.Second
+	networkPreflightRetry = time.Second
+)
+
+// networkPreflight runs the plan's read-only checks before a write. Inside a
+// transaction they may depend on what an earlier entry of the same generation
+// wrote a moment ago and SONiC has not taken over yet, for example a BGP
+// instance that FRR does not run yet. A failed check is therefore repeated
+// for a bounded time, which all entries of the transaction share, before it
+// fails the generation.
+func (m *SonicAgent) networkPreflight(ctx context.Context, p *networkPlan) error {
+	if p.Preflight == nil {
+		return nil
+	}
+	for {
+		err := p.Preflight(ctx, m)
+		// Container access does not appear by waiting.
+		if err == nil || errors.Is(err, ErrContainerAccessOff) || !txn.IsWithin(ctx) || m.txnPreflightWait < networkPreflightRetry || ctx.Err() != nil {
+			return err
+		}
+		m.txnPreflightWait -= networkPreflightRetry
+		// A dependency that is not ready yet is the switch being busy, not
+		// the generation's own work (txn.WaitMeter).
+		if txn.Backoff(ctx, networkPreflightRetry) != nil {
+			return err
+		}
+	}
+}
+
+// errNetworkNotReady marks a failed preflight check of a runtime state
+// that is expected to recover by itself, such as a data-plane route or link
+// of the EVPN underlay. Inside a transaction it fails the entry as
+// NOT_READY instead of as a property of the generation.
+var errNetworkNotReady = errors.New("not ready")
+
+// networkNotReady reports whether a wait or admission check failed only
+// because another writer was busy: the wait ran out of time, or an artifact
+// operation holds its reservation.
+func networkNotReady(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, artifactstate.ErrReserved) || errors.Is(err, errNetworkNotReady)
+}
+
+// withUnderlay adds the result of the underlay check to an observation
+// that is a JSON object; any other observation is returned as it is.
+func withUnderlay(observed json.RawMessage, err error) json.RawMessage {
+	fields := map[string]json.RawMessage{}
+	if len(observed) != 0 && json.Unmarshal(observed, &fields) != nil {
+		return observed
+	}
+	fields["underlayReady"], _ = json.Marshal(err == nil)
+	if err != nil {
+		fields["underlayReason"], _ = json.Marshal(err.Error())
+	}
+	out, merr := json.Marshal(fields)
+	if merr != nil {
+		return observed
+	}
+	return out
+}
+
+// lockConfigMutex takes configMutex, or gives up when ctx ends.
+func (m *SonicAgent) lockConfigMutex(ctx context.Context) error {
+	for !m.configMutex.TryLock() {
+		if err := txn.Backoff(ctx, 5*time.Millisecond); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type runtimeDeferredKey struct{}
+
+// written marks the observation right after a write. Inside a transaction a
+// runtime probe that fails then must not fail the write: the consumers may
+// not have seen it yet, and the transaction verifies the runtime afterwards,
+// with time to converge.
+func written(ctx context.Context) context.Context {
+	if !txn.IsWithin(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, runtimeDeferredKey{}, true)
+}
+
+// KeptUnverifiedMessage starts the message of a network entry the agent
+// keeps (and a resave saves again) although it cannot check it: a kind
+// checked through a SONiC container while container access is off.
+const KeptUnverifiedMessage = "kept unverified"
+
+// reportKeptUnverified marks out for a completed entry of a kind that only a
+// container can check, while container access is off: an agent from before
+// the refusal of such writes may have written it unchecked, and a resave
+// confirms it again without a check. It says so, rather than only "not
+// verified". A planner of a test (planNetwork) fakes the checks.
+func (m *SonicAgent) reportKeptUnverified(ctx context.Context, out *agent.NetworkResult, p *networkPlan, r *networkRecord) {
+	if r == nil || m.planNetwork != nil || !uncheckedWithoutContainer[r.Kind] || r.Pending != nil || !reflect.DeepEqual(r.Fields, p.Desired) || containerChecksOn(ctx) {
+		return
+	}
+	needs := ContainerKinds[r.Kind]
+	if needs == "" {
+		return
+	}
+	out.RuntimeVerified = false
+	kept := KeptUnverifiedMessage + ": " + r.Kind + " is checked through " + needs + ", which " + ErrContainerAccessOff.Error() + "; the entry is kept and saved as it is, not checked now (container access off)"
+	if out.Message != "" {
+		kept += "; " + out.Message
+	}
+	out.Message = kept
+}
+
 func (m *SonicAgent) observeNetwork(ctx context.Context, db vlanChangeDB, p *networkPlan, r *networkRecord) (*agent.NetworkResult, *agent.Status) {
 	out := &agent.NetworkResult{ConfigurationVerified: networkSubset(db, p.Desired)}
 	for key := range p.Desired {
@@ -871,7 +1074,7 @@ func (m *SonicAgent) observeNetwork(ctx context.Context, db vlanChangeDB, p *net
 		}
 	}
 	out.Observed, _ = json.Marshal(networkTarget(db, p.Desired))
-	out.PersistenceVerified = out.ConfigurationVerified && r != nil && r.Pending == nil && reflect.DeepEqual(r.Fields, p.Desired) && r.Fingerprint == vlanAuthorityHash(db)
+	out.PersistenceVerified = out.ConfigurationVerified && m.networkRecordSaved(ctx, db, p, r)
 	var probeError error
 	if p.Persisted != nil {
 		verified, err := p.Persisted(ctx, m)
@@ -880,7 +1083,7 @@ func (m *SonicAgent) observeNetwork(ctx context.Context, db vlanChangeDB, p *net
 	}
 	if p.Runtime != nil {
 		verified, observed, err := p.Runtime(ctx, m)
-		if err != nil {
+		if deferred, _ := ctx.Value(runtimeDeferredKey{}).(bool); err != nil && !deferred {
 			probeError = err
 		}
 		out.RuntimeVerified = verified && err == nil
@@ -904,10 +1107,14 @@ func (m *SonicAgent) observeNetwork(ctx context.Context, db vlanChangeDB, p *net
 	} else {
 		out.Message = "runtime verification unavailable"
 	}
+	if p.Underlay != nil {
+		out.Observed = withUnderlay(out.Observed, p.Underlay(ctx))
+	}
 	if r != nil && r.Kind == "Port" && r.PortLayout != networkPortLayout(db, p) {
 		out.RuntimeVerified, out.PersistenceVerified = false, false
 		out.Message = "port layout differs from durable adoption; hardware qualification required"
 	}
+	m.reportKeptUnverified(ctx, out, p, r)
 	if probeError != nil {
 		out.BufferRepairEligible = false
 		return out, agenterrors.NewErrorStatus(agenterrors.SERVER_ERROR, "runtime observation failed: "+probeError.Error())
@@ -932,10 +1139,8 @@ func (m *SonicAgent) finishNetwork(ctx context.Context, j *vlanAuthorityJournal,
 		return fail("configuration reverted after activation dispatch; manual inspection required")
 	}
 	if hash != p.PostHash || p.BufferReapply {
-		if plan.Preflight != nil {
-			if err := plan.Preflight(ctx, m); err != nil {
-				return fail("network preflight failed: " + err.Error())
-			}
+		if err := m.networkPreflight(ctx, plan); err != nil {
+			return fail("network preflight failed: " + err.Error())
 		}
 		m.configDirty = true
 		from := p.Before
@@ -1042,14 +1247,29 @@ func (m *SonicAgent) finishNetwork(ctx context.Context, j *vlanAuthorityJournal,
 	if ctx.Err() != nil {
 		return fail("network persistence pending; request canceled")
 	}
-	m.configDirty = true
-	if st := m.saveConfigLocked(ctx); st != nil && st.Code != 0 {
-		return fail("network persistence pending; save failed or outcome uncertain")
-	}
-	if plan.Persisted != nil {
-		verified, err := plan.Persisted(ctx, m)
-		if err != nil || !verified {
-			return fail("network persistence pending; saved startup inputs do not match")
+	if txn.IsWithin(ctx) {
+		// Inside a SwitchConfig transaction the startup configuration is
+		// saved only after confirmation, by the network table group
+		// (networkGroup.Persist), which also runs the saved-input check.
+		// Saving here would put an unconfirmed generation, for example one
+		// that cuts the management path, into config_db.json for the whole
+		// confirm window. The fingerprints below are still stamped: they
+		// belong to the transaction (Persist saves, Restore puts the journal
+		// back), and observeNetwork reports nothing as persisted while it is
+		// in flight (transactionUnsaved).
+		if plan.Persisted != nil {
+			m.txnPersistChecks = append(m.txnPersistChecks, plan.Persisted)
+		}
+	} else {
+		m.configDirty = true
+		if st := m.saveConfigLocked(ctx); st != nil && st.Code != 0 {
+			return fail("network persistence pending; save failed or outcome uncertain")
+		}
+		if plan.Persisted != nil {
+			verified, err := plan.Persisted(ctx, m)
+			if err != nil || !verified {
+				return fail("network persistence pending; saved startup inputs do not match")
+			}
 		}
 	}
 	db, _, err = m.vlanChangeSnapshot(ctx)
@@ -1083,5 +1303,5 @@ func (m *SonicAgent) finishNetwork(ctx context.Context, j *vlanAuthorityJournal,
 		return fail("network save acknowledged but completion durability uncertain; retry")
 	}
 	m.configDirty = false
-	return m.observeNetwork(ctx, db, plan, r)
+	return m.observeNetwork(written(ctx), db, plan, r)
 }

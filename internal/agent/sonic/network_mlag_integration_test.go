@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -68,7 +68,7 @@ func TestNetworkMLAGObservedPreflightEligibility(t *testing.T) {
 			if err := state.HSet(t.Context(), "MCLAG_TABLE|1", "oper_status", "up").Err(); err != nil {
 				t.Fatal(err)
 			}
-			ctx := context.WithValue(t.Context(), mlagRunnerKey{}, mlagRunner(func(cmd *exec.Cmd) ([]byte, error) {
+			ctx := mlagContext(t, mlagRunner(func(cmd *exec.Cmd) ([]byte, error) {
 				if cmd.Args[0] == "docker" {
 					if tc.missingDaemon {
 						return nil, errors.New("iccpd container unavailable")
@@ -77,11 +77,12 @@ func TestNetworkMLAGObservedPreflightEligibility(t *testing.T) {
 						return []byte(tc.consumerProof), nil
 					}
 				}
-				if tc.unreachable && cmd.Args[0] == "ip" && cmd.Args[3] == "route" {
-					return nil, errors.New("peer unreachable")
-				}
 				return mlagTestRunner(cmd)
-			}))
+			}), func(k *fakeKernel) {
+				if tc.unreachable {
+					clear(k.routes)
+				}
+			})
 			request := mlagTestRequest()
 			plan, err := planNetworkMLAG(seed, request)
 			if err != nil {
@@ -121,7 +122,7 @@ func TestNetworkMLAGEngine(t *testing.T) {
 	m, db, _, saves := networkEngineFixture(t)
 	m.planNetwork = nil
 	state := mlagTestStateDB(t, m, db)
-	ctx := context.WithValue(t.Context(), mlagRunnerKey{}, mlagRunner(mlagTestRunner))
+	ctx := mlagContext(t, mlagRunner(mlagTestRunner))
 	for key, fields := range mlagTestDB() {
 		if err := db.HSet(ctx, key, fields).Err(); err != nil {
 			t.Fatal(err)
@@ -135,7 +136,7 @@ func TestNetworkMLAGEngine(t *testing.T) {
 	if out, st := m.GetNetworkResource(ctx, r); st != nil || out.Exists || out.RuntimeVerified || *saves != 0 {
 		t.Fatalf("observe=%+v %v", out, st)
 	}
-	missing := context.WithValue(t.Context(), mlagRunnerKey{}, mlagRunner(func(*exec.Cmd) ([]byte, error) { return nil, errors.New("no iccpd") }))
+	missing := mlagContext(t, mlagRunner(func(*exec.Cmd) ([]byte, error) { return nil, errors.New("no iccpd") }))
 	if _, st := m.EnsureNetworkResource(missing, r); st == nil {
 		t.Fatal("absent daemon allowed writes")
 	}
@@ -206,7 +207,7 @@ func TestNetworkMLAGEngineRecovery(t *testing.T) {
 	m, db, _, _ := networkEngineFixture(t)
 	m.planNetwork = nil
 	mlagTestStateDB(t, m, db)
-	ctx := context.WithValue(t.Context(), mlagRunnerKey{}, mlagRunner(mlagTestRunner))
+	ctx := mlagContext(t, mlagRunner(mlagTestRunner))
 	for key, fields := range mlagTestDB() {
 		if err := db.HSet(ctx, key, fields).Err(); err != nil {
 			t.Fatal(err)
@@ -227,7 +228,7 @@ func TestNetworkMLAGEngineRecovery(t *testing.T) {
 		t.Fatal("expected interruption")
 	}
 	m.journalSync = nil
-	missing := context.WithValue(t.Context(), mlagRunnerKey{}, mlagRunner(func(*exec.Cmd) ([]byte, error) { return nil, errors.New("daemon gone") }))
+	missing := mlagContext(t, mlagRunner(func(*exec.Cmd) ([]byte, error) { return nil, errors.New("daemon gone") }))
 	if _, st := m.RecoverNetworkResource(missing, r); st == nil || db.Exists(ctx, "MCLAG_DOMAIN|1").Val() != 0 {
 		t.Fatal("recovery bypassed daemon preflight")
 	}
@@ -274,12 +275,13 @@ func TestNetworkMLAGEnginePreflightNoWrites(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			ctx := context.WithValue(t.Context(), mlagRunnerKey{}, mlagRunner(func(cmd *exec.Cmd) ([]byte, error) {
-				if tc.failRoute && cmd.Args[0] == "ip" && cmd.Args[3] == "route" {
-					return nil, errors.New("unreachable")
-				}
+			ctx := mlagContext(t, mlagRunner(func(cmd *exec.Cmd) ([]byte, error) {
 				return mlagTestRunner(cmd)
-			}))
+			}), func(k *fakeKernel) {
+				if tc.failRoute {
+					clear(k.routes)
+				}
+			})
 			if _, st := m.EnsureNetworkResource(ctx, mlagTestRequest()); st == nil {
 				t.Fatal("preflight unexpectedly passed")
 			}
@@ -295,7 +297,7 @@ func TestNetworkMLAGEngineNativeRuntime(t *testing.T) {
 	m, db, _, saves := networkEngineFixture(t)
 	m.planNetwork = nil
 	state := mlagTestStateDB(t, m, db)
-	ctx := context.WithValue(t.Context(), mlagRunnerKey{}, mlagRunner(mlagStatusRunner))
+	ctx := mlagContext(t, mlagRunner(mlagStatusRunner))
 	seed := mlagTestDB()
 	plan, err := planNetworkMLAG(seed, mlagTestRequest())
 	if err != nil {
@@ -308,7 +310,7 @@ func TestNetworkMLAGEngineNativeRuntime(t *testing.T) {
 	}
 	// Bootstrap eligibility is independent of the native domain/session. Both
 	// agents can stage their first domain while runtime remains unverified.
-	absent := context.WithValue(t.Context(), mlagRunnerKey{}, mlagRunner(mlagTestRunner))
+	absent := mlagContext(t, mlagRunner(mlagTestRunner))
 	out, st := m.GetNetworkResource(absent, mlagTestRequest())
 	if st != nil || out.Exists || out.RuntimeVerified || !strings.Contains(string(out.Observed), `"preflightEligible":true`) {
 		t.Fatalf("bootstrap=%+v %v", out, st)

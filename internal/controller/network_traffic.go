@@ -9,7 +9,7 @@ import (
 	"net/netip"
 	"regexp"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 )
 
 var trafficName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,63}$`)

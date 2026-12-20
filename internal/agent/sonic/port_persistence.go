@@ -9,27 +9,31 @@ import (
 	"os"
 )
 
+// savedConfigFile reads the saved startup configuration
+// (/etc/sonic/config_db.json), never Redis or the save command's response. It
+// runs no command: the agent image contains none.
+func (m *SonicAgent) savedConfigFile() ([]byte, error) {
+	if m.readSavedPortConfig != nil {
+		return m.readSavedPortConfig()
+	}
+	f, err := os.Open("/etc/sonic/config_db.json")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	const maxSize = 32 << 20
+	data, err := io.ReadAll(io.LimitReader(f, maxSize+1))
+	if len(data) > maxSize {
+		return nil, fmt.Errorf("saved configuration exceeds size limit")
+	}
+	return data, err
+}
+
 // savedPortConfig reads independent boot-persistence evidence, never Redis or
 // the save command's response. Only port tables are decoded; unrelated tables
 // may contain credentials or values with a different schema.
 func (m *SonicAgent) savedPortConfig() (vlanChangeDB, error) {
-	read := m.readSavedPortConfig
-	if read == nil {
-		read = func() ([]byte, error) {
-			f, err := os.Open("/etc/sonic/config_db.json")
-			if err != nil {
-				return nil, err
-			}
-			defer func() { _ = f.Close() }()
-			const maxSize = 32 << 20
-			data, err := io.ReadAll(io.LimitReader(f, maxSize+1))
-			if len(data) > maxSize {
-				return nil, fmt.Errorf("saved configuration exceeds size limit")
-			}
-			return data, err
-		}
-	}
-	data, err := read()
+	data, err := m.savedConfigFile()
 	if err != nil {
 		return nil, fmt.Errorf("cannot read saved port configuration")
 	}

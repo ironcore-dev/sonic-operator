@@ -12,7 +12,7 @@ import (
 	"reflect"
 	"testing"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
 
 // Exercise field ownership and recovery with real Redis independently of native

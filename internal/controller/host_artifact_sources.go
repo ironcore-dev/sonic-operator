@@ -7,9 +7,9 @@ import (
 	"reflect"
 	"slices"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	"github.com/ironcore-dev/sonic-operator/internal/agent/host"
-	"github.com/ironcore-dev/sonic-operator/internal/artifact"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
+	"github.com/kubermatic-labs/sonic-operator/internal/artifact"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 

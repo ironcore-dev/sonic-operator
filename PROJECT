@@ -3,34 +3,34 @@
 # and allow the plugins properly work.
 # More info: https://book.kubebuilder.io/reference/project-config.html
 cliVersion: 4.9.0
-domain: sonic.networking.metal.ironcore.dev
+domain: k8c.io
 layout:
 - go.kubebuilder.io/v4
 projectName: sonic-operator
-repo: github.com/ironcore-dev/sonic-operator
+repo: github.com/kubermatic-labs/sonic-operator
 resources:
 - api:
     crdVersion: v1
   controller: true
-  domain: metal.ironcore.dev
-  group: networking
+  domain: k8c.io
+  group: sonic
   kind: Switch
-  path: github.com/ironcore-dev/sonic-operator/api/v1alpha1
+  path: github.com/kubermatic-labs/sonic-operator/api/v1alpha1
   version: v1alpha1
 - api:
     crdVersion: v1
   controller: true
-  domain: sonic.networking.metal.ironcore.dev
-  group: networking
+  domain: k8c.io
+  group: sonic
   kind: SwitchInterface
-  path: github.com/ironcore-dev/sonic-operator/api/v1alpha1
+  path: github.com/kubermatic-labs/sonic-operator/api/v1alpha1
   version: v1alpha1
 - api:
     crdVersion: v1
   controller: true
-  domain: sonic.networking.metal.ironcore.dev
-  group: networking
+  domain: k8c.io
+  group: sonic
   kind: SwitchCredentials
-  path: github.com/ironcore-dev/sonic-operator/api/v1alpha1
+  path: github.com/kubermatic-labs/sonic-operator/api/v1alpha1
   version: v1alpha1
 version: "3"

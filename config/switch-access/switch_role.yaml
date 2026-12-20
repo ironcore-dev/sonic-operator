@@ -1,0 +1,21 @@
+# The only permission granted to the switch group as a whole: creating a
+# CertificateSigningRequest to renew a switch's own certificate. RBAC cannot
+# restrict create by name; switch_policy.yaml lets a switch create only its
+# own renewal request, sonic-switch-renewal-<switch>, for the
+# kube-apiserver-client signer. A revoked switch keeps it; the approver
+# denies and deletes its requests because its RoleBinding is gone. Everything else a switch may do comes from its own
+# Role and RoleBinding in sonic-switches, written by the manager.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    app.kubernetes.io/name: sonic-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: sonic-operator-switch-csr-renewal
+rules:
+- apiGroups:
+  - certificates.k8s.io
+  resources:
+  - certificatesigningrequests
+  verbs:
+  - create

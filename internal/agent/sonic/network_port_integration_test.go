@@ -7,16 +7,14 @@ package sonic
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"github.com/redis/go-redis/v9"
 	"github.com/vishvananda/netlink"
 )
@@ -56,12 +54,8 @@ func TestNetworkPortEngineOwnershipRecovery(t *testing.T) {
 		return string(data)
 	}
 	saved := savedPort(seed)
-	ctx := context.WithValue(t.Context(), routingCommandRunnerKey{}, routingCommandRunner(func(cmd *exec.Cmd) ([]byte, error) {
-		if !reflect.DeepEqual(cmd.Args, []string{"cat", "/etc/sonic/config_db.json"}) {
-			return nil, fmt.Errorf("unexpected command %v", cmd.Args)
-		}
-		return []byte(saved), nil
-	}))
+	m.readSavedPortConfig = func() ([]byte, error) { return []byte(saved), nil }
+	ctx := noCommands(t)
 	saves, failSave := 0, false
 	keepWrongSaved := false
 	m.saveConfig = func(context.Context) *agent.Status {
@@ -163,7 +157,7 @@ func TestNetworkPortEngineOwnershipRecovery(t *testing.T) {
 	if value := db.HGet(ctx, "PORT|Ethernet0", "speed").Val(); value != "1000" {
 		t.Fatalf("did not repair owned speed: %s", value)
 	}
-	restarted := &SonicAgent{networkJournalDir: m.networkJournalDir, clientPool: m.clientPool, saveConfig: m.saveConfig}
+	restarted := &SonicAgent{networkJournalDir: m.networkJournalDir, clientPool: m.clientPool, readSavedPortConfig: m.readSavedPortConfig, saveConfig: m.saveConfig}
 	failSave = false
 	got, st = restarted.EnsureNetworkResource(ctx, r)
 	if st != nil || !got.PersistenceVerified || !got.RuntimeVerified {

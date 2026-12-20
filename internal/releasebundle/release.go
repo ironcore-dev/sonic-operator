@@ -17,8 +17,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/releaseinfo"
-	"github.com/ironcore-dev/sonic-operator/internal/artifact"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/releaseinfo"
+	"github.com/kubermatic-labs/sonic-operator/internal/artifact"
 )
 
 const Format = "host-artifact-v1"
@@ -150,7 +150,7 @@ func inspectBinaryBytes(repo, role string, raw []byte) (Binary, error) {
 		return result, fmt.Errorf("release binary must be Linux amd64")
 	}
 	b, err := buildinfo.Read(bytes.NewReader(raw))
-	if err != nil || b.Path != "github.com/ironcore-dev/sonic-operator"+pkg {
+	if err != nil || b.Path != "github.com/kubermatic-labs/sonic-operator"+pkg {
 		return result, fmt.Errorf("release binary build provenance unavailable")
 	}
 	settings := map[string]string{}

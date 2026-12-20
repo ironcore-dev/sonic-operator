@@ -19,85 +19,60 @@ rules:
   verbs:
   - get
 - apiGroups:
-  - sonic.networking.metal.ironcore.dev
+  - admissionregistration.k8s.io
   resources:
-  - interfaces
-  - switchcredentials
-  - switches
-  - switchinterfaces
+  - validatingadmissionpolicies
+  - validatingadmissionpolicybindings
+  verbs:
+  - list
+- apiGroups:
+  - certificates.k8s.io
+  resources:
+  - certificatesigningrequests
   verbs:
   - create
-  - delete
   - get
-  - list
-  - patch
-  - update
-  - watch
 - apiGroups:
-  - sonic.networking.metal.ironcore.dev
+  - events.k8s.io
   resources:
-  - switchaclbindings
-  - switchaclpolicies
-  - switchbgppeers
-  - switchbgps
-  - switchbufferpgs
-  - switchbufferpools
-  - switchbufferprofiles
-  - switchbufferqueues
-  - switchdhcprelays
-  - switchevpnpeers
-  - switchevpns
-  - switchfrrmigrations
-  - switchl3interfaces
-  - switchmanagements
-  - switchmlags
-  - switchportchannels
-  - switchqosbindings
-  - switchqosmaps
-  - switchschedulers
-  - switchstaticroutes
-  - switchsystems
-  - switchvlanvnis
-  - switchvrfs
-  - switchvxlantunnels
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - sonic.k8c.io
+  resources:
+  - externals
+  - fabrics
+  - switchartifactrollouts
+  - switchconfigs
+  - vpcpeerings
+  - vpcs
   verbs:
   - get
   - list
-  - patch
   - watch
 - apiGroups:
-  - sonic.networking.metal.ironcore.dev
+  - sonic.k8c.io
   resources:
-  - switchaclbindings/finalizers
-  - switchaclpolicies/finalizers
-  - switchbgppeers/finalizers
-  - switchbgps/finalizers
-  - switchbufferpgs/finalizers
-  - switchbufferpools/finalizers
-  - switchbufferprofiles/finalizers
-  - switchbufferqueues/finalizers
-  - switchdhcprelays/finalizers
-  - switchevpnpeers/finalizers
-  - switchevpns/finalizers
-  - switchfrrmigrations/finalizers
-  - switchl3interfaces/finalizers
-  - switchmlags/finalizers
-  - switchportchannels/finalizers
-  - switchqosbindings/finalizers
-  - switchqosmaps/finalizers
-  - switchschedulers/finalizers
-  - switchstaticroutes/finalizers
-  - switchvlanvnis/finalizers
-  - switchvrfs/finalizers
-  - switchvxlantunnels/finalizers
+  - externals/finalizers
+  - subnets/finalizers
+  - switchcredentials/finalizers
+  - switches/finalizers
+  - switchinterfaces/finalizers
+  - switchvlans/finalizers
+  - vpcs/finalizers
   verbs:
-  - patch
   - update
 - apiGroups:
-  - sonic.networking.metal.ironcore.dev
+  - sonic.k8c.io
   resources:
+  - externals/status
+  - fabrics/status
+  - subnets/status
   - switchaclbindings/status
   - switchaclpolicies/status
+  - switchartifactrollouts/status
   - switchartifacts/status
   - switchbgppeers/status
   - switchbgps/status
@@ -126,32 +101,111 @@ rules:
   - switchvlanvnis/status
   - switchvrfs/status
   - switchvxlantunnels/status
+  - vpcpeerings/status
+  - vpcs/status
   verbs:
   - get
   - patch
   - update
 - apiGroups:
-  - sonic.networking.metal.ironcore.dev
+  - sonic.k8c.io
   resources:
-  - switchartifacts
+  - interfaces
+  - switchbgppeers
+  - switchbgps
+  - switchcredentials
+  - switches
+  - switchinterfaces
+  - switchl3interfaces
+  - switchvlans
+  - switchvlanvnis
+  - switchvrfs
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - sonic.k8c.io
+  resources:
+  - subnets
   verbs:
   - get
   - list
+  - update
   - watch
 - apiGroups:
-  - sonic.networking.metal.ironcore.dev
+  - sonic.k8c.io
   resources:
-  - switchcredentials/finalizers
-  - switches/finalizers
-  - switchinterfaces/finalizers
-  - switchvlans/finalizers
+  - switchaclbindings
+  - switchaclpolicies
+  - switchbufferpgs
+  - switchbufferpools
+  - switchbufferprofiles
+  - switchbufferqueues
+  - switchdhcprelays
+  - switchevpnpeers
+  - switchevpns
+  - switchfrrmigrations
+  - switchmanagements
+  - switchmlags
+  - switchportchannels
+  - switchqosbindings
+  - switchqosmaps
+  - switchschedulers
+  - switchstaticroutes
+  - switchsystems
+  - switchvxlantunnels
   verbs:
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - sonic.k8c.io
+  resources:
+  - switchaclbindings/finalizers
+  - switchaclpolicies/finalizers
+  - switchbgppeers/finalizers
+  - switchbgps/finalizers
+  - switchbufferpgs/finalizers
+  - switchbufferpools/finalizers
+  - switchbufferprofiles/finalizers
+  - switchbufferqueues/finalizers
+  - switchdhcprelays/finalizers
+  - switchevpnpeers/finalizers
+  - switchevpns/finalizers
+  - switchfrrmigrations/finalizers
+  - switchl3interfaces/finalizers
+  - switchmlags/finalizers
+  - switchportchannels/finalizers
+  - switchqosbindings/finalizers
+  - switchqosmaps/finalizers
+  - switchschedulers/finalizers
+  - switchstaticroutes/finalizers
+  - switchvlanvnis/finalizers
+  - switchvrfs/finalizers
+  - switchvxlantunnels/finalizers
+  verbs:
+  - patch
   - update
 - apiGroups:
-  - sonic.networking.metal.ironcore.dev
+  - sonic.k8c.io
+  resources:
+  - switchartifacts
+  verbs:
+  - create
+  - get
+  - list
+  - update
+  - watch
+- apiGroups:
+  - sonic.k8c.io
   resources:
   - switchportbreakouts
-  - switchvlans
   verbs:
   - get
   - list

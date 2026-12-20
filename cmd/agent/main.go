@@ -4,8 +4,8 @@
 package main
 
 import (
-	server "github.com/ironcore-dev/sonic-operator/internal/agent/agent_server"
-	"github.com/ironcore-dev/sonic-operator/internal/agent/releaseinfo"
+	server "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_server"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/releaseinfo"
 )
 
 func main() {

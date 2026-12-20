@@ -1,0 +1,46 @@
+# Deploys the manager with --enable-enrollment and the CSR approver from the
+# shipped manifests on a kind cluster, for hack/kind-enrollment/run.sh. Only
+# the image, imagePullPolicy, the enrollment and provisioning server flags and
+# an empty ONIE config are added.
+resources:
+- ../../config/default
+- ../../config/enrollment
+- ../../config/switchconfig
+- ../../config/switch-access
+- onie.yaml
+images:
+- name: controller
+  newName: sonic-operator
+  newTag: kind-enrollment
+patches:
+- target: {kind: Deployment, name: sonic-operator-controller-manager}
+  patch: |-
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
+      value: --observe-only=false
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
+      value: --http-server-address=:8082
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
+      value: --onie-config-file=/etc/onie/onie.json
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
+      value: --enable-enrollment
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
+      value: --enrollment-apiserver-url=https://kubernetes.default.svc
+    - op: add
+      path: /spec/template/spec/containers/0/imagePullPolicy
+      value: Never
+    - op: add
+      path: /spec/template/spec/containers/0/volumeMounts/-
+      value: {name: onie, mountPath: /etc/onie, readOnly: true}
+    - op: add
+      path: /spec/template/spec/volumes/-
+      value: {name: onie, configMap: {name: onie}}
+- target: {kind: Deployment, name: sonic-operator-csr-approver}
+  patch: |-
+    - op: add
+      path: /spec/template/spec/containers/0/imagePullPolicy
+      value: Never

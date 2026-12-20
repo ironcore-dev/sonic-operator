@@ -18,15 +18,17 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	agentclient "github.com/ironcore-dev/sonic-operator/internal/agent/agent_client/client"
-	switchAgent "github.com/ironcore-dev/sonic-operator/internal/agent/interface"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
-	pb "github.com/ironcore-dev/sonic-operator/pkg/agent/proto"
+	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	switchAgent "github.com/kubermatic-labs/sonic-operator/internal/agent/interface"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/releaseinfo"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
+	pb "github.com/kubermatic-labs/sonic-operator/pkg/agent/proto"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -236,8 +238,8 @@ func TestMTLSReadOnlyServer(t *testing.T) {
 				t.Fatalf("authenticated read: %v, %v", resp, err)
 			}
 			caps, err := pb.NewArtifactServiceClient(conn).GetCapabilities(ctx, &pb.ArtifactCapabilitiesRequest{})
-			if err != nil || len(caps.GetCapabilities()) != 8 {
-				t.Fatalf("read-only mTLS capabilities: %v", err)
+			if want := releaseinfo.Current().Capabilities; err != nil || !slices.Equal(caps.GetCapabilities(), want) {
+				t.Fatalf("read-only mTLS capabilities: %v, %v; want %v", caps.GetCapabilities(), err, want)
 			}
 			for _, method := range []string{
 				pb.SwitchAgentService_SaveConfig_FullMethodName,

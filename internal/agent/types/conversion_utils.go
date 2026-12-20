@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"strings"
 
-	pb "github.com/ironcore-dev/sonic-operator/pkg/agent/proto"
+	pb "github.com/kubermatic-labs/sonic-operator/pkg/agent/proto"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 )
 
 func ProtoStatusToStatus(pbStatus *pb.Status) Status {

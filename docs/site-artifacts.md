@@ -8,6 +8,7 @@ Key properties:
 
 - Every file has a typed destination slot, a SHA256 and an ordered list of references to immutable ConfigMap chunks in the resource's namespace.
 - Certificate, private key and CA slots require references to immutable Secrets.
+- The agent's TLS pair (`AgentCertificate`, `AgentKey`) is per switch. The artifact controller does not stage a `Manage` `SwitchArtifact` whose TLS pair is in a Secret that a `SwitchArtifact` of another switch (`Manage` or `Observe`) also declares. It sets `Ready=False` with reason `TLSSecretShared`; the message names the Secret, the other switch and its `SwitchArtifact`. This is not a reconcile error: the check runs again every minute, and at once when the `SwitchArtifact` changes. A rollout that released the switch shows the same message in its batch and deadline messages. `AgentCA` may be shared. The check runs only before a stage: a candidate already in flight is still observed and confirmed. After an upgrade, `SwitchArtifact`s that already share a TLS Secret keep running and being observed; the next change of one of them is not staged until each switch has its own Secret.
 - Every reference includes the source object's UID, so deleting and recreating an object cannot substitute different content.
 - The controller resolves and checks the actual content before staging, and rechecks the declaration, target and source identities immediately before mutation.
 - The CRD and runtime validators reject arbitrary paths, unit text and shell commands. Agent service arguments are generated from typed options.
@@ -250,8 +251,81 @@ Configuration, native runtime, durable persistence and recovery phase are report
 - Reconciliation is blocked by: source deletion, source UID replacement, changes to the switch UID, endpoint or credential reference, and another bundle owner.
 - Deleting a resource orphans the confirmed content and durable owner identity. It does not remove the working agent or transfer ownership to a recreated resource. Pending updates are still recovered independently.
 - Status carries bounded, non-secret recovery reason codes.
+- `status.rolledBackGeneration` is the generation whose declaration the switch rolled back; the controller does not stage it again.
 
 Certificate rotation must keep a trust overlap that lets the controller connect with the new material. Otherwise the supervisor restores the previous working material.
+
+## Fleet rollout
+
+A `SwitchArtifactRollout` releases one declaration to many switches in batches and pauses when a switch rolls it back. It does not talk to a switch: it writes the `SwitchArtifact` of each switch it releases, and the artifact controller and the switch-local supervisor do the rest as for a single `SwitchArtifact`. An unconfirmed candidate is still rolled back by the supervisor at its deadline, whatever the rollout does.
+
+The controller runs when the manager has `--allow-artifacts` and `--observe-only=false`.
+
+```yaml
+apiVersion: sonic.k8c.io/v1alpha1
+kind: SwitchArtifactRollout
+metadata:
+  name: agents
+  namespace: fleet
+spec:
+  selector:
+    matchLabels:
+      role: leaf
+  stages:
+  - name: canary
+    selector:
+      matchLabels:
+        rollout.example.com/canary: "true"
+  spineSelector:                # required, not empty; may match no Switch
+    matchLabels:
+      role: spine
+  batchSize: 4
+  pauseOnFailure: true          # default
+  progressDeadlineSeconds: 900  # default
+  retainSlots: [AgentCertificate, AgentKey]
+  template:                     # a SwitchArtifact spec without switchName
+    managementPolicy: Manage
+    baseline: site-a
+    bootstrap: {...}
+    agent: {...}
+    files:
+    - slot: AgentBinary
+      sha256: ...
+      chunks: [...]
+```
+
+- **SwitchArtifacts.** The rollout writes `<rollout>-<switch>` in its own namespace, labelled `sonic.k8c.io/artifact-rollout=<rollout>` and annotated with the revision (`sonic.k8c.io/artifact-rollout-revision`, a digest of the template) and with the groups of the switch at the time of the write: `sonic.k8c.io/artifact-spine: "true"` for a spine, and `sonic.k8c.io/artifact-mlag-group` with the switch and its MLAG peers, comma-separated in name order. It never deletes one, also not when the rollout is deleted or a switch leaves the selection: the `SwitchArtifact`'s UID is the owner the switch recorded (see [Status and ownership](#status-and-ownership)).
+- **Taking over an existing SwitchArtifact.** Label it `sonic.k8c.io/artifact-rollout=<rollout>`. The rollout then writes that object, so the switch keeps its owner. A switch that any other `SwitchArtifact` declares (in any namespace) is held back: phase `Paused`, reason `Held`, and the message names that object.
+- **Per-switch content.** The agent's TLS pair is per switch: the API server refuses a template that declares `AgentCertificate` or `AgentKey`. A bundle that carries them lists them in `retainSlots`, and the rollout takes them from the switch's existing `SwitchArtifact`. `AgentCA` may be retained too, or declared in the template when every switch trusts the same CA. A switch without a `SwitchArtifact` that declares every retained slot is held back.
+- **Naming per-switch TLS Secrets.** Because the rollout retains the TLS pair, the template names no TLS Secret at all; each switch's own `SwitchArtifact` names its pair before the rollout starts. Give each switch its own immutable Secret, named after the switch, for example `<switch>-agent-tls` with keys `tls.crt` and `tls.key`, and reference it from that switch's `SwitchArtifact` only. A pair copied from one `SwitchArtifact` to another, for example by cloning a `SwitchArtifact` to seed a second switch, is refused with `TLSSecretShared` when the rollout releases either switch. Issue a certificate per switch from the same CA, and keep the CA in a shared Secret for the `AgentCA` slot.
+- **Order.** Every switch of a stage is released before any switch of a later stage; switches no stage selects come last; within a stage, name order. A switch that is held back holds back the later stages, but not the other switches of its stage. At most one spine, and one member of each MLAG pair (from `SwitchMLAG`), is released per batch. A spine or MLAG member is not released while any `SwitchArtifact` of another spine or of its MLAG peer has an unobserved generation or is neither confirmed nor rolled back (phase `Paused`, reason `Blocked`, the message names that `SwitchArtifact` and what the artifact controller last reported for it). An `Observe` `SwitchArtifact` changes nothing on its switch, so it holds back nothing on its own; while a `Manage` `SwitchArtifact` of the same switch is changing too, it is named with "Observe declaration not running on the switch; set Manage or delete it". The rollout checks every `SwitchArtifact`, of any namespace and owner, including another rollout's and those of switches it does not select.
+- **Spines.** `spineSelector` is required, and the API server refuses an empty one (`spineSelector: {}` matches every Switch, not none). For a fabric without spines, select a label no Switch carries:
+
+  ```yaml
+  spineSelector:
+    matchLabels:
+      sonic.k8c.io/no-spines: "true"
+  ```
+
+  A switch is a spine when the `spineSelector` of any `SwitchArtifactRollout` in the cluster matches it, so that all rollouts take the same switches as spines.
+- **The groups outlive the rollout.** A switch is also a spine while any of its `SwitchArtifact`s carries `sonic.k8c.io/artifact-spine: "true"`, and the switches an `sonic.k8c.io/artifact-mlag-group` annotation lists are MLAG peers, also after the `SwitchMLAG` is gone. So editing or deleting the rollout that released a spine, or deleting a `SwitchMLAG`, does not let another rollout release a second member of the group while the first is still changing. The next write of a `SwitchArtifact` sets the annotations from the selectors and `SwitchMLAG`s of that time. A hand-written `SwitchArtifact` may carry them too. Remove a stale annotation by hand when a switch is no longer a spine or MLAG member and its `SwitchArtifact` is not written again.
+- **A SwitchArtifact without a Switch** (an orphan) is in every group, since its labels and MLAG pairs are unknown. While it has not been confirmed or rolled back, it holds back every spine and MLAG release of every rollout, and the staging of every other `SwitchArtifact`; the message reads "Switch X does not exist; delete the SwitchArtifact ns/name once the device is gone". An orphan whose last state was confirmed or rolled back (`status.confirmedGeneration` or `status.rolledBackGeneration` equals its generation) holds back nothing.
+- **A release recorded but not yet written** (its write failed, or the manager stopped in between) passes the same checks again before it is written. If another spine or MLAG peer started changing in the meantime, or the rollout was paused (by a failure, the deadline, an abort or `spec.paused`), it is dropped: nothing of it reached the switch, and the switch is released again in order later.
+- **One decision at a time.** The rollout controller runs with a single worker, and the checks above rely on it: one rollout's step reads the `SwitchArtifact`s another rollout's step wrote. Run a single active manager (`--leader-elect` when more than one replica runs).
+- **The artifact controller applies the same gate.** Before it stages a `SwitchArtifact`, hand-written or a rollout's, the artifact controller checks the same spine and MLAG groups: it does not stage while a `SwitchArtifact` of another member may be changing. Such a `SwitchArtifact` waits with reason `WaitingForGroup` on its conditions (the message names what it waits for) and reports phase `Unknown`, so that it does not look confirmed to the other gates; it is checked again every 15 seconds. Of two that wait for each other, the one first in `namespace/name` order goes first. The gate checks of the controller's workers are serialized, and a `SwitchArtifact` yields only to a `WaitingForGroup` marker that this manager process wrote itself and that has not passed the gate since; a marker found in the stored status but not written by this process (for example one left by a manager that stopped between a stage call and its status write) counts as changing. After a restart or a leader hand-off, nothing is yielded to until markers are written again, which delays staging by one pass but never lets a stale marker through. The tie-break is per process, so it relies on a single active manager, as the rollout controller does: `--leader-elect`, the default of the shipped manager deployment (`config/manager`), keeps it so when more than one replica runs. This can hold a hand-written `SwitchArtifact` that used to be staged at once: one of a spine waits while another spine's `SwitchArtifact` is unconfirmed, for any reason (a `Manage` declaration the switch does not confirm, an unreachable switch), and an unconfirmed orphan holds back everything.
+- **A switch leaves the selection** (label or selector changed, or the `Switch` deleted) after it was released: it stays in the batch, marked "left the selection" in the message, until its `SwitchArtifact` is confirmed or rolled back, or the progress deadline moves it to `status.stalled`. A release whose `SwitchArtifact` was never written is dropped, since nothing of it reached the switch.
+- **A batch completes** when the `SwitchArtifact` of each switch in it reports, for its current generation, phase `Confirmed` with configuration, runtime and persistence verified. Only then is the next batch released. While a batch waits, the message carries what the artifact controller last reported for a `SwitchArtifact` it could not go on with (for example a refusal of the switch's supervisor), and so does the pause at the progress deadline.
+- **Complete** means every selected switch confirmed the revision. A switch whose `SwitchArtifact` declares the revision but is unconfirmed and in no list of the status (for example a write that the client saw fail and the API server committed later) is added to `status.stalled`, and the rollout is `Degraded` until it is confirmed or rolls back.
+- **A switch rolls back** its candidate (`status.rolledBackGeneration` of the `SwitchArtifact` equals its generation): the switch is listed in `status.failed` with the revision and the artifact identity it rolled back, and with `pauseOnFailure` the rollout pauses with reason `Failed`; the message names the switch and the identity. No further batch is released until `spec.resume` is set to a new value. A failure resumed past does not pause the rollout again. A `SwitchArtifact` the API server refuses to write (for example a bootstrap change without `bootstrapMigrationFrom`) is recorded the same way, with reason `Rejected`.
+- **The progress deadline** passes before a batch completes (default 900 seconds, longer than the supervisor's five-minute deadline): the switches move to `status.stalled` and the rollout pauses with reason `ProgressDeadlineExceeded`. A stalled switch that later rolls back is recorded as a failure. A release whose `SwitchArtifact` could not be written by then (for example, the API server kept failing) is dropped from the batch, and the pause message carries the last write error.
+- **Resume** (`spec.resume` set to a new value) continues without waiting for failed or stalled switches and ends an abort. **Abort** (`spec.abort` set to a new value) releases nothing until the next resume; switches already released keep their declaration. **`spec.paused: true`** stops new batches; a released batch still completes.
+- **A new template** starts again from the first stage. A paused rollout stays paused until it is resumed: fix the template and resume in one edit.
+- **Creating a rollout writes SwitchArtifacts.** The first batch is released as soon as the rollout exists, so permission to create a `SwitchArtifactRollout` amounts to permission to create and update `SwitchArtifact`s in its namespace. Grant it like that, and create a rollout with `spec.paused: true` to review its first batch in the status before anything is written.
+- **A SwitchArtifact deleted in flight** may leave its candidate running on the switch, and nothing reports when the switch settles. A release whose `SwitchArtifact` the rollout saw written (`written: true` in the batch) and that is then deleted stays in the batch until the progress deadline, marked as deleted in the message, and is not recreated; then the rollout pauses with reason `ProgressDeadlineExceeded` and the release moves to `status.stalled`, where it stays until `spec.resume` is set to a new value. Until then no rollout releases, and the artifact controller does not stage, another member of the switch's groups. The groups are those recorded in the release (`spine`, `mlagGroup`) when it was released, so a later selector edit or `SwitchMLAG` deletion does not take the switch out of them. Check that the switch settled (confirmed or rolled back), then resume. This protection covers only releases a rollout wrote: a hand-written `SwitchArtifact` has no such record, and deleting one while its candidate is in flight lifts the gate for its groups at once. Deleting the rollout that holds the record lifts it too.
+- **A deleted SwitchArtifact is recreated.** If a `SwitchArtifact` the rollout wrote is deleted while its switch is still selected, the next batch that reaches the switch creates a new one, with a new UID. The switch recorded the old UID as owner and refuses the new one ("artifact ownership conflict"), so the new `SwitchArtifact` is blocked, nothing is installed, and the rollout pauses at the progress deadline. Migrate the switch's owner, or take the switch out of the selection; do not delete a rollout's `SwitchArtifact`s to undo a release.
+- **An invalid spec** (a selector the controller cannot parse) is reported with phase `Degraded`, reason `InvalidSpec` and the error in the message, and nothing is released. During a pause that only a resume ends (`Failed`, `ProgressDeadlineExceeded`), the reason is kept and the message keeps the pause, so fixing the spec does not end the pause. A resume set in the same edit as an invalid spec takes effect once the spec is valid again.
+- **Status writes rejected by the schema.** On API servers without CRD validation ratcheting, a rollout stored before a schema rule it breaks (for example an empty `spineSelector`, stored before the rule existed) has every status write rejected, so `InvalidSpec` cannot be shown in its status. The controller then emits a `Warning` Event with reason `StatusRejected` on the rollout (`kubectl get events --field-selector involvedObject.name=<rollout>`); fix the spec so that it passes the current schema.
+- `kubectl get switchartifactrollouts` shows the phase, reason, batch number and the pending and updated switch counts; `-o wide` adds the revision and the message.
 
 ## Recovery and safety guarantees
 

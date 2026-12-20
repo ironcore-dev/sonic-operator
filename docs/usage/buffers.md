@@ -38,7 +38,7 @@ All resources are cluster-scoped, share the [network resource lifecycle](./netwo
 See [`config/samples/buffers.yaml`](https://github.com/kubermatic-labs/sonic-operator/blob/main/config/samples/buffers.yaml) for a pool, profile, PG and queue. A PG binding looks like this:
 
 ```yaml
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchBufferPG
 metadata:
   name: leaf-01-ethernet8-pg0

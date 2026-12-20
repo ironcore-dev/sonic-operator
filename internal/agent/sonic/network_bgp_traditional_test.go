@@ -7,7 +7,7 @@ import (
 	"reflect"
 	"testing"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 )
 
 const traditionalSpec = `{"mode":"Traditional","localASN":65100,"routerID":"10.1.0.1","prefixes":["10.1.0.1/32"]}`

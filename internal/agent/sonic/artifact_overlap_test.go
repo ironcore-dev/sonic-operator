@@ -17,10 +17,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/artifactstate"
-	"github.com/ironcore-dev/sonic-operator/internal/agent/releaseinfo"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
-	"github.com/ironcore-dev/sonic-operator/internal/artifact"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/releaseinfo"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
+	"github.com/kubermatic-labs/sonic-operator/internal/artifact"
 )
 
 func TestArtifactRestartBoundaryAndForeignRecoveryDependency(t *testing.T) {

@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/releaseinfo"
-	"github.com/ironcore-dev/sonic-operator/internal/releasebundle"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/releaseinfo"
+	"github.com/kubermatic-labs/sonic-operator/internal/releasebundle"
 )
 
 func TestReleaseAncestryFloor(t *testing.T) {

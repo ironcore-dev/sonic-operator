@@ -7,8 +7,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/releaseinfo"
-	pb "github.com/ironcore-dev/sonic-operator/pkg/agent/proto"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/releaseinfo"
+	pb "github.com/kubermatic-labs/sonic-operator/pkg/agent/proto"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )

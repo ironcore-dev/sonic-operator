@@ -54,7 +54,7 @@ the exact `approvedDigest` for each new transition. See
 
 Before the first device write, the controller stores a hash that binds the CR
 UID, Switch UID, management settings and network target in the
-`sonic.networking.metal.ironcore.dev/network-target` annotation.
+`sonic.k8c.io/network-target` annotation.
 
 - The reconciliation that writes this annotation does not touch the device.
 - The next attempt re-reads claims, the CR and the Switch directly from the API
@@ -62,8 +62,8 @@ UID, Switch UID, management settings and network target in the
 - If the bound Switch identity or endpoint changes, writes are blocked. Restore
   the original target; do not remove the annotation.
 - Before Ensure, the controller records the exact request in
-  `sonic.networking.metal.ironcore.dev/network-request` and adds the
-  `sonic.networking.metal.ironcore.dev/network-recovery` finalizer.
+  `sonic.k8c.io/network-request` and adds the
+  `sonic.k8c.io/network-recovery` finalizer.
 
 ### Ownership and timeouts
 
@@ -129,7 +129,7 @@ empty routing and restart `bgp.service`.
 
 ### Sample
 
-[`config/samples/network-features.yaml`](https://github.com/ironcore-dev/sonic-operator/blob/main/config/samples/network-features.yaml)
+[`config/samples/network-features.yaml`](https://github.com/kubermatic-labs/sonic-operator/blob/main/config/samples/network-features.yaml)
 contains the seven network resources. It assumes a Switch named `leaf` and an
 existing VLAN 10.
 
@@ -249,11 +249,13 @@ Notes:
 
 `SwitchInterface.spec.managementPolicy` controls the optional `speed`, `mtu`
 and `fec` fields. It defaults to `Observe`. Physical admin state is managed
-separately through its own annotation. Results are reported in
+separately through its own annotation; with `--deliver-switchconfig` it is
+written with the port's SwitchConfig entry whatever the `managementPolicy`
+(see the agent documentation). Results are reported in
 `status.portConfiguration`, independent of inventory and carrier state.
 
 ```yaml
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchInterface
 metadata:
   name: existing-interface-resource
@@ -304,7 +306,7 @@ Verification:
 `SwitchL3Interface` accepts canonical `Loopback0` through `Loopback4095`:
 
 ```yaml
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchL3Interface
 metadata:
   name: mgmt-01-loopback0
@@ -360,7 +362,7 @@ migration**. It defaults to `Unified`. `Traditional` is an immutable opt-in for
 a peerless LeafRouter on SONiC 202411 with FRR 10.0.1:
 
 ```yaml
-apiVersion: sonic.networking.metal.ironcore.dev/v1alpha1
+apiVersion: sonic.k8c.io/v1alpha1
 kind: SwitchBGP
 metadata:
   name: mgmt-01-bgp

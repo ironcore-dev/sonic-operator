@@ -52,6 +52,15 @@ func (n *Native) chronyStepPersisted(m *NTPMakeStep) bool {
 	return e == nil && bytes.Equal(b, chronyStepContent(m))
 }
 
+// chronyStepPresent reports whether the drop-in may exist: a change that
+// no longer declares makeStep removes it (writeChronyStep). A read that
+// fails other than with "not found" counts as present, so its directory is
+// still checked.
+func (n *Native) chronyStepPresent() bool {
+	_, e := n.read(chronyStepFile)
+	return !errors.Is(e, os.ErrNotExist)
+}
+
 // writeChronyStep converges the drop-in before chronyd is (re)activated.
 func (n *Native) writeChronyStep(m *NTPMakeStep) error {
 	if m != nil {

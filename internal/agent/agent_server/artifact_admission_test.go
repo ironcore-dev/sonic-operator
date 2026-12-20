@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ironcore-dev/sonic-operator/internal/artifact"
-	pb "github.com/ironcore-dev/sonic-operator/pkg/agent/proto"
+	"github.com/kubermatic-labs/sonic-operator/internal/artifact"
+	pb "github.com/kubermatic-labs/sonic-operator/pkg/agent/proto"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"

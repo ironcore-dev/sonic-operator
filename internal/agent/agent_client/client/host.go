@@ -4,9 +4,12 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/host"
-	hp "github.com/ironcore-dev/sonic-operator/internal/agent/hostproto"
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
+
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
+	hp "github.com/kubermatic-labs/sonic-operator/internal/agent/hostproto"
 )
 
 type HostClient interface {
@@ -16,6 +19,10 @@ type HostClient interface {
 }
 
 func hostResult(r *hp.HostResult, e error) (host.Result, error) {
+	if agenterrors.IsSwitchletRefusal(e) {
+		// Kept recognizable: the agent runs as switchlet and wrote nothing.
+		return host.Result{}, fmt.Errorf("%w: %w", host.ErrNative, e)
+	}
 	if e != nil {
 		return host.Result{}, host.ErrNative
 	}

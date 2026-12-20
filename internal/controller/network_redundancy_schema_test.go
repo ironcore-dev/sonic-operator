@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -30,7 +30,7 @@ func TestRedundancySchema(t *testing.T) {
 	}
 	env := &envtest.Environment{BinaryAssetsDirectory: getFirstFoundEnvTestBinaryDir(), ErrorIfCRDPathMissing: true}
 	for _, tc := range redundancyTestSpecs {
-		env.CRDDirectoryPaths = append(env.CRDDirectoryPaths, filepath.Join(crdDir, "sonic.networking.metal.ironcore.dev_switch"+strings.ToLower(tc.kind)+"s.yaml"))
+		env.CRDDirectoryPaths = append(env.CRDDirectoryPaths, filepath.Join(crdDir, "sonic.k8c.io_switch"+strings.ToLower(tc.kind)+"s.yaml"))
 	}
 	cfg, err := env.Start()
 	if err != nil {

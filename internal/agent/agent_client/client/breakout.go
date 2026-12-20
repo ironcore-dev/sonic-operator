@@ -7,8 +7,8 @@ import (
 	"context"
 	"fmt"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
-	pb "github.com/ironcore-dev/sonic-operator/pkg/agent/proto"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
+	pb "github.com/kubermatic-labs/sonic-operator/pkg/agent/proto"
 )
 
 // PortBreakoutClient is an optional capability separate from SwitchAgentClient.

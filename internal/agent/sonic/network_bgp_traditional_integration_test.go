@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -75,13 +75,13 @@ func TestTraditionalBGPEngineAdoptionRepairRecovery(t *testing.T) {
 	}
 	split := strings.SplitN(strings.ReplaceAll(traditionalRuntimeFixture, "PL_LoopbackV4 seq 5 permit", "PL_LoopbackV4 permit"), "route-map RM_SET_SRC permit 10", 2)
 	render, _ := json.Marshal(map[string]string{"bgpd.conf": split[0], "zebra.conf": "! generated zebra\n", "staticd.conf": "! generated staticd\n", "setsrc.conf": "route-map RM_SET_SRC permit 10" + split[1]})
+	// The saved configuration is read as a file, not with cat.
+	m.readSavedPortConfig = func() ([]byte, error) { return []byte(saved), nil }
 	ctx := context.WithValue(t.Context(), routingCommandRunnerKey{}, routingCommandRunner(func(cmd *exec.Cmd) ([]byte, error) {
 		a := cmd.Args
 		switch {
 		case reflect.DeepEqual(a, []string{"python3", "-c", traditionalHostScript}):
 			return []byte(traditionalHostDigest), nil
-		case reflect.DeepEqual(a, []string{"cat", "/etc/sonic/config_db.json"}):
-			return []byte(saved), nil
 		case reflect.DeepEqual(a, []string{"docker", "exec", "bgp", "python3", "-c", traditionalBundleScript}):
 			return []byte(bundle), nil
 		case len(a) == 8 && a[0] == "docker" && a[5] == traditionalRenderScript:
@@ -89,7 +89,7 @@ func TestTraditionalBGPEngineAdoptionRepairRecovery(t *testing.T) {
 				t.Fatalf("unexpected render source: %s", a[6])
 			}
 			return render, nil
-		case reflect.DeepEqual(a, []string{"docker", "inspect", "bgp", "--format", "{{json .Mounts}}"}):
+		case reflect.DeepEqual(a, []string{"docker", "inspect", "--format", "{{json .Mounts}}", "bgp"}):
 			return []byte(`[{"Type":"bind","Source":"/etc/sonic/frr","Destination":"/etc/frr","RW":true},{"Type":"bind","Source":"/etc/sonic","Destination":"/etc/sonic","RW":false}]`), nil
 		case reflect.DeepEqual(a, []string{"docker", "exec", "bgp", "supervisorctl", "status"}):
 			return []byte("bgpcfgd RUNNING\nbgpd RUNNING\nzebra RUNNING\nstaticd RUNNING\nfpmsyncd RUNNING\n"), nil
@@ -148,7 +148,7 @@ func TestTraditionalBGPEngineAdoptionRepairRecovery(t *testing.T) {
 	if st == nil || got.PersistenceVerified || !got.RuntimeVerified {
 		t.Fatalf("save failure: %+v %+v", got, st)
 	}
-	m = &SonicAgent{networkJournalDir: m.networkJournalDir, clientPool: m.clientPool, saveConfig: m.saveConfig}
+	m = &SonicAgent{networkJournalDir: m.networkJournalDir, clientPool: m.clientPool, saveConfig: m.saveConfig, readSavedPortConfig: m.readSavedPortConfig}
 	failSave = false
 	got, st = m.EnsureNetworkResource(ctx, r)
 	if st != nil || !got.PersistenceVerified || restarts != 2 {
@@ -160,7 +160,7 @@ func TestTraditionalBGPEngineAdoptionRepairRecovery(t *testing.T) {
 	if st == nil || got.PersistenceVerified || restarts != 3 {
 		t.Fatalf("failed restart not pending: %+v %+v", got, st)
 	}
-	m = &SonicAgent{networkJournalDir: m.networkJournalDir, clientPool: m.clientPool, saveConfig: m.saveConfig}
+	m = &SonicAgent{networkJournalDir: m.networkJournalDir, clientPool: m.clientPool, saveConfig: m.saveConfig, readSavedPortConfig: m.readSavedPortConfig}
 	if _, st = m.EnsureNetworkResource(ctx, r); st == nil || restarts != 3 {
 		t.Fatal("replayed uncertain restart")
 	}

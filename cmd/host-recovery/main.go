@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // The host recovery binary is independently installed from the agent. Its local
 // systemd timer remains operational when the agent or cluster connection stops.
+// Every run recovers expired management transactions and, when the recovery
+// configuration names a transaction journal, is one pass of the independent
+// rollback watchdog of the agent's transaction engine.
 package main
 
 import (
@@ -11,9 +14,10 @@ import (
 	"os"
 	"time"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/host"
-	"github.com/ironcore-dev/sonic-operator/internal/agent/releaseinfo"
-	"github.com/ironcore-dev/sonic-operator/internal/agent/sonic"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/releaseinfo"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/sonic"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 )
 
 func main() {
@@ -33,7 +37,7 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	if *boot {
-		if (&host.Native{}).ApplyBootMAC(ctx) != nil {
+		if (&host.Native{Programs: host.StartPrograms}).ApplyBootMAC(ctx) != nil {
 			log.Fatal("management boot MAC could not be verified")
 		}
 		return
@@ -55,6 +59,9 @@ func main() {
 	if err != nil {
 		log.Fatal("host recovery journal unavailable")
 	}
+	// The recovery runs on the host, where its programs are: it starts
+	// them as before instead of the agent's D-Bus, netlink and Docker API.
+	n.Programs = host.StartPrograms
 	if *check {
 		if cfg != host.FleetRecoveryConfig() {
 			log.Fatal("unqualified recovery layout")
@@ -80,7 +87,41 @@ func main() {
 	if err != nil {
 		log.Fatal("host recovery journal unavailable")
 	}
+	failed := false
 	if e.RecoverExpired(ctx) != nil {
-		log.Fatal("host management recovery remains pending")
+		log.Print("host management recovery remains pending")
+		failed = true
 	}
+	if cfg.TransactionJournalDir != "" {
+		if err := watchTransactions(ctx, cfg.TransactionJournalDir, m, e); err != nil {
+			log.Printf("transaction rollback watchdog: %v", err)
+			failed = true
+		}
+	}
+	if failed {
+		os.Exit(1)
+	}
+}
+
+// watchTransactions is one pass of the independent rollback watchdog: it
+// restores the snapshot of a generation that passed its deadline without
+// confirmation, with the same journal code and table group drivers as the
+// agent (network, and the management and system groups of the host engine
+// h), and then refreshes the heartbeat the agent requires before it
+// applies.
+func watchTransactions(ctx context.Context, dir string, m *sonic.SonicAgent, h *host.Engine) error {
+	group, err := m.NetworkTransactionGroup()
+	if err != nil {
+		return err
+	}
+	hostGroups, err := h.TransactionGroups()
+	if err != nil {
+		return err
+	}
+	engine, err := txn.Open(dir, append([]txn.Group{group}, hostGroups...), txn.Options{})
+	if err != nil {
+		return err
+	}
+	_, err = engine.Watch(ctx)
+	return err
 }

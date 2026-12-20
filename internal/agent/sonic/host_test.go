@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/ironcore-dev/sonic-operator/internal/agent/host"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
 )
 
 func TestHostAdapterRejectsUnallowlistedDatabaseChanges(t *testing.T) {

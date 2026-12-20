@@ -9,8 +9,8 @@ import (
 	"slices"
 	"time"
 
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	agentclient "github.com/ironcore-dev/sonic-operator/internal/agent/agent_client/client"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -88,7 +88,18 @@ func (r *NetworkReconciler) checkEVPNNeighborClaims(ctx context.Context, obj cli
 			// Up is not safe merely because the AF is staged. Native per-peer
 			// export restrictions and activation ownership are not yet supported.
 			if b.AdminState != api.AdminStateDown && ((len(e.MappingRefs) == 0 && e.Role != "Transit") || evpn.Spec.ManagementPolicy != api.NetworkManagementPolicyManage) {
-				return fmt.Errorf("shared BGP neighbor requires managed explicit EVPN policy before activation")
+				// With SwitchConfig delivery a mappingSelector is a policy
+				// too, as in the compiler, once it selects a mapping (#147).
+				selects := false
+				if r.DeliverThroughSwitchConfig && len(e.MappingRefs) == 0 && e.Role != "Transit" && evpn.Spec.ManagementPolicy == api.NetworkManagementPolicyManage {
+					var err error
+					if selects, err = r.selectsVerifiedMapping(ctx, evpn.Spec.SwitchRef.Name, e.MappingSelector); err != nil {
+						return err
+					}
+				}
+				if !selects {
+					return fmt.Errorf("shared BGP neighbor requires managed explicit EVPN policy before activation")
+				}
 			}
 		}
 	}
@@ -97,7 +108,12 @@ func (r *NetworkReconciler) checkEVPNNeighborClaims(ctx context.Context, obj cli
 
 // checkEVPNStaged reads actual shared-neighbor state; Kubernetes status alone
 // cannot prove the neighbor is configured, persisted, or still staged Down.
-func (r *NetworkReconciler) checkEVPNStaged(ctx context.Context, obj *api.SwitchEVPNPeer, sw *api.Switch, nc agentclient.NetworkClient) (func() error, error) {
+//
+// written tells that the switch already holds the EVPN peer's configuration.
+// The neighbor then only has to be configured: while a generation waits for
+// its confirmation the agent reports nothing as saved, and the generation can
+// only be confirmed with the same entries.
+func (r *NetworkReconciler) checkEVPNStaged(ctx context.Context, obj *api.SwitchEVPNPeer, sw *api.Switch, nc agentclient.NetworkClient, written bool) (func() error, error) {
 	request, _, err := networkDesired("EVPNPeer", obj)
 	if err != nil {
 		return nil, err
@@ -152,7 +168,7 @@ func (r *NetworkReconciler) checkEVPNStaged(ctx context.Context, obj *api.Switch
 	if err != nil {
 		return nil, fmt.Errorf("observe shared BGP neighbor: %w", err)
 	}
-	if result == nil || !result.Exists || !result.ConfigurationVerified || !result.PersistenceVerified {
+	if result == nil || !result.Exists || !result.ConfigurationVerified || (!result.PersistenceVerified && !written) {
 		return nil, fmt.Errorf("shared BGP neighbor must be configured and persisted Down before EVPN staging")
 	}
 	return fresh, fresh()

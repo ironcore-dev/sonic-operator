@@ -19,6 +19,11 @@ message GetDeviceInfoResponse {
   string sonic_os_version = 4;
   string asic_type = 5;
   uint32 readiness = 6;
+  // push_delivery is set by an agent that serves push delivery: it runs
+  // without --switchlet and applies nothing on its own. An agent that runs
+  // as switchlet, or one that predates the field, leaves it unset, so the
+  // manager never takes an unset field as evidence of a push agent.
+  bool push_delivery = 7;
 }
 
 
@@ -236,6 +241,101 @@ message NetworkResponse {
   NetworkResult result = 2;
 }
 
+// One entry of a SwitchConfig generation. It carries exactly the request the
+// per-kind Ensure RPC accepts, so the agent dispatches it to the same backend,
+// gates and journal.
+message SwitchConfigEntry {
+  // Source object of the entry, "<kind>/<name>", echoed in the result.
+  string source = 1;
+  NetworkRequest network = 2;
+}
+
+// A whole SwitchConfig generation. Entries are dispatched in order and each
+// is applied independently: a failing entry does not stop later ones. Only a
+// cancelled request leaves the remaining entries not attempted.
+message ApplySwitchConfigRequest {
+  string switch_config_uid = 1;
+  int64 generation = 2;
+  repeated SwitchConfigEntry entries = 3;
+  // Ownership carries the claims of the generation. Without it the agent
+  // neither deletes nor checks observed keys.
+  SwitchConfigOwnership ownership = 4;
+  // RequireTransaction asks the agent to apply the generation only through
+  // its transaction engine. An agent without --switchconfig-transactions
+  // refuses the request and writes nothing. The manager sets it when it no
+  // longer drives recovery of the delivered kinds
+  // (--switchconfig-recovery-on-switch).
+  bool require_transaction = 5;
+  // ConfirmOnly asks the agent only to confirm the transaction of this
+  // generation that is in flight and whose entries the request carries
+  // unchanged. The agent never starts a transaction for such a request and
+  // writes nothing else: when no such transaction is in flight, for example
+  // because it was rolled back after an agent restart, it answers
+  // NOT_IN_FLIGHT and nothing is written. The manager sets it when it sends
+  // again entries that it could not check again in this round, and only to
+  // an agent that reported confirm_only_supported.
+  bool confirm_only = 6;
+}
+
+// The ownership claims of one SwitchConfig generation.
+message SwitchConfigOwnership {
+  // Claims are "<kind>/<owner_id>" of every object the generation still
+  // owns, including those whose entry is not sent in this request. A claim
+  // of the last applied generation that is missing here is deleted.
+  repeated string claims = 1;
+  // Observed tables and keys are reported, never changed.
+  repeated SwitchConfigObservedTable observed = 2;
+  // Shared keys are owned only in the listed fields.
+  repeated SwitchConfigSharedKey shared = 3;
+  // An operator confirmed the claims of this generation after the switch
+  // reported OwnershipUnknown. Zero: not confirmed.
+  int64 confirmed_generation = 4;
+}
+
+message SwitchConfigObservedTable {
+  string table = 1;
+  // Empty: the whole table.
+  repeated string keys = 2;
+}
+
+message SwitchConfigSharedKey {
+  string table = 1;
+  string key = 2;
+  repeated string fields = 3;
+}
+
+message SwitchConfigEntryResult {
+  string source = 1;
+  Status status = 2;
+  NetworkResult network = 3;
+  // False when the request was cancelled before this entry was dispatched.
+  bool attempted = 4;
+  // Reason classifies a refused entry: Observed, SharedField or
+  // ForeignConflict.
+  string reason = 5;
+}
+
+message ApplySwitchConfigResponse {
+  Status status = 1;
+  int64 generation = 2;
+  repeated SwitchConfigEntryResult results = 3;
+  // Ownership is the state of the switch's local ownership record: Known,
+  // OwnershipUnknown, or empty when the request carried no ownership.
+  string ownership = 4;
+  // Deleted lists the claims whose owned configuration was deleted.
+  repeated string deleted = 5;
+  // DeleteBlocked lists claims that were not deleted, with the reason; they
+  // stay claimed and are tried again with the next generation.
+  repeated string delete_blocked = 6;
+  // Transactional is set when the generation went through the agent's
+  // transaction engine, which completes or rolls back its own journal.
+  bool transactional = 7;
+  // ConfirmOnlySupported is set by an agent that honours confirm_only. An
+  // agent that does not set it ignores the field and would apply such a
+  // request as a new transaction.
+  bool confirm_only_supported = 8;
+}
+
 // The interface service definition.
 service SwitchAgentService {
 
@@ -265,5 +365,8 @@ service SwitchAgentService {
   rpc GetNetworkResource(NetworkRequest) returns (NetworkResponse);
   rpc EnsureNetworkResource(NetworkRequest) returns (NetworkResponse);
   rpc RecoverNetworkResource(NetworkRequest) returns (NetworkResponse);
+
+  // Applies a whole SwitchConfig generation through the per-kind backends.
+  rpc ApplySwitchConfig(ApplySwitchConfigRequest) returns (ApplySwitchConfigResponse);
 
 }

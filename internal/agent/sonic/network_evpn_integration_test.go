@@ -6,13 +6,15 @@ package sonic
 
 import (
 	"context"
+	"encoding/json"
 	"maps"
 	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -44,7 +46,7 @@ func TestEVPNRealRedisPreflightNoWrites(t *testing.T) {
 	}{
 		{"unreviewed consumer", "sha256sum", "unreviewed file"},
 		{"consumer stopped", "supervisorctl", "frrcfgd STOPPED"},
-		{"management underlay", "route get", `[{"dev":"eth0","from":"192.0.2.1"}]`},
+		{"management underlay", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, _ := evpnRedisFixture(t)
@@ -53,13 +55,34 @@ func TestEVPNRealRedisPreflightNoWrites(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx := evpnTestCommands(t, evpnTestFRR, func(cmd *exec.Cmd) ([]byte, error, bool) {
-				if strings.Contains(strings.Join(cmd.Args, " "), tc.command) {
+				if tc.command != "" && strings.Contains(strings.Join(cmd.Args, " "), tc.command) {
 					return []byte(tc.output), nil, true
 				}
 				return nil, nil, false
 			})
-			if _, st := m.EnsureNetworkResource(ctx, evpnTestRequest("VLANVNI", evpnTestMap)); st == nil {
+			if tc.command == "" {
+				ctx = withKernel(ctx, evpnTestKernel(t, func(k *fakeKernel) {
+					r := k.routes["192.0.2.2 from 192.0.2.1"]
+					r.LinkIndex = 1 // eth0
+					k.routes["192.0.2.2 from 192.0.2.1"] = r
+				}))
+			}
+			_, st := m.EnsureNetworkResource(ctx, evpnTestRequest("VLANVNI", evpnTestMap))
+			if st == nil {
 				t.Fatal("unsafe native/underlay evidence passed")
+			}
+			if (st.Code == agenterrors.NOT_READY) != (tc.command == "") {
+				// Only the underlay recovers by itself (#145).
+				t.Fatalf("status %+v", st)
+			}
+			if tc.command == "" {
+				out, _ := m.GetNetworkResource(ctx, evpnTestRequest("VLANVNI", evpnTestMap))
+				var observed struct {
+					Ready *bool `json:"underlayReady"`
+				}
+				if out == nil || json.Unmarshal(out.Observed, &observed) != nil || observed.Ready == nil || *observed.Ready {
+					t.Fatalf("the observation does not report the underlay down: %+v", out)
+				}
 			}
 			after, _, err := m.vlanChangeSnapshot(t.Context())
 			if err != nil || !reflect.DeepEqual(before, after) {

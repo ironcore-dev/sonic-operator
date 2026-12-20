@@ -1,0 +1,21 @@
+# Switches join this Fabric with the label sonic.k8c.io/fabric=dc1. The
+# rollout takes effect only while the manager runs with
+# --switchconfig-staged-rollout.
+apiVersion: sonic.k8c.io/v1alpha1
+kind: Fabric
+metadata:
+  name: dc1
+spec:
+  rollout:
+    batchSize: 2
+    stages:
+    - name: leaves
+      selector:
+        matchLabels:
+          role: leaf
+    spineSelector:
+      matchLabels:
+        role: spine
+    pauseOnFailure: true
+    progressDeadlineSeconds: 600
+    settleSeconds: 10

@@ -4,13 +4,18 @@
 package v1alpha1
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 var (
-	SwitchFinalizer = "sonic.networking.metal.ironcore.dev/sonic-operator"
+	SwitchFinalizer = "sonic.k8c.io/sonic-operator"
 )
 
 type PortSpec struct {
@@ -150,7 +155,129 @@ const (
 	NextBootModeInstallOS NextBootMode = "InstallOS"
 )
 
+// EnrollmentApproval selects how an enrollment certificate request of a
+// switch is approved.
+type EnrollmentApproval string
+
+const (
+	// EnrollmentApprovalAutomatic lets the manager's approver approve the
+	// request while the provisioning window is open.
+	EnrollmentApprovalAutomatic EnrollmentApproval = "Automatic"
+	// EnrollmentApprovalManual holds the request until an operator approves
+	// it, for sites that do not trust the provisioning network.
+	EnrollmentApprovalManual EnrollmentApproval = "Manual"
+)
+
+// Enrollment condition types and identity on the Switch.
+const (
+	// SwitchConditionProvisioningWindowOpen is True while the switch can
+	// fetch and redeem a join token.
+	SwitchConditionProvisioningWindowOpen = "ProvisioningWindowOpen"
+	// SwitchConditionEnrollmentConflict is True when a second party holds a
+	// join token of the current window: the redeemed token was presented
+	// again with a different request, a token a later ZTP response replaced
+	// was presented, or the ZTP script was requested again after redemption.
+	// Either the switch retried or lost its key, or someone else tried to
+	// enroll in its place. It is cleared when a new window opens.
+	SwitchConditionEnrollmentConflict = "EnrollmentConflict"
+	// SwitchConditionAccessRevocationIncomplete is True while a per-switch
+	// RBAC object needs an operator. With the reason
+	// AccessRevocationIncomplete, revoking the access of an identity of the
+	// switch (after a bump of spec.provisioningGeneration, or the Switch's
+	// deletion) left it behind, typically one that someone else's finalizer
+	// keeps and whose per-switch labels were removed. With the reason
+	// AccessGrantBlocked, an object that is not the switch's occupies a name
+	// of the current identity's access, which is therefore not written. The
+	// message names the objects. It is removed once they are gone.
+	SwitchConditionAccessRevocationIncomplete = "AccessRevocationIncomplete"
+
+	// SwitchIdentityGroup is the group of every switch client certificate.
+	SwitchIdentityGroup = "sonic-operator:switches"
+)
+
+// SwitchIdentityTagLength is the length of the object tag in a switch identity.
+const SwitchIdentityTagLength = 12
+
+// SwitchIdentityMaxLength is the longest switch identity: the user name is
+// the certificate's common name, which X.509 (RFC 5280) limits to 64
+// characters. switch:<name>:<tag>:<provisioningGeneration> leaves the name
+// and the generation's digits 43 characters together; admission rejects an
+// enrolling Switch whose identity would be longer. The rule (on the Switch
+// type) applies on create and when spec.provisioningGeneration changes, not
+// on every update: a Switch created before the rule existed must still
+// accept status, label and finalizer writes and its deletion.
+const SwitchIdentityMaxLength = 64
+
+// SwitchIdentityTag returns the tag of a Switch object in its identity: the
+// first 12 hex characters of the SHA-256 of its UID. kube-apiserver assigns a
+// new UID to every object, so a Switch that is deleted and created again
+// under the same name gets a different tag, and no certificate of the earlier
+// object matches an identity of the later one.
+func SwitchIdentityTag(uid types.UID) string {
+	sum := sha256.Sum256([]byte(uid))
+	return hex.EncodeToString(sum[:])[:SwitchIdentityTagLength]
+}
+
+// SwitchIdentityUsername is the client certificate user name of a switch:
+// switch:<name>:<tag>:<provisioningGeneration>, where tag is
+// SwitchIdentityTag of the Switch's UID. The name keeps it readable, the tag
+// makes it unique per Switch object, and the generation per enrollment of
+// that object.
+func SwitchIdentityUsername(switchName string, uid types.UID, provisioningGeneration int64) string {
+	return fmt.Sprintf("switch:%s:%s:%d", switchName, SwitchIdentityTag(uid), provisioningGeneration)
+}
+
+// ConfigDelivery selects how a switch receives its configuration.
+type ConfigDelivery string
+
+const (
+	// ConfigDeliveryPush: the manager dials the switch's agent.
+	ConfigDeliveryPush ConfigDelivery = "Push"
+	// ConfigDeliverySwitchlet: the switch's agent watches its own
+	// SwitchConfig in kube-apiserver; the manager never dials the switch.
+	ConfigDeliverySwitchlet ConfigDelivery = "Switchlet"
+)
+
+// UsesSwitchlet reports whether spec.configDelivery asks for switchlet
+// delivery. The manager honours it only with --enable-switchlet-delivery
+// (switchutil.DeliveredBySwitchlet); without the flag the switch is
+// delivered by push.
+func (s *Switch) UsesSwitchlet() bool {
+	return s != nil && s.Spec.ConfigDelivery == ConfigDeliverySwitchlet
+}
+
+// SwitchConditionSwitchletConnected is True while the switchlet of a Switch
+// in ConfigDelivery Switchlet renews its Lease. It is False with a reason
+// when the Lease lapsed or the switch's client certificate expired.
+const SwitchConditionSwitchletConnected = "SwitchletConnected"
+
+// LeaseAnnotationClientCertificateNotAfter on a switch's Lease carries the
+// expiry (RFC 3339) of the client certificate the switchlet renews it with,
+// so that a lapsed Lease can be told apart from an expired certificate.
+const LeaseAnnotationClientCertificateNotAfter = "sonic.k8c.io/client-certificate-not-after"
+
+// SwitchEnrollment configures how a switch enrolls.
+type SwitchEnrollment struct {
+	// Approval selects how the switch's enrollment certificate request is
+	// approved. Automatic (the default) approves only inside an open
+	// provisioning window; Manual holds every request for an operator.
+	// +optional
+	// +kubebuilder:validation:Enum=Automatic;Manual
+	// +kubebuilder:default=Automatic
+	Approval EnrollmentApproval `json:"approval,omitempty"`
+
+	// ReopenWindow reopens the provisioning window for the current
+	// provisioningGeneration when it is set to a new value, for example a
+	// timestamp. The switch can then re-enroll with its existing key, without
+	// an ONIE reinstall, after its certificate has expired. The identity
+	// stays the same; bump provisioningGeneration to replace it.
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	ReopenWindow string `json:"reopenWindow,omitempty"`
+}
+
 // SwitchSpec defines the desired state of Switch
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.provisioningGeneration) || (has(self.provisioningGeneration) && self.provisioningGeneration >= oldSelf.provisioningGeneration)",message="provisioningGeneration must not decrease"
 type SwitchSpec struct {
 	// Hostname is configured on the switch by --ztp-mode=generated. If omitted,
 	// the generated script uses the Switch object name.
@@ -188,6 +315,41 @@ type SwitchSpec struct {
 	// MacAddress is the MAC address assigned to this interface.
 	MacAddress string `json:"macAddress"`
 
+	// SerialNumber is the hardware serial number of the switch. Enrollment
+	// binds the join token to it and to MacAddress, so both are required
+	// once provisioningGeneration is set.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	SerialNumber string `json:"serialNumber,omitempty"`
+
+	// ProvisioningGeneration identifies the switch's current enrolled
+	// identity. Setting it to a positive value, or increasing it, opens a
+	// provisioning window in which the switch can redeem a single-use join
+	// token for a client certificate named switch:<name>:<tag>:<generation>,
+	// where tag is derived from the Switch's UID (see SwitchIdentityTag), so
+	// an identity never outlives the Switch object it was issued for. Zero,
+	// the default, leaves the switch out of enrollment. It must not decrease.
+	// Enrollment is active only when the manager runs with --enable-enrollment.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	ProvisioningGeneration int64 `json:"provisioningGeneration,omitempty"`
+
+	// Enrollment configures how the switch enrolls.
+	// +optional
+	Enrollment *SwitchEnrollment `json:"enrollment,omitempty"`
+
+	// ConfigDelivery selects how the switch receives its configuration.
+	// Push (the default) lets the manager dial the switch's agent. Switchlet
+	// means the switch's agent watches its own SwitchConfig in kube-apiserver
+	// with its enrolled client certificate: the manager then opens no
+	// connection to the switch, neither to deliver SwitchConfig generations
+	// nor for any per-kind write or observation. The manager honours
+	// Switchlet only when it runs with --enable-switchlet-delivery (off by
+	// default); without it the switch is delivered by push.
+	// +optional
+	// +kubebuilder:validation:Enum=Push;Switchlet
+	ConfigDelivery ConfigDelivery `json:"configDelivery,omitempty"`
+
 	// Ports the physical ports available on the Switch.
 	Ports []PortSpec `json:"ports,omitempty"`
 }
@@ -209,6 +371,80 @@ type PortStatus struct {
 	InterfaceRefs []v1.LocalObjectReference `json:"interfaceRefs,omitempty"`
 }
 
+// SwitchEnrollmentStatus reports the provisioning window and the enrollment
+// of the switch's current provisioning generation.
+type SwitchEnrollmentStatus struct {
+	// ProvisioningGeneration is the generation the current window was opened for.
+	// +optional
+	ProvisioningGeneration int64 `json:"provisioningGeneration,omitempty"`
+
+	// ReopenWindow is the spec.enrollment.reopenWindow value the current
+	// window was opened for.
+	// +optional
+	ReopenWindow string `json:"reopenWindow,omitempty"`
+
+	// WindowOpenedAt is when the current provisioning window opened.
+	// +optional
+	WindowOpenedAt *metav1.Time `json:"windowOpenedAt,omitempty"`
+
+	// WindowExpiresAt is when the current provisioning window closes. No join
+	// token is issued or redeemed after it.
+	// +optional
+	WindowExpiresAt *metav1.Time `json:"windowExpiresAt,omitempty"`
+
+	// TokenIssuedAt is when the provisioning server last issued a join token
+	// in this window.
+	// +optional
+	TokenIssuedAt *metav1.Time `json:"tokenIssuedAt,omitempty"`
+
+	// RedeemedAt is when the join token of this window was redeemed.
+	// +optional
+	RedeemedAt *metav1.Time `json:"redeemedAt,omitempty"`
+
+	// CertificateSigningRequest is the name of the CertificateSigningRequest
+	// created when the join token was redeemed.
+	// +optional
+	CertificateSigningRequest string `json:"certificateSigningRequest,omitempty"`
+}
+
+// PendingEnrollmentGrant names the enrollment certificate request for which
+// the CSR approver recorded status.enrolledProvisioningGeneration before it
+// approved the request.
+type PendingEnrollmentGrant struct {
+	// CertificateSigningRequest is the name of the request.
+	// +required
+	// +kubebuilder:validation:MaxLength=253
+	CertificateSigningRequest string `json:"certificateSigningRequest"`
+	// UID is the UID of the request.
+	// +required
+	// +kubebuilder:validation:MaxLength=128
+	UID string `json:"uid"`
+	// ProvisioningGeneration is the generation recorded for the request.
+	// +required
+	ProvisioningGeneration int64 `json:"provisioningGeneration"`
+	// PreviousEnrolledProvisioningGeneration is
+	// status.enrolledProvisioningGeneration before it was recorded for the
+	// request; it is set back to it if the request is denied.
+	// +optional
+	PreviousEnrolledProvisioningGeneration int64 `json:"previousEnrolledProvisioningGeneration,omitempty"`
+}
+
+// PendingSwitchConfig describes a SwitchConfig revision that waits for its
+// rollout batch.
+type PendingSwitchConfig struct {
+	// Revision is the held revision.
+	// +required
+	// +kubebuilder:validation:MaxLength=64
+	Revision string `json:"revision"`
+	// Fabric is the Fabric whose rollout holds it.
+	// +required
+	// +kubebuilder:validation:MaxLength=253
+	Fabric string `json:"fabric"`
+	// Since is when the compiler first held this revision.
+	// +required
+	Since metav1.Time `json:"since"`
+}
+
 // SwitchStatus defines the observed state of Switch.
 type SwitchStatus struct {
 	// State represents the high-level state of the Switch.
@@ -228,6 +464,73 @@ type SwitchStatus struct {
 	// SKU is the stock keeping unit of this switch.
 	SKU string `json:"sku,omitempty"`
 
+	// SwitchConfigGeneration is the generation of the switch's SwitchConfig.
+	// It is written only while SwitchConfig delivery is enabled.
+	// +optional
+	SwitchConfigGeneration int64 `json:"switchConfigGeneration,omitempty"`
+
+	// AppliedSwitchConfigGeneration is the last SwitchConfig generation the
+	// switch applied completely. It is written only while SwitchConfig
+	// delivery is enabled.
+	// +optional
+	AppliedSwitchConfigGeneration int64 `json:"appliedSwitchConfigGeneration,omitempty"`
+
+	// SwitchConfigRevision is the revision of the spec of the switch's
+	// SwitchConfig: a hash the staged rollout uses to track releases. It is
+	// written only while the switch belongs to a Fabric with spec.rollout and
+	// the manager runs with --switchconfig-staged-rollout.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	SwitchConfigRevision string `json:"switchConfigRevision,omitempty"`
+
+	// SwitchConfigInputs is a digest of the inputs the compiler last
+	// compiled for this switch (its device objects and the schema version),
+	// whether it wrote the result or holds it as pendingSwitchConfig. The
+	// staged rollout compares it with the digest of the current inputs to
+	// tell a switch the compiler has not reached yet from one without a
+	// change. It is written only while switchConfigRevision is.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	SwitchConfigInputs string `json:"switchConfigInputs,omitempty"`
+
+	// PendingSwitchConfig is set while the compiler holds back a newer
+	// revision of the switch's SwitchConfig until the switch's batch of the
+	// Fabric's staged rollout is released. The switch keeps its current
+	// SwitchConfig meanwhile.
+	// +optional
+	PendingSwitchConfig *PendingSwitchConfig `json:"pendingSwitchConfig,omitempty"`
+
+	// Enrollment reports the provisioning window and enrollment of the
+	// current provisioning generation. It is written only while enrollment
+	// is enabled.
+	// +optional
+	Enrollment *SwitchEnrollmentStatus `json:"enrollment,omitempty"`
+
+	// EnrolledProvisioningGeneration is the provisioning generation whose
+	// enrollment certificate request was approved, by the manager's approver
+	// or by an operator. While it equals spec.provisioningGeneration, the
+	// manager grants the identity switch:<name>:<generation> access to the
+	// switch's own objects in sonic-switches. Bumping
+	// spec.provisioningGeneration or deleting the Switch removes that access.
+	// It is written only while the CSR approver is enabled.
+	// +optional
+	EnrolledProvisioningGeneration int64 `json:"enrolledProvisioningGeneration,omitempty"`
+
+	// PendingEnrollmentGrant is set while enrolledProvisioningGeneration was
+	// recorded for an enrollment certificate request that is not approved
+	// yet: the approver records it, and writes the identity's access, just
+	// before it approves the request. If the request is denied, fails or is
+	// deleted before a certificate was issued for it (the approver restarted
+	// in between and the request no longer passes its checks, someone else
+	// denied or deleted it, or the signer failed it after its approval),
+	// enrolledProvisioningGeneration is set back, so that it never names a
+	// generation for which no certificate was issued. It is removed once the
+	// request is approved, denied, failed or deleted; a request for which a
+	// certificate was issued keeps the generation. It is written only while
+	// the CSR approver is enabled.
+	// +optional
+	PendingEnrollmentGrant *PendingEnrollmentGrant `json:"pendingEnrollmentGrant,omitempty"`
+
 	// The status of each condition is one of True, False, or Unknown.
 	// +listType=map
 	// +listMapKey=type
@@ -246,8 +549,14 @@ type SwitchStatus struct {
 // +kubebuilder:printcolumn:name="Hostname",type=string,JSONPath=`.spec.hostname`,priority=1
 // +kubebuilder:printcolumn:name="ZTPSource",type=string,JSONPath=`.spec.ztp.sourceAddress`,priority=1
 // +kubebuilder:printcolumn:name="NextBoot",type=string,JSONPath=`.spec.nextBootMode`,priority=1
+// +kubebuilder:printcolumn:name="Config",type=integer,JSONPath=`.status.switchConfigGeneration`
+// +kubebuilder:printcolumn:name="Applied",type=integer,JSONPath=`.status.appliedSwitchConfigGeneration`
+// +kubebuilder:printcolumn:name="Pending",type=string,JSONPath=`.status.pendingSwitchConfig.revision`
+// +kubebuilder:printcolumn:name="Fabric",type=string,JSONPath=`.metadata.labels.sonic\.k8c\.io/fabric`,priority=1
+// +kubebuilder:printcolumn:name="ProvGen",type=integer,JSONPath=`.spec.provisioningGeneration`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:ac:generate=false
+// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value().?spec.?provisioningGeneration.orValue(0) == self.?spec.?provisioningGeneration.orValue(0)) || self.?spec.?provisioningGeneration.orValue(0) == 0 || size(self.metadata.name) + size(string(self.spec.provisioningGeneration)) <= 43",optionalOldSelf=true,message="the switch identity switch:<name>:<tag>:<provisioningGeneration> must fit the 64 characters of a certificate common name: metadata.name and the digits of spec.provisioningGeneration may have at most 43 characters together (42 for generations 1 to 9)"
 // Switch is the Schema for the switch API
 type Switch struct {
 	metav1.TypeMeta `json:",inline"`

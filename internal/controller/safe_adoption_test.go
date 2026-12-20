@@ -11,10 +11,10 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	api "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	agentclient "github.com/ironcore-dev/sonic-operator/internal/agent/agent_client/client"
-	agenterrors "github.com/ironcore-dev/sonic-operator/internal/agent/errors"
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	agentclient "github.com/kubermatic-labs/sonic-operator/internal/agent/agent_client/client"
+	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -25,7 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
-const manageAdminAnnotation = "sonic.networking.metal.ironcore.dev/manage-admin-state"
+const manageAdminAnnotation = "sonic.k8c.io/manage-admin-state"
 
 type adoptionAgent struct {
 	agentclient.SwitchAgentClient
@@ -514,5 +514,33 @@ func TestSafeAdoptionAgentConstructionFailure(t *testing.T) {
 				t.Fatal("factory failure discarded last-known inventory")
 			}
 		})
+	}
+}
+
+// With SwitchConfig delivery the managed admin state is written inside the
+// generation, never by the SwitchInterface reconciler (#146).
+func TestSafeAdoptionAdminIsNotWrittenWithDelivery(t *testing.T) {
+	t.Parallel()
+	s, i, a, scheme := adoptionFixture(t)
+	i.Annotations = map[string]string{manageAdminAnnotation: "true"}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(i).WithObjects(s, i).Build()
+	r := &SwitchInterfaceReconciler{Client: c, Scheme: scheme, DeliverThroughSwitchConfig: true, NewAgentClient: func(context.Context, client.Reader, *corev1.LocalObjectReference, string) (agentclient.SwitchAgentClient, error) {
+		return a, nil
+	}}
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(i)}
+	for range 3 {
+		if _, err := r.Reconcile(t.Context(), request); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(a.writes) != 0 {
+		t.Fatalf("the admin state was written outside the generation: %d writes", len(a.writes))
+	}
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(i), i); err != nil {
+		t.Fatal(err)
+	}
+	condition := meta.FindStatusCondition(i.Status.Conditions, "AdminPersistenceReady")
+	if condition == nil || condition.Status != metav1.ConditionUnknown || condition.Reason != interfaceReasonAdminDelivered || !i.Status.AdminStateManaged {
+		t.Fatalf("AdminPersistenceReady = %+v, managed %v", condition, i.Status.AdminStateManaged)
 	}
 }

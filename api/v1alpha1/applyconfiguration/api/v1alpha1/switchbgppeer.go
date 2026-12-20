@@ -6,8 +6,8 @@
 package v1alpha1
 
 import (
-	apiv1alpha1 "github.com/ironcore-dev/sonic-operator/api/v1alpha1"
-	internal "github.com/ironcore-dev/sonic-operator/api/v1alpha1/applyconfiguration/internal"
+	apiv1alpha1 "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	internal "github.com/kubermatic-labs/sonic-operator/api/v1alpha1/applyconfiguration/internal"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	types "k8s.io/apimachinery/pkg/types"
 	managedfields "k8s.io/apimachinery/pkg/util/managedfields"
@@ -29,7 +29,7 @@ func SwitchBGPPeer(name string) *SwitchBGPPeerApplyConfiguration {
 	b := &SwitchBGPPeerApplyConfiguration{}
 	b.WithName(name)
 	b.WithKind("SwitchBGPPeer")
-	b.WithAPIVersion("sonic.networking.metal.ironcore.dev/v1alpha1")
+	b.WithAPIVersion("sonic.k8c.io/v1alpha1")
 	return b
 }
 
@@ -42,14 +42,14 @@ func SwitchBGPPeer(name string) *SwitchBGPPeerApplyConfiguration {
 // applied if another fieldManager has updated or force applied any of the previously applied fields.
 func ExtractSwitchBGPPeerFrom(switchBGPPeer *apiv1alpha1.SwitchBGPPeer, fieldManager string, subresource string) (*SwitchBGPPeerApplyConfiguration, error) {
 	b := &SwitchBGPPeerApplyConfiguration{}
-	err := managedfields.ExtractInto(switchBGPPeer, internal.Parser().Type("com.github.ironcore-dev.sonic-operator.api.v1alpha1.SwitchBGPPeer"), fieldManager, b, subresource)
+	err := managedfields.ExtractInto(switchBGPPeer, internal.Parser().Type("com.github.kubermatic-labs.sonic-operator.api.v1alpha1.SwitchBGPPeer"), fieldManager, b, subresource)
 	if err != nil {
 		return nil, err
 	}
 	b.WithName(switchBGPPeer.Name)
 
 	b.WithKind("SwitchBGPPeer")
-	b.WithAPIVersion("sonic.networking.metal.ironcore.dev/v1alpha1")
+	b.WithAPIVersion("sonic.k8c.io/v1alpha1")
 	return b, nil
 }
 

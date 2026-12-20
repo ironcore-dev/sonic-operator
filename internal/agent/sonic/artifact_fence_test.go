@@ -4,13 +4,16 @@ package sonic
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	agent "github.com/ironcore-dev/sonic-operator/internal/agent/types"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/artifactstate"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
+	agent "github.com/kubermatic-labs/sonic-operator/internal/agent/types"
 	"golang.org/x/sys/unix"
 )
 
@@ -78,5 +81,70 @@ func TestArtifactFenceWaitHonorsCancellation(t *testing.T) {
 		m.configMutex.Unlock()
 		<-done
 		t.Fatal("artifact writer lock ignored cancellation")
+	}
+}
+
+// fenceTxnGroup is a table group that holds nothing, for a transaction
+// journal with an entry in flight.
+type fenceTxnGroup struct{}
+
+func (fenceTxnGroup) Name() string                             { return NetworkTableGroup }
+func (fenceTxnGroup) Deadline() time.Duration                  { return 0 }
+func (fenceTxnGroup) Snapshot(context.Context) ([]byte, error) { return []byte("{}"), nil }
+func (fenceTxnGroup) Persist(context.Context) error            { return nil }
+func (fenceTxnGroup) Restore(context.Context, []byte) error    { return nil }
+
+type fenceClock struct{}
+
+func (fenceClock) Now() (txn.BootTime, error) { return txn.BootTime{ID: "boot", Seconds: 100}, nil }
+
+// An artifact operation must not start while a SwitchConfig transaction is
+// in flight: its reservation would refuse the next entry of the generation
+// and roll the generation back (#135).
+func TestArtifactFenceWaitsForTheTransactionInFlight(t *testing.T) {
+	m := &SonicAgent{journalDir: t.TempDir(), breakoutJournalDir: t.TempDir(), networkJournalDir: t.TempDir()}
+	txnDir := filepath.Join(t.TempDir(), "txn")
+	for _, dir := range []string{m.journalDir, m.breakoutJournalDir, m.networkJournalDir} {
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".lock"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(txnDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f := &ArtifactWriterFence{agent: m, transactionDir: txnDir}
+	engine, err := txn.Open(txnDir, []txn.Group{fenceTxnGroup{}}, txn.Options{Clock: fenceClock{}, ConfirmSettle: -1, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Recover(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	if err := f.WithMutation(t.Context(), func() error { called = true; return nil }); err != nil || !called {
+		t.Fatalf("no transaction in flight: %v", err)
+	}
+	plan := txn.Plan{
+		Generation: txn.Generation{UID: "sc", Number: 1, Digest: strings.Repeat("0", 64)},
+		Groups:     []string{NetworkTableGroup},
+		Apply:      func(context.Context) error { return nil },
+		Verify:     func(context.Context) error { return nil },
+	}
+	if r, err := engine.Apply(t.Context(), plan, "c1"); err != nil || r.Outcome != txn.OutcomeAwaitingConfirmation {
+		t.Fatalf("%+v %v", r, err)
+	}
+	called = false
+	err = f.WithMutation(t.Context(), func() error { called = true; return nil })
+	if !errors.Is(err, artifactstate.ErrForeignPending) || called {
+		t.Fatalf("artifact mutation ran while a transaction was in flight: %v", err)
+	}
+	if r, err := engine.Apply(t.Context(), plan, "c2"); err != nil || r.Outcome != txn.OutcomeApplied {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if err := f.WithMutation(t.Context(), func() error { called = true; return nil }); err != nil || !called {
+		t.Fatalf("confirmed transaction still blocks: %v", err)
 	}
 }
