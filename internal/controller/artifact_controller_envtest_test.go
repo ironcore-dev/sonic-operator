@@ -183,6 +183,7 @@ var _ = Describe("SwitchArtifact staging gates", func() {
 	}
 	// reconcile runs the artifact controller once and returns the operations
 	// it sent to the switch and the Ready condition.
+	var lastResult ctrl.Result
 	reconcile := func(a *api.SwitchArtifact) ([]string, *metav1.Condition, error) {
 		GinkgoHelper()
 		calls := []string{}
@@ -190,7 +191,8 @@ var _ = Describe("SwitchArtifact staging gates", func() {
 			f := &gateAgentFake{calls: &calls, sws: switches, sw: sw.Name}
 			return f, f, nil
 		}}
-		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(a)})
+		var err error
+		lastResult, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(a)})
 		got := &api.SwitchArtifact{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(a), got)).To(Succeed())
 		return calls, meta.FindStatusCondition(got.Status.Conditions, "Ready"), err
@@ -313,9 +315,18 @@ var _ = Describe("SwitchArtifact staging gates", func() {
 		bind(two)
 		calls, ready, err := reconcile(two)
 		Expect(calls).NotTo(ContainElement("stage"))
-		Expect(err).To(HaveOccurred())
+		// A refusal in the status, retried slowly: not a reconcile error,
+		// which would only be logged and retried with backoff.
+		Expect(err).NotTo(HaveOccurred())
+		Expect(lastResult.RequeueAfter).To(Equal(artifactTLSSharedRetry))
+		Expect(lastResult.RequeueAfter).To(BeNumerically(">=", time.Minute))
+		Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+		Expect(ready.Reason).To(Equal(artifactReasonTLSSecretShared))
 		Expect(ready.Message).To(ContainSubstring("agent TLS Secret " + ns + "/" + tls.Name))
 		Expect(ready.Message).To(ContainSubstring(ns + "/ag-d-one"))
+		got := &api.SwitchArtifact{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(two), got)).To(Succeed())
+		Expect(switchReports(got)).To(ContainSubstring("agent TLS Secret "+ns+"/"+tls.Name), "a rollout reports the refusal in its status")
 
 		// Without the other declaration it stages.
 		Expect(k8sClient.Delete(ctx, one)).To(Succeed())

@@ -638,26 +638,34 @@ func TestArtifactRolloutWaitsForSwitchArtifactWithoutSwitch(t *testing.T) {
 }
 
 // #211 item 9: the switch's refusal, not only the deadline, is in the status.
+// A shared agent TLS Secret is reported the same way.
 func TestArtifactRolloutReportsTheRefusalOfTheSwitch(t *testing.T) {
-	ro := newRollout(rolloutTemplate(binA))
-	l := newRolloutLab(t, ro, rolloutSwitch("sw-1", nil), rolloutSwitch("sw-2", nil))
-	l.step()
-	c := l.children()["sw-1"]
-	c.Status.ObservedGeneration = c.Generation
-	c.Status.RecoveryPhase = "Unknown"
-	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: "Blocked", Message: "removing owned artifact slots is unsupported", ObservedGeneration: c.Generation})
-	if err := l.c.Status().Update(context.Background(), c); err != nil {
-		t.Fatal(err)
-	}
-	got := l.step()
-	if !strings.Contains(got.Status.Message, "removing owned artifact slots is unsupported") {
-		t.Fatalf("batch message %q does not carry the refusal", got.Status.Message)
-	}
-	l.now = l.now.Add(time.Hour)
-	got = l.step()
-	expectPhase(t, got, api.ArtifactRolloutPaused, api.ArtifactRolloutReasonDeadlineExceeded)
-	if !strings.Contains(got.Status.Message, "removing owned artifact slots is unsupported") {
-		t.Fatalf("deadline message %q does not carry the refusal", got.Status.Message)
+	for _, tc := range []struct{ reason, message string }{
+		{"Blocked", "removing owned artifact slots is unsupported"},
+		{artifactReasonTLSSecretShared, "agent TLS Secret ns/tls is also declared for switch sw-2 by SwitchArtifact ns/other; each switch needs its own TLS pair"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			ro := newRollout(rolloutTemplate(binA))
+			l := newRolloutLab(t, ro, rolloutSwitch("sw-1", nil), rolloutSwitch("sw-2", nil))
+			l.step()
+			c := l.children()["sw-1"]
+			c.Status.ObservedGeneration = c.Generation
+			c.Status.RecoveryPhase = "Unknown"
+			meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: tc.reason, Message: tc.message, ObservedGeneration: c.Generation})
+			if err := l.c.Status().Update(context.Background(), c); err != nil {
+				t.Fatal(err)
+			}
+			got := l.step()
+			if !strings.Contains(got.Status.Message, tc.message) {
+				t.Fatalf("batch message %q does not carry the refusal", got.Status.Message)
+			}
+			l.now = l.now.Add(time.Hour)
+			got = l.step()
+			expectPhase(t, got, api.ArtifactRolloutPaused, api.ArtifactRolloutReasonDeadlineExceeded)
+			if !strings.Contains(got.Status.Message, tc.message) {
+				t.Fatalf("deadline message %q does not carry the refusal", got.Status.Message)
+			}
+		})
 	}
 }
 

@@ -209,7 +209,7 @@ func switchReports(a *api.SwitchArtifact) string {
 	if c == nil || c.Status == metav1.ConditionTrue || c.ObservedGeneration != a.Generation || c.Message == "" {
 		return ""
 	}
-	if c.Reason != "Blocked" && c.Reason != networkReasonSwitchletRefusesPush && c.Reason != artifactReasonWaitingForGroup {
+	if c.Reason != "Blocked" && c.Reason != networkReasonSwitchletRefusesPush && c.Reason != artifactReasonWaitingForGroup && c.Reason != artifactReasonTLSSecretShared {
 		return ""
 	}
 	return c.Message

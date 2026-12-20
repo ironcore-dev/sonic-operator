@@ -53,6 +53,16 @@ type ArtifactReconciler struct {
 // changing its switch (see artifactGroupWait).
 const artifactReasonWaitingForGroup = "WaitingForGroup"
 
+// artifactReasonTLSSecretShared is the reason of the Ready condition of a
+// SwitchArtifact that is not staged because a SwitchArtifact of another
+// switch declares the same agent TLS Secret (see artifactTLSShared).
+const artifactReasonTLSSecretShared = "TLSSecretShared"
+
+// artifactTLSSharedRetry is how often a SwitchArtifact refused for a shared
+// agent TLS Secret is checked again. An edit of the SwitchArtifact itself is
+// seen at once; the other declaration changing or going away is not watched.
+const artifactTLSSharedRetry = time.Minute
+
 // artifactStagingGate serializes the gate checks of the workers of this
 // manager, and guards artifactMarked.
 var artifactStagingGate sync.Mutex
@@ -73,6 +83,14 @@ var artifactMarked = map[types.UID]bool{}
 type artifactGroupWait struct{ why string }
 
 func (e *artifactGroupWait) Error() string { return e.why }
+
+// artifactTLSShared is the refusal of a SwitchArtifact whose agent TLS Secret
+// a SwitchArtifact of another switch also declares. It needs a change of
+// either declaration, so it is reported in the status and retried slowly,
+// not returned as a reconcile error.
+type artifactTLSShared struct{ why string }
+
+func (e *artifactTLSShared) Error() string { return e.why }
 
 func (r *ArtifactReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).For(&api.SwitchArtifact{}).
@@ -118,7 +136,14 @@ func (r *ArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 			obj.Status.RecoveryPhase = "Unknown"
 			obj.Status.ConfigurationVerified, obj.Status.RuntimeVerified, obj.Status.PersistenceVerified = false, false, false
 		}
-		ready := !isRefusal && retErr == nil && obj.Spec.ManagementPolicy == "Manage" && obj.Status.ConfigurationVerified && obj.Status.RuntimeVerified && obj.Status.PersistenceVerified && obj.Status.RecoveryPhase == "Confirmed"
+		var shared *artifactTLSShared
+		tlsShared := errors.As(retErr, &shared)
+		if tlsShared {
+			// A refusal until either declaration changes: reported on
+			// Ready, and checked again slowly, without error backoff.
+			retErr, result = nil, ctrl.Result{RequeueAfter: artifactTLSSharedRetry}
+		}
+		ready := !isRefusal && !tlsShared && retErr == nil && obj.Spec.ManagementPolicy == "Manage" && obj.Status.ConfigurationVerified && obj.Status.RuntimeVerified && obj.Status.PersistenceVerified && obj.Status.RecoveryPhase == "Confirmed"
 		for _, c := range []struct {
 			name string
 			ok   bool
@@ -132,6 +157,8 @@ func (r *ArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 				reason, message = networkReasonSwitchletRefusesPush, truncateMessage(refused)
 			} else if waiting {
 				reason, message = artifactReasonWaitingForGroup, truncateMessage(wait.why)
+			} else if tlsShared && !c.ok {
+				reason, message = artifactReasonTLSSecretShared, truncateMessage(shared.why)
 			} else if retErr != nil {
 				reason, message = "Blocked", artifactBlockedMessage(retErr)
 			} else if c.ok {
@@ -403,7 +430,7 @@ func (r *ArtifactReconciler) checkAgentTLSUnique(ctx context.Context, obj *api.S
 				if _, same := mine[key]; !same && !mapHasValue(mine, uid) {
 					continue
 				}
-				return fmt.Errorf("agent TLS Secret %s is also declared for switch %s by SwitchArtifact %s/%s; each switch needs its own TLS pair", key, other.Spec.SwitchName, other.Namespace, other.Name)
+				return &artifactTLSShared{why: fmt.Sprintf("agent TLS Secret %s is also declared for switch %s by SwitchArtifact %s/%s; each switch needs its own TLS pair", key, other.Spec.SwitchName, other.Namespace, other.Name)}
 			}
 		}
 	}
