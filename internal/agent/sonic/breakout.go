@@ -161,7 +161,8 @@ func (m *SonicAgent) ReconcilePortBreakout(ctx context.Context, request *agent.P
 	m.configMutex.Lock()
 	defer m.configMutex.Unlock()
 	// A rollback restores the dirty flag of before the transition, so that
-	// an earlier failed save stays reported.
+	// an earlier failed save stays reported. The record journals it: a
+	// rollback that needs another attempt finds the flag the failed one set.
 	wasDirty := m.configDirty
 	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
@@ -297,7 +298,8 @@ func (m *SonicAgent) ReconcilePortBreakout(ctx context.Context, request *agent.P
 		phase = breakoutPhaseApplying
 	}
 	defaultsBefore := breakoutDefaultScope(db, p)
-	record = &breakoutRecord{Version: breakoutRecordVersion, Request: r, Platform: *p, Before: before, Native: native, After: after, UnrelatedHash: breakoutUnrelatedHash(db, p), Pending: true, NativeSucceeded: !transition, Phase: phase, Defaults: defaults, DefaultsBefore: defaultsBefore}
+	dirtyBefore := wasDirty
+	record = &breakoutRecord{Version: breakoutRecordVersion, Request: r, Platform: *p, Before: before, Native: native, After: after, UnrelatedHash: breakoutUnrelatedHash(db, p), Pending: true, NativeSucceeded: !transition, Phase: phase, Defaults: defaults, DefaultsBefore: defaultsBefore, WasDirty: &dirtyBefore}
 	if len(oids) > 0 {
 		record.OIDs = oids
 	}
@@ -484,8 +486,10 @@ func (m *SonicAgent) finishBreakout(ctx context.Context, j *vlanAuthorityJournal
 		return fail("configuration changed during save; breakout remains pending")
 	}
 	r.Pending = false
+	wasDirty := r.WasDirty
+	r.WasDirty = nil
 	if err := storeBreakoutRecord(j, r); err != nil {
-		r.Pending = true
+		r.Pending, r.WasDirty = true, wasDirty
 		return fail("save acknowledged but journal completion durability uncertain; retry verification")
 	}
 	m.configDirty = false
