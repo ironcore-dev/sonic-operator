@@ -14,11 +14,13 @@ import (
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
 	"github.com/kubermatic-labs/sonic-operator/internal/artifact"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -36,6 +38,18 @@ type ArtifactRolloutReconciler struct {
 	client.Client
 	APIReader client.Reader
 	Now       func() time.Time
+	// Recorder reports status writes the API server rejects. Optional.
+	Recorder events.EventRecorder
+}
+
+// statusRejected emits an Event when the API server refuses a status write as
+// invalid. On API servers without CRD validation ratcheting, a rollout stored
+// before a schema rule it breaks (an empty spineSelector) has every status
+// write rejected, so the status cannot show why.
+func (r *ArtifactRolloutReconciler) statusRejected(ro *api.SwitchArtifactRollout, err error) {
+	if err != nil && apierrors.IsInvalid(err) && r.Recorder != nil {
+		r.Recorder.Eventf(ro, nil, corev1.EventTypeWarning, "StatusRejected", "UpdateStatus", "the API server rejected the status: %s. Fix the spec (for example an empty spineSelector) so that it passes the current schema", truncateMessage(err.Error()))
+	}
 }
 
 // +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchartifactrollouts,verbs=get;list;watch
@@ -43,6 +57,7 @@ type ArtifactRolloutReconciler struct {
 // +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchartifacts,verbs=get;list;watch;create;update
 // +kubebuilder:rbac:groups=sonic.k8c.io,resources=switches,verbs=get;list;watch
 // +kubebuilder:rbac:groups=sonic.k8c.io,resources=switchmlags,verbs=get;list;watch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 const (
 	artifactRolloutPoll     = 15 * time.Second
@@ -212,7 +227,7 @@ func (in *artifactRolloutInput) describe(list []api.SwitchArtifactRolloutRelease
 			p += " (left the selection; waited for until it settles)"
 		}
 		if in.deleted(r) {
-			p += " (SwitchArtifact " + in.rollout.Namespace + "/" + r.Artifact + " was deleted while its candidate may be in flight; waited for until the progress deadline)"
+			p += " (SwitchArtifact " + in.rollout.Namespace + "/" + r.Artifact + " was deleted while its candidate may be in flight; its groups are held until spec.resume)"
 		} else if r.Message != "" && r.Reason == "" {
 			p += " (last write error: " + r.Message + ")"
 		}
@@ -333,6 +348,15 @@ func stepArtifactRollout(in *artifactRolloutInput, prev api.SwitchArtifactRollou
 			st.Stalled = appendBounded(st.Stalled, r)
 		}
 		st.Batch = nil
+		// The resume acknowledges the releases whose SwitchArtifact was
+		// deleted in flight: they are no longer waited for.
+		kept := st.Stalled[:0:0]
+		for _, r := range st.Stalled {
+			if !in.deleted(r) {
+				kept = append(kept, r)
+			}
+		}
+		st.Stalled = kept
 	}
 
 	// Failures stay recorded until the switch leaves or gets another
@@ -372,6 +396,12 @@ func stepArtifactRollout(in *artifactRolloutInput, prev api.SwitchArtifactRollou
 	// is kept until its SwitchArtifact settles: it may still be changing.
 	stalled := st.Stalled[:0:0]
 	for _, r := range st.Stalled {
+		if in.deleted(r) {
+			// Deleted in flight: nothing reports when the switch settles,
+			// so it is waited for until spec.resume.
+			stalled = append(stalled, r)
+			continue
+		}
 		if !written(r) || artifactConfirmed(in.children[r.Switch]) {
 			continue
 		}
@@ -391,11 +421,13 @@ func stepArtifactRollout(in *artifactRolloutInput, prev api.SwitchArtifactRollou
 	for _, r := range st.Batch {
 		if in.deleted(r) {
 			// Written and then deleted: the switch may still run the
-			// candidate, and the supervisor rolls it back only at its own
-			// deadline. Waited for until the progress deadline, never
-			// recreated (a new SwitchArtifact has a UID the switch refuses).
+			// candidate, and nothing reports when it settles. Waited for in
+			// the batch until the progress deadline, then in status.stalled
+			// until spec.resume; never recreated (a new SwitchArtifact has a
+			// UID the switch refuses).
 			if pastDeadline {
 				deleted = append(deleted, r)
+				st.Stalled = appendBounded(st.Stalled, r)
 				continue
 			}
 			batch = append(batch, r)
@@ -453,7 +485,7 @@ func stepArtifactRollout(in *artifactRolloutInput, prev api.SwitchArtifactRollou
 		sticky = true
 	}
 	if len(deleted) > 0 {
-		pauseArtifactRollout(&st, sticky, api.ArtifactRolloutReasonDeadlineExceeded, fmt.Sprintf("not confirmed within %s: %s. Check the switches, then set spec.resume to continue", in.deadline(), in.describe(deleted)))
+		pauseArtifactRollout(&st, sticky, api.ArtifactRolloutReasonDeadlineExceeded, fmt.Sprintf("not confirmed within %s: %s. Check that the switches settled (confirmed or rolled back), then set spec.resume to continue", in.deadline(), in.describe(deleted)))
 		sticky = true
 	}
 	if len(unwritten) > 0 {
@@ -502,7 +534,8 @@ func stepArtifactRollout(in *artifactRolloutInput, prev api.SwitchArtifactRollou
 			// stalled until it is confirmed or rolls back.
 			rev := in.childRevision(sw)
 			if !inBatch[sw] && findRelease(st.Stalled, sw, rev) < 0 && findRelease(st.Failed, sw, rev) < 0 {
-				st.Stalled = appendBounded(st.Stalled, api.SwitchArtifactRolloutRelease{Switch: sw, Artifact: c.Name, Revision: rev, Written: true})
+				st.Stalled = appendBounded(st.Stalled, api.SwitchArtifactRolloutRelease{Switch: sw, Artifact: c.Name, Revision: rev, Written: true,
+					Spine: c.Annotations[api.SwitchArtifactSpineAnnotation] == "true", MLAGGroup: c.Annotations[api.SwitchArtifactMLAGGroupAnnotation]})
 			}
 			continue
 		}
@@ -579,7 +612,7 @@ func stepArtifactRollout(in *artifactRolloutInput, prev api.SwitchArtifactRollou
 		} else {
 			name, _ = artifactRolloutChildName(in.rollout.Name, sw)
 		}
-		release = append(release, api.SwitchArtifactRolloutRelease{Switch: sw, Artifact: name, Revision: in.revision})
+		release = append(release, api.SwitchArtifactRolloutRelease{Switch: sw, Artifact: name, Revision: in.revision, Spine: in.selectorSpine[sw], MLAGGroup: in.mlagGroup(sw)})
 	}
 	if len(release) == 0 {
 		reason, parts := api.ArtifactRolloutReasonBlocked, blocked
@@ -656,6 +689,7 @@ func (r *ArtifactRolloutReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		// outdated status fail instead of overwriting a newer one. The batch is
 		// recorded before any SwitchArtifact is written.
 		if err := r.Status().Update(ctx, ro); err != nil {
+			r.statusRejected(ro, err)
 			if apierrors.IsConflict(err) {
 				return ctrl.Result{Requeue: true}, nil
 			}
@@ -681,7 +715,7 @@ func (r *ArtifactRolloutReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 					msg = msg[:1021] + "..."
 				}
 				ro.Status.Batch[i].Message = msg
-				_ = r.Status().Update(ctx, ro)
+				r.statusRejected(ro, r.Status().Update(ctx, ro))
 			}
 			return ctrl.Result{}, err
 		}
@@ -717,6 +751,7 @@ func (r *ArtifactRolloutReconciler) recordInvalid(ctx context.Context, ro *api.S
 	}
 	ro.Status = *st
 	if err := r.Status().Update(ctx, ro); err != nil && !apierrors.IsConflict(err) {
+		r.statusRejected(ro, err)
 		return fmt.Errorf("update SwitchArtifactRollout status: %w", err)
 	}
 	return nil
@@ -744,6 +779,7 @@ func (r *ArtifactRolloutReconciler) recordRefused(ctx context.Context, ro *api.S
 		pauseArtifactRollout(st, wasSticky, api.ArtifactRolloutReasonFailed, strings.Join(msgs, "; ")+". Fix the template or set spec.resume to continue")
 	}
 	if err := r.Status().Update(ctx, ro); err != nil && !apierrors.IsConflict(err) {
+		r.statusRejected(ro, err)
 		return fmt.Errorf("update SwitchArtifactRollout status: %w", err)
 	}
 	return nil
@@ -812,7 +848,7 @@ func (r *ArtifactRolloutReconciler) input(ctx context.Context, ro *api.SwitchArt
 	// changes on other switches. The SwitchArtifacts too: the claim check
 	// of the ArtifactReconciler reads them so, and a SwitchArtifact created
 	// by the last step must not be created twice.
-	if in.artifactGroups, err = readArtifactGroups(ctx, r.reader(), in.now, ro); err != nil {
+	if in.artifactGroups, err = readArtifactGroups(ctx, r.reader(), ro); err != nil {
 		return nil, err
 	}
 	for i := range in.switches {
@@ -896,7 +932,7 @@ type artifactGroups struct {
 // the rollout that asks: its spineSelector must be valid.
 //
 //nolint:gocyclo // One read of each kind; the rules are documented inline.
-func readArtifactGroups(ctx context.Context, reader client.Reader, now time.Time, own *api.SwitchArtifactRollout) (*artifactGroups, error) {
+func readArtifactGroups(ctx context.Context, reader client.Reader, own *api.SwitchArtifactRollout) (*artifactGroups, error) {
 	g := &artifactGroups{
 		artifacts: map[string][]*api.SwitchArtifact{}, names: map[string]bool{}, exists: map[string]bool{},
 		selectorSpine: map[string]bool{}, mlagPeers: map[string][]string{},
@@ -983,32 +1019,42 @@ func readArtifactGroups(ctx context.Context, reader client.Reader, now time.Time
 		if a.Annotations[api.SwitchArtifactSpineAnnotation] == "true" {
 			g.spine[sw] = true
 		}
-		if group := a.Annotations[api.SwitchArtifactMLAGGroupAnnotation]; group != "" {
-			members := strings.Split(group, ",")
-			for _, x := range members {
-				for _, y := range members {
-					if x != "" && y != "" && x != y {
-						g.peers[x] = append(g.peers[x], y)
-					}
-				}
-			}
-		}
+		g.addMLAGGroup(a.Annotations[api.SwitchArtifactMLAGGroupAnnotation])
 	}
 
-	// A written release whose SwitchArtifact is gone may still be in flight
-	// until its rollout's progress deadline.
+	// A written release whose SwitchArtifact is gone may still be in flight:
+	// nothing reports when its switch settles. It stays a member of the
+	// groups recorded with the release, whatever the selectors and
+	// SwitchMLAGs say now, until that rollout's spec.resume.
 	for i := range rollouts.Items {
 		o := &rollouts.Items[i]
-		if o.Status.BatchStartedAt == nil || !now.Before(o.Status.BatchStartedAt.Add(artifactRolloutDeadline(&o.Spec))) {
-			continue
-		}
-		for _, b := range o.Status.Batch {
-			if b.Written && !g.names[o.Namespace+"/"+b.Artifact] {
-				g.inflight[b.Switch] = fmt.Sprintf("SwitchArtifact %s/%s was deleted while rollout %s/%s waited for it; waited for until %s", o.Namespace, b.Artifact, o.Namespace, o.Name, o.Status.BatchStartedAt.Add(artifactRolloutDeadline(&o.Spec)).UTC().Format(time.RFC3339))
+		for _, b := range slices.Concat(o.Status.Batch, o.Status.Stalled) {
+			if !b.Written || g.names[o.Namespace+"/"+b.Artifact] {
+				continue
 			}
+			g.inflight[b.Switch] = fmt.Sprintf("SwitchArtifact %s/%s was deleted while rollout %s/%s waited for it, and its candidate may still be in flight; check the switch, then set spec.resume of that rollout", o.Namespace, b.Artifact, o.Namespace, o.Name)
+			if b.Spine {
+				g.spine[b.Switch] = true
+			}
+			g.addMLAGGroup(b.MLAGGroup)
 		}
 	}
 	return g, nil
+}
+
+// addMLAGGroup makes the switches of a recorded MLAG group peers.
+func (g *artifactGroups) addMLAGGroup(group string) {
+	if group == "" {
+		return
+	}
+	members := strings.Split(group, ",")
+	for _, x := range members {
+		for _, y := range members {
+			if x != "" && y != "" && x != y {
+				g.peers[x] = append(g.peers[x], y)
+			}
+		}
+	}
 }
 
 // mlagGroup is the value of the MLAG group annotation for a switch: the
@@ -1054,9 +1100,10 @@ func (g *artifactGroups) group(sw string) []string {
 // not, may still be changing. The switch's own SwitchArtifacts may be
 // changing: its new declaration changes nothing else. A SwitchArtifact of a
 // switch without a Switch holds back every group until it was last
-// confirmed or rolled back. yield, when set, lets a SwitchArtifact that
-// would hold back the change go first. It returns why the switch waits, or
-// "".
+// confirmed or rolled back. An Observe SwitchArtifact changes nothing on its
+// switch: it counts only while a Manage SwitchArtifact of the same switch is
+// changing too. yield, when set, lets a SwitchArtifact that would hold back
+// the change go first. It returns why the switch waits, or "".
 func (g *artifactGroups) waitFor(sw string, picked map[string]bool, yield func(*api.SwitchArtifact) bool) string {
 	for _, m := range g.group(sw) {
 		if picked[m] {
@@ -1065,20 +1112,57 @@ func (g *artifactGroups) waitFor(sw string, picked map[string]bool, yield func(*
 		if why := g.inflight[m]; why != "" {
 			return "waits for " + m + " (" + why + ")"
 		}
-		for _, a := range g.artifacts[m] {
-			key := a.Namespace + "/" + a.Name
-			if !g.exists[m] {
-				if !artifactLastSettled(a) {
-					return "waits for " + m + ": Switch " + m + " does not exist; delete the SwitchArtifact " + key + " once the device is gone"
-				}
-				continue
-			}
-			if artifactChanging(a) && (yield == nil || !yield(a)) {
-				return "waits for " + m + " (SwitchArtifact " + key + ") to be confirmed or rolled back"
-			}
+		if why := g.blocker(m, yield); why != "" {
+			return "waits for " + m + why
 		}
 	}
 	return ""
+}
+
+// blocker returns why the SwitchArtifacts of switch m hold back a change of
+// another member of its groups, or "".
+func (g *artifactGroups) blocker(m string, yield func(*api.SwitchArtifact) bool) string {
+	unsettled := func(a *api.SwitchArtifact) bool {
+		if !g.exists[m] {
+			return !artifactLastSettled(a)
+		}
+		return artifactChanging(a)
+	}
+	manageChanging := false
+	for _, a := range g.artifacts[m] {
+		if a.Spec.ManagementPolicy == "Manage" && unsettled(a) {
+			manageChanging = true
+		}
+	}
+	for _, a := range g.artifacts[m] {
+		key := a.Namespace + "/" + a.Name
+		observe := a.Spec.ManagementPolicy != "Manage"
+		if observe && !manageChanging || !unsettled(a) || yield != nil && yield(a) {
+			continue
+		}
+		switch {
+		case !g.exists[m]:
+			return ": Switch " + m + " does not exist; delete the SwitchArtifact " + key + " once the device is gone" + lastReported(a)
+		case observe:
+			return " (SwitchArtifact " + key + ": Observe declaration not running on the switch; set Manage or delete it)" + lastReported(a)
+		default:
+			return " (SwitchArtifact " + key + ") to be confirmed or rolled back" + lastReported(a)
+		}
+	}
+	return ""
+}
+
+// lastReported is the Ready condition the artifact controller last wrote for
+// the SwitchArtifact's current generation, for a gate message.
+func lastReported(a *api.SwitchArtifact) string {
+	c := meta.FindStatusCondition(a.Status.Conditions, "Ready")
+	if c == nil || c.ObservedGeneration != a.Generation || c.Reason == "" {
+		return ""
+	}
+	if c.Message == "" {
+		return "; it reports " + c.Reason
+	}
+	return "; it reports " + c.Reason + ": " + truncateMessage(c.Message)
 }
 
 func (r *ArtifactRolloutReconciler) SetupWithManager(mgr ctrl.Manager) error {

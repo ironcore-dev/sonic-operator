@@ -212,11 +212,20 @@ type SwitchArtifactRolloutRelease struct {
 	Message string `json:"message,omitempty"`
 	// Written is set, for a release in the batch, once the rollout has seen
 	// its SwitchArtifact carry it. A written release whose SwitchArtifact is
-	// deleted may still be in flight on the switch: it is waited for until
-	// the progress deadline, and no rollout or SwitchArtifact changes a
-	// switch of its group until then.
+	// deleted may still be in flight on the switch: it is waited for in the
+	// batch until the progress deadline and then in stalled until
+	// spec.resume, and until then no rollout or SwitchArtifact changes
+	// another member of its groups.
 	// +optional
 	Written bool `json:"written,omitempty"`
+	// Spine records that the switch was a spine when it was released.
+	// +optional
+	Spine bool `json:"spine,omitempty"`
+	// MLAGGroup records the switch and its MLAG peers, comma-separated in
+	// name order, when it was released.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	MLAGGroup string `json:"mlagGroup,omitempty"`
 }
 
 type SwitchArtifactRolloutStatus struct {

@@ -1642,7 +1642,9 @@ _Appears in:_
 | `identity` _string_ | Identity is, for a failure, the artifact identity the switch rolled<br />back (SwitchArtifact status.identity). |  | MaxLength: 64 <br /> |
 | `reason` _string_ | Reason is, for a failure, RolledBack or Rejected. |  | MaxLength: 64 <br /> |
 | `message` _string_ | Message is, for a failure, what the API server reported; for a release<br />in the batch that is not written yet, the last write error. |  | MaxLength: 1024 <br /> |
-| `written` _boolean_ | Written is set, for a release in the batch, once the rollout has seen<br />its SwitchArtifact carry it. A written release whose SwitchArtifact is<br />deleted may still be in flight on the switch: it is waited for until<br />the progress deadline, and no rollout or SwitchArtifact changes a<br />switch of its group until then. |  |  |
+| `written` _boolean_ | Written is set, for a release in the batch, once the rollout has seen<br />its SwitchArtifact carry it. A written release whose SwitchArtifact is<br />deleted may still be in flight on the switch: it is waited for in the<br />batch until the progress deadline and then in stalled until<br />spec.resume, and until then no rollout or SwitchArtifact changes<br />another member of its groups. |  |  |
+| `spine` _boolean_ | Spine records that the switch was a spine when it was released. |  |  |
+| `mlagGroup` _string_ | MLAGGroup records the switch and its MLAG peers, comma-separated in<br />name order, when it was released. |  | MaxLength: 1024 <br /> |
 
 
 #### SwitchArtifactRolloutSpec

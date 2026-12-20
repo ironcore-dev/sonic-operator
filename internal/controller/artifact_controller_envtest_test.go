@@ -6,6 +6,8 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -20,26 +22,57 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// gateSwitches is the state of the fake switches: what each staged, which
+// report their candidate as awaiting confirmation, and stage calls held
+// until a channel is closed.
+type gateSwitches struct {
+	mu       sync.Mutex
+	staged   map[string]string
+	awaiting map[string]bool
+	block    map[string]chan struct{}
+	entered  map[string]chan struct{}
+}
+
+func newGateSwitches() *gateSwitches {
+	return &gateSwitches{staged: map[string]string{}, awaiting: map[string]bool{}, block: map[string]chan struct{}{}, entered: map[string]chan struct{}{}}
+}
+
 // gateAgentFake is a switch whose candidates stay staged until confirmed.
 type gateAgentFake struct {
 	calls *[]string
-	// staged holds the identity each switch has staged.
-	staged map[string]string
-	sw     string
+	sws   *gateSwitches
+	sw    string
 }
 
 func (f *gateAgentFake) Artifact(_ context.Context, q artifact.Request) (*artifact.Result, error) {
 	*f.calls = append(*f.calls, q.Operation)
+	f.sws.mu.Lock()
+	defer f.sws.mu.Unlock()
 	switch q.Operation {
 	case "observe":
-		if id := f.staged[f.sw]; id != "" {
+		if id := f.sws.staged[f.sw]; id != "" {
+			if f.sws.awaiting[f.sw] {
+				return &artifact.Result{Phase: "AwaitingConfirmation", Identity: id, Token: "token", Configuration: true, Runtime: true}, nil
+			}
 			return &artifact.Result{Phase: "Staged", Identity: id}, nil
 		}
 		return &artifact.Result{Phase: "Unowned"}, nil
 	case "bootstrap":
 		return &artifact.Result{Phase: "Confirmed", Configuration: true, Runtime: true, Persistence: true}, nil
+	case "confirm":
+		f.sws.awaiting[f.sw] = false
+		return &artifact.Result{Phase: "Confirmed", Identity: q.Bundle.Identity(), Configuration: true, Runtime: true, Persistence: true}, nil
 	}
-	f.staged[f.sw] = q.Bundle.Identity()
+	if ch := f.sws.entered[f.sw]; ch != nil {
+		close(ch)
+		delete(f.sws.entered, f.sw)
+	}
+	if b := f.sws.block[f.sw]; b != nil {
+		f.sws.mu.Unlock()
+		<-b
+		f.sws.mu.Lock()
+	}
+	f.sws.staged[f.sw] = q.Bundle.Identity()
 	return &artifact.Result{Phase: "Staged", Identity: q.Bundle.Identity()}, nil
 }
 
@@ -62,10 +95,10 @@ var _ = Describe("SwitchArtifact staging gates", func() {
 	tlsCert, tlsKey := []byte("certificate-fixture"), []byte("private-key-fixture")
 	var source *corev1.ConfigMap
 	var tls *corev1.Secret
-	var staged map[string]string
+	var switches *gateSwitches
 
 	BeforeEach(func() {
-		staged = map[string]string{}
+		switches = newGateSwitches()
 		if err := k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil && !apierrors.IsAlreadyExists(err) {
 			Expect(err).NotTo(HaveOccurred())
 		}
@@ -135,7 +168,7 @@ var _ = Describe("SwitchArtifact staging gates", func() {
 		GinkgoHelper()
 		calls := []string{}
 		r := &ArtifactReconciler{Client: k8sClient, APIReader: k8sClient, AllowArtifacts: true, NewClient: func(_ context.Context, _ client.Reader, sw *api.Switch) (artifactRPC, io.Closer, error) {
-			f := &gateAgentFake{calls: &calls, staged: staged, sw: sw.Name}
+			f := &gateAgentFake{calls: &calls, sws: switches, sw: sw.Name}
 			return f, f, nil
 		}}
 		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(a)})
@@ -270,5 +303,78 @@ var _ = Describe("SwitchArtifact staging gates", func() {
 		calls, _, err = reconcile(two)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(calls).To(ContainElement("stage"))
+	})
+
+	// Review of #220, item 1: a SwitchArtifact that passed the gate and is
+	// staging must not still read as waiting to another worker.
+	It("does not let a spine yield to one that is staging with a stale waiting marker", func() {
+		spines("artifact-gate-f", "spine-f")
+		newSwitch("ag-f-spine-1", map[string]string{"artifact-gate-role": "spine-f"})
+		newSwitch("ag-f-spine-2", map[string]string{"artifact-gate-role": "spine-f"})
+		x := newArtifact("ag-f-1", "ag-f-spine-1", false)
+		y := newArtifact("ag-f-2", "ag-f-spine-2", false)
+		bind(x)
+		bind(y)
+
+		// Y waits for X and records it.
+		setPhase(x, "AwaitingConfirmation")
+		calls, ready, err := reconcile(y)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(calls).NotTo(ContainElement("stage"))
+		Expect(ready.Reason).To(Equal(artifactReasonWaitingForGroup))
+
+		// X settles; Y passes the gate and its stage call hangs.
+		setPhase(x, "Confirmed")
+		release, entered := make(chan struct{}), make(chan struct{})
+		switches.mu.Lock()
+		switches.block["ag-f-spine-2"], switches.entered["ag-f-spine-2"] = release, entered
+		switches.mu.Unlock()
+		done := make(chan []string)
+		go func() {
+			defer GinkgoRecover()
+			calls, _, err := reconcile(y)
+			Expect(err).NotTo(HaveOccurred())
+			done <- calls
+		}()
+		Eventually(entered).WithTimeout(30 * time.Second).Should(BeClosed())
+
+		// X is edited while Y stages. X is first in name order: with Y's
+		// stale marker it would yield and stage a second spine.
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(x), x)).To(Succeed())
+		x.Spec.Baseline = "base-2"
+		Expect(k8sClient.Update(ctx, x)).To(Succeed())
+		calls, ready, err = reconcile(x)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(calls).NotTo(ContainElement("stage"), "two spines staged at once")
+		Expect(ready.Reason).To(Equal(artifactReasonWaitingForGroup))
+		Expect(ready.Message).To(ContainSubstring("waits for ag-f-spine-2"))
+
+		close(release)
+		var yCalls []string
+		Eventually(done).WithTimeout(30 * time.Second).Should(Receive(&yCalls))
+		Expect(yCalls).To(ContainElement("stage"))
+	})
+
+	// Review of #220, item 6: the per-switch TLS check holds back staging
+	// only, never the confirmation of a candidate already in flight.
+	It("confirms a candidate in flight although its TLS Secret is now shared", func() {
+		newSwitch("ag-g-leaf-1", nil)
+		newSwitch("ag-g-leaf-2", nil)
+		two := newArtifact("ag-g-two", "ag-g-leaf-2", true)
+		bind(two)
+		calls, _, err := reconcile(two)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(calls).To(ContainElement("stage"))
+		switches.mu.Lock()
+		switches.awaiting["ag-g-leaf-2"] = true
+		switches.mu.Unlock()
+
+		// Another switch now declares the same Secret.
+		one := newArtifact("ag-g-one", "ag-g-leaf-1", true)
+		setPhase(one, "Confirmed")
+		calls, _, err = reconcile(two)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(calls).To(ContainElement("confirm"))
+		Expect(calls).NotTo(ContainElement("stage"))
 	})
 })

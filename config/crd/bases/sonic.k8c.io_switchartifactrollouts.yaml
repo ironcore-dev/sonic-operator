@@ -770,6 +770,12 @@ spec:
                         in the batch that is not written yet, the last write error.
                       maxLength: 1024
                       type: string
+                    mlagGroup:
+                      description: |-
+                        MLAGGroup records the switch and its MLAG peers, comma-separated in
+                        name order, when it was released.
+                      maxLength: 1024
+                      type: string
                     reason:
                       description: Reason is, for a failure, RolledBack or Rejected.
                       maxLength: 64
@@ -777,6 +783,10 @@ spec:
                     revision:
                       maxLength: 64
                       type: string
+                    spine:
+                      description: Spine records that the switch was a spine when
+                        it was released.
+                      type: boolean
                     switch:
                       maxLength: 253
                       type: string
@@ -784,9 +794,10 @@ spec:
                       description: |-
                         Written is set, for a release in the batch, once the rollout has seen
                         its SwitchArtifact carry it. A written release whose SwitchArtifact is
-                        deleted may still be in flight on the switch: it is waited for until
-                        the progress deadline, and no rollout or SwitchArtifact changes a
-                        switch of its group until then.
+                        deleted may still be in flight on the switch: it is waited for in the
+                        batch until the progress deadline and then in stalled until
+                        spec.resume, and until then no rollout or SwitchArtifact changes
+                        another member of its groups.
                       type: boolean
                   required:
                   - artifact
@@ -828,6 +839,12 @@ spec:
                         in the batch that is not written yet, the last write error.
                       maxLength: 1024
                       type: string
+                    mlagGroup:
+                      description: |-
+                        MLAGGroup records the switch and its MLAG peers, comma-separated in
+                        name order, when it was released.
+                      maxLength: 1024
+                      type: string
                     reason:
                       description: Reason is, for a failure, RolledBack or Rejected.
                       maxLength: 64
@@ -835,6 +852,10 @@ spec:
                     revision:
                       maxLength: 64
                       type: string
+                    spine:
+                      description: Spine records that the switch was a spine when
+                        it was released.
+                      type: boolean
                     switch:
                       maxLength: 253
                       type: string
@@ -842,9 +863,10 @@ spec:
                       description: |-
                         Written is set, for a release in the batch, once the rollout has seen
                         its SwitchArtifact carry it. A written release whose SwitchArtifact is
-                        deleted may still be in flight on the switch: it is waited for until
-                        the progress deadline, and no rollout or SwitchArtifact changes a
-                        switch of its group until then.
+                        deleted may still be in flight on the switch: it is waited for in the
+                        batch until the progress deadline and then in stalled until
+                        spec.resume, and until then no rollout or SwitchArtifact changes
+                        another member of its groups.
                       type: boolean
                   required:
                   - artifact
@@ -902,6 +924,12 @@ spec:
                         in the batch that is not written yet, the last write error.
                       maxLength: 1024
                       type: string
+                    mlagGroup:
+                      description: |-
+                        MLAGGroup records the switch and its MLAG peers, comma-separated in
+                        name order, when it was released.
+                      maxLength: 1024
+                      type: string
                     reason:
                       description: Reason is, for a failure, RolledBack or Rejected.
                       maxLength: 64
@@ -909,6 +937,10 @@ spec:
                     revision:
                       maxLength: 64
                       type: string
+                    spine:
+                      description: Spine records that the switch was a spine when
+                        it was released.
+                      type: boolean
                     switch:
                       maxLength: 253
                       type: string
@@ -916,9 +948,10 @@ spec:
                       description: |-
                         Written is set, for a release in the batch, once the rollout has seen
                         its SwitchArtifact carry it. A written release whose SwitchArtifact is
-                        deleted may still be in flight on the switch: it is waited for until
-                        the progress deadline, and no rollout or SwitchArtifact changes a
-                        switch of its group until then.
+                        deleted may still be in flight on the switch: it is waited for in the
+                        batch until the progress deadline and then in stalled until
+                        spec.resume, and until then no rollout or SwitchArtifact changes
+                        another member of its groups.
                       type: boolean
                   required:
                   - artifact

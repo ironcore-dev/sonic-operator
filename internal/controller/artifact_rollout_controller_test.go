@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -619,7 +620,7 @@ func TestArtifactRolloutDoesNotWriteRecordedReleaseAfterFailure(t *testing.T) {
 func TestArtifactRolloutWaitsForSwitchArtifactWithoutSwitch(t *testing.T) {
 	ro := newRollout(rolloutTemplate(binA))
 	ghost := &api.SwitchArtifact{ObjectMeta: metav1.ObjectMeta{Name: "ghost", Namespace: "elsewhere", Generation: 2},
-		Spec: api.SwitchArtifactSpec{SwitchName: "gone", Baseline: "base", Files: []api.ArtifactFile{{Slot: "AgentBinary", SHA256: binA}}}}
+		Spec: api.SwitchArtifactSpec{SwitchName: "gone", Baseline: "base", ManagementPolicy: "Manage", Files: []api.ArtifactFile{{Slot: "AgentBinary", SHA256: binA}}}}
 	l := newRolloutLab(t, ro, ghost, rolloutSwitch("sw-1", nil))
 	got := l.step()
 	expectPhase(t, got, api.ArtifactRolloutPaused, api.ArtifactRolloutReasonBlocked)
@@ -694,8 +695,7 @@ func TestArtifactRolloutInvalidSpecIsDegradedAndKeepsThePause(t *testing.T) {
 		t.Fatal("released past the failure after an invalid spec")
 	}
 
-	// Not paused: an invalid spec reads InvalidSpec. (A resume in the same
-	// edit as an invalid spec is not taken: the step does not run.)
+	// Not paused: an invalid spec reads InvalidSpec.
 	l.editRollout(func(ro *api.SwitchArtifactRollout) { ro.Spec.Resume = "1" })
 	if b := batchSwitches(l.step()); !reflect.DeepEqual(b, []string{"sw-2"}) {
 		t.Fatalf("batch after resume %v", b)
@@ -705,4 +705,31 @@ func TestArtifactRolloutInvalidSpecIsDegradedAndKeepsThePause(t *testing.T) {
 	})
 	got = l.step()
 	expectPhase(t, got, api.ArtifactRolloutDegraded, api.ArtifactRolloutReasonInvalidSpec)
+}
+
+// Review of #220, item 7: without CRD validation ratcheting, a rollout that
+// breaks a newer schema rule cannot have its status written; an Event says
+// why.
+func TestArtifactRolloutEmitsAnEventWhenTheStatusIsRejected(t *testing.T) {
+	ro := newRollout(rolloutTemplate(binA))
+	ro.Spec.SpineSelector = &metav1.LabelSelector{}
+	scheme := runtime.NewScheme()
+	_ = api.AddToScheme(scheme)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&api.SwitchArtifactRollout{}).WithObjects(ro).
+		WithInterceptorFuncs(interceptor.Funcs{SubResourceUpdate: func(_ context.Context, _ client.Client, _ string, obj client.Object, _ ...client.SubResourceUpdateOption) error {
+			return apierrors.NewInvalid(schema.GroupKind{Group: api.GroupVersion.Group, Kind: "SwitchArtifactRollout"}, obj.GetName(), nil)
+		}}).Build()
+	recorder := events.NewFakeRecorder(10)
+	r := &ArtifactRolloutReconciler{Client: c, APIReader: c, Recorder: recorder}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ro)}); err == nil {
+		t.Fatal("rejected status write not returned")
+	}
+	select {
+	case e := <-recorder.Events:
+		if !strings.Contains(e, "StatusRejected") || !strings.Contains(e, "Warning") {
+			t.Fatalf("event %q", e)
+		}
+	default:
+		t.Fatal("no Event for a rejected status write")
+	}
 }
