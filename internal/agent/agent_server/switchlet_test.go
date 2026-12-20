@@ -367,7 +367,7 @@ func TestSwitchletConvergesThroughTheTransactionEngine(t *testing.T) {
 	// 7. A section the switchlet cannot apply refuses the whole generation.
 	e.backend.failOwn = ""
 	spec := vrfs("Vrf-red", "Vrf-green")
-	spec.VLANs = []api.SwitchConfigVLAN{{ID: 10}}
+	spec.QoS = &api.SwitchConfigQoS{}
 	gen4 := e.setSpec(spec)
 	eventually(t, "generation 4 refused", func() bool {
 		c := condition(e.switchConfig(), api.SwitchConfigConditionConfigured)
