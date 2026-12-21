@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/ceiling"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
 )
 
 type Native struct {
@@ -168,7 +169,7 @@ func agentUnitTransition(agent *AgentOptions, unit []byte) error {
 		// A transaction journal or ownership record at another path may hold
 		// an unfinished transaction or the claims of the last generation; a
 		// unit that moved them would lose both.
-		for flag, dir := range map[string]string{"--vlan-authority-journal-dir=": "/host/sonic-operator-vlan-journal", "--breakout-journal-dir=": "/host/sonic-operator-breakout-journal", "--network-journal-dir=": "/host/sonic-operator-network-journal", "--transaction-journal-dir=": TransactionJournalDir, "--switchconfig-ownership-file=": OwnershipFile} {
+		for flag, dir := range map[string]string{"--vlan-authority-journal-dir=": "/host/sonic-operator-vlan-journal", "--breakout-journal-dir=": "/host/sonic-operator-breakout-journal", "--network-journal-dir=": "/host/sonic-operator-network-journal", "--transaction-journal-dir=": host.FleetTransactionJournalDir, "--switchconfig-ownership-file=": OwnershipFile} {
 			if strings.HasPrefix(arg, flag) && arg != flag+dir {
 				return fmt.Errorf("agent journals differ from qualified artifact writer fence: the installed agent unit has %s, the generated unit uses %s%s; move the agent to the fixed path by hand first, with no transaction in flight", arg, flag, dir)
 			}

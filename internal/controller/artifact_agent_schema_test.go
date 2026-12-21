@@ -46,7 +46,7 @@ func TestArtifactAgentTransactionOptionsSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	ref := api.ArtifactContentRef{Kind: "ConfigMap", Name: "content", UID: "uid", Key: "data"}
-	hostSpec := &api.ArtifactHostRecoverySpec{BinarySHA256: strings.Repeat("a", 64), BinaryChunks: []api.ArtifactContentRef{ref}, ProfileSHA256: strings.Repeat("b", 64), ProfileRef: ref, ServiceSHA256: strings.Repeat("c", 64), TimerSHA256: strings.Repeat("d", 64), ConfigSHA256: strings.Repeat("e", 64), JournalLayout: "FleetHostV1"}
+	hostSpec := &api.ArtifactHostRecoverySpec{BinarySHA256: strings.Repeat("a", 64), BinaryChunks: []api.ArtifactContentRef{ref}, ProfileSHA256: strings.Repeat("b", 64), ProfileRef: ref, ServiceSHA256: strings.Repeat("c", 64), TimerSHA256: strings.Repeat("d", 64), ConfigSHA256: strings.Repeat("e", 64), JournalLayout: "FleetHostV2"}
 	agent := func() *api.ArtifactAgentOptions {
 		return &api.ArtifactAgentOptions{BindAddress: "0.0.0.0", Port: 50051, Network: true, TrafficPolicy: true, Artifacts: true, HostGuard: true,
 			SwitchConfigTransactions: true, SwitchConfigOwnership: true, SONiCContainerAccess: true,
@@ -72,6 +72,10 @@ func TestArtifactAgentTransactionOptionsSchema(t *testing.T) {
 	if err := create(legacy); err != nil {
 		t.Fatalf("options without the new fields rejected: %v", err)
 	}
+	legacy.Bootstrap.HostRecovery.JournalLayout = "FleetHostV1"
+	if err := create(legacy); err != nil {
+		t.Fatalf("FleetHostV1 without transactions rejected: %v", err)
+	}
 	invalid := map[string]func(*api.SwitchArtifactSpec){
 		"transactions without network": func(s *api.SwitchArtifactSpec) {
 			s.Agent.Network, s.Agent.TrafficPolicy, s.Agent.WriteCeiling = false, false, nil
@@ -79,6 +83,7 @@ func TestArtifactAgentTransactionOptionsSchema(t *testing.T) {
 		"transactions read-only":          func(s *api.SwitchArtifactSpec) { s.Agent.ReadOnly, s.Agent.WriteCeiling = true, nil },
 		"transactions without host guard": func(s *api.SwitchArtifactSpec) { s.Agent.HostGuard = false; s.Bootstrap.HostRecovery = nil },
 		"transactions without watchdog":   func(s *api.SwitchArtifactSpec) { s.Bootstrap.HostRecovery = nil },
+		"transactions on FleetHostV1":     func(s *api.SwitchArtifactSpec) { s.Bootstrap.HostRecovery.JournalLayout = "FleetHostV1" },
 		"transactions without bootstrap":  func(s *api.SwitchArtifactSpec) { s.Bootstrap = nil; s.ManagementPolicy = "Observe" },
 		"ownership without transactions":  func(s *api.SwitchArtifactSpec) { s.Agent.SwitchConfigTransactions = false },
 		"transactions without network cap": func(s *api.SwitchArtifactSpec) {
@@ -126,6 +131,11 @@ func TestArtifactAgentTransactionOptionsSchema(t *testing.T) {
 	noWatchdog.Bootstrap.HostRecovery = nil
 	if err := c.Create(t.Context(), rollout("no-watchdog", noWatchdog)); !apierrors.IsInvalid(err) {
 		t.Fatalf("rollout with transactions but no watchdog baseline accepted: %v", err)
+	}
+	v1 := template()
+	v1.Bootstrap.HostRecovery.JournalLayout = "FleetHostV1"
+	if err := c.Create(t.Context(), rollout("fleet-host-v1", v1)); !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), "FleetHostV2") {
+		t.Fatalf("rollout with transactions on FleetHostV1 accepted: %v", err)
 	}
 	wide := template()
 	wide.Agent.WriteCeiling = append(wide.Agent.WriteCeiling, "host")

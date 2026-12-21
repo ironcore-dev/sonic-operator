@@ -32,8 +32,8 @@ type ArtifactAgentOptionsApplyConfiguration struct {
 	// snapshotted, journaled, applied, verified and kept only when confirmed,
 	// otherwise rolled back. The journal is the fixed directory
 	// /host/sonic-operator-transaction-journal. Requires network, hostGuard
-	// and the host recovery baseline (bootstrap.hostRecovery), whose rollback
-	// watchdog watches the journal.
+	// and bootstrap.hostRecovery with journalLayout FleetHostV2, whose
+	// rollback watchdog watches the journal and whose bootstrap creates it.
 	SwitchConfigTransactions *bool `json:"switchConfigTransactions,omitempty"`
 	// SwitchConfigOwnership keeps the claims of the last applied generation
 	// in the fixed file

@@ -51,8 +51,7 @@ const goldenTransactionUnit = `[Unit]
 Description=SONiC operator agent
 After=network.target sonic-operator-artifact-supervisor.service
 RequiresMountsFor=/host
-` + goldenUnitService + `ExecStartPre=/usr/bin/install -d -m 0700 -o root -g root /host/sonic-operator-transaction-journal
-ExecStartPre=/usr/bin/install -d -m 0700 -o root -g root /host/sonic-operator-switchconfig-ownership
+` + goldenUnitService + `ExecStartPre=/bin/mkdir -p -m 0700 /host/sonic-operator-switchconfig-ownership
 ExecStart=/usr/local/sbin/sonic-operator-agent --bind-address=0.0.0.0 --port=50051 --read-only=false --tls-cert-file=/etc/sonic-operator-agent/tls.crt --tls-key-file=/etc/sonic-operator-agent/tls.key --tls-client-ca-file=/etc/sonic-operator-agent/ca.crt --allow-authoritative-vlans=false --vlan-authority-journal-dir=/host/sonic-operator-vlan-journal --allow-breakout=false --breakout-journal-dir=/host/sonic-operator-breakout-journal --allow-network-config=true --network-journal-dir=/host/sonic-operator-network-journal --allow-frr-migration=false --allow-traffic-policy=true --allow-redundancy=false --allow-artifacts=true --artifact-reservation-v1=true --allow-host-config=false --host-journal-dir=/host/sonic-operator-host-journal --switchconfig-transactions=true --transaction-journal-dir=/host/sonic-operator-transaction-journal --switchconfig-ownership-file=/host/sonic-operator-switchconfig-ownership/ownership.json --sonic-container-socket=/var/run/docker.sock --write-ceiling=base,network,traffic-policy,artifacts
 ` + goldenUnitTail
 
@@ -103,7 +102,7 @@ func TestAgentUnitRunsTransactionEngine(t *testing.T) {
 		t.Fatalf("transaction unit:\n%s\nwant:\n%s", unit, goldenTransactionUnit)
 	}
 	// Every switch path is fixed and on /host, which survives an image change.
-	for _, p := range []string{TransactionJournalDir, OwnershipDir, OwnershipFile} {
+	for _, p := range []string{host.FleetTransactionJournalDir, OwnershipDir, OwnershipFile} {
 		if !strings.HasPrefix(p, "/host/") {
 			t.Fatalf("durable path %s is not on /host", p)
 		}
@@ -152,16 +151,30 @@ func TestAgentUnitRejectsInvalidTransactionOptions(t *testing.T) {
 	}
 }
 
-func TestBundleRequiresWatchdogBaselineForTransactions(t *testing.T) {
-	b := testBundle()
+func TestBundleRequiresFleetHostV2ForTransactions(t *testing.T) {
 	o := transactionOptions()
+	b := testBundle()
 	b.Agent = &o
-	if err := b.Validate(false); err == nil || !strings.Contains(err.Error(), "bootstrap.hostRecovery") {
+	if err := b.Validate(false); err == nil || !strings.Contains(err.Error(), "journalLayout FleetHostV2") {
 		t.Fatalf("transactions without the host recovery baseline: %v", err)
 	}
-	b.Bootstrap = &Bootstrap{HostRecovery: hostBootstrapFixture(t)}
-	if err := b.Validate(false); err != nil && strings.Contains(err.Error(), "bootstrap.hostRecovery") {
-		t.Fatalf("transactions with the host recovery baseline: %v", err)
+	// FleetHostV1's watchdog does not watch the transaction journal.
+	b, _ = bootstrapFixture(t)
+	b.Bootstrap.HostRecovery = hostBootstrapFixture(t)
+	b.Agent = &o
+	if err := b.Validate(false); err == nil || !strings.Contains(err.Error(), "journalLayout FleetHostV2") || !strings.Contains(err.Error(), "cannot enable transactions in place") {
+		t.Fatalf("transactions on FleetHostV1: %v", err)
+	}
+	b, _ = hostBootstrapV2Fixture(t)
+	b.Agent = &o
+	if err := b.Validate(false); err != nil {
+		t.Fatalf("transactions on FleetHostV2: %v", err)
+	}
+	// Without transactions either layout is valid.
+	legacy := legacyManagedOptions()
+	b.Agent = &legacy
+	if err := b.Validate(false); err != nil {
+		t.Fatalf("FleetHostV2 without transactions: %v", err)
 	}
 }
 
@@ -183,7 +196,7 @@ func TestReleaseFloorRecognisesTransactionUnit(t *testing.T) {
 		t.Fatalf("legacy unit: %v", err)
 	}
 	for _, moved := range []string{
-		strings.Replace(string(unit), "--transaction-journal-dir="+TransactionJournalDir, "--transaction-journal-dir=/var/lib/sonic-operator-txn", 1),
+		strings.Replace(string(unit), "--transaction-journal-dir="+host.FleetTransactionJournalDir, "--transaction-journal-dir=/var/lib/sonic-operator-txn", 1),
 		strings.Replace(string(unit), "--switchconfig-ownership-file="+OwnershipFile, "--switchconfig-ownership-file=/var/lib/ownership.json", 1),
 		strings.Replace(string(unit), "--sonic-container-socket="+ContainerSocket, "--sonic-container-socket=/tmp/docker.sock", 1),
 		strings.Replace(string(unit), " --write-ceiling=base,network,traffic-policy,artifacts", " --write-ceiling=base,network,traffic-policy", 1),
@@ -225,15 +238,22 @@ func TestAgentUnitTransitionKeepsTransactionJournal(t *testing.T) {
 	}
 }
 
-// The rollback watchdog of the fleet host recovery baseline must watch the
-// journal the generated unit names. The fleet layout does not name one yet;
-// once it does, both must agree.
+// The rollback watchdog of the FleetHostV2 host recovery baseline must watch
+// the journal the generated unit names, and the unit's own directories must
+// not overlap any fleet journal.
 func TestTransactionJournalMatchesFleetWatchdog(t *testing.T) {
-	fleet := host.FleetRecoveryConfig()
-	if fleet.TransactionJournalDir != "" && fleet.TransactionJournalDir != TransactionJournalDir {
-		t.Fatalf("fleet watchdog watches %s, the generated agent unit journals in %s", fleet.TransactionJournalDir, TransactionJournalDir)
+	fleet, err := host.FleetRecoveryConfigFor(host.FleetLayoutV2)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := host.ValidateJournalPaths(fleet.JournalDir, fleet.VLANJournalDir, fleet.BreakoutJournalDir, fleet.NetworkJournalDir, TransactionJournalDir, OwnershipDir); err != nil {
-		t.Fatal("transaction journal or ownership directory overlaps another fleet journal")
+	unit, err := AgentUnit(transactionOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fleet.TransactionJournalDir == "" || !strings.Contains(string(unit), " --transaction-journal-dir="+fleet.TransactionJournalDir+" ") {
+		t.Fatalf("FleetHostV2 watchdog watches %q; the generated agent unit:\n%s", fleet.TransactionJournalDir, unit)
+	}
+	if err := host.ValidateJournalPaths(fleet.JournalDir, fleet.VLANJournalDir, fleet.BreakoutJournalDir, fleet.NetworkJournalDir, fleet.TransactionJournalDir, OwnershipDir); err != nil {
+		t.Fatal("ownership directory overlaps a fleet journal")
 	}
 }

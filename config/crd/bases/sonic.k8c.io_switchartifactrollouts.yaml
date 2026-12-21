@@ -371,8 +371,8 @@ spec:
                           snapshotted, journaled, applied, verified and kept only when confirmed,
                           otherwise rolled back. The journal is the fixed directory
                           /host/sonic-operator-transaction-journal. Requires network, hostGuard
-                          and the host recovery baseline (bootstrap.hostRecovery), whose rollback
-                          watchdog watches the journal.
+                          and bootstrap.hostRecovery with journalLayout FleetHostV2, whose
+                          rollback watchdog watches the journal and whose bootstrap creates it.
                         type: boolean
                       trafficPolicy:
                         type: boolean
@@ -823,12 +823,15 @@ spec:
                 - message: host bootstrap requires retained HostGuard
                   rule: '!has(self.bootstrap) || !has(self.bootstrap.hostRecovery)
                     || (has(self.agent) && has(self.agent.hostGuard) && self.agent.hostGuard)'
-                - message: switchConfigTransactions requires the host recovery baseline
-                    (bootstrap.hostRecovery), whose rollback watchdog watches the
-                    transaction journal
+                - message: switchConfigTransactions requires bootstrap.hostRecovery
+                    with journalLayout FleetHostV2, whose rollback watchdog watches
+                    the transaction journal; a switch bootstrapped with FleetHostV1
+                    keeps that layout and cannot enable transactions in place (see
+                    Switches bootstrapped with FleetHostV1 in docs/usage/agent.md)
                   rule: '!has(self.agent) || !has(self.agent.switchConfigTransactions)
                     || !self.agent.switchConfigTransactions || (has(self.bootstrap)
-                    && has(self.bootstrap.hostRecovery))'
+                    && has(self.bootstrap.hostRecovery) && self.bootstrap.hostRecovery.journalLayout
+                    == ''FleetHostV2'')'
             required:
             - selector
             - spineSelector

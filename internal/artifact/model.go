@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/ceiling"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
 )
 
 const MaxBundleBytes = 128 << 20
@@ -35,7 +36,7 @@ type AgentOptions struct {
 	Artifacts     bool   `json:"artifacts,omitempty"`
 	// Transactions runs SwitchConfig generations through the transaction
 	// engine (--switchconfig-transactions) with the fixed journal
-	// TransactionJournalDir.
+	// host.FleetTransactionJournalDir of the FleetHostV2 layout.
 	Transactions bool `json:"switchConfigTransactions,omitempty"`
 	// Ownership keeps the local ownership record at the fixed
 	// OwnershipFile (--switchconfig-ownership-file).
@@ -50,16 +51,16 @@ type AgentOptions struct {
 	WriteCeiling []string `json:"writeCeiling,omitempty"`
 }
 
-// Fixed switch paths of the typed agent options. The journal and the
-// ownership record live on /host, which survives a SONiC image change; /var/lib
-// is in the overlay of the running image. They are not configurable, like the
-// other journals of the generated unit, so that every switch of the fleet
-// and its rollback watchdog agree on them.
+// Fixed switch paths of the typed agent options. The ownership record lives on
+// /host, which survives a SONiC image change; /var/lib is in the overlay of the
+// running image. The transaction journal is host.FleetTransactionJournalDir,
+// the journal the FleetHostV2 watchdog watches. None is configurable, like the
+// other journals of the generated unit, so that every switch of the fleet and
+// its rollback watchdog agree on them.
 const (
-	TransactionJournalDir = "/host/sonic-operator-transaction-journal"
-	OwnershipDir          = "/host/sonic-operator-switchconfig-ownership"
-	OwnershipFile         = OwnershipDir + "/ownership.json"
-	ContainerSocket       = "/var/run/docker.sock"
+	OwnershipDir    = "/host/sonic-operator-switchconfig-ownership"
+	OwnershipFile   = OwnershipDir + "/ownership.json"
+	ContainerSocket = "/var/run/docker.sock"
 )
 
 type File struct {
@@ -136,8 +137,8 @@ func (b Bundle) Validate(content bool) error {
 	if b.Bootstrap != nil && b.Bootstrap.HostRecovery != nil && (b.Agent == nil || !b.Agent.HostGuard) {
 		return fmt.Errorf("host baseline requires retained HostGuard")
 	}
-	if b.Agent != nil && b.Agent.Transactions && (b.Bootstrap == nil || b.Bootstrap.HostRecovery == nil) {
-		return fmt.Errorf("switchConfigTransactions requires the host recovery baseline (bootstrap.hostRecovery): its rollback watchdog must watch the transaction journal")
+	if b.Agent != nil && b.Agent.Transactions && (b.Bootstrap == nil || b.Bootstrap.HostRecovery == nil || b.Bootstrap.HostRecovery.JournalLayout != host.FleetLayoutV2) {
+		return errTransactionsNeedFleetHostV2
 	}
 	if b.Bootstrap != nil {
 		if err := b.Bootstrap.Validate(content && (len(b.Bootstrap.Supervisor) > 0 || len(b.Bootstrap.Policy) > 0)); err != nil {
@@ -182,6 +183,10 @@ func (b Bundle) Validate(content bool) error {
 	}
 	return nil
 }
+
+// errTransactionsNeedFleetHostV2 refuses switchConfigTransactions without the
+// FleetHostV2 watchdog, the only fleet layout that watches the journal.
+var errTransactionsNeedFleetHostV2 = fmt.Errorf("switchConfigTransactions requires bootstrap.hostRecovery with journalLayout %s: only its rollback watchdog watches the transaction journal %s. A switch bootstrapped with %s keeps that layout and cannot enable transactions in place; see \"Switches bootstrapped with FleetHostV1\" in docs/usage/agent.md", host.FleetLayoutV2, host.FleetTransactionJournalDir, host.FleetLayoutV1)
 
 // legacyCeiling is the ceiling the deprecated flags of the generated unit
 // permit; the agent intersects --write-ceiling with it.
@@ -230,25 +235,30 @@ func AgentUnit(o AgentOptions) ([]byte, error) {
 		return nil, fmt.Errorf("invalid typed agent options: switchConfigTransactions requires network writes (network, not readOnly, and base and network in writeCeiling when it is set)")
 	}
 	if o.Transactions && !o.HostGuard {
-		return nil, fmt.Errorf("invalid typed agent options: switchConfigTransactions requires hostGuard: the rollback watchdog of the host recovery baseline watches the transaction journal")
+		return nil, fmt.Errorf("invalid typed agent options: switchConfigTransactions requires hostGuard: the rollback watchdog of the %s host recovery baseline watches the transaction journal", host.FleetLayoutV2)
 	}
 	if o.Ownership && !o.Transactions {
 		return nil, fmt.Errorf("invalid typed agent options: switchConfigOwnership requires switchConfigTransactions")
 	}
-	host := ""
+	hostFlags := ""
 	if o.HostConfig || o.HostGuard {
-		host = fmt.Sprintf(" --allow-host-config=%t --host-journal-dir=/host/sonic-operator-host-journal", o.HostConfig)
+		hostFlags = fmt.Sprintf(" --allow-host-config=%t --host-journal-dir=/host/sonic-operator-host-journal", o.HostConfig)
 	}
 	// Everything below is appended only when its option is set, so that a
 	// unit without them stays byte for byte what earlier releases generated.
 	pre := ""
 	extra := ""
 	if o.Transactions {
-		pre += "ExecStartPre=/usr/bin/install -d -m 0700 -o root -g root " + TransactionJournalDir + "\n"
-		extra += " --switchconfig-transactions=true --transaction-journal-dir=" + TransactionJournalDir
+		// The FleetHostV2 bootstrap creates the journal directory, private,
+		// under its install fence, and refuses one that is not private. The
+		// unit does not create or chmod it: a missing or non-private
+		// directory makes the agent refuse to start, and the update rolls back.
+		extra += " --switchconfig-transactions=true --transaction-journal-dir=" + host.FleetTransactionJournalDir
 	}
 	if o.Ownership {
-		pre += "ExecStartPre=/usr/bin/install -d -m 0700 -o root -g root " + OwnershipDir + "\n"
+		// mkdir -p never changes an existing directory: the agent refuses one
+		// that is writable by group or others.
+		pre += "ExecStartPre=/bin/mkdir -p -m 0700 " + OwnershipDir + "\n"
 		extra += " --switchconfig-ownership-file=" + OwnershipFile
 	}
 	if o.ContainerAccess {
@@ -258,7 +268,7 @@ func AgentUnit(o AgentOptions) ([]byte, error) {
 		extra += " --write-ceiling=" + effective.String()
 	}
 	mounts := ""
-	if pre != "" {
+	if o.Transactions || o.Ownership {
 		mounts = "RequiresMountsFor=/host\n"
 	}
 	return []byte(fmt.Sprintf(`[Unit]
@@ -279,5 +289,5 @@ Restart=always
 RestartSec=3
 [Install]
 WantedBy=multi-user.target
-`, mounts, pre, o.BindAddress, o.Port, o.ReadOnly, o.VLANAuthority, o.Breakout, o.Network, o.FRRMigration, o.TrafficPolicy, o.Redundancy, o.Artifacts, host, extra)), nil
+`, mounts, pre, o.BindAddress, o.Port, o.ReadOnly, o.VLANAuthority, o.Breakout, o.Network, o.FRRMigration, o.TrafficPolicy, o.Redundancy, o.Artifacts, hostFlags, extra)), nil
 }
