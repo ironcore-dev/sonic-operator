@@ -4,6 +4,7 @@ package artifact
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/releaseinfo"
@@ -55,8 +56,11 @@ func (h *HostRecoveryBootstrap) Validate(content bool) error {
 	if h == nil {
 		return nil
 	}
-	cfg, _ := host.EncodeRecoveryConfig(host.FleetRecoveryConfig())
-	if h.JournalLayout != "FleetHostV1" || h.ServiceSHA256 != Digest(host.RecoveryServiceUnit()) || h.TimerSHA256 != Digest(host.RecoveryTimerUnit()) || h.ConfigSHA256 != Digest(cfg) || len(h.MACHooks) > 2 {
+	cfg, err := host.EncodeFleetRecoveryConfig(h.JournalLayout)
+	if err != nil {
+		return fmt.Errorf("unknown host journal layout %q: use one of %s", h.JournalLayout, strings.Join(host.FleetLayouts, ", "))
+	}
+	if h.ServiceSHA256 != Digest(host.RecoveryServiceUnit()) || h.TimerSHA256 != Digest(host.RecoveryTimerUnit()) || h.ConfigSHA256 != Digest(cfg) || len(h.MACHooks) > 2 {
 		return fmt.Errorf("invalid fixed host bootstrap")
 	}
 	seen := map[string]bool{}

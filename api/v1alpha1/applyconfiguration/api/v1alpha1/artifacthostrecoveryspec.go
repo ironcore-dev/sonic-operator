@@ -8,16 +8,23 @@ package v1alpha1
 // ArtifactHostRecoverySpecApplyConfiguration represents a declarative configuration of the ArtifactHostRecoverySpec type for use
 // with apply.
 //
-// ArtifactHostRecoverySpec selects the finite FleetHostV1 suite. No executable
-// arguments, destination paths or generated unit text are accepted.
+// ArtifactHostRecoverySpec selects the finite FleetHostV1 or FleetHostV2 suite.
+// No executable arguments, destination paths or generated unit text are
+// accepted.
 type ArtifactHostRecoverySpecApplyConfiguration struct {
-	BinarySHA256  *string                                 `json:"binarySHA256,omitempty"`
-	BinaryChunks  []ArtifactContentRefApplyConfiguration  `json:"binaryChunks,omitempty"`
-	ProfileSHA256 *string                                 `json:"profileSHA256,omitempty"`
-	ProfileRef    *ArtifactContentRefApplyConfiguration   `json:"profileRef,omitempty"`
-	ServiceSHA256 *string                                 `json:"serviceSHA256,omitempty"`
-	TimerSHA256   *string                                 `json:"timerSHA256,omitempty"`
-	ConfigSHA256  *string                                 `json:"configSHA256,omitempty"`
+	BinarySHA256  *string                                `json:"binarySHA256,omitempty"`
+	BinaryChunks  []ArtifactContentRefApplyConfiguration `json:"binaryChunks,omitempty"`
+	ProfileSHA256 *string                                `json:"profileSHA256,omitempty"`
+	ProfileRef    *ArtifactContentRefApplyConfiguration  `json:"profileRef,omitempty"`
+	ServiceSHA256 *string                                `json:"serviceSHA256,omitempty"`
+	TimerSHA256   *string                                `json:"timerSHA256,omitempty"`
+	ConfigSHA256  *string                                `json:"configSHA256,omitempty"`
+	// JournalLayout is the fixed journal layout of the recovery
+	// configuration. FleetHostV2 adds the SwitchConfig transaction journal
+	// /host/sonic-operator-transaction-journal, so that the watchdog is also
+	// the independent rollback watchdog the agent requires for SwitchConfig
+	// transactions; FleetHostV1 has none. A switch keeps the layout it was
+	// bootstrapped with.
 	JournalLayout *string                                 `json:"journalLayout,omitempty"`
 	MACHooks      []ArtifactMACHookSpecApplyConfiguration `json:"macHooks,omitempty"`
 }
