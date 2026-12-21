@@ -17,7 +17,8 @@ type RecoveryConfig struct {
 	// TransactionJournalDir is the agent's transaction journal
 	// (--transaction-journal-dir). When set, every run is also a pass of the
 	// independent rollback watchdog for that journal. It requires
-	// NetworkJournalDir. The fleet layout does not set it yet.
+	// NetworkJournalDir. The fleet layout FleetLayoutV2 sets it to
+	// FleetTransactionJournalDir; FleetLayoutV1 does not set it.
 	TransactionJournalDir string `json:"transactionJournalDir,omitempty"`
 }
 

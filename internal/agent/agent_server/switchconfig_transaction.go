@@ -14,6 +14,7 @@ import (
 	"time"
 
 	agenterrors "github.com/kubermatic-labs/sonic-operator/internal/agent/errors"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
 	pb "github.com/kubermatic-labs/sonic-operator/pkg/agent/proto"
 	"google.golang.org/protobuf/proto"
@@ -37,6 +38,11 @@ type transactionOptions struct {
 	// AllowWithoutWatchdog skips the check that the independent rollback
 	// watchdog runs (--allow-transactions-without-watchdog).
 	AllowWithoutWatchdog bool
+	// WatchdogConfig reads the installed recovery configuration of the
+	// rollback watchdog. Set, every apply first checks that the watchdog
+	// passes over Dir, and refuses with the cause otherwise. Unset (tests),
+	// only the heartbeat is checked.
+	WatchdogConfig func() (host.RecoveryConfig, error)
 	// HostGroups registers the management and system table groups
 	// (--host-journal-dir is set). Their engine is resolved through the
 	// server's hostEngine when they are used.
@@ -479,7 +485,11 @@ func configureTransactions(ctx context.Context, backend any, server *proxyServer
 	} else {
 		// The engine refuses to apply unless the independent watchdog has
 		// recently completed a pass over this journal.
-		opts.Watchdog = &txn.HeartbeatWatchdog{Dir: o.Dir, Groups: []string{group.Name()}}
+		heartbeat := &txn.HeartbeatWatchdog{Dir: o.Dir, Groups: []string{group.Name()}}
+		opts.Watchdog = heartbeat
+		if o.WatchdogConfig != nil {
+			opts.Watchdog = &installedWatchdog{HeartbeatWatchdog: heartbeat, config: o.WatchdogConfig}
+		}
 	}
 	engine, err := txn.Open(o.Dir, groups, opts)
 	if err != nil {

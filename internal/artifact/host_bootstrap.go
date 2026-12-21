@@ -42,8 +42,10 @@ func (h *HostRecoveryBootstrap) identity() string {
 	raw, _ := json.Marshal(b.Bootstrap.HostRecovery)
 	return Digest(raw)
 }
+
+// files lists the installed files. Validate has checked the journal layout.
 func (h *HostRecoveryBootstrap) files() []hostInstallFile {
-	cfg, _ := host.EncodeRecoveryConfig(host.FleetRecoveryConfig())
+	cfg, _ := host.EncodeFleetRecoveryConfig(h.JournalLayout)
 	out := make([]hostInstallFile, 0, 5+2*len(h.MACHooks))
 	out = append(out, hostInstallFile{host.RecoveryBinaryFile, h.Binary, 0755, ""}, hostInstallFile{host.RecoveryProfileFile, h.Profile, 0600, ""}, hostInstallFile{host.RecoveryConfigFile, cfg, 0600, ""})
 	// Protected helper and profile precede the activation adapter. Never restart
@@ -128,6 +130,18 @@ func ensureHostBootstrap(ctx context.Context, root string, b Bundle, fence Write
 	}
 	identity, _ := json.Marshal(desired)
 	attemptID := Digest(identity)
+	// A switch keeps the journal layout it was bootstrapped with: name both
+	// layouts before any other conflict of the bound installation.
+	if raw, err := read(host.RecoveryReceiptFile); err == nil {
+		var old host.InstallationReceipt
+		if Decode(raw, &old) == nil && old.Files[host.RecoveryConfigFile] != desired.Files[host.RecoveryConfigFile] {
+			installed, ok := host.FleetLayoutOfConfigSHA256(old.Files[host.RecoveryConfigFile])
+			if !ok {
+				installed = "an unknown layout"
+			}
+			return fmt.Errorf("host recovery journal layout cannot change in place: the switch was bootstrapped with %s and the artifact declares %s; declare journalLayout %s for this switch (see the independent rollback watchdog in docs/usage/agent.md)", installed, h.JournalLayout, installed)
+		}
+	}
 	for _, entry := range entries {
 		name := entry.Name()
 		if name == ".lock" || name == "owner.json" || name == "content" || name == "install-"+attemptID || name == ".host-install-"+attemptID+"-"+Digest([]byte(e.state+"/owner.json")) {
@@ -205,7 +219,10 @@ func ensureHostBootstrap(ctx context.Context, root string, b Bundle, fence Write
 		}
 		return checkpoint(phase)
 	}
-	cfg := host.FleetRecoveryConfig()
+	cfg, err := host.FleetRecoveryConfigFor(h.JournalLayout)
+	if err != nil {
+		return err
+	}
 	// This private install lock survives the activation interval. The complete
 	// writer locks and host flock deliberately do not.
 	exclusive := func(fn func() error) error {
@@ -213,12 +230,27 @@ func ensureHostBootstrap(ctx context.Context, root string, b Bundle, fence Write
 			if err := artifactstate.CheckPending(filepath.Join(root, artifactstate.DefaultDir)); err != nil {
 				return err
 			}
-			dir := strings.TrimPrefix(cfg.JournalDir, "/")
-			if err := e.safe(dir); err != nil {
-				return err
+			// The host journal, and in FleetHostV2 the transaction journal the
+			// watchdog passes over, are private directories on /host.
+			for _, journal := range []string{cfg.TransactionJournalDir, cfg.JournalDir} {
+				if journal == "" {
+					continue
+				}
+				dir := strings.TrimPrefix(journal, "/")
+				if err := e.safe(dir); err != nil {
+					return err
+				}
+				if err := e.mkdirDurable(dir); err != nil {
+					return err
+				}
 			}
-			if err := e.mkdirDurable(dir); err != nil {
-				return err
+			if cfg.TransactionJournalDir != "" {
+				// An existing directory is adopted as it is, with its journal;
+				// one the watchdog and the agent would refuse is refused here.
+				info, err := e.root.Lstat(strings.TrimPrefix(cfg.TransactionJournalDir, "/"))
+				if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+					return fmt.Errorf("transaction journal %s must be a private (0700) directory owned by root; correct its mode by hand", cfg.TransactionJournalDir)
+				}
 			}
 			return host.WithArtifactExclusion(ctx, filepath.Join(root, cfg.JournalDir), fn)
 		})

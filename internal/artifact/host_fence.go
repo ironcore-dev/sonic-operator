@@ -43,7 +43,7 @@ func (n *Native) withHostFence(ctx context.Context, dependency bool, action func
 	if host.StrictDecode(raw, &cfg) != nil || cfg.RedisAddress == "" || (cfg.JournalDir != "/host/sonic-operator-host-journal" && cfg.JournalDir != "/var/lib/sonic-operator/host") {
 		return fmt.Errorf("unqualified host recovery store")
 	}
-	if err := host.ValidateJournalPaths(cfg.JournalDir, cfg.VLANJournalDir, cfg.BreakoutJournalDir, cfg.NetworkJournalDir, "/"+e.state); err != nil {
+	if err := host.ValidateJournalPaths(cfg.JournalDir, cfg.VLANJournalDir, cfg.BreakoutJournalDir, cfg.NetworkJournalDir, cfg.TransactionJournalDir, "/"+e.state); err != nil {
 		return err
 	}
 	dir := strings.TrimPrefix(cfg.JournalDir, "/")

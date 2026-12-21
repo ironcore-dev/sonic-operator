@@ -63,7 +63,7 @@ func main() {
 	// them as before instead of the agent's D-Bus, netlink and Docker API.
 	n.Programs = host.StartPrograms
 	if *check {
-		if cfg != host.FleetRecoveryConfig() {
+		if _, ok := host.FleetLayout(cfg); !ok {
 			log.Fatal("unqualified recovery layout")
 		}
 		p, err := n.QualifyInstalledProfile(ctx)
@@ -94,7 +94,9 @@ func main() {
 	}
 	if cfg.TransactionJournalDir != "" {
 		if err := watchTransactions(ctx, cfg.TransactionJournalDir, m, e); err != nil {
-			log.Printf("transaction rollback watchdog: %v", err)
+			// No heartbeat is written: the agent refuses SwitchConfig
+			// transactions until a pass succeeds.
+			log.Printf("transaction rollback watchdog over %s (transactionJournalDir of %s) failed; the agent refuses SwitchConfig transactions until a pass succeeds: %v", cfg.TransactionJournalDir, host.RecoveryConfigFile, err)
 			failed = true
 		}
 	}

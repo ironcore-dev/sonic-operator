@@ -126,8 +126,9 @@ spec:
                 properties:
                   hostRecovery:
                     description: |-
-                      ArtifactHostRecoverySpec selects the finite FleetHostV1 suite. No executable
-                      arguments, destination paths or generated unit text are accepted.
+                      ArtifactHostRecoverySpec selects the finite FleetHostV1 or FleetHostV2 suite.
+                      No executable arguments, destination paths or generated unit text are
+                      accepted.
                     properties:
                       binaryChunks:
                         items:
@@ -165,8 +166,16 @@ spec:
                         pattern: ^[a-f0-9]{64}$
                         type: string
                       journalLayout:
+                        description: |-
+                          JournalLayout is the fixed journal layout of the recovery
+                          configuration. FleetHostV2 adds the SwitchConfig transaction journal
+                          /host/sonic-operator-transaction-journal, so that the watchdog is also
+                          the independent rollback watchdog the agent requires for SwitchConfig
+                          transactions; FleetHostV1 has none. A switch keeps the layout it was
+                          bootstrapped with.
                         enum:
                         - FleetHostV1
+                        - FleetHostV2
                         type: string
                       macHooks:
                         items:

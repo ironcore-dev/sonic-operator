@@ -200,7 +200,7 @@ Generated files are not publication. Deploy as follows:
 2. Create the software, profile and policy ConfigMaps with `immutable: true` in the resource namespace.
 3. Read back the **server-returned `metadata.uid`**, immutability, key bytes and hashes. Bind every ordered reference in the API to that UID.
 4. Create TLS material separately as immutable Secrets and bind their actual UIDs. Certificates, private keys and SNMP secrets must never be stored in Git, generator output or public manifests. Each TLS file read is bounded to 64 KiB; the generators do not need secret contents.
-5. Compose the `bootstrap` and `hostRecovery` references and generated hashes, plus the complete agent recovery set (see below).
+5. Compose the `bootstrap` and `hostRecovery` references and generated hashes, plus the complete agent recovery set (see below). Choose `hostRecovery.journalLayout` before the first bootstrap of a switch: `FleetHostV2` if its agent will apply SwitchConfig transactions, because only its watchdog watches the transaction journal `/host/sonic-operator-transaction-journal`. A switch keeps its layout; see [the fleet layouts](usage/agent.md#the-fleet-layouts). `hack/host-artifact-sources` takes it as `hostJournalLayout` in the switch input (default `FleetHostV1`).
 6. Seed every reader and the independent recovery service before enabling any new writers.
 7. On the target switch, verify installation and effective units, the old hook/timer inventory, reservation and confirmation recovery, boot/interruption behavior and forwarding before relying on it.
 
@@ -449,4 +449,4 @@ Lock order in the supervisor:
 2. Host-store fence
 3. Artifact engine lock
 
-Each journal parser validates checksums and pending recovery before artifact mutation. The qualified journal paths are `/host/sonic-operator-vlan-journal`, `/host/sonic-operator-breakout-journal` and `/host/sonic-operator-network-journal`. If the main agent is configured with different paths, adoption is blocked rather than creating a second writer namespace.
+Each journal parser validates checksums and pending recovery before artifact mutation. The qualified journal paths are `/host/sonic-operator-vlan-journal`, `/host/sonic-operator-breakout-journal` and `/host/sonic-operator-network-journal`. If the main agent is configured with different paths, adoption is blocked rather than creating a second writer namespace. Whenever `/host/sonic-operator-transaction-journal` (the transaction journal of `FleetHostV2`) exists, an artifact mutation also waits while a SwitchConfig transaction is in flight there, and a journal that cannot be read safely is a refusal.
