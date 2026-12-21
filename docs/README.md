@@ -4,7 +4,8 @@ This directory contains the documentation for sonic-operator.
 
 ## Getting started
 - `quickstart.md`: where to start.
-- `installation/kustomize.md`, `installation/helm.md`: installation methods.
+- `installation/kustomize.md`: installation with the kustomize install profiles (`installation/helm.md`: there is no chart).
+- `installation/first-switch.md`: bringing the first switch under the operator.
 - `architecture.md`: components and high-level flow.
 
 ## Concepts
@@ -12,7 +13,7 @@ This directory contains the documentation for sonic-operator.
 - `concepts/resources.md`: all custom resources at a glance.
 
 ## Usage
-- `usage/getting-started.md`: build, deploy, and create first resources.
+- `usage/getting-started.md`: build and deploy from a checkout, for development.
 - `usage/provisioning.md`: ZTP scripts and ONIE installer delivery.
 - `usage/agent.md`: the switch agent and its gRPC API.
 - `usage/switchlet.md`: switchlet mode, where the switch watches its SwitchConfig in kube-apiserver.

@@ -54,6 +54,7 @@ export default withMermaid({
             collapsed: true,
             items: [
               { text: 'Kustomize', link: '/installation/kustomize' },
+              { text: 'First switch', link: '/installation/first-switch' },
               { text: 'Helm', link: '/installation/helm' },
             ]
           },
