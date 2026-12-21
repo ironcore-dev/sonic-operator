@@ -27,11 +27,6 @@ go.work
 *.swo
 *~
 
-# Docs tooling
-node_modules
-docs/.vitepress/cache
-docs/.vitepress/dist
-
 # Local git worktrees
 .worktrees/
 
