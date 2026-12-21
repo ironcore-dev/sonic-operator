@@ -15,16 +15,18 @@ import (
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/releaseinfo"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/sonic"
 	"github.com/kubermatic-labs/sonic-operator/internal/artifact"
+	"github.com/kubermatic-labs/sonic-operator/internal/version"
 )
 
 //nolint:gocyclo // Existing safety-check sequence; split only with dedicated tests.
 func main() {
-	if releaseinfo.PrintRequested() {
+	if releaseinfo.PrintRequested() || version.PrintRequested("sonic-operator-artifact-supervisor") {
 		return
 	}
 	if os.Geteuid() != 0 {
 		log.Fatal("artifact supervisor requires root")
 	}
+	log.Printf("sonic-operator artifact supervisor %s", version.Get())
 	const policyPath = "/etc/sonic-operator-agent/artifact-baseline.json"
 	info, err := os.Lstat(policyPath)
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {

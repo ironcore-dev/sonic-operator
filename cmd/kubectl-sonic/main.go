@@ -12,6 +12,7 @@ import (
 	"os/signal"
 
 	"github.com/kubermatic-labs/sonic-operator/internal/kubectlsonic"
+	"github.com/kubermatic-labs/sonic-operator/internal/version"
 )
 
 func main() {
@@ -19,6 +20,8 @@ func main() {
 	defer stop()
 	cmd := kubectlsonic.NewCommand(&kubectlsonic.Options{Out: os.Stdout})
 	cmd.SetErr(os.Stderr)
+	// Cobra adds a --version flag for a non-empty Version.
+	cmd.Version = version.Get().String()
 	err := cmd.ExecuteContext(ctx)
 	switch {
 	case err == nil:

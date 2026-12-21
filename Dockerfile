@@ -20,9 +20,15 @@ COPY . .
 # the docker BUILDPLATFORM arg will be linux/arm64 when for Apple x86 it will be linux/amd64. Therefore,
 # by leaving it empty we can ensure that the container and binary shipped on it will have the same platform.
 FROM builder AS manager-builder
+# The build context has no .git, so the version cannot come from the Go VCS
+# build information: pass it in (see internal/version). Empty is allowed.
+ARG VERSION
+ARG COMMIT
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg \
-    CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o manager ./cmd
+    CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a \
+    -ldflags "-X github.com/kubermatic-labs/sonic-operator/internal/version.version=${VERSION} -X github.com/kubermatic-labs/sonic-operator/internal/version.commit=${COMMIT}" \
+    -o manager ./cmd
 
 # Use distroless as minimal base image to package the manager binary
 # Refer to https://github.com/GoogleContainerTools/distroless for more details
