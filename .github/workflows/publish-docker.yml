@@ -1,9 +1,10 @@
 name: Build and Publish Docker Image
 
+# Images pushed on main and on v* tags are signed keylessly with cosign and get
+# a build provenance attestation. A published GitHub release does not rebuild
+# them: the tag push already built the release images, and a rebuild would
+# move the tags to new digests that the release does not name.
 on:
-  release:
-    types:
-      - published
   push:
     branches:
       - main
@@ -30,11 +31,13 @@ jobs:
     permissions:
       contents: read
       packages: write
-    # Condition: Run on push to main, published release, OR PR with 'ok-to-image' label
+      id-token: write # keyless cosign signing and attestations, used on push only
+      attestations: write
+      artifact-metadata: write
+    # Condition: Run on push to main or a v* tag, OR PR with 'ok-to-image' label
     if: |
-      github.event_name == 'push' || 
-      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ok-to-image')) ||
-      (github.event_name == 'release' && github.event.action == 'published')
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ok-to-image'))
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -77,6 +80,7 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
     - name: Build and push
+      id: build
       timeout-minutes: 40
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
       with:
@@ -87,3 +91,29 @@ jobs:
         tags: ${{ steps.meta.outputs.tags }}
         labels: ${{ steps.meta.outputs.labels }}
         target: ${{ matrix.image.target }}
+        # The build context has no .git: pass the version (internal/version).
+        build-args: |
+          VERSION=${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          COMMIT=${{ github.sha }}
+        provenance: mode=max
+        sbom: true
+    # Only images from this repository's own pushes (main and v* tags) are
+    # signed; pull request images are not.
+    - name: Install cosign
+      if: github.event_name == 'push'
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      with:
+        cosign-release: v3.1.5
+    - name: Sign the image
+      if: github.event_name == 'push'
+      env:
+        IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.image.name }}
+        DIGEST: ${{ steps.build.outputs.digest }}
+      run: cosign sign --yes "${IMAGE}@${DIGEST}"
+    - name: Attest build provenance
+      if: github.event_name == 'push'
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      with:
+        subject-name: ghcr.io/${{ github.repository_owner }}/${{ matrix.image.name }}
+        subject-digest: ${{ steps.build.outputs.digest }}
+        push-to-registry: true
