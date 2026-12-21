@@ -1,0 +1,42 @@
+# Install profile "observe-only", the default. The manager reads every switch
+# it can reach and writes nothing to any switch:
+#
+#   kubectl apply --server-side -k config/install/observe-only
+#
+# It installs config/default (CRDs, RBAC, the manager, its metrics Service and
+# the intent-products admission policy, which needs Kubernetes 1.30 or later)
+# and config/switchconfig (the sonic-switches namespace and the compiler's
+# Role there). It does not install config/enrollment or config/switch-access:
+# push delivery needs neither enrollment nor the CSR approver.
+#
+# Changes to the manager of config/default:
+#   - its arguments (manager_patch.yaml): --observe-only=true explicitly and
+#     --enable-switchconfig-compiler, which compiles each Switch's objects
+#     into its SwitchConfig in sonic-switches and writes nothing to a switch,
+#     so the compiled configuration can be reviewed before delivery is turned
+#     on. --ztp-mode and --bootstrap-control-kubeconfig-file are dropped: the
+#     provisioning server is off in observe-only mode, and the control
+#     kubeconfig is a lab feature;
+#   - the control-kubeconfig volume is removed;
+#   - the agent client certificate is mounted and SONIC_AGENT_TLS_* point at
+#     it. The manager needs it to read from the agents at all. The pod does
+#     not start until the Secret sonic-operator-agent-client-tls and the
+#     ConfigMap sonic-operator-agent-ca-bundle exist, see
+#     docs/installation/kustomize.md;
+#   - resource requests and limits (unmeasured, see manager_patch.yaml).
+#
+# Pin the image before you apply, for example:
+#   cd config/install/observe-only && kustomize edit set image \
+#     controller=ghcr.io/kubermatic-labs/sonic-operator-controller-manager:sha-<commit>
+resources:
+- ../../default
+- ../../switchconfig
+images:
+- name: controller
+  newName: ghcr.io/kubermatic-labs/sonic-operator-controller-manager
+  newTag: latest
+patches:
+- path: manager_patch.yaml
+  target:
+    kind: Deployment
+    name: sonic-operator-controller-manager

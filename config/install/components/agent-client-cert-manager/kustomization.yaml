@@ -1,0 +1,18 @@
+# Optional: cert-manager issues and renews the manager's agent client
+# certificate (Secret sonic-operator-agent-client-tls), so it is not issued
+# by hand. Needs cert-manager in the cluster and, before you apply, the CA
+# that the agents trust as the Secret sonic-operator-agent-ca (type
+# kubernetes.io/tls, keys tls.crt and tls.key) in sonic-operator-system.
+# Whoever can read that Secret can create certificates every agent accepts
+# from the manager: restrict who may read Secrets in sonic-operator-system.
+#
+# The manager reads its CA bundle (to verify the agents) from the ConfigMap
+# sonic-operator-agent-ca-bundle, not from the ca.crt cert-manager writes into
+# the Secret, so a CA rotation can trust old and new CA for a while.
+# Agents load their server certificate only at start; their certificates
+# are issued with hack/agent-pki.sh. See docs/installation/kustomize.md.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+- issuer.yaml
+- certificate.yaml

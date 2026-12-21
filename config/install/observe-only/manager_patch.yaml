@@ -1,0 +1,64 @@
+# The manager of the observe-only profile. See kustomization.yaml.
+#
+# Resources are not measured yet. The manager watches more than thirty kinds
+# cluster-wide and keeps them in its cache, so memory grows with the number
+# of objects; the scaffold's 128Mi limit leaves little room for that. The
+# requests are a starting point, not a measurement; the memory limit only
+# guards the node. CPU has no limit, so a reconcile burst is not throttled. Measure on
+# your own installation (kubectl top pod) and adjust.
+- op: replace
+  path: /spec/template/spec/containers/0/args
+  value:
+  - --leader-elect
+  - --health-probe-bind-address=:8081
+  - --metrics-bind-address=:8443
+  - --observe-only=true
+  - --enable-switchconfig-compiler
+- op: add
+  path: /spec/template/spec/containers/0/env
+  value:
+  - name: SONIC_AGENT_TLS_CERT_FILE
+    value: /etc/sonic-operator/agent-client-tls/tls.crt
+  - name: SONIC_AGENT_TLS_KEY_FILE
+    value: /etc/sonic-operator/agent-client-tls/tls.key
+  - name: SONIC_AGENT_TLS_CA_FILE
+    value: /etc/sonic-operator/agent-client-tls/ca.crt
+- op: replace
+  path: /spec/template/spec/containers/0/volumeMounts
+  value:
+  - name: agent-client-tls
+    mountPath: /etc/sonic-operator/agent-client-tls
+    readOnly: true
+# The key is readable by the manager's group only (fsGroup), never by others.
+# No subPath: the kubelet replaces the files of a rotated Secret in place,
+# and the manager picks them up without a restart.
+- op: replace
+  path: /spec/template/spec/volumes
+  value:
+  - name: agent-client-tls
+    projected:
+      defaultMode: 0440
+      sources:
+      - secret:
+          name: sonic-operator-agent-client-tls
+          items:
+          - key: tls.crt
+            path: tls.crt
+          - key: tls.key
+            path: tls.key
+      - configMap:
+          name: sonic-operator-agent-ca-bundle
+          items:
+          - key: ca.crt
+            path: ca.crt
+- op: add
+  path: /spec/template/spec/securityContext/fsGroup
+  value: 65532
+- op: replace
+  path: /spec/template/spec/containers/0/resources
+  value:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi

@@ -1,0 +1,45 @@
+# Install profile "push-managed": the observe-only profile plus push delivery
+# of each Switch's SwitchConfig through the agent's transaction engine:
+#
+#   kubectl apply --server-side -k config/install/push-managed
+#
+# The manager then writes to a switch only for objects in
+# managementPolicy: Manage, of the kinds below, and only what the agent's
+# local write ceiling allows. Every flag, and every flag it leaves off, is
+# explained in docs/installation/kustomize.md.
+#
+#   --observe-only=false              lifts the manager's global write guard
+#   --allow-network-config            write gate of the network kinds (ports,
+#                                     port channels, VLANs, VRFs, L3
+#                                     interfaces, static routes, BGP)
+#   --enable-switchconfig-compiler    compiles the SwitchConfig
+#   --deliver-switchconfig            delivers it over the agent's mTLS gRPC
+#   --switchconfig-recovery-on-switch every delivery requires the agent's
+#                                     transaction engine; an agent without
+#                                     it refuses and writes nothing
+#
+# Not enabled here: --switchconfig-ownership (the agent never deletes),
+# switchlet delivery, enrollment, artifacts, FRR migration, breakout, host
+# configuration, traffic policy, redundancy, authoritative VLANs, staged
+# rollout and the intent compiler.
+#
+# The image is set in ../observe-only; pin it there or here with
+#   kustomize edit set image controller=<image>:<tag>
+resources:
+- ../observe-only
+patches:
+- target:
+    kind: Deployment
+    name: sonic-operator-controller-manager
+  patch: |-
+    - op: replace
+      path: /spec/template/spec/containers/0/args
+      value:
+      - --leader-elect
+      - --health-probe-bind-address=:8081
+      - --metrics-bind-address=:8443
+      - --observe-only=false
+      - --allow-network-config
+      - --enable-switchconfig-compiler
+      - --deliver-switchconfig
+      - --switchconfig-recovery-on-switch

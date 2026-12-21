@@ -1,0 +1,9 @@
+# Optional: ingress NetworkPolicy for the manager. Only pods in namespaces
+# labelled metrics=enabled may reach the metrics port 8443; everything else
+# to the manager pod is denied. Egress is not restricted: the manager dials
+# every switch's agent. With the provisioning-server component, add a rule
+# for the switches' addresses on 8082 (docs/installation/kustomize.md).
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+- allow-metrics-traffic.yaml

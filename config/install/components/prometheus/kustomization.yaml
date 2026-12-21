@@ -1,0 +1,10 @@
+# Optional: a ServiceMonitor for the manager's metrics endpoint
+# (sonic-operator-controller-manager-metrics-service, HTTPS on 8443). Needs
+# the Prometheus Operator CRDs. The endpoint checks the scraper's token:
+# bind the ClusterRole sonic-operator-metrics-reader to Prometheus's
+# ServiceAccount. The manager serves a self-signed certificate, so the
+# scrape skips server verification; see docs/installation/kustomize.md.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+- monitor.yaml
