@@ -10,7 +10,8 @@ When embedded in the manager, provisioning is not served while the manager runs 
 - `--ztp-config-file`: JSON file with ZTP parameters (default `/etc/ztp.json`).
 - `--ztp-mode`: ZTP source: `templates` (default), `configmap`, or `generated`.
 - `--bootstrap-control-kubeconfig-file`: optional control kubeconfig mounted into the operator and made available to opted-in generated containers.
-- `--onie-installer-dir`: directory containing ONIE installer files (default `/var/lib/sonic-operator/onie`).
+- `--onie-images-dir`: directory containing the ONIE and SONiC installer files (default `/var/lib/sonic-operator/onie`).
+- `--onie-config-file`: JSON file with the machine-to-installer mappings (default `/etc/onie.json`). When the server is enabled and the file is missing or not valid JSON, the manager exits at start; `{"onieImages": []}` serves no installers.
 - `--http-server-tls-cert-file`, `--http-server-tls-key-file`: serve ZTP, ONIE and enrollment over HTTPS, for switches whose ONIE supports it.
 - Enrollment flags: see [Enrollment](#enrollment).
 
