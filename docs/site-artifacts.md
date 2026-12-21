@@ -441,6 +441,77 @@ The management-MAC hooks are not retired here; they are handled by the separate 
 - `agent.hostGuard` keeps that cooperating guard after host writes are disabled. An agent update cannot remove or rebind an existing guard.
 - Enable these only after HostService and its independently declared recovery/profile inputs are installed.
 
+## Transaction engine options
+
+A natively installed agent runs SwitchConfig generations through its
+transaction engine (see [Transactions](usage/agent.md#transactions)) only
+when the `SwitchArtifact` asks for it. The options are typed; no flag or
+path is free text, and every path is fixed on `/host`, which keeps it across a
+SONiC image change (`/var/lib` is in the overlay of the running image).
+
+| Option | Rendered into the agent unit | Requires |
+| --- | --- | --- |
+| `agent.switchConfigTransactions` | `--switchconfig-transactions=true --transaction-journal-dir=/host/sonic-operator-transaction-journal`, and `ExecStartPre=/usr/bin/install -d -m 0700 -o root -g root` of that directory | `agent.network`, `agent.hostGuard`, `bootstrap.hostRecovery`; `readOnly` unset |
+| `agent.switchConfigOwnership` | `--switchconfig-ownership-file=/host/sonic-operator-switchconfig-ownership/ownership.json`, and the same `ExecStartPre` for its directory | `agent.switchConfigTransactions` |
+| `agent.sonicContainerAccess` | `--sonic-container-socket=/var/run/docker.sock` ([container access](usage/agent.md#sonic-container-access); root on the switch) | |
+| `agent.writeCeiling` | `--write-ceiling=<groups>` in canonical order | only groups the other options permit; with transactions, `base` and `network` |
+
+With any of the two directory options the unit also gets
+`RequiresMountsFor=/host`. With none of the four options set, the unit is
+byte for byte the unit of earlier releases, so existing switches do not
+restart their agent.
+
+`writeCeiling` cannot widen anything. The unit keeps the deprecated
+`--read-only`/`--allow-*` flags of the other options, and the agent permits
+only the groups both allow. A group the other options do not permit, and
+`reboot`, which no deprecated flag permits, are therefore rejected instead
+of being dropped without notice. The managed agent's ceiling must include
+`artifacts`, or it could not confirm its own update.
+
+The API server rejects an invalid combination (for example
+`switchConfigOwnership` without `switchConfigTransactions`, transactions
+without `bootstrap.hostRecovery`, or a ceiling wider than the options); the
+switch's generator and the supervisor check the same rules again.
+
+**Rollback watchdog.** The engine applies a generation only while the
+independent rollback watchdog (`sonic-operator-host-recovery`, installed by
+`bootstrap.hostRecovery`) has recently completed a pass over its journal, and
+an agent with transactions starts its host service only when the installed
+recovery configuration names `/host/sonic-operator-transaction-journal` as
+`transactionJournalDir`. The fleet recovery layout does not name it yet.
+Until it does, an agent installed with `switchConfigTransactions` refuses
+every SwitchConfig generation (no watchdog) and reports its host service as
+not ready; nothing is written. Do not enable the option on a fleet before
+the fleet layout names the journal.
+
+**Changing the options.** A change of any of these options changes the
+generated `AgentUnit` and therefore the bundle identity. It goes through the
+normal `AgentRestart` path: the supervisor stages the new unit together with
+the full [agent recovery set](#agent-recovery-set), restarts the agent and
+checks that the running process has exactly the declared command line. The
+controller confirms over a fresh mTLS connection; without confirmation
+within five minutes the supervisor restores the previous unit and binary
+and restarts the agent. An agent that does not start with the new options
+(for example because the Docker socket does not answer, or a journal
+directory is not private) is therefore rolled back.
+
+- The supervisor refuses to replace an installed unit whose
+  `--transaction-journal-dir` or `--switchconfig-ownership-file` names
+  another path than the fixed one (for example a unit installed by hand with
+  `/var/lib/...`): the journal there could hold an unfinished transaction and
+  the record the claims of the last generation. Move the agent to the fixed
+  paths by hand first, with no transaction in flight.
+- Turning `switchConfigTransactions` off keeps the journal directory. The
+  artifact writer fence refuses any artifact installation while a
+  SwitchConfig transaction is in flight in the journal the installed
+  recovery configuration names, so an agent is never replaced in the middle
+  of a transaction. A manager running with `--switchconfig-recovery-on-switch`
+  then refuses to deliver to that switch (`NotTransactional`).
+- Turning `switchConfigOwnership` off leaves the record in place; the agent
+  then never deletes. Turning it on again resumes from the record.
+- An agent built before these options rejects a bundle that carries them
+  (unknown field), so a rollout to an old agent fails closed.
+
 When the HostService recovery configuration exists, live artifact installation, activation, confirmation and rollback acquire its store lock, and pending management recovery takes precedence. The adapter recognizes the coordinated `/host` path and the `/var/lib/sonic-operator/host` baseline, and fails closed for unknown paths or record formats. It does not rewrite management settings, MAC helpers, system profiles or the host-recovery executable.
 
 Lock order in the supervisor:

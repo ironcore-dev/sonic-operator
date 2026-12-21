@@ -486,6 +486,15 @@ The fleet recovery layout (`FleetRecoveryConfig`) does not set
 `transactionJournalDir` yet; the lab installs the watchdog with
 `test/emulation/clos/install_watchdog.sh`.
 
+An agent installed natively by a `SwitchArtifact` gets
+`--switchconfig-transactions`, `--switchconfig-ownership-file`,
+`--sonic-container-socket` and `--write-ceiling` from the typed options
+`agent.switchConfigTransactions`, `agent.switchConfigOwnership`,
+`agent.sonicContainerAccess` and `agent.writeCeiling`, with the fixed
+journal `/host/sonic-operator-transaction-journal` and ownership record
+`/host/sonic-operator-switchconfig-ownership/ownership.json`. See
+[Transaction engine options](../site-artifacts.md#transaction-engine-options).
+
 ### Recovery without the controller
 
 With the manager flag `--switchconfig-recovery-on-switch` (off by default,
