@@ -22,7 +22,12 @@ import (
 // fake-client JSON tests alone cannot detect the API pruning new status fields.
 func TestAdminAdoptionStatusAPIRoundTrip(t *testing.T) {
 	env := &envtest.Environment{BinaryAssetsDirectory: getFirstFoundEnvTestBinaryDir(), ErrorIfCRDPathMissing: true,
-		CRDDirectoryPaths: []string{filepath.Join("..", "..", "config", "crd", "bases", "sonic.k8c.io_switchinterfaces.yaml")},
+		// The Switch CRD too: before an admin-state write the reconciler reads
+		// the Switch's spec.paused, and an unreadable Switch is a refusal.
+		CRDDirectoryPaths: []string{
+			filepath.Join("..", "..", "config", "crd", "bases", "sonic.k8c.io_switchinterfaces.yaml"),
+			filepath.Join("..", "..", "config", "crd", "bases", "sonic.k8c.io_switches.yaml"),
+		},
 	}
 	cfg, err := env.Start()
 	if err != nil {
