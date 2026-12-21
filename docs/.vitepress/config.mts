@@ -102,6 +102,7 @@ export default withMermaid({
         collapsed: false,
         items: [
           { text: 'Dev workflow', link: '/development/dev-workflow' },
+          { text: 'Releasing', link: '/development/releasing' },
           { text: 'REUSE', link: '/development/reuse' },
           { text: 'Documentation', link: '/development/dev-docs' },
         ]
