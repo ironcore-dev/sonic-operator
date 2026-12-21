@@ -254,6 +254,41 @@ func PublicInstallationCheck(r InstallationReceipt) InstallationCheck {
 	return InstallationCheck{SourceCommit: i.SourceCommit, Capabilities: i.Capabilities, BinarySHA256: r.Files[RecoveryBinaryFile], SuiteSHA256: r.SuiteSHA256, ConfigSHA256: r.Files[RecoveryConfigFile], ProfileSHA256: r.Files[profileFile]}
 }
 
+// pinnedFleetRecoveryConfig returns the configuration bytes the receipt
+// pins. They must be exactly one fleet layout's.
+func pinnedFleetRecoveryConfig(r InstallationReceipt) ([]byte, error) {
+	layout, ok := FleetLayoutOfConfigSHA256(r.Files[RecoveryConfigFile])
+	if !ok {
+		return nil, ErrStorage
+	}
+	return EncodeFleetRecoveryConfig(layout)
+}
+
+// requireImportedMACHooks adds the imported MAC hooks of the profile to
+// required and checks their pinned sources.
+func requireImportedMACHooks(read func(string) ([]byte, error), r InstallationReceipt, p NativeProfile, required map[string][]byte) error {
+	for _, h := range p.LegacyMACHooks {
+		hook, helper, err := ImportedMACPaths(h.Kind)
+		if err != nil {
+			return err
+		}
+		required[hook] = ImportedMACUnit(h.Kind)
+		required[helper] = nil
+		if r.Files[hook] != h.HookSHA256 || r.Files[helper] != h.HelperSHA256 {
+			return ErrStorage
+		}
+		source := r.Sources[h.Kind]
+		if !nativeSHA.MatchString(source) {
+			return ErrStorage
+		}
+		original, err := read(RecoveryBootstrapDir + "/content/" + source)
+		if err != nil || !hashMatches(original, source) {
+			return ErrStorage
+		}
+	}
+	return nil
+}
+
 func CheckInstallationReceipt(read func(string) ([]byte, error), confirmed bool) (InstallationReceipt, error) {
 	var r InstallationReceipt
 	raw, err := read(RecoveryReceiptFile)
@@ -274,32 +309,13 @@ func CheckInstallationReceipt(read func(string) ([]byte, error), confirmed bool)
 	if err != nil {
 		return r, err
 	}
-	// The receipt pins the configuration's bytes; they must be exactly one
-	// fleet layout's.
-	layout, ok := FleetLayoutOfConfigSHA256(r.Files[RecoveryConfigFile])
-	if !ok {
-		return r, ErrStorage
+	cfg, err := pinnedFleetRecoveryConfig(r)
+	if err != nil {
+		return r, err
 	}
-	cfg, _ := EncodeFleetRecoveryConfig(layout)
 	required := map[string][]byte{RecoveryBinaryFile: nil, RecoveryServiceFile: RecoveryServiceUnit(), RecoveryTimerFile: RecoveryTimerUnit(), RecoveryConfigFile: cfg, profileFile: profile}
-	for _, h := range p.LegacyMACHooks {
-		hook, helper, err := ImportedMACPaths(h.Kind)
-		if err != nil {
-			return r, err
-		}
-		required[hook] = ImportedMACUnit(h.Kind)
-		required[helper] = nil
-		if r.Files[hook] != h.HookSHA256 || r.Files[helper] != h.HelperSHA256 {
-			return r, ErrStorage
-		}
-		source := r.Sources[h.Kind]
-		if !nativeSHA.MatchString(source) {
-			return r, ErrStorage
-		}
-		original, err := read(RecoveryBootstrapDir + "/content/" + source)
-		if err != nil || !hashMatches(original, source) {
-			return r, ErrStorage
-		}
+	if err := requireImportedMACHooks(read, r, p, required); err != nil {
+		return r, err
 	}
 	if len(r.Sources) != len(p.LegacyMACHooks) {
 		return r, ErrStorage
