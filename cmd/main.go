@@ -40,6 +40,7 @@ import (
 	"github.com/kubermatic-labs/sonic-operator/internal/enrollment"
 	"github.com/kubermatic-labs/sonic-operator/internal/onie"
 	switchutil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
+	"github.com/kubermatic-labs/sonic-operator/internal/version"
 	"github.com/kubermatic-labs/sonic-operator/internal/ztp"
 	// +kubebuilder:scaffold:imports
 )
@@ -58,7 +59,7 @@ func init() {
 
 // nolint:gocyclo
 func main() {
-	if releaseinfo.PrintRequested() {
+	if releaseinfo.PrintRequested() || version.PrintRequested("sonic-operator-manager") {
 		return
 	}
 	var metricsAddr string
@@ -585,7 +586,7 @@ func main() {
 			}
 		}()
 	}
-	setupLog.Info("starting manager")
+	setupLog.Info("starting manager", "version", version.Get().Version, "commit", version.Get().Commit)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)

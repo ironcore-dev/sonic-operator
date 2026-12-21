@@ -1,0 +1,392 @@
+name: Release
+
+# Builds the release binaries and attaches them, with checksums, an SBOM, a
+# cosign signature and build provenance, to the draft GitHub release that
+# release-drafter prepared for the tag. It never publishes the draft: a
+# maintainer reviews and publishes it. See docs/development/releasing.md.
+#
+# A push of a v* tag publishes. workflow_dispatch is a dry run by default: it
+# builds and checks everything on the selected ref and publishes nothing (no
+# signature, no attestation, no upload). Publishing from workflow_dispatch
+# (dry-run unchecked) is only allowed on a tag, to repeat a failed tag run.
+#
+# There is deliberately no pull_request trigger: this workflow never runs for
+# pull requests, from forks or otherwise.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Build and check everything, but sign, attest and upload nothing
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Determine version and mode
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          publish=false
+          if [[ "${EVENT}" == push || ( "${EVENT}" == workflow_dispatch && "${DRY_RUN}" == false ) ]]; then
+            publish=true
+          fi
+          if [[ "${GITHUB_REF_TYPE}" == tag ]]; then
+            version="${GITHUB_REF_NAME}"
+            if ! [[ "${version}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Tag ${version} is not a semantic version such as v0.1.0 or v0.2.0-rc.1. Delete the tag and push a valid one."
+              exit 1
+            fi
+            # A release is cut from main or a release-* branch, never from a
+            # commit only a feature branch contains.
+            if ! git branch -r --contains "${GITHUB_SHA}" --format='%(refname:short)' | grep -qE '^origin/(main|release-.+)$'; then
+              echo "::error::Tag ${version} points at ${GITHUB_SHA}, which is on neither main nor a release-* branch. Tag a commit of main."
+              exit 1
+            fi
+          else
+            if [[ "${publish}" == true ]]; then
+              echo "::error::Publishing needs a tag. Run this workflow on a v* tag, or keep dry-run checked."
+              exit 1
+            fi
+            version="$(git describe --tags --match 'v*' --always)"
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "publish=${publish}" >> "${GITHUB_OUTPUT}"
+          echo "Release ${version}, publish=${publish}" >> "${GITHUB_STEP_SUMMARY}"
+
+  host-artifacts:
+    name: Host artifact binaries and release metadata
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      # Full history and tags: the release tool checks the build commit in the
+      # repository, and Go reads the version from the tag.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # No build cache: a release is built from nothing but the tagged source.
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build the binaries and generate the host-artifact-v1 metadata
+        run: make host-artifact-release HOST_ARTIFACT_RELEASE_OUT="${RUNNER_TEMP}/host-artifact-release"
+
+      - name: Check that the build is reproducible
+        run: |
+          GOCACHE="${RUNNER_TEMP}/gocache-rebuild" make host-artifact-binaries HOST_ARTIFACT_DIR=bin/host-artifact-rebuild
+          for role in agent supervisor watchdog controller; do
+            cmp "bin/host-artifact-release/${role}" "bin/host-artifact-rebuild/${role}"
+          done
+
+      - name: Check the reported version
+        run: |
+          bin/host-artifact-release/agent --release-info
+          for pair in agent:agent supervisor:artifact-supervisor watchdog:host-recovery controller:manager; do
+            role="${pair%%:*}"; name="sonic-operator-${pair#*:}"
+            out="$("bin/host-artifact-release/${role}" --version)"
+            echo "${out}"
+            if [[ "${GITHUB_REF_TYPE}" == tag && "${out}" != "${name} ${VERSION} commit ${GITHUB_SHA} "* ]]; then
+              echo "::error::${role} reports '${out}', expected '${name} ${VERSION} commit ${GITHUB_SHA} ...'"
+              exit 1
+            fi
+          done
+
+      - name: Stage the assets
+        run: |
+          mkdir -p dist
+          for role in agent supervisor watchdog controller; do
+            cp "bin/host-artifact-release/${role}" "dist/host-artifact-${role}-linux-amd64"
+          done
+          shopt -s nullglob
+          releases=("${RUNNER_TEMP}"/host-artifact-release/*.json)
+          if [[ ${#releases[@]} -ne 1 ]]; then
+            echo "::error::expected exactly one release metadata file, found ${#releases[@]}"
+            exit 1
+          fi
+          cp "${releases[0]}" "dist/host-artifact-v1-$(basename "${releases[0]}")"
+          ls -l dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: host-artifacts
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  kubectl-sonic:
+    name: kubectl-sonic
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build
+        run: make release-kubectl-sonic RELEASE_DIR=bin/release
+
+      - name: Check the reported version
+        run: |
+          out="$(bin/release/kubectl-sonic-linux-amd64 --version)"
+          echo "${out}"
+          if [[ "${GITHUB_REF_TYPE}" == tag && "${out}" != "kubectl-sonic version ${VERSION} commit ${GITHUB_SHA} "* ]]; then
+            echo "::error::kubectl-sonic reports '${out}'"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kubectl-sonic
+          path: bin/release/
+          if-no-files-found: error
+          retention-days: 14
+
+  # The images are built, pushed, signed and attested by publish-docker.yml on
+  # the same tag push. This job waits for them, verifies their signatures and
+  # records their digests, so that the release names exactly which images
+  # belong to it.
+  images:
+    name: Container image digests
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: read
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      OWNER: ${{ github.repository_owner }}
+      REPOSITORY: ${{ github.repository }}
+    steps:
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.5
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Wait for the images, verify their signatures and record their digests
+        run: |
+          mkdir -p dist
+          identity="https://github.com/${REPOSITORY}/.github/workflows/publish-docker.yml@refs/tags/${VERSION}"
+          for name in sonic-operator-controller-manager sonic-agent; do
+            image="ghcr.io/${OWNER}/${name}"
+            digest=""
+            for _ in $(seq 1 80); do
+              # The signature is pushed after the image: wait for both.
+              if digest="$(docker buildx imagetools inspect "${image}:${VERSION}" --format '{{.Manifest.Digest}}' 2>/dev/null)" && [[ -n "${digest}" ]] &&
+                 cosign verify "${image}@${digest}" \
+                   --certificate-identity "${identity}" \
+                   --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null 2>&1; then
+                break
+              fi
+              digest=""
+              echo "waiting for a signed ${image}:${VERSION}"
+              sleep 60
+            done
+            if [[ -z "${digest}" ]]; then
+              echo "::error::No signed ${image}:${VERSION} after 80 minutes. Check the 'Build and Publish Docker Image' run for ${VERSION}, then re-run this workflow on the tag with dry-run unchecked."
+              exit 1
+            fi
+            echo "${image}:${VERSION}@${digest}" | tee -a dist/images.txt
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: images
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  assemble:
+    name: Checksums and SBOM
+    needs: [prepare, host-artifacts, kubectl-sonic, images]
+    if: >-
+      !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.host-artifacts.result == 'success' &&
+      needs.kubectl-sonic.result == 'success' &&
+      (needs.images.result == 'success' || (needs.images.result == 'skipped' && needs.prepare.outputs.publish != 'true'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      # The SBOM lists the Go modules compiled into the release binaries, read
+      # from their build information.
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: dist
+          format: spdx-json
+          output-file: sonic-operator-${{ needs.prepare.outputs.version }}.spdx.json
+          syft-version: v1.57.2
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Write SHA256SUMS
+        run: |
+          mv "sonic-operator-${VERSION}.spdx.json" dist/
+          packages="$(jq '.packages | length' "dist/sonic-operator-${VERSION}.spdx.json")"
+          echo "The SBOM lists ${packages} packages."
+          if [[ "${packages}" -lt 20 ]]; then
+            echo "::error::The SBOM lists only ${packages} packages; syft did not read the Go build information of the binaries."
+            exit 1
+          fi
+          cd dist
+          chmod 0755 host-artifact-*-linux-amd64 kubectl-sonic-*
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          sha256sum --check --strict SHA256SUMS
+          { echo '```'; cat SHA256SUMS; echo '```'; } >> "${GITHUB_STEP_SUMMARY}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  sign:
+    name: Sign and attest
+    needs: [prepare, assemble]
+    if: needs.prepare.outputs.publish == 'true' && needs.assemble.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # keyless cosign signing and attestations
+      attestations: write
+    env:
+      REPOSITORY: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.5
+
+      - name: Sign SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+          cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+            --certificate-identity "https://github.com/${REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            SHA256SUMS
+
+      # SLSA build provenance for every file listed in SHA256SUMS, stored in
+      # the repository's attestations (gh attestation verify).
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-signature
+          path: dist/SHA256SUMS.sigstore.json
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Attach to the draft release
+    needs: [prepare, sign]
+    if: needs.prepare.outputs.publish == 'true' && needs.sign.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # upload release assets
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPOSITORY: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Find the draft release
+        run: |
+          releases="$(gh api --paginate "repos/${REPOSITORY}/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"${VERSION}\") | \"\(.id) \(.draft)\"")"
+          count="$(grep -c . <<<"${releases}" || true)"
+          if [[ "${count}" -eq 0 ]]; then
+            echo "::error::There is no release for ${VERSION}. release-drafter drafts the next release under the version it resolved; edit that draft so that its tag is ${VERSION} (or create a draft for ${VERSION}), then re-run this workflow on the tag with dry-run unchecked."
+            exit 1
+          fi
+          if [[ "${count}" -ne 1 ]]; then
+            echo "::error::There are ${count} releases for ${VERSION}: ${releases}. Delete the extra drafts, then re-run this workflow on the tag with dry-run unchecked."
+            exit 1
+          fi
+          if [[ "${releases#* }" != true ]]; then
+            echo "::error::The release ${VERSION} is already published; its assets are not replaced. Release a new version instead."
+            exit 1
+          fi
+
+      - name: Upload the assets
+        working-directory: dist
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          gh release upload "${VERSION}" --repo "${REPOSITORY}" --clobber -- *
+          {
+            echo "Attached to the draft release ${VERSION}. Review the notes and publish the draft by hand."
+            echo
+            echo '```'
+            ls -l
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"

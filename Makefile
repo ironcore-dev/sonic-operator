@@ -114,6 +114,8 @@ cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
 # Space-separated scenario names; empty runs all.
 VLAB_SCENARIOS ?=
 VLAB_LINT_FILES = test/vlab/*.sh test/vlab/scenarios/*.sh
+# Workflows that pass actionlint. Add a workflow here once it is clean.
+WORKFLOW_LINT_FILES = .github/workflows/vlab.yml .github/workflows/release.yml .github/workflows/publish-docker.yml .github/workflows/release-drafter.yml
 
 .PHONY: vlab-up
 vlab-up: ## Bring up the virtual lab (CLOS lab, agents, CRDs and the manager from this checkout).
@@ -132,10 +134,10 @@ vlab-down: ## Tear down the virtual lab.
 	test/vlab/down.sh
 
 .PHONY: vlab-lint
-vlab-lint: ## Check the virtual lab scripts with bash -n, and shellcheck and actionlint when installed.
+vlab-lint: ## Check the virtual lab scripts with bash -n and shellcheck, and WORKFLOW_LINT_FILES with actionlint, when installed.
 	@for f in $(VLAB_LINT_FILES); do bash -n "$$f" || exit 1; done
 	@if command -v shellcheck >/dev/null 2>&1; then shellcheck -x $(VLAB_LINT_FILES); else echo "shellcheck not installed, skipped"; fi
-	@if command -v actionlint >/dev/null 2>&1; then actionlint .github/workflows/vlab.yml; else echo "actionlint not installed, skipped"; fi
+	@if command -v actionlint >/dev/null 2>&1; then actionlint $(WORKFLOW_LINT_FILES); else echo "actionlint not installed, skipped"; fi
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
@@ -172,19 +174,57 @@ proto: protoc-gen-go protoc-gen-go-grpc goimports
 
 ##@ Build
 
+# VERSION and COMMIT are stamped with -ldflags -X only into builds that have no
+# git checkout to read them from (the container images). Builds from a checkout
+# read both from the Go VCS build information instead, see internal/version.
+VERSION ?= $(shell git describe --tags --match 'v*' --always --dirty 2>/dev/null)
+COMMIT ?= $(shell git rev-parse HEAD 2>/dev/null)
+
 # Production release bytes are measured after stripping. Keep the source checkout
 # clean/committed: Go's embedded VCS provenance is checked by the release tool.
+# Never add -X to these ldflags: hack/host-artifact-release refuses link-time
+# overrides. HOST_ARTIFACT_DIR must be ignored by git or outside the checkout,
+# or the release tool's clean-source check fails.
 .PHONY: host-artifact-binaries
 # Set RELEASE_BUILD_TAGS=legacy_release to declare only the eight legacy
 # capabilities, for releases that must stay readable by agents predating the
 # imported MAC unit reader.
 RELEASE_BUILD_TAGS ?=
-host-artifact-binaries:
+HOST_ARTIFACT_DIR ?= bin/host-artifact-release
+host-artifact-binaries: ## Build the four Linux amd64 host artifact binaries from a clean checkout.
 	test -z "$$(git status --porcelain --untracked-files=normal)"
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=true -tags='$(RELEASE_BUILD_TAGS)' -ldflags='-s -w' -o bin/host-artifact-release/agent ./cmd/agent
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=true -tags='$(RELEASE_BUILD_TAGS)' -ldflags='-s -w' -o bin/host-artifact-release/supervisor ./cmd/artifact-supervisor
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=true -tags='$(RELEASE_BUILD_TAGS)' -ldflags='-s -w' -o bin/host-artifact-release/watchdog ./cmd/host-recovery
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=true -tags='$(RELEASE_BUILD_TAGS)' -ldflags='-s -w' -o bin/host-artifact-release/controller ./cmd
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=true -tags='$(RELEASE_BUILD_TAGS)' -ldflags='-s -w' -o $(HOST_ARTIFACT_DIR)/agent ./cmd/agent
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=true -tags='$(RELEASE_BUILD_TAGS)' -ldflags='-s -w' -o $(HOST_ARTIFACT_DIR)/supervisor ./cmd/artifact-supervisor
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=true -tags='$(RELEASE_BUILD_TAGS)' -ldflags='-s -w' -o $(HOST_ARTIFACT_DIR)/watchdog ./cmd/host-recovery
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=true -tags='$(RELEASE_BUILD_TAGS)' -ldflags='-s -w' -o $(HOST_ARTIFACT_DIR)/controller ./cmd
+
+# The host-artifact-v1 release metadata for the binaries in HOST_ARTIFACT_DIR,
+# written content-addressed to HOST_ARTIFACT_RELEASE_OUT. The candidate agent is
+# also its own fallback, as in docs/site-artifacts.md.
+HOST_ARTIFACT_RELEASE_OUT ?= config/agent/releases
+.PHONY: host-artifact-release
+host-artifact-release: host-artifact-binaries ## Build the host artifact binaries and generate their host-artifact-v1 release metadata.
+	go run ./hack/host-artifact-release \
+		--out $(HOST_ARTIFACT_RELEASE_OUT) \
+		--agent $(HOST_ARTIFACT_DIR)/agent \
+		--supervisor $(HOST_ARTIFACT_DIR)/supervisor \
+		--watchdog $(HOST_ARTIFACT_DIR)/watchdog \
+		--controller $(HOST_ARTIFACT_DIR)/controller \
+		--fallbacks $(HOST_ARTIFACT_DIR)/agent
+
+# Release builds of kubectl-sonic. RELEASE_DIR must be ignored by git or
+# outside the checkout.
+RELEASE_DIR ?= bin/release
+KUBECTL_SONIC_PLATFORMS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
+.PHONY: release-kubectl-sonic
+release-kubectl-sonic: ## Build kubectl-sonic for KUBECTL_SONIC_PLATFORMS into RELEASE_DIR from a clean checkout.
+	test -z "$$(git status --porcelain --untracked-files=normal)"
+	@for p in $(KUBECTL_SONIC_PLATFORMS); do \
+		os="$${p%/*}"; arch="$${p#*/}"; \
+		echo "kubectl-sonic $$os/$$arch"; \
+		CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -trimpath -buildvcs=true -ldflags='-s -w' \
+			-o "$(RELEASE_DIR)/kubectl-sonic-$$os-$$arch" ./cmd/kubectl-sonic || exit 1; \
+	done
 
 .PHONY: docs
 docs: crd-ref-docs ## Generate API reference documentation.
@@ -219,28 +259,22 @@ run: manifests generate fmt vet ## Run a controller from your host.
 # More info: https://docs.docker.com/develop/develop-images/build_enhancements/
 .PHONY: docker-build
 docker-build: ## Build docker image with the manager.
-	$(CONTAINER_TOOL) build -t ${IMG} .
+	$(CONTAINER_TOOL) build --target manager --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) -t ${IMG} .
 
 .PHONY: docker-push
 docker-push: ## Push docker image with the manager.
 	$(CONTAINER_TOOL) push ${IMG}
 
-# PLATFORMS defines the target platforms for the manager image be built to provide support to multiple
-# architectures. (i.e. make docker-buildx IMG=myregistry/mypoperator:0.0.1). To use this option you need to:
-# - be able to use docker buildx. More info: https://docs.docker.com/build/buildx/
-# - have enabled BuildKit. More info: https://docs.docker.com/develop/develop-images/build_enhancements/
-# - be able to push the image to your registry (i.e. if you do not set a valid value via IMG=<myregistry/image:<tag>> then the export will fail)
-# To adequately provide solutions that are compatible with multiple platforms, you should consider using this option.
-PLATFORMS ?= linux/arm64,linux/amd64,linux/s390x,linux/ppc64le
+# PLATFORMS are the platforms of the multi-platform manager image, the same as
+# .github/workflows/publish-docker.yml builds. The Dockerfile cross-compiles on
+# the build platform, so no emulation is needed for the Go build. This needs a
+# buildx builder that can build multi-platform images (for example one created
+# with `docker buildx create --use`) and push access to IMG.
+PLATFORMS ?= linux/amd64,linux/arm64
 .PHONY: docker-buildx
-docker-buildx: ## Build and push docker image for the manager for cross-platform support
-	# copy existing Dockerfile and insert --platform=${BUILDPLATFORM} into Dockerfile.cross, and preserve the original Dockerfile
-	sed -e '1 s/\(^FROM\)/FROM --platform=\$$\{BUILDPLATFORM\}/; t' -e ' 1,// s//FROM --platform=\$$\{BUILDPLATFORM\}/' Dockerfile > Dockerfile.cross
-	- $(CONTAINER_TOOL) buildx create --name sonic-operator-builder
-	$(CONTAINER_TOOL) buildx use sonic-operator-builder
-	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) --tag ${IMG} -f Dockerfile.cross .
-	- $(CONTAINER_TOOL) buildx rm sonic-operator-builder
-	rm Dockerfile.cross
+docker-buildx: ## Build and push the manager image for PLATFORMS with docker buildx.
+	$(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) --target manager \
+		--build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --tag ${IMG} .
 
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.

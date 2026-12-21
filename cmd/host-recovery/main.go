@@ -18,10 +18,11 @@ import (
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/releaseinfo"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/sonic"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/txn"
+	"github.com/kubermatic-labs/sonic-operator/internal/version"
 )
 
 func main() {
-	if releaseinfo.PrintRequested() {
+	if releaseinfo.PrintRequested() || version.PrintRequested("sonic-operator-host-recovery") {
 		return
 	}
 	boot := flag.Bool("apply-boot-mac", false, "Apply only the typed persisted management MAC at local interface startup")

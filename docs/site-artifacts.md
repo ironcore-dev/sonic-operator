@@ -120,7 +120,15 @@ The agent validates private stores and their parents as trusted, root-owned non-
 
 ### Build the binaries and release metadata
 
-From a clean committed checkout:
+Each release tag builds the four binaries and their release metadata in CI and
+attaches them, signed, to the GitHub release: `host-artifact-agent-linux-amd64`,
+`-supervisor-`, `-watchdog-`, `-controller-` and `host-artifact-v1-<sha256>.json`.
+To use them, verify them and continue with [source
+manifests](#generate-source-manifests); see [Releasing](development/releasing.md#from-a-release-to-a-switchartifact).
+The CI build runs exactly the steps below, with the agent as its own fallback.
+
+To build them yourself, for example for an unreleased commit or with an older
+agent as an additional fallback, from a clean committed checkout:
 
 ```sh
 GOMAXPROCS=3 make host-artifact-binaries
@@ -132,7 +140,9 @@ go run ./hack/host-artifact-release \
   --fallbacks bin/host-artifact-release/agent
 ```
 
-- Build flags: Linux amd64, `CGO_ENABLED=0`, `-trimpath`, `-buildvcs=true`, `-ldflags='-s -w'`.
+`make host-artifact-release` runs both steps; `HOST_ARTIFACT_RELEASE_OUT` sets the output directory.
+
+- Build flags: Linux amd64, `CGO_ENABLED=0`, `-trimpath`, `-buildvcs=true`, `-ldflags='-s -w'`. Never add `-X` to the ldflags: the generator refuses link-time overrides. The binaries read their `--version` from the Go VCS build information instead.
 - The generator reads the actual ELF/Go build provenance and compiled capability declaration, rejects dirty or mismatched builds, and checks that each build commit exists in the repository and descends from every commit in `releasebundle.Floors` (empty by default; set it to fixes that releases must never fall below). Builds that declare the `host-imported-mac-unit-v1` capability must also descend from `releasebundle.ImportedMACFloors`, and the release records exactly the floors that apply to its agent build.
 - Binary inspection and chunk publication use the same retained, bounded byte buffer, so replacing a build output file afterwards cannot substitute different bytes.
 - Output: `config/agent/releases/<json-sha256>.json` (git-ignored; publish it with your release, not in source). Schema: `config/agent/releases/host-artifact-v1.schema.json`.
