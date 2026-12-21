@@ -50,7 +50,7 @@ access](#sonic-container-access).
 | `--allow-artifacts` | `false` | Deprecated; ceiling group `artifacts`. |
 | `--network-journal-dir` | | Private, persistent, absolute network journal directory. Required for network writes and for all cooperating writers after first use. |
 | `--switchconfig-transactions` | `false` | Apply SwitchConfig generations through the transaction engine (see below). Requires `--transaction-journal-dir` and `--network-journal-dir`. |
-| `--transaction-journal-dir` | | Private (0700), persistent, absolute transaction journal directory, separate from the other journals. Required with `--switchconfig-transactions`. |
+| `--transaction-journal-dir` | | Private (0700), persistent, absolute transaction journal directory, separate from the other journals. Required with `--switchconfig-transactions`. Must be the directory the installed rollback watchdog watches: `/host/sonic-operator-transaction-journal` with the fleet layout `FleetHostV2` (see [The fleet layouts](#the-fleet-layouts)). |
 | `--transaction-deadline` | `60s` | Commit-confirm deadline of a SwitchConfig generation, on the boot-relative clock. |
 | `--allow-transactions-without-watchdog` | `false` | Apply SwitchConfig generations although the independent rollback watchdog is not running. Lab use only: a crashed or hung agent then cannot roll back. |
 | `--transaction-confirm-settle` | `5s` | How long after verification a confirmation is refused as too early. Capped at half the confirm window (a quarter of the deadline). |
@@ -480,11 +480,82 @@ killed.
 An agent started while a recovery configuration is installed refuses to
 start unless that configuration names exactly its own journals, including
 `transactionJournalDir` when it runs with `--switchconfig-transactions`
-(and therefore `--host-journal-dir` as well).
+(and therefore `--host-journal-dir` as well). On a switch with the fleet
+host bootstrap (below), an agent without `--switchconfig-transactions` also
+accepts a configuration that sets `transactionJournalDir`: it writes no
+transaction journal, and the watchdog's pass over the unused journal changes
+nothing.
 
-The fleet recovery layout (`FleetRecoveryConfig`) does not set
-`transactionJournalDir` yet; the lab installs the watchdog with
-`test/emulation/clos/install_watchdog.sh`.
+Before every generation the agent also checks the installed configuration
+itself, and refuses the generation, with status `SERVER_ERROR` and nothing
+written, when:
+
+- `/etc/sonic/sonic-operator-host-recovery.json` does not exist (no watchdog
+  is installed);
+- it cannot be read safely (not a valid JSON file owned by root with mode
+  0600);
+- it sets no `transactionJournalDir`, for example on a switch bootstrapped
+  with the fleet layout `FleetHostV1`. The message names the layout;
+- its `transactionJournalDir` is not the agent's `--transaction-journal-dir`.
+  The message names both directories.
+
+Then the heartbeat is checked as described above.
+`--allow-transactions-without-watchdog` skips both checks (lab use only).
+
+#### The fleet layouts
+
+A watchdog installed through `SwitchArtifact`
+`spec.bootstrap.hostRecovery` uses one of two fixed journal layouts, chosen
+with `journalLayout`. Both keep every journal on `/host`, which survives a
+change of the SONiC image (`/var/lib` is in the per-image overlay):
+
+| `journalLayout` | `transactionJournalDir` | SwitchConfig transactions |
+| --- | --- | --- |
+| `FleetHostV1` | not set | refused: the watchdog does not watch the transaction journal |
+| `FleetHostV2` | `/host/sonic-operator-transaction-journal` | accepted with an agent started with `--switchconfig-transactions --transaction-journal-dir=/host/sonic-operator-transaction-journal` |
+
+The `FleetHostV2` bootstrap creates the transaction journal as a private
+(0700) root-owned directory before it installs anything. An existing
+directory is adopted with its contents; one that is not private is refused
+("transaction journal ... must be a private (0700) directory owned by
+root"), and nothing is installed. Its watchdog binary must be from this
+release or later: an older one fails the installation check during
+activation, and the bootstrap stays unconfirmed.
+
+The artifact supervisor also refuses an artifact operation while a
+SwitchConfig transaction is in flight in
+`/host/sonic-operator-transaction-journal`, whenever that directory exists.
+
+#### Switches bootstrapped with `FleetHostV1`
+
+A switch keeps the layout it was bootstrapped with: the installation receipt
+pins the recovery configuration's bytes, and the `SwitchArtifact` API keeps
+`spec.bootstrap.hostRecovery` unchanged. On such a switch:
+
+- Nothing changes while the agent runs without `--switchconfig-transactions`.
+- An agent with `--switchconfig-transactions` refuses every generation with
+  "this switch's host recovery was bootstrapped with journalLayout
+  FleetHostV1, which has none; SwitchConfig transactions need journalLayout
+  FleetHostV2". Its host service is also disabled, because the installed
+  configuration does not name its transaction journal. Start it without
+  `--switchconfig-transactions` again.
+- A `SwitchArtifact` that declares `FleetHostV2` for it is refused by the
+  switch with "host recovery journal layout cannot change in place: the
+  switch was bootstrapped with FleetHostV1 and the artifact declares
+  FleetHostV2". Nothing on the switch changes. Declare `FleetHostV1` for that
+  switch.
+
+There is no supported in-place move from `FleetHostV1` to `FleetHostV2`
+yet; it needs the separate watchdog upgrade tracked in issue #168. Do not
+edit the recovery configuration or the receipt in
+`/host/sonic-operator-host-bootstrap` by hand: the agent and the watchdog
+refuse an installation whose files differ from its receipt, and host
+management stops on that switch. Use `FleetHostV2` for switches that are
+bootstrapped from now on and that will apply SwitchConfig transactions.
+
+The lab installs its own watchdog with
+`test/emulation/clos/install_watchdog.sh`, with journals under `/var/lib`.
+It is not a fleet layout.
 
 ### Recovery without the controller
 

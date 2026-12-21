@@ -337,7 +337,11 @@ independently of the agent and Kubernetes.
 Requirements for this configuration:
 
 - These paths (the FleetHostV1 layout) must match every reader and writer. Keep all
-  cooperating journals.
+  cooperating journals. The FleetHostV2 layout adds
+  `"transactionJournalDir": "/host/sonic-operator-transaction-journal"`, the
+  agent's transaction journal, so that the watchdog is also the independent
+  rollback watchdog of SwitchConfig transactions; see
+  [the fleet layouts](agent.md#the-fleet-layouts).
 - The host journal directory must already exist as a private, root-owned directory.
 - The agent requires exactly the same configuration before it enables host writes.
 - Keep `--host-journal-dir` configured on every cooperating agent after first use.
