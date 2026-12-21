@@ -526,6 +526,15 @@ The artifact supervisor also refuses an artifact operation while a
 SwitchConfig transaction is in flight in
 `/host/sonic-operator-transaction-journal`, whenever that directory exists.
 
+An agent installed natively by a `SwitchArtifact` gets these flags from the
+typed option `agent.switchConfigTransactions`, which the API server accepts
+only together with `journalLayout: FleetHostV2`. The options
+`agent.switchConfigOwnership`, `agent.sonicContainerAccess` and
+`agent.writeCeiling` add `--switchconfig-ownership-file` (fixed record
+`/host/sonic-operator-switchconfig-ownership/ownership.json`),
+`--sonic-container-socket` and `--write-ceiling`. See [Transaction engine
+options](../site-artifacts.md#transaction-engine-options).
+
 #### Switches bootstrapped with `FleetHostV1`
 
 A switch keeps the layout it was bootstrapped with: the installation receipt
@@ -539,6 +548,11 @@ pins the recovery configuration's bytes, and the `SwitchArtifact` API keeps
   FleetHostV2". Its host service is also disabled, because the installed
   configuration does not name its transaction journal. Start it without
   `--switchconfig-transactions` again.
+- A `SwitchArtifact` or rollout template that sets
+  `agent.switchConfigTransactions` with `journalLayout: FleetHostV1` is
+  refused by the API server ("switchConfigTransactions requires
+  bootstrap.hostRecovery with journalLayout FleetHostV2 ..."); the switch
+  refuses such a bundle as well.
 - A `SwitchArtifact` that declares `FleetHostV2` for it is refused by the
   switch with "host recovery journal layout cannot change in place: the
   switch was bootstrapped with FleetHostV1 and the artifact declares
@@ -556,15 +570,6 @@ bootstrapped from now on and that will apply SwitchConfig transactions.
 The lab installs its own watchdog with
 `test/emulation/clos/install_watchdog.sh`, with journals under `/var/lib`.
 It is not a fleet layout.
-
-An agent installed natively by a `SwitchArtifact` gets
-`--switchconfig-transactions`, `--switchconfig-ownership-file`,
-`--sonic-container-socket` and `--write-ceiling` from the typed options
-`agent.switchConfigTransactions`, `agent.switchConfigOwnership`,
-`agent.sonicContainerAccess` and `agent.writeCeiling`, with the fixed
-journal `/host/sonic-operator-transaction-journal` and ownership record
-`/host/sonic-operator-switchconfig-ownership/ownership.json`. See
-[Transaction engine options](../site-artifacts.md#transaction-engine-options).
 
 ### Recovery without the controller
 
