@@ -72,7 +72,7 @@ func traditionalCommand(ctx context.Context, args ...string) ([]byte, error) {
 		data = out.buffer.Bytes()
 	} else {
 		if errors.Is(cmd.Err, exec.ErrNotFound) {
-			return nil, fmt.Errorf("traditional BGP needs %s on the switch, which the agent image does not have", args[0])
+			return nil, fmt.Errorf("traditional BGP needs %s on the switch, which the agent image does not have: start the agent with --host-unit-dir (see docs/usage/agent.md#host-units), or use FRR unified mode", args[0])
 		}
 		var out routingBoundedOutput
 		cmd.Stdout = &out

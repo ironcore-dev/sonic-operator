@@ -263,8 +263,79 @@ On the host, a MAC address change is one host unit: it takes `eth0` down, sets
 the address and brings `eth0` up again, also when a step failed, so a
 deadline cannot leave `eth0` down between the steps.
 
-Port breakout still starts `python3` and `config` in the agent, and does not
-work with the published image.
+Port breakout starts no program: it reads the platform files from
+`/usr/share/sonic/device` (see [Port breakout](breakout.md)).
+
+## What the agent needs on the switch
+
+The published image (`Dockerfile`, target `sonic-agent`) is distroless: it
+holds the two agent binaries and nothing else. For the network kinds the
+agent starts no program; it uses Redis, netlink, the system D-Bus and the
+Docker Engine API instead, or refuses with a message that names the flag or
+mount. Only the host write path (management, NTP, SNMP) and traditional
+BGP's host check run the switch's own programs, as [host units](#host-units);
+without host units they start them directly, which works only where the
+programs are (the native unit) and is refused in the published image.
+
+The generated ZTP script ([Provisioning](provisioning.md#generated-ztp-mode))
+starts the agent with exactly the volumes and arguments of the `Switch`
+object's container, always with host networking; it adds nothing on its own.
+The native systemd unit of a `SwitchArtifact` runs the agent binary on the
+host as root, where every file and program is at its place, but it does not
+pass `--sonic-container-socket`, so the kinds that need container access are
+refused there.
+
+### Mounts and flags
+
+| Need | Mount or flag | Used by | Without it |
+| --- | --- | --- | --- |
+| SONiC Redis on `127.0.0.1:6379` | host networking (always on in generated ZTP) | everything | the agent does not start |
+| Netlink (links, addresses, routes, rules, VRFs, team devices) | host networking | runtime checks of `VRF`, `L3Interface` (loopbacks too), `PortChannel`; FRR migration; management reads | checks fail, so a transaction rolls back |
+| System D-Bus | `-v /var/run/dbus:/var/run/dbus:rw`, root | saving the configuration (every write), unit states and restarts, daemon health, `DHCPRelay` and `bgp` restarts, host units, `Reboot` | a transaction of the network kinds is refused before it writes; daemon health is not checked (logged) |
+| Saved configuration | `-v /etc/sonic:/etc/sonic:ro` (read-write for management and SNMP) | transaction snapshots, persistence checks, device info (`sonic_version.yml`) | a transaction of the network kinds is refused before it writes |
+| Journals | `/host/sonic-operator-*-journal` from the host, the same path | every write | writes are refused, or the agent does not start |
+| Docker Engine API | `-v /var/run/docker.sock:/var/run/docker.sock` and `--sonic-container-socket /var/run/docker.sock` | see [container access](#sonic-container-access) | those kinds are refused before they write |
+| Platform files | `-v /usr/share/sonic/device:/usr/share/sonic/device:ro` | `SwitchPortBreakout` | breakout is refused before it writes |
+| Host units | `--host-unit-dir` and its mount | management, NTP, SNMP, traditional BGP | refused before they write |
+
+For a first rollout of ports, port channels, VLANs, VRFs, L3 interfaces,
+static routes and BGP in FRR unified mode through transactions, the agent
+needs host networking, root, `/var/run/dbus`, `/etc/sonic` (read-only), the
+journal directories under `/host`, and the Docker socket with
+`--sonic-container-socket` (static routes and BGP are refused without it).
+
+### Programs the agent used to start
+
+Each row is a program the code asks for, where, and how it is answered in the
+published image. "Refused" means refused before anything is written, with a
+message that names the flag or mount.
+
+| Program | Call sites | Kinds | Answered by | Published image | Native unit |
+| --- | --- | --- | --- | --- | --- |
+| `ip -j ... show` (address, route, rule, link) | `nativeprog/iproute.go`; `sonic/network_frr_migration_native.go`, `host/native.go`, `host/native_management.go`, `host/imported_mac.go` | `FRRMigration`, management | netlink | works | works |
+| runtime reads of links and addresses | `sonic/network_lag_l3_runtime.go`, `sonic/network_loopback.go` | `VRF`, `L3Interface`, `PortChannel` | netlink directly | works | works |
+| `ip` writes of `eth0` (`link set`, `address`, `route`, `rule`) | `host/native_management.go` | management | host unit | needs `--host-unit-dir`, else refused | started on the host |
+| `systemctl` (`show`, `is-active`, `restart`, `start`, `stop`, `daemon-reload`) | `nativeprog/systemd.go`; `host/*.go`, `sonic/network_frr_migration_native.go`, `sonic/systemd_restart.go`, `sonic/daemon_health.go` | `DHCPRelay`, `FRRMigration`, host kinds, daemon health | systemd over D-Bus | needs `/var/run/dbus` | works |
+| `config save` | `sonic/sonic_agent.go` (`saveConfigLocked`) | every write | `org.SONiC.HostService` over D-Bus | needs `/var/run/dbus`; transactions check it first | works |
+| `ping` | `host/native.go` | management (gateway check) | ICMP socket bound to `eth0` | needs root | works |
+| `docker exec bgp vtysh`, `supervisorctl` | `sonic/network_routing_relay_runtime.go`, `sonic/network_lag_l3_runtime.go`, `sonic/network_frr_migration_native.go`, `sonic/network_evpn_*.go` | `StaticRoute`, `BGP`, `BGPPeer`, `FRRMigration`, EVPN kinds | Docker Engine API | needs container access, else refused | refused (no flag) |
+| `docker exec bgp python3` | `sonic/network_frr_migration_native.go`, `sonic/network_bgp_traditional_native.go` | `FRRMigration`, traditional `BGP` | Docker Engine API (python3 of the container) | needs container access, else refused | refused (no flag) |
+| `docker exec teamd teamdctl ... config dump` | `sonic/network_lag_l3_runtime.go` | `PortChannel` (`min_links`) | Docker Engine API | optional: without it `STATE_DB` is used, and adopting an existing LAG is refused | `STATE_DB` (no flag) |
+| `docker exec`/`inspect` `dhcp_relay` | `sonic/network_routing_relay_runtime.go` | `DHCPRelay` | Docker Engine API | needs container access, else refused | refused (no flag) |
+| `docker exec iccpd` | `sonic/network_mlag_native.go`, `sonic/network_mlag_status.go` | `MLAG` | Docker Engine API | needs container access, else refused | refused (no flag) |
+| `docker exec swss python3` | `sonic/network_qos_staging.go`, `sonic/network_buffer_consumer.go` | `Scheduler`, buffer kinds | Docker Engine API | needs container access, else refused | refused (no flag) |
+| `docker exec`/`cp`/`inspect`/`start` `snmp` | `host/native_system.go`, `host/native_container.go`, `host/native_snmp_persistent.go`, `host/daemon_receipt.go` | SNMP | Docker Engine API | needs container access, else refused | started on the host |
+| `python3` on the host | `sonic/network_bgp_traditional_native.go`, `host/native_daemon.go`, `host/native_management.go` | traditional `BGP`, host kinds | host unit | needs `--host-unit-dir`, else refused (traditional BGP names the flag) | started on the host |
+| `sonic-cfggen`, `chronyd`, `chronyc`, `ntpq` | `host/native_management.go`, `host/native_container.go`, `nativeprog/hostunit.go` | management, NTP, SNMP | host unit | needs `--host-unit-dir`, else refused | started on the host |
+| `python3`, `config` (breakout) | none any more | `SwitchPortBreakout` | platform files | needs `/usr/share/sonic/device` | works |
+
+Out of the first rollout's scope (`EVPN` kinds, `MLAG`, breakout, buffers,
+QoS, `DHCPRelay`, traditional BGP, host kinds) these paths are unchanged;
+their missing programs or mounts are refused as listed. The read-only
+switch commands `ShowBGPSummary` and `ShowIPRoute` (`vtysh` in `bgp`) also
+use the Docker Engine API; without container access they fail with a
+message that names `--sonic-container-socket`, or, where a `docker`
+CLI is on the agent's `PATH` (native unit), run it.
 
 ## Local write ceiling
 
@@ -378,7 +449,16 @@ Apply and verify must finish within the deadline minus the confirm window
   reboot during the confirm window. Until then the agent reports
   `persistenceVerified=false` for every network resource, so the controller
   neither skips an unconfirmed entry as in sync nor records the generation
-  as applied.
+  as applied. The save goes to SONiC's host service
+  (`org.SONiC.HostService`) over the system D-Bus. Before a transaction of
+  the network kinds writes anything, the snapshot checks that the bus
+  answers and that the host service is on it (or the bus can start it), and
+  that `/etc/sonic/config_db.json` can be read. Otherwise the generation is
+  refused with nothing written and not latched; the message names the mount
+  (`-v /var/run/dbus:/var/run/dbus:rw`, `-v /etc/sonic:/etc/sonic:ro`) or
+  `sonic-hostservice.service`. Before this check such a generation was
+  written, verified and confirmed, and failed only at the save, which then
+  rolled it back.
 - **Snapshots hold the full CONFIG_DB.** A transaction snapshot contains the
   whole CONFIG_DB and the saved `config_db.json`, which may include secrets.
   The files are written with mode 0600 in the 0700 journal directory and
