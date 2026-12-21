@@ -79,6 +79,7 @@ export default withMermaid({
           { text: 'Commands and kubectl sonic', link: '/usage/switchcommand' },
           { text: 'Agent', link: '/usage/agent' },
           { text: 'Staged rollout', link: '/usage/staged-rollout' },
+          { text: 'Pausing a switch', link: '/usage/switch-pause' },
           { text: 'Tenant intent', link: '/usage/intent' },
           { text: 'Host resources', link: '/usage/host-resources' },
           { text: 'Site artifacts', link: '/site-artifacts' },
