@@ -512,6 +512,10 @@ func stepRollout(in rolloutInput, prev *api.FabricRolloutStatus) (*api.FabricRol
 					"a switchlet may be applying it, so the rollout waited for it. If the agent runs as push agent again, nothing applies it: "+
 					"after the resume its newest revision is released, and sent", summarizeIDs(refused), networkReasonSwitchletRefusesPush)
 			}
+			if paused := in.pausedSwitches(waiting); len(paused) > 0 {
+				st.Message += fmt.Sprintf(". Paused by spec.paused: %s; the compiler holds the revision of a paused switch until it is resumed (spec.paused: false), "+
+					"so it cannot converge while paused", summarizeIDs(paused))
+			}
 		} else {
 			requeue = remaining + time.Second
 		}
@@ -553,6 +557,9 @@ func stepRollout(in rolloutInput, prev *api.FabricRolloutStatus) (*api.FabricRol
 	in.setPhase(st, len(candidates), pendingCount, wait)
 	if len(held) > 0 {
 		st.Message += "; held back: " + summarizeIDs(held)
+	}
+	if paused := in.pausedSwitches(releaseNames(st.Batch)); len(paused) > 0 {
+		st.Message += "; paused by spec.paused, so not converging until resumed: " + summarizeIDs(paused)
 	}
 	if untracked != "" {
 		st.Message += "; " + untracked
@@ -1196,6 +1203,20 @@ func (in *rolloutInput) evaluateBatch(st *api.FabricRolloutStatus) ([]string, []
 
 // candidates returns the pending switches that may be released next, and
 // the number of pending switches.
+// pausedSwitches returns the switches of list whose Switch has spec.paused:
+// the compiler holds their revision (pauseHold), so a released one does not
+// converge until it is resumed. The rollout releases them like any other
+// switch and halts at the progress deadline; it does not skip them.
+func (in *rolloutInput) pausedSwitches(list []string) []string {
+	var out []string
+	for _, name := range list {
+		if sw := in.members[name]; sw != nil && sw.Spec.Paused {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
 func (in *rolloutInput) candidates(st *api.FabricRolloutStatus, names []string) ([]string, int) {
 	var candidates []string
 	pending := 0

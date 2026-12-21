@@ -221,19 +221,7 @@ func (r *NetworkReconciler) switchletHoldsRecovery(ctx context.Context, obj clie
 	if !switchutil.SwitchletDeliveryEnabled() {
 		return "", false, nil
 	}
-	// Recovery dials the switch of the recorded request.
-	_, _, common := networkFields(obj)
-	name := common.SwitchRef.Name
-	if raw := obj.GetAnnotations()[networkRequestAnnotation]; raw != "" {
-		if saved, _, err := networkObjects(r.Kind); err == nil {
-			spec, _, _ := networkFields(saved)
-			if json.Unmarshal([]byte(raw), spec) == nil {
-				if _, _, savedCommon := networkFields(saved); savedCommon.SwitchRef.Name != "" {
-					name = savedCommon.SwitchRef.Name
-				}
-			}
-		}
-	}
+	name := r.recoverySwitch(obj)
 	sw := &api.Switch{}
 	if err := r.APIReader.Get(ctx, client.ObjectKey{Name: name}, sw); err != nil {
 		// Recovery reports a missing Switch itself.
@@ -249,10 +237,44 @@ func (r *NetworkReconciler) switchletHoldsRecovery(ctx context.Context, obj clie
 		networkRecoveryFinalizer, networkRequestAnnotation, sw.Name, sw.Name), true, nil
 }
 
+// recoverySwitch names the Switch that recovery of obj dials: the switch of
+// the recorded request, else the object's own.
+func (r *NetworkReconciler) recoverySwitch(obj client.Object) string {
+	_, _, common := networkFields(obj)
+	name := common.SwitchRef.Name
+	if raw := obj.GetAnnotations()[networkRequestAnnotation]; raw != "" {
+		if saved, _, err := networkObjects(r.Kind); err == nil {
+			spec, _, _ := networkFields(saved)
+			if json.Unmarshal([]byte(raw), spec) == nil {
+				if _, _, savedCommon := networkFields(saved); savedCommon.SwitchRef.Name != "" {
+					name = savedCommon.SwitchRef.Name
+				}
+			}
+		}
+	}
+	return name
+}
+
+// recoveryHeld reports why the recorded operation of obj must not be
+// recovered now, with the reason to report: the Switch it targets is paused
+// (spec.paused; recovery writes to the switch, and waits until the switch
+// is resumed), or delivered by switchlet (switchletHoldsRecovery). The
+// recovery finalizer then stays.
+func (r *NetworkReconciler) recoveryHeld(ctx context.Context, obj client.Object) (string, string, bool, error) {
+	if err := pausedNow(ctx, r.APIReader, r.recoverySwitch(obj)); err != nil {
+		if held, paused := switchPaused(err); paused {
+			return reasonSwitchPaused, fmt.Sprintf("The recovery finalizer %s holds the operation the manager recorded (annotation %s); it is recovered, and a deletion completed, once the switch is resumed. %s", networkRecoveryFinalizer, networkRequestAnnotation, held), true, nil
+		}
+		return "", "", false, err
+	}
+	message, held, err := r.switchletHoldsRecovery(ctx, obj)
+	return networkReasonSwitchletRecoveryPending, message, held, err
+}
+
 // networkRecoveryHeld reports on a deleted object that switchletHoldsRecovery
 // holds its finalizer. It is not an error: nothing changes until the Switch
 // does, and the Switch watch requeues the object then.
-func (r *NetworkReconciler) networkRecoveryHeld(ctx context.Context, obj client.Object, message string) error {
+func (r *NetworkReconciler) networkRecoveryHeld(ctx context.Context, obj client.Object, reason, message string) error {
 	before := obj.DeepCopyObject().(client.Object)
 	_, status, _ := networkFields(obj)
 	status.ObservedGeneration = obj.GetGeneration()
@@ -260,7 +282,7 @@ func (r *NetworkReconciler) networkRecoveryHeld(ctx context.Context, obj client.
 	status.Observed.Raw = nil
 	status.Observed.Object = nil
 	for _, name := range []string{"Ready", "Synced", "ConfigurationReady", "RuntimeReady", "PersistenceReady"} {
-		meta.SetStatusCondition(&status.Conditions, metav1.Condition{Type: name, Status: metav1.ConditionUnknown, Reason: networkReasonSwitchletRecoveryPending, Message: message, ObservedGeneration: obj.GetGeneration()})
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{Type: name, Status: metav1.ConditionUnknown, Reason: reason, Message: truncateMessage(message), ObservedGeneration: obj.GetGeneration()})
 	}
 	_, beforeStatus, _ := networkFields(before)
 	if reflect.DeepEqual(beforeStatus, status) {

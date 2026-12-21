@@ -284,6 +284,9 @@ type inflightDelivery struct {
 	uid        types.UID
 	generation int64
 	entries    map[string]*stagedEntry
+	// delivery is the send the switch applied, as it was sent. While the
+	// switch is paused only it is sent again, confirm-only (pauseLine).
+	delivery *agent.SwitchConfigDelivery
 	// until bounds how long the entries are kept; the switch's deadline
 	// ends the transaction earlier.
 	until time.Time
@@ -692,9 +695,9 @@ func (d *SwitchConfigDelivery) deliver(ctx context.Context, sc *api.SwitchConfig
 // deliverGated is deliver with a gate asked right before the send (see
 // sendGate); nil asks nothing.
 func (d *SwitchConfigDelivery) deliverGated(ctx context.Context, sc *api.SwitchConfig, sources []compileSource, result compileResult, gate sendGate) (*deliveryReport, error) {
-	report := &deliveryReport{sources: map[string]sourceApply{}}
-	if sc.Generation <= 0 || sc.UID == "" {
-		return report, nil
+	report, done, err := d.beginRound(ctx, sc, sources, result, gate)
+	if done {
+		return report, err
 	}
 	var staged []*stagedEntry
 	for _, s := range sources {
@@ -806,7 +809,7 @@ func recordSend(st *api.SwitchConfigStatus, generation int64) {
 // the switch answered anything else for the switch. They are kept only when
 // the agent honours confirm-only requests (report.ConfirmOnlySupported):
 // restageInFlight sends them again only in such a request.
-func (d *SwitchConfigDelivery) rememberInFlight(sc *api.SwitchConfig, staged []*stagedEntry, results []agent.SwitchConfigEntryResult, report *agent.SwitchConfigReport, err error) {
+func (d *SwitchConfigDelivery) rememberInFlight(sc *api.SwitchConfig, staged []*stagedEntry, delivery *agent.SwitchConfigDelivery, results []agent.SwitchConfigEntryResult, report *agent.SwitchConfigReport, err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	switch {
@@ -818,7 +821,13 @@ func (d *SwitchConfigDelivery) rememberInFlight(sc *api.SwitchConfig, staged []*
 		for _, e := range staged {
 			entries[e.id] = e
 		}
-		d.inflight[sc.Name] = inflightDelivery{uid: sc.UID, generation: sc.Generation, entries: entries, until: time.Now().Add(switchConfigConfirmTimeout)}
+		var sent *agent.SwitchConfigDelivery
+		if delivery != nil {
+			c := *delivery
+			c.ConfirmOnly = false
+			sent = &c
+		}
+		d.inflight[sc.Name] = inflightDelivery{uid: sc.UID, generation: sc.Generation, entries: entries, delivery: sent, until: time.Now().Add(switchConfigConfirmTimeout)}
 	case results != nil:
 		delete(d.inflight, sc.Name)
 	}
@@ -1277,6 +1286,15 @@ func sendable(ctx context.Context, gate sendGate, sc *api.SwitchConfig, staged [
 // then is the generation recorded as attempted (recordSend, persisted), and
 // the first call that can change the switch follows. It returns an error only
 // when that record could not be written; nothing was sent then.
+// newDelivery builds the delivery of one round from its staged entries.
+func (d *SwitchConfigDelivery) newDelivery(sc *api.SwitchConfig, staged []*stagedEntry, ownership *agent.SwitchConfigOwnership, report *deliveryReport) *agent.SwitchConfigDelivery {
+	delivery := &agent.SwitchConfigDelivery{SwitchConfigUID: string(sc.UID), Generation: sc.Generation, Ownership: ownership, RequireTransaction: d.recoveryOnSwitch(), ConfirmOnly: report.confirmOnly(staged)}
+	for _, e := range staged {
+		delivery.Entries = append(delivery.Entries, agent.SwitchConfigEntry{Source: e.id, Network: e.request})
+	}
+	return delivery
+}
+
 func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, staged []*stagedEntry, ownership *agent.SwitchConfigOwnership, report *deliveryReport, gate sendGate) error {
 	// fail fails the round as a whole, whatever entries it carries: a
 	// delivery of the ownership only has none, and is not applied either.
@@ -1345,15 +1363,16 @@ func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, s
 	if err != nil {
 		return ignoreNotSendable(err)
 	}
+	staged, delivery := d.pauseLine(ctx, sc, sw, staged, d.newDelivery(sc, staged, ownership, report), report)
+	if delivery == nil {
+		return nil
+	}
+	ownership = delivery.Ownership
 	// From here on a call that can change the switch may be issued: record
 	// the attempt first, so that a send whose outcome is lost (a failed
 	// status write, a manager restart) still counts as attempted.
 	if err := d.writeStatus(ctx, sc, func(st *api.SwitchConfigStatus) { recordSend(st, sc.Generation) }); err != nil {
 		return err
-	}
-	delivery := &agent.SwitchConfigDelivery{SwitchConfigUID: string(sc.UID), Generation: sc.Generation, Ownership: ownership, RequireTransaction: d.recoveryOnSwitch(), ConfirmOnly: report.confirmOnly(staged)}
-	for _, e := range staged {
-		delivery.Entries = append(delivery.Entries, agent.SwitchConfigEntry{Source: e.id, Network: e.request})
 	}
 	results, switchReport, err := applySwitchConfig(ctx, deliverer, delivery)
 	// Only a refusal of the first send means that nothing of this round
@@ -1371,7 +1390,7 @@ func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, s
 		return nil
 	}
 	results, switchReport, problem, err = d.confirm(ctx, connect, delivery, results, switchReport, err)
-	d.rememberInFlight(sc, staged, results, switchReport, err)
+	d.rememberInFlight(sc, staged, delivery, results, switchReport, err)
 	if refused, ok := switchletRefused(sw.Name, err); ok {
 		// Refused before any handler ran: the outcome is known, nothing
 		// was written. The round fails as a whole, also a delivery of the
@@ -1415,6 +1434,158 @@ func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, s
 	}
 	recordAnswer(staged, results, err, report, fail)
 	return nil
+}
+
+// beginRound starts a delivery round. It is done when there is nothing to
+// deliver, or when the switch is paused (deliverPaused); nothing is staged
+// then. A Switch that cannot be read does not end the round here: staging
+// and sending need the Switch as well and stop on the same failure, and
+// pauseLine, right before the send, sends nothing that can change the
+// switch while the pause cannot be read.
+func (d *SwitchConfigDelivery) beginRound(ctx context.Context, sc *api.SwitchConfig, sources []compileSource, result compileResult, gate sendGate) (*deliveryReport, bool, error) {
+	report := &deliveryReport{sources: map[string]sourceApply{}}
+	if sc.Generation <= 0 || sc.UID == "" {
+		return report, true, nil
+	}
+	held, err := d.pausedNow(ctx, sc)
+	if err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "read the pause of the switch; the round continues, and sends nothing that can change the switch unless the pause is read before the send")
+		return report, false, nil
+	}
+	if held == "" {
+		return report, false, nil
+	}
+	report, err = d.deliverPaused(ctx, sc, sources, result, gate, report, held)
+	return report, true, err
+}
+
+// pausedNow returns the pause message of the switch of sc, read without
+// the cache, or "". A Switch that cannot be read is an error: the round
+// stops before it stages or sends anything.
+func (d *SwitchConfigDelivery) pausedNow(ctx context.Context, sc *api.SwitchConfig) (string, error) {
+	err := pausedNow(ctx, d.Network.APIReader, sc.Name)
+	if held, paused := switchPaused(err); paused {
+		return held, nil
+	}
+	return "", err
+}
+
+// deliverPaused is the delivery round of a paused switch (Switch
+// spec.paused). It stages nothing: staging runs the per-kind checks, and
+// with them the recovery of a recorded operation, which writes to the
+// switch. The only send is the confirmation of the generation the switch
+// applied and verified and awaits confirmation for (rememberInFlight), sent
+// again exactly as it was sent, confirm-only (pauseLine), so that a pause
+// never strands a transaction the switch would otherwise roll back. Every
+// other object of the generation is held with reason SwitchPaused.
+func (d *SwitchConfigDelivery) deliverPaused(ctx context.Context, sc *api.SwitchConfig, sources []compileSource, result compileResult, gate sendGate, report *deliveryReport, held string) (*deliveryReport, error) {
+	d.mu.Lock()
+	prior, ok := d.inflight[sc.Name]
+	d.mu.Unlock()
+	inflight := ok && prior.delivery != nil && prior.uid == sc.UID && prior.generation == sc.Generation && !time.Now().After(prior.until) && sc.Status.FailedGeneration != sc.Generation
+	if !inflight && sc.Status.AppliedGeneration >= sc.Generation {
+		// The switch has this generation: nothing is held, and its status
+		// stays as it is.
+		report.applied = true
+		return report, nil
+	}
+	hold := sourceApply{status: metav1.ConditionUnknown, reason: reasonSwitchPaused, message: truncateMessage(fmt.Sprintf("Generation %d is not sent: %s", sc.Generation, held))}
+	for _, s := range sources {
+		id := sourceID(s.Kind, s.Obj.GetName())
+		outcome, ok := result.Outcomes[id]
+		if !ok || !outcome.Compiled || outcome.Observed {
+			continue
+		}
+		if !deliversSource(s) {
+			state := perKindApply(s)
+			state.perKind = true
+			report.sources[id] = state
+			continue
+		}
+		report.sources[id] = hold
+	}
+	if inflight {
+		staged := make([]*stagedEntry, 0, len(prior.delivery.Entries))
+		for _, entry := range prior.delivery.Entries {
+			if e := prior.entries[entry.Source]; e != nil {
+				staged = append(staged, e)
+			}
+		}
+		if len(staged) > 0 || prior.delivery.Ownership != nil {
+			if err := d.send(ctx, sc, staged, prior.delivery.Ownership, report, gate); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if report.round == nil && report.pending() {
+		report.round = &hold
+	}
+	if report.switchReport == nil && d.Ownership {
+		report.switchReport = d.lastReport(sc.Name, sc.Generation)
+	}
+	return report, d.writeStatus(ctx, sc, func(st *api.SwitchConfigStatus) {
+		report.summarize(sc.Generation, st)
+	})
+}
+
+// pauseLine draws the line of a pause (Switch spec.paused) for one send. It
+// is asked after the agent answered the reachability probe and the rollout
+// gate passed, immediately before the attempt is recorded, and reads the
+// Switch without the cache.
+//
+// A switch that is not paused gets delivery as built. A paused switch gets
+// nothing new: the only send is the confirmation of the generation it
+// applied and verified and awaits confirmation for (rememberInFlight),
+// sent again exactly as it was sent, confirm-only, so that the switch
+// confirms that transaction and never starts a new one. The agent answers
+// NOT_IN_FLIGHT, with nothing written, when the transaction is gone. With
+// nothing to confirm the round sends nothing and every staged entry is held
+// with reason SwitchPaused. A Switch that cannot be read sends nothing
+// either, unless delivery is confirm-only already. It returns the entries
+// and the delivery to send, or a nil delivery when nothing is sent.
+func (d *SwitchConfigDelivery) pauseLine(ctx context.Context, sc *api.SwitchConfig, sw *api.Switch, staged []*stagedEntry, delivery *agent.SwitchConfigDelivery, report *deliveryReport) ([]*stagedEntry, *agent.SwitchConfigDelivery) {
+	err := pausedNow(ctx, d.Network.APIReader, sw.Name)
+	if err == nil {
+		return staged, delivery
+	}
+	held, paused := switchPaused(err)
+	if !paused {
+		if delivery.ConfirmOnly {
+			// A confirm-only send never starts a transaction.
+			return staged, delivery
+		}
+		report.nothingSent = true
+		report.failRound(staged, failedApply(appliedReasonFailed, truncateMessage(err.Error())))
+		return nil, nil
+	}
+	d.mu.Lock()
+	prior, ok := d.inflight[sc.Name]
+	d.mu.Unlock()
+	if !ok || prior.delivery == nil || prior.uid != sc.UID || prior.generation != sc.Generation || time.Now().After(prior.until) {
+		report.nothingSent = true
+		report.failRound(staged, sourceApply{status: metav1.ConditionUnknown, reason: reasonSwitchPaused,
+			message: truncateMessage(fmt.Sprintf("Generation %d was not sent: %s", sc.Generation, held))})
+		return nil, nil
+	}
+	confirm := *prior.delivery
+	confirm.ConfirmOnly = true
+	sent := make([]*stagedEntry, 0, len(confirm.Entries))
+	inflight := map[string]bool{}
+	for _, entry := range confirm.Entries {
+		e := prior.entries[entry.Source]
+		if e == nil {
+			continue
+		}
+		inflight[e.id] = true
+		sent = append(sent, e)
+		report.sources[e.id] = pendingApply(fmt.Sprintf("Sent again unchanged, confirm-only, to confirm generation %d, which the switch applied and verified before it was paused; nothing new is sent while it is paused", sc.Generation))
+	}
+	for _, e := range staged {
+		if !inflight[e.id] {
+			report.sources[e.id] = sourceApply{status: metav1.ConditionUnknown, reason: reasonSwitchPaused, message: truncateMessage(fmt.Sprintf("Not sent: %s", held))}
+		}
+	}
+	return sent, &confirm
 }
 
 // recordAnswer records the agent's answer to a generation it answered with
@@ -1654,7 +1825,7 @@ func (r *deliveryReport) summarize(generation int64, st *api.SwitchConfigStatus)
 		if r.round.status == metav1.ConditionFalse {
 			reason = switchConfigReasonFailed
 		}
-		if r.round.reason == networkReasonSwitchletRefusesPush || r.round.reason == appliedReasonAgentUnsupported {
+		if r.round.reason == networkReasonSwitchletRefusesPush || r.round.reason == appliedReasonAgentUnsupported || r.round.reason == reasonSwitchPaused {
 			reason = r.round.reason
 		}
 		message = fmt.Sprintf("Generation %d: %s: %s", generation, r.round.reason, r.round.message)

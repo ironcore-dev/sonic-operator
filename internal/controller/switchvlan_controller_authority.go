@@ -101,6 +101,12 @@ func (r *SwitchVLANReconciler) reconcileVLANAuthority(ctx context.Context, req c
 			retErr, result = nil, ctrl.Result{RequeueAfter: switchletRefusalRetry}
 			reason, message, synced = networkReasonSwitchletRefusesPush, truncateMessage(refused), false
 		}
+		if held, ok := switchPaused(retErr); ok {
+			// Held by the switch's pause: nothing was written, and a
+			// deletion keeps the finalizer.
+			retErr, result = nil, ctrl.Result{RequeueAfter: switchPausedRetry}
+			reason, message, synced = reasonSwitchPaused, held, false
+		}
 		state := metav1.ConditionFalse
 		if retErr != nil {
 			message = retErr.Error()
@@ -214,6 +220,11 @@ func (r *SwitchVLANReconciler) reconcileVLANAuthority(ctx context.Context, req c
 			if err := r.vlanAuthorityWriteGuard(v); err != nil {
 				return result, err
 			}
+			// Deleting and releasing both write to the switch: while it
+			// is paused the finalizer stays.
+			if err := pausedNow(ctx, r.APIReader, s.Name); err != nil {
+				return result, err
+			}
 			if err := r.checkVLANAuthorityCurrent(ctx, v, s); err != nil {
 				return result, err
 			}
@@ -224,8 +235,11 @@ func (r *SwitchVLANReconciler) reconcileVLANAuthority(ctx context.Context, req c
 					reason, message = vlanReasonRolloutHeld, held
 					return ctrl.Result{RequeueAfter: 30 * time.Second}, err
 				}
+				if err := pausedNow(ctx, r.APIReader, s.Name); err != nil {
+					return result, err
+				}
 				response, err := vc.ReconcileVLANAuthority(ctx, &agent.VLANAuthorityRequest{OwnerID: owner, VLAN: &agent.VLAN{ID: v.Spec.VLANID}, Delete: true})
-				if agenterrors.IsSwitchletRefusal(err) {
+				if _, paused := switchPaused(err); paused || agenterrors.IsSwitchletRefusal(err) {
 					// Nothing was written: the observation stands.
 					return result, err
 				}
@@ -246,7 +260,13 @@ func (r *SwitchVLANReconciler) reconcileVLANAuthority(ctx context.Context, req c
 			if err := r.checkVLANAuthorityCurrent(ctx, v, s); err != nil {
 				return result, err
 			}
+			if err := pausedNow(ctx, r.APIReader, s.Name); err != nil {
+				return result, err
+			}
 			if err := vc.ReleaseVLANAuthority(ctx, v.Spec.VLANID, owner); err != nil {
+				if _, paused := switchPaused(err); paused {
+					return result, err
+				}
 				return result, fmt.Errorf("release VLAN authority (pending persistence must be recovered first): %w", err)
 			}
 			after, err := vc.GetVLANAuthority(ctx, v.Spec.VLANID)
@@ -306,6 +326,10 @@ func (r *SwitchVLANReconciler) reconcileVLANAuthority(ctx context.Context, req c
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	v.Status.TargetIdentity = identity
+	// The pause comes first: it is why a rollout hold may also be recorded.
+	if err := pausedNow(ctx, r.APIReader, s.Name); err != nil {
+		return result, err
+	}
 	if held := vlanAuthorityRolloutHeld(s); held != "" {
 		reason, message = vlanReasonRolloutHeld, held
 		// Nothing to write is nothing to hold back.
@@ -322,8 +346,11 @@ func (r *SwitchVLANReconciler) reconcileVLANAuthority(ctx context.Context, req c
 		synced = match && snapshot.OwnerID == owner && snapshot.PersistenceVerified
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, err
 	}
+	if err := pausedNow(ctx, r.APIReader, s.Name); err != nil {
+		return result, err
+	}
 	response, err := vc.ReconcileVLANAuthority(ctx, &agent.VLANAuthorityRequest{OwnerID: owner, VLAN: desired, AdoptionDigest: v.Spec.AdoptionDigest})
-	if agenterrors.IsSwitchletRefusal(err) {
+	if _, paused := switchPaused(err); paused || agenterrors.IsSwitchletRefusal(err) {
 		// Nothing was written: the observation stands.
 		return result, err
 	}

@@ -105,6 +105,12 @@ func (r *SwitchInterfaceReconciler) reconcile(ctx context.Context, log logr.Logg
 			retErr, result = nil, ctrl.Result{RequeueAfter: switchletRefusalRetry}
 			i.Status.State = networkingv1alpha1.SwitchInterfaceStateFailed
 		}
+		held, paused := switchPaused(retErr)
+		if paused {
+			// Held by the switch's pause: nothing was written; the
+			// observation of this pass stands.
+			retErr, result = nil, ctrl.Result{RequeueAfter: switchPausedRetry}
+		}
 		if retErr != nil {
 			i.Status.State = networkingv1alpha1.SwitchInterfaceStateFailed
 		}
@@ -112,6 +118,8 @@ func (r *SwitchInterfaceReconciler) reconcile(ctx context.Context, log logr.Logg
 		switch {
 		case isRefusal:
 			condition.Reason, condition.Message = networkReasonSwitchletRefusesPush, truncateMessage(refused)
+		case paused:
+			condition.Reason, condition.Message = reasonSwitchPaused, held
 		case !i.Status.AdminStateManaged:
 			condition.Reason, condition.Message = "WritesDisabled", "Admin state is observed only; explicit admin opt-in and manager write gate are required"
 		case r.DeliverThroughSwitchConfig:
@@ -213,6 +221,9 @@ func (r *SwitchInterfaceReconciler) reconcile(ctx context.Context, log logr.Logg
 		}
 		if iface.AdminStatus != agent.StatusUp && iface.AdminStatus != agent.StatusDown {
 			return ctrl.Result{}, fmt.Errorf("cannot manage unknown current admin state %q", iface.AdminStatus)
+		}
+		if err := pausedNow(ctx, r.Client, i.Spec.SwitchRef.Name); err != nil {
+			return ctrl.Result{}, err
 		}
 		// Always reconcile persistence, including adoption and interrupted-save
 		// recovery when the live value already matches the desired state.

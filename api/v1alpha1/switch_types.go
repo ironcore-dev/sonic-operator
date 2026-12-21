@@ -251,6 +251,21 @@ func (s *Switch) UsesSwitchlet() bool {
 // when the Lease lapsed or the switch's client certificate expired.
 const SwitchConditionSwitchletConnected = "SwitchletConnected"
 
+// SwitchConditionPaused is True while spec.paused is set: the manager starts
+// no new write to the switch.
+const SwitchConditionPaused = "Paused"
+
+// SwitchReasonPaused is the reason of the Paused condition while the switch
+// is paused, and of every condition that reports a write held by the pause:
+// the Applied condition of the switch's objects, the SwitchConfig status, the
+// Compiled condition of the Switch and the Ready and Synced conditions of
+// the objects written by their own reconciler.
+const SwitchReasonPaused = "SwitchPaused"
+
+// SwitchReasonNotPaused is the reason of the Paused condition while
+// spec.paused is not set.
+const SwitchReasonNotPaused = "NotPaused"
+
 // LeaseAnnotationClientCertificateNotAfter on a switch's Lease carries the
 // expiry (RFC 3339) of the client certificate the switchlet renews it with,
 // so that a lapsed Lease can be told apart from an expired certificate.
@@ -349,6 +364,26 @@ type SwitchSpec struct {
 	// +optional
 	// +kubebuilder:validation:Enum=Push;Switchlet
 	ConfigDelivery ConfigDelivery `json:"configDelivery,omitempty"`
+
+	// Paused stops the manager from starting any new write to this switch:
+	// no new SwitchConfig generation is written or sent, and no per-kind
+	// write, recovery, VLAN authority change, breakout, host configuration
+	// or artifact stage reaches the switch. Reads continue. A SwitchConfig
+	// generation, host transaction or artifact candidate the switch already
+	// applied is still confirmed, or rolled back by the switch at its
+	// deadline. Deletions of the switch's objects are held: their
+	// finalizers stay until the switch is resumed. The Switch reports the
+	// pause in its Paused condition, and every held object in its
+	// conditions with reason SwitchPaused. Set it to false to resume.
+	// +optional
+	Paused bool `json:"paused,omitempty"`
+
+	// PauseReason is a free-text note on why the switch is paused, for
+	// example a change ticket. It is shown in the Paused condition and in
+	// the message of every hold. It has no effect on its own.
+	// +optional
+	// +kubebuilder:validation:MaxLength=256
+	PauseReason string `json:"pauseReason,omitempty"`
 
 	// Ports the physical ports available on the Switch.
 	Ports []PortSpec `json:"ports,omitempty"`
@@ -552,6 +587,7 @@ type SwitchStatus struct {
 // +kubebuilder:printcolumn:name="Config",type=integer,JSONPath=`.status.switchConfigGeneration`
 // +kubebuilder:printcolumn:name="Applied",type=integer,JSONPath=`.status.appliedSwitchConfigGeneration`
 // +kubebuilder:printcolumn:name="Pending",type=string,JSONPath=`.status.pendingSwitchConfig.revision`
+// +kubebuilder:printcolumn:name="Paused",type=boolean,JSONPath=`.spec.paused`
 // +kubebuilder:printcolumn:name="Fabric",type=string,JSONPath=`.metadata.labels.sonic\.k8c\.io/fabric`,priority=1
 // +kubebuilder:printcolumn:name="ProvGen",type=integer,JSONPath=`.spec.provisioningGeneration`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`

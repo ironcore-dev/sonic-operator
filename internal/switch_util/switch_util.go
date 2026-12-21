@@ -64,7 +64,9 @@ func NewAgentClientForSwitch(ctx context.Context, s *networkingv1alpha1.Switch) 
 	if err != nil {
 		return nil, err
 	}
-	return agentCli.NewDefaultSwitchAgentClient(address, 0)
+	// Every connection the manager opens carries the pause gate: while
+	// spec.paused is set, no call that can start a change leaves the manager.
+	return agentCli.NewDefaultSwitchAgentClient(address, 0, pauseDialOption(s))
 }
 
 func NewAgentClientFromSwitchRef(ctx context.Context, cli client.Reader, ref *v1.LocalObjectReference, nameSpace string) (agentCli.SwitchAgentClient, error) {

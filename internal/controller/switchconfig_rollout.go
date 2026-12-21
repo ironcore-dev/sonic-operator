@@ -14,6 +14,7 @@ import (
 	"sort"
 
 	api "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+	switchutil "github.com/kubermatic-labs/sonic-operator/internal/switch_util"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -279,6 +280,90 @@ func (r *SwitchConfigReconciler) holdBack(ctx context.Context, sw *api.Switch, s
 		errs = append(errs, r.setSourceConditions(ctx, s.Obj, compiledCondition(outcome), nil))
 	}
 	return ctrl.Result{RequeueAfter: resyncAfter(result)}, errors.Join(errs...)
+}
+
+// pauseHolds returns the pause message when the compiler must not write
+// desired because the switch is paused (spec.paused), or "". It asks only
+// when desired would be a new generation: a new SwitchConfig, or a spec
+// that differs from the current one. The Switch is read without the cache,
+// so that a pause set just before is honoured also for a switch in
+// switchlet delivery, which applies whatever generation is written.
+func (r *SwitchConfigReconciler) pauseHolds(ctx context.Context, sw *api.Switch, current *api.SwitchConfig, exists bool, desired *api.SwitchConfig) (string, error) {
+	if exists && specEqual(&current.Spec, &desired.Spec) {
+		return "", nil
+	}
+	err := pausedNow(ctx, r.reader(), sw.Name)
+	if held, paused := switchPaused(err); paused {
+		return held, nil
+	}
+	return "", err
+}
+
+// pauseHold keeps the switch's current SwitchConfig and Secret while the
+// switch is paused, and reports the held change with reason SwitchPaused.
+// Nothing new is written for the switch, so a switchlet gets no new
+// generation either. A push delivery round still runs for the current
+// generation: it sends nothing new (pauseLine), but confirms a generation
+// the switch applied and awaits confirmation for.
+//
+// Inside a Fabric with a staged rollout the held revision is recorded as
+// pending, as holdBack does: the rollout releases the switch like any
+// other, and a released switch that stays paused does not converge, so the
+// rollout halts at its progress deadline and lists it as stalled.
+func (r *SwitchConfigReconciler) pauseHold(ctx context.Context, sw *api.Switch, sources []compileSource, result compileResult, fabric, inputs string, current *api.SwitchConfig, exists bool, desired *api.SwitchConfig, held string) (ctrl.Result, error) {
+	var errs []error
+	keeps := "no SwitchConfig is written"
+	if exists {
+		keeps = fmt.Sprintf("SwitchConfig %s/%s keeps generation %d", current.Namespace, current.Name, current.Generation)
+		if fabric != "" {
+			revision := switchConfigRevision(&desired.Spec)
+			pending := &api.PendingSwitchConfig{Revision: revision, Fabric: fabric, Since: metav1.Now()}
+			if p := sw.Status.PendingSwitchConfig; p != nil && p.Revision == revision && p.Fabric == fabric {
+				pending.Since = p.Since
+			}
+			errs = append(errs, r.setSwitchRollout(ctx, sw, fabric, switchConfigRevision(&current.Spec), inputs, pending))
+		}
+	}
+	var report *deliveryReport
+	requeue := resyncAfter(result)
+	if requeue <= 0 || requeue > switchPausedRetry {
+		requeue = switchPausedRetry
+	}
+	if exists && r.Delivery != nil && !switchutil.DeliveredBySwitchlet(sw) {
+		var err error
+		report, err = r.Delivery.deliverGated(ctx, current, sources, result, func(ctx context.Context, sc *api.SwitchConfig) (string, error) {
+			return r.rolloutHoldsSend(ctx, sw, sc)
+		})
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		errs = append(errs, r.setSwitchGenerations(ctx, sw, current))
+	}
+	errs = append(errs, r.setSwitchCompiled(ctx, sw, metav1.ConditionTrue, reasonSwitchPaused,
+		truncateMessage(fmt.Sprintf("The compiled change is held, %s: %s", keeps, held))))
+	for _, s := range sources {
+		id := sourceID(s.Kind, s.Obj.GetName())
+		outcome, ok := result.Outcomes[id]
+		if !ok {
+			continue
+		}
+		if outcome.Compiled {
+			outcome.Message = truncateMessage(fmt.Sprintf("%s; held: Switch %s is paused (spec.paused), %s", outcome.Message, sw.Name, keeps))
+		}
+		var applied *metav1.Condition
+		if state, delivered := report.source(id); delivered {
+			applied = state.condition()
+		}
+		if report != nil {
+			// The delivery may have updated the object since it was listed.
+			if err := r.reader().Get(ctx, client.ObjectKeyFromObject(s.Obj), s.Obj); err != nil {
+				errs = append(errs, client.IgnoreNotFound(err))
+				continue
+			}
+		}
+		errs = append(errs, r.setSourceConditions(ctx, s.Obj, compiledCondition(outcome), applied))
+	}
+	return ctrl.Result{RequeueAfter: requeue}, errors.Join(errs...)
 }
 
 // setSwitchRollout records the revision of the switch's SwitchConfig, the

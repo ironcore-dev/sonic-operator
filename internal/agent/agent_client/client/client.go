@@ -42,7 +42,10 @@ type defaultSwitchAgentClient struct {
 	client pb.SwitchAgentServiceClient
 }
 
-func NewDefaultSwitchAgentClient(address string, connectTimeout time.Duration) (SwitchAgentClient, error) {
+// NewDefaultSwitchAgentClient opens a client to the agent at address. extra
+// dial options are appended; an interceptor in them runs after the call
+// timeout is set (the manager installs its pause gate this way).
+func NewDefaultSwitchAgentClient(address string, connectTimeout time.Duration, extra ...grpc.DialOption) (SwitchAgentClient, error) {
 	if address == "" {
 		address = "localhost:50051"
 	}
@@ -64,11 +67,12 @@ func NewDefaultSwitchAgentClient(address string, connectTimeout time.Duration) (
 		return nil, fmt.Errorf("configure agent client TLS (SONIC_AGENT_TLS_CERT_FILE, SONIC_AGENT_TLS_KEY_FILE, SONIC_AGENT_TLS_CA_FILE): %w", err)
 	}
 	tlsConfig.ServerName = os.Getenv("SONIC_AGENT_TLS_SERVER_NAME")
-	conn, err := grpc.NewClient(address,
+	opts := append([]grpc.DialOption{
 		grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)),
 		// Bound calls even when callers supply no deadline; shorter caller deadlines win.
 		grpc.WithUnaryInterceptor(rpcTimeoutInterceptor(connectTimeout)),
-	)
+	}, extra...)
+	conn, err := grpc.NewClient(address, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to switch proxy: %w", err)
 	}

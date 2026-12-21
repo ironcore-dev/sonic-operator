@@ -73,7 +73,10 @@ func SharedAgentClientForSwitch(ctx context.Context, s *networkingv1alpha1.Switc
 	if err != nil {
 		return nil, err
 	}
-	fingerprint := tlsFingerprint(address)
+	// A shared connection carries the pause gate of the Switch it was
+	// opened for; a change of spec.paused opens a new one, also when no
+	// pause reader is set.
+	fingerprint := fmt.Sprintf("%s|paused=%t", tlsFingerprint(address), s.Spec.Paused)
 
 	sharedClients.Lock()
 	defer sharedClients.Unlock()
@@ -86,7 +89,7 @@ func SharedAgentClientForSwitch(ctx context.Context, s *networkingv1alpha1.Switc
 		closeShared(entry.client)
 		delete(sharedClients.entries, s.UID)
 	}
-	created, err := agentCli.NewDefaultSwitchAgentClient(address, 0)
+	created, err := agentCli.NewDefaultSwitchAgentClient(address, 0, pauseDialOption(s))
 	if err != nil {
 		return nil, err
 	}
