@@ -21,9 +21,17 @@ import (
 // agent's transaction journal (transactionDir, from the installed recovery
 // configuration): a reservation made between two entries of a generation
 // would refuse the next entry and roll the generation back.
+//
+// The fleet fence checks the fleet transaction journal
+// (host.FleetTransactionJournalDir) whenever that directory exists, whatever
+// the installed configuration says: repair must work while the configuration
+// is missing or drifted, and a switch bootstrapped with FleetHostV1 has no
+// such directory unless an agent uses it.
 type ArtifactWriterFence struct {
 	agent          *SonicAgent
 	transactionDir string
+	// transactionDirOptional skips a transactionDir that does not exist.
+	transactionDirOptional bool
 }
 
 func (f *ArtifactWriterFence) VerifyHostBootstrap(ctx context.Context) error {
@@ -99,7 +107,16 @@ func NewArtifactWriterFence() (*ArtifactWriterFence, error) {
 // missing or drifted. This constructor selects only the immutable Fleet paths;
 // EnsureHostBootstrap still rejects foreign ownership and legacy migrations.
 func NewFleetArtifactWriterFence() (*ArtifactWriterFence, error) {
-	return newArtifactWriterFence(host.FleetRecoveryConfig())
+	cfg, err := host.FleetRecoveryConfigFor(host.FleetLayoutV2)
+	if err != nil {
+		return nil, err
+	}
+	f, err := newArtifactWriterFence(cfg)
+	if err != nil {
+		return nil, err
+	}
+	f.transactionDirOptional = true
+	return f, nil
 }
 
 func newArtifactWriterFence(cfg host.RecoveryConfig) (*ArtifactWriterFence, error) {
@@ -187,6 +204,12 @@ func (f *ArtifactWriterFence) withLocks(ctx context.Context, dependency bool, ac
 	// entry fails as not ready (nothing of it is written) and the generation
 	// is rolled back without being latched.
 	if f.transactionDir != "" && !dependency {
+		if f.transactionDirOptional {
+			if _, err := os.Lstat(f.transactionDir); errors.Is(err, os.ErrNotExist) {
+				return action()
+			}
+		}
+		// Any other error is InFlight's refusal below.
 		entry, err := txn.InFlight(f.transactionDir)
 		if err != nil {
 			return fmt.Errorf("transaction journal: %w", err)
