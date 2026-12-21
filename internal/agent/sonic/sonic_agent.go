@@ -57,6 +57,10 @@ type SonicAgent struct {
 
 	readSavedPortConfig func() ([]byte, error) // Optional local saved-file reader for tests.
 
+	// configSaveReady replaces the check of the save path before a
+	// transaction (checkConfigSavePath), for tests.
+	configSaveReady func(context.Context) error
+
 	verifyVLANRuntime func(context.Context, uint32, vlanChangeDB) error // Optional single APPL_DB observation, for tests.
 
 	breakoutJournalDir string

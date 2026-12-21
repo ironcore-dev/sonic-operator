@@ -233,10 +233,15 @@ func (g *networkGroup) Snapshot(ctx context.Context) ([]byte, error) {
 	}
 	saved, err := g.m.savedConfigFile()
 	if err != nil {
-		return nil, fmt.Errorf("read the saved configuration: %w", err)
+		return nil, savedConfigError(err)
 	}
 	if !json.Valid(saved) {
 		return nil, fmt.Errorf("the saved configuration is not valid JSON")
+	}
+	// Persist saves through SONiC's host service on the system D-Bus. Refuse
+	// now, before anything is written, when it cannot.
+	if err := g.m.checkConfigSavePath(ctx); err != nil {
+		return nil, err
 	}
 	g.m.txnPersistChecks = nil
 	g.m.txnPreflightWait = networkPreflightWait
