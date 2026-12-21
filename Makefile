@@ -1,10 +1,6 @@
 # Image URL to use all building/pushing image targets
 IMG ?= controller:latest
 
-# Docker image name for the VitePress based local development setup
-DOCS_IMAGE ?= kubermatic-labs/sonic-operator-docs
-DOCS_PORT ?= 5173
-
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
 ifeq (,$(shell go env GOBIN))
 GOBIN=$(shell go env GOPATH)/bin
@@ -162,25 +158,6 @@ add-license: addlicense ## Add license headers to all go files.
 .PHONY: check-license
 check-license: addlicense ## Check that every file has a license header present.
 	find . -name '*.go' -exec $(ADDLICENSE) -check -c 'IronCore authors' {} +
-
-##@ Docs
-
-.PHONY: startdocs
-startdocs: ## Start the local VitePress based development environment.
-	@# When users have `docker build` forwarded to buildx (via `docker buildx install`),
-	@# the resulting image may remain only in the build cache unless `--load` is used.
-	@# Prefer `buildx --load` when available to keep `$(CONTAINER_TOOL) run $(DOCS_IMAGE)` working.
-	@if $(CONTAINER_TOOL) buildx version >/dev/null 2>&1; then \
-		$(CONTAINER_TOOL) buildx build --load -t $(DOCS_IMAGE) -f docs/Dockerfile .; \
-	else \
-		$(CONTAINER_TOOL) build -t $(DOCS_IMAGE) -f docs/Dockerfile .; \
-	fi
-	$(CONTAINER_TOOL) run --rm -p $(DOCS_PORT):5173 -v "$(shell pwd)":/app $(DOCS_IMAGE)
-
-.PHONY: cleandocs
-cleandocs: ## Cleanup local docs Docker artifacts (image + dangling layers).
-	-$(CONTAINER_TOOL) image rm --force $(DOCS_IMAGE)
-	-$(CONTAINER_TOOL) image prune --force --filter "label=project=sonic_operator"
 
 ##@ proto
 .PHONY: proto
