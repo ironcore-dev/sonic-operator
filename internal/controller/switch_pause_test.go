@@ -200,7 +200,7 @@ var _ = Describe("Switch pause", func() {
 
 	It("sends nothing new to a paused switch, and the held generation exactly once after the resume", func() {
 		const name = "pause-leaf-a"
-		a, r := setup(name, "192.0.2.231")
+		a, r := setup(name, "198.51.100.241")
 		vrf := addVRF(name, "VrfA")
 
 		By("writing a generation, binding its object, and pausing before it is sent")
@@ -260,7 +260,7 @@ var _ = Describe("Switch pause", func() {
 
 	It("still confirms a generation the switch applied before the pause, confirm-only and unchanged", func() {
 		const name = "pause-leaf-b"
-		a, r := setup(name, "192.0.2.232")
+		a, r := setup(name, "198.51.100.242")
 		addVRF(name, "VrfA")
 		reconcile(r, name) // binds
 
@@ -292,7 +292,7 @@ var _ = Describe("Switch pause", func() {
 
 	It("never starts a new transaction while paused when the confirmation is gone", func() {
 		const name = "pause-leaf-c"
-		a, r := setup(name, "192.0.2.233")
+		a, r := setup(name, "198.51.100.243")
 		addVRF(name, "VrfA")
 		reconcile(r, name)
 		a.tooEarly = true
@@ -325,7 +325,7 @@ var _ = Describe("Switch pause", func() {
 
 	It("keeps a deleted object's configuration on a paused switch until the resume", func() {
 		const name = "pause-leaf-d"
-		a, r := setup(name, "192.0.2.234")
+		a, r := setup(name, "198.51.100.244")
 		r.Delivery.Ownership = true
 		addVRF(name, "VrfA")
 		gone := addVRF(name, "VrfB")

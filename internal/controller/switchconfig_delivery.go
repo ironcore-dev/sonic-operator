@@ -1437,8 +1437,11 @@ func (d *SwitchConfigDelivery) send(ctx context.Context, sc *api.SwitchConfig, s
 }
 
 // beginRound starts a delivery round. It is done when there is nothing to
-// deliver, or when the switch is paused (deliverPaused) or its pause cannot
-// be read; nothing is staged then.
+// deliver, or when the switch is paused (deliverPaused); nothing is staged
+// then. A Switch that cannot be read does not end the round here: staging
+// and sending need the Switch as well and stop on the same failure, and
+// pauseLine, right before the send, sends nothing that can change the
+// switch while the pause cannot be read.
 func (d *SwitchConfigDelivery) beginRound(ctx context.Context, sc *api.SwitchConfig, sources []compileSource, result compileResult, gate sendGate) (*deliveryReport, bool, error) {
 	report := &deliveryReport{sources: map[string]sourceApply{}}
 	if sc.Generation <= 0 || sc.UID == "" {
@@ -1446,7 +1449,8 @@ func (d *SwitchConfigDelivery) beginRound(ctx context.Context, sc *api.SwitchCon
 	}
 	held, err := d.pausedNow(ctx, sc)
 	if err != nil {
-		return nil, true, err
+		ctrl.LoggerFrom(ctx).Error(err, "read the pause of the switch; the round continues, and sends nothing that can change the switch unless the pause is read before the send")
+		return report, false, nil
 	}
 	if held == "" {
 		return report, false, nil
