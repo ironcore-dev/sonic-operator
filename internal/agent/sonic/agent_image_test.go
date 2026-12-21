@@ -26,9 +26,8 @@ import (
 // a program (it answers through the Docker Engine API, systemd's D-Bus API,
 // netlink or an ICMP socket, or refuses); the hook sees every argv it is
 // asked for. The traditional BGP host check runs python3 on the host as a
-// systemd transient unit (host units); without them it is refused. The
-// breakout checks (python3, config) still start programs directly, which
-// TestNativePathsStartNoProgram does not cover.
+// systemd transient unit (host units); without them it is refused. Port
+// breakout starts no program either (breakout_host_programs_test.go).
 func noCommands(t *testing.T) context.Context {
 	t.Helper()
 	fail := func(cmd *exec.Cmd) ([]byte, error) {
@@ -135,7 +134,7 @@ func TestNativePathsStartNoProgram(t *testing.T) {
 	}
 	// Without host units the host check of traditional BGP needs python3
 	// in the agent, and says so.
-	if _, err := traditionalCommand(ctx, "python3", "-c", traditionalHostScript); err == nil || !strings.Contains(err.Error(), "agent image does not have") {
+	if _, err := traditionalCommand(ctx, "python3", "-c", traditionalHostScript); err == nil || !strings.Contains(err.Error(), "agent image does not have") || !strings.Contains(err.Error(), "--host-unit-dir") {
 		t.Errorf("host python3: %v", err)
 	}
 	// With host units it runs on the host, as a transient unit with the
@@ -183,5 +182,22 @@ func TestNativePathsStartNoProgram(t *testing.T) {
 	}
 	if _, err := traditionalCommand(off, "docker", "exec", "bgp", "python3", "-c", "pass"); !errors.Is(err, ErrContainerAccessOff) {
 		t.Errorf("traditional without container access: %v", err)
+	}
+}
+
+// Every fixed argv of the FRR migration and BGP checks is answered without
+// starting a program: through the Docker Engine API, or by nativeprog
+// (systemd over D-Bus, netlink). A new argv that is neither would fail only
+// on a switch, where runProgram refuses it as "not in the agent image".
+func TestFRRMigrationArgvNeedsNoProgram(t *testing.T) {
+	for command := frrMigrationConfig; command <= frrMigrationStartLimitProbe; command++ {
+		argv := frrMigrationArgv(command)
+		if argv == nil {
+			t.Errorf("command %d has no argv", command)
+			continue
+		}
+		if !dockerForm(argv) && !nativeprog.Handles(argv) {
+			t.Errorf("command %d: %q needs a program the agent image does not have", command, argv)
+		}
 	}
 }
