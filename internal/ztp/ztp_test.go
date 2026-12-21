@@ -26,62 +26,14 @@ import (
 
 const matchingSwitchRemoteAddr = "192.0.2.10:1234"
 
-func TestConfigMapHandlerServesMatchingSwitchScript(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := corev1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	if err := networkingv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
-		&networkingv1alpha1.Switch{
-			ObjectMeta: metav1.ObjectMeta{Name: "leaf-01"},
-			Spec: networkingv1alpha1.SwitchSpec{
-				ZTP: &networkingv1alpha1.ZTP{
-					SourceAddress: "192.0.2.10",
-					ScriptRef:     &networkingv1alpha1.ZTPConfigMapReference{Namespace: "provisioning", Name: "leaf-01-ztp", Key: "ztp.sh"},
-				},
-				Containers: []networkingv1alpha1.Container{{
-					Name:  "ignored-in-configmap-mode",
-					Image: "example.invalid/ignored:latest",
-				}},
-			},
-		},
-		&corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "provisioning", Name: "leaf-01-ztp"},
-			Data:       map[string]string{"ztp.sh": "#!/bin/bash\necho configured\n"},
-		},
-	).Build()
-
-	mux := http.NewServeMux()
-	RegisterConfigMap(mux, c)
-	req := httptest.NewRequest(http.MethodGet, "http://provisioning.example/ztp", nil)
-	req.RemoteAddr = matchingSwitchRemoteAddr
-	response := httptest.NewRecorder()
-
-	mux.ServeHTTP(response, req)
-
-	if response.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d: %s", response.Code, http.StatusOK, response.Body.String())
-	}
-	if got, want := response.Body.String(), "#!/bin/bash\necho configured\n"; got != want {
-		t.Errorf("body = %q, want %q", got, want)
-	}
-	if got, want := response.Header().Get("Content-Type"), "text/x-shellscript; charset=utf-8"; got != want {
-		t.Errorf("Content-Type = %q, want %q", got, want)
-	}
-}
-
-func TestConfigMapHandlerDoesNotFallBackForUnknownSwitch(t *testing.T) {
+func TestGeneratedHandlerRefusesUnknownSwitch(t *testing.T) {
 	scheme := runtime.NewScheme()
 	if err := networkingv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
 
 	mux := http.NewServeMux()
-	RegisterConfigMap(mux, fake.NewClientBuilder().WithScheme(scheme).Build())
+	RegisterGenerated(mux, fake.NewClientBuilder().WithScheme(scheme).Build(), GeneratedOptions{})
 	req := httptest.NewRequest(http.MethodGet, "http://provisioning.example/ztp", nil)
 	req.RemoteAddr = "192.0.2.99:1234"
 	response := httptest.NewRecorder()

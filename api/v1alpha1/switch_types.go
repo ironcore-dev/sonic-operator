@@ -28,25 +28,11 @@ type Management struct {
 	Credentials v1.ObjectReference `json:"credentials"`
 }
 
-// ZTPConfigMapReference identifies the ConfigMap entry containing a switch's
-// complete ZTP script. The referenced ConfigMap may be in a provisioning
-// namespace chosen by the cluster administrator.
-type ZTPConfigMapReference struct {
-	Namespace string `json:"namespace"`
-	Name      string `json:"name"`
-	Key       string `json:"key"`
-}
-
 // ZTP defines how a switch is identified while it is requesting its initial
 // ZTP script. SourceAddress is the address observed by the provisioning server,
 // which can differ from the management address used after provisioning.
 type ZTP struct {
 	SourceAddress string `json:"sourceAddress"`
-
-	// ScriptRef identifies the complete script served when --ztp-mode=configmap.
-	// It is not used by --ztp-mode=generated.
-	// +optional
-	ScriptRef *ZTPConfigMapReference `json:"scriptRef,omitempty"`
 }
 
 // Container declares a Docker container that the provisioning server starts on

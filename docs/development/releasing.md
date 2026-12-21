@@ -41,10 +41,6 @@ linux/arm64. Use the digests from `images.txt`, not the tags.
 The host artifact binaries exist for Linux amd64 only: the release metadata
 generator (`internal/releasebundle`) refuses any other architecture.
 
-`provisioning-server` is not released. The manager serves ZTP and ONIE itself
-(`--http-server-address`), with enrollment and CSR approval; the standalone
-`cmd/provisioning-server` is a legacy development tool.
-
 Every binary reports its build: `<binary> --version` prints the version (the
 tag), the commit and the Go version; the manager, the agent and the
 supervisor also log it at start. `--release-info` (agent, supervisor,

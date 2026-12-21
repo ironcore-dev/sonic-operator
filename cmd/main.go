@@ -90,7 +90,7 @@ func main() {
 	var allowArtifacts bool
 	var artifactConcurrency int
 	var disableProvisionsingServer bool
-	var httpServerAddr, onieImagesDir, onieConfigFile, ztpConfigFile, ztpMode, bootstrapControlKubeconfigFile string
+	var httpServerAddr, onieImagesDir, onieConfigFile, ztpMode, bootstrapControlKubeconfigFile string
 	var httpServerTLSCertFile, httpServerTLSKeyFile string
 	var enrollmentOpts enrollmentFlags
 	var tlsOpts []func(*tls.Config)
@@ -148,8 +148,7 @@ func main() {
 	flag.BoolVar(&allowRedundancy, "allow-redundancy", false,
 		"Allow guarded MLAG and EVPN/VXLAN configuration and recovery. Requires allow-network-config=true, observe-only=false, managementPolicy=Manage and agent redundancy/network/write gates. MLAG requires reciprocal Manage peer preflight.")
 	flag.StringVar(&httpServerAddr, "http-server-address", "0", "The address the HTTP server for ZTP and ONIE binds to, e.g. :8082. Leave as 0 to disable it.")
-	flag.StringVar(&ztpConfigFile, "ztp-config-file", "/etc/ztp.json", "Config file containing the parameters to render ZTP scripts.")
-	flag.StringVar(&ztpMode, "ztp-mode", "templates", "ZTP source: templates, configmap, or generated. Configmap mode serves the referenced script verbatim; generated mode renders from Switch objects.")
+	flag.StringVar(&ztpMode, "ztp-mode", "generated", "ZTP source. Only generated is supported: the script is rendered from the matching Switch object.")
 	flag.StringVar(&bootstrapControlKubeconfigFile, "bootstrap-control-kubeconfig-file", "", "Optional kubeconfig file injected into generated containers that set injectControlKubeconfig=true.")
 	flag.StringVar(&onieImagesDir, "onie-images-dir", "/var/lib/sonic-operator/onie", "The directory which contains the ONIE and SONiC installer image files.")
 	flag.StringVar(&onieConfigFile, "onie-config-file", "/etc/onie.json", "Config file containing machine-to-image mappings for ONIE provisioning.")
@@ -218,11 +217,6 @@ func main() {
 		setupLog.Error(err, "invalid CSR approver configuration")
 		os.Exit(1)
 	}
-	if enrollmentOpts.enabled && !disableProvisionsingServer && ztpMode != "generated" {
-		setupLog.Error(nil, "--enable-enrollment requires --ztp-mode=generated: only generated scripts can carry a join token")
-		os.Exit(1)
-	}
-
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
 	// prevent from being vulnerable to the HTTP/2 Stream Cancellation and
@@ -572,7 +566,7 @@ func main() {
 				os.Exit(1)
 			}
 		}
-		provServer, err := setupProvisioningServer(httpServerAddr, onieImagesDir, onieConfigFile, ztpConfigFile, ztpMode, bootstrapControlKubeconfigFile, mgr.GetAPIReader(), ztpEnrollment, enrollmentServer)
+		provServer, err := setupProvisioningServer(httpServerAddr, onieImagesDir, onieConfigFile, ztpMode, bootstrapControlKubeconfigFile, mgr.GetAPIReader(), ztpEnrollment, enrollmentServer)
 		if err != nil {
 			setupLog.Error(err, "unable to setup HTTP server")
 			os.Exit(1)
@@ -596,7 +590,7 @@ func main() {
 	}
 }
 
-func setupProvisioningServer(addr string, onieImagesDir string, onieConfigPath string, ztpConfigPath string, ztpMode string, bootstrapControlKubeconfigFile string, reader client.Reader, ztpEnrollment *ztp.EnrollmentOptions, enrollmentServer *enrollment.Server) (*http.Server, error) {
+func setupProvisioningServer(addr string, onieImagesDir string, onieConfigPath string, ztpMode string, bootstrapControlKubeconfigFile string, reader client.Reader, ztpEnrollment *ztp.EnrollmentOptions, enrollmentServer *enrollment.Server) (*http.Server, error) {
 	of, err := os.Open(onieConfigPath)
 	if err != nil {
 		return nil, fmt.Errorf("unable to open onie config file: %w", err)
@@ -615,23 +609,6 @@ func setupProvisioningServer(addr string, onieImagesDir string, onieConfigPath s
 	mux := http.NewServeMux()
 
 	switch ztpMode {
-	case "templates":
-		f, err := os.Open(ztpConfigPath)
-		if err != nil {
-			return nil, fmt.Errorf("unable to open ztp config file: %w", err)
-		}
-		defer func() {
-			if err := f.Close(); err != nil {
-				setupLog.Error(err, "unable to close ZTP config file", "path", ztpConfigPath)
-			}
-		}()
-		var ztpConf ztp.Config
-		if err := json.NewDecoder(f).Decode(&ztpConf); err != nil {
-			return nil, err
-		}
-		ztp.Register(mux, ztpConf)
-	case "configmap":
-		ztp.RegisterConfigMap(mux, reader)
 	case "generated":
 		opts := ztp.GeneratedOptions{ControlKubeconfigFile: bootstrapControlKubeconfigFile, Enrollment: ztpEnrollment}
 		if enrollmentServer != nil {
@@ -640,7 +617,7 @@ func setupProvisioningServer(addr string, onieImagesDir string, onieConfigPath s
 		}
 		ztp.RegisterGenerated(mux, reader, opts)
 	default:
-		return nil, fmt.Errorf("unsupported ztp mode %q (supported: templates, configmap, generated)", ztpMode)
+		return nil, fmt.Errorf("unsupported --ztp-mode %q: the templates and configmap modes were removed; set --ztp-mode=generated or drop the flag, and declare the switch in its Switch object", ztpMode)
 	}
 	onie.Register(mux, onieImagesDir, onieConf)
 	if enrollmentServer != nil {

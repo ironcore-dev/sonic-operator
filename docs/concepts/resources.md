@@ -19,7 +19,7 @@ Spec fields:
 - `management.credentials`: reference to a `SwitchCredentials` resource.
 - `macAddress`: MAC address assigned to the switch.
 - `ports[]`: declared list of physical port names.
-- `ztp`: optional custom ZTP script selection, used with `--ztp-mode=configmap`
+- `ztp`: the source address that identifies the switch when it requests its ZTP script
   (see [Provisioning](/usage/provisioning)).
 
 Status fields:

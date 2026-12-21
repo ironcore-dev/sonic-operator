@@ -6,7 +6,6 @@ package ztp
 import (
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -40,19 +39,5 @@ func TestMatchingSwitchIgnoresOtherSwitchWithInvalidSourceAddress(t *testing.T) 
 	}
 	if matched.Name != "leaf-01" {
 		t.Fatalf("matched %q, want leaf-01", matched.Name)
-	}
-}
-
-func TestTemplateHandlerRejectsUnknownSwitchType(t *testing.T) {
-	mux := http.NewServeMux()
-	Register(mux, Config{SwitchParams: map[netip.Addr]SwitchParameters{
-		netip.MustParseAddr("192.0.2.10"): {Type: "Leaf"},
-	}})
-	req := httptest.NewRequest(http.MethodGet, "http://provisioning.example/ztp", nil)
-	req.RemoteAddr = matchingSwitchRemoteAddr
-	response := httptest.NewRecorder()
-	mux.ServeHTTP(response, req)
-	if response.Code != http.StatusInternalServerError || response.Body.Len() == 0 {
-		t.Fatalf("got %d %q, want a 500 with an error body", response.Code, response.Body.String())
 	}
 }

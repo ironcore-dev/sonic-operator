@@ -384,22 +384,6 @@ spec:
                 description: ZTP identifies the switch while it requests its initial
                   provisioning script.
                 properties:
-                  scriptRef:
-                    description: |-
-                      ScriptRef identifies the complete script served when --ztp-mode=configmap.
-                      It is not used by --ztp-mode=generated.
-                    properties:
-                      key:
-                        type: string
-                      name:
-                        type: string
-                      namespace:
-                        type: string
-                    required:
-                    - key
-                    - name
-                    - namespace
-                    type: object
                   sourceAddress:
                     type: string
                 required:

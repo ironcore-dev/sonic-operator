@@ -237,16 +237,12 @@ build-agent: fmt vet ## Build agent binary.
 	go build -o bin/agent_cli cmd/agent_cli/main.go
 	go build -o bin/sonic-operator-host-recovery ./cmd/host-recovery
 
-.PHONY: provisioning-server
-provisioning-server: fmt vet ## Build provisioning-server binary.
-	go build -o bin/provisioning-server cmd/provisioning-server/main.go
-
 .PHONY: kubectl-sonic
 kubectl-sonic: fmt vet ## Build the kubectl sonic plugin.
 	go build -o bin/kubectl-sonic ./cmd/kubectl-sonic
 
 .PHONY: build
-build: manifests generate fmt vet build-agent provisioning-server kubectl-sonic ## Build manager binary.
+build: manifests generate fmt vet build-agent kubectl-sonic ## Build manager binary.
 	go build -o bin/manager ./cmd
 
 

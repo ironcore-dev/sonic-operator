@@ -41,7 +41,7 @@ func (f *enrollmentFlags) bind(fs *flag.FlagSet) {
 	fs.BoolVar(&f.enabled, "enable-enrollment", false,
 		"Enroll switches with single-use join tokens. A Switch with spec.provisioningGeneration > 0 gets a provisioning window; "+
 			"generated ZTP scripts carry a join token, and the provisioning server redeems it at /enroll for a CertificateSigningRequest, "+
-			"which it can create but never approve. Requires --ztp-mode=generated and the namespace from config/enrollment.")
+			"which it can create but never approve. Requires the namespace from config/enrollment.")
 	fs.StringVar(&f.namespace, "enrollment-namespace", enrollment.DefaultNamespace, "Namespace of the hashed join token Secrets.")
 	fs.DurationVar(&f.window, "provisioning-window", enrollment.DefaultWindow, "How long a provisioning window stays open after spec.provisioningGeneration or spec.enrollment.reopenWindow changes.")
 	fs.DurationVar(&f.certLifetime, "enrollment-certificate-lifetime", enrollment.CertificateLifetime,

@@ -18,6 +18,6 @@ sonic-operator is a Kubernetes-native, declarative operator for onboarding and m
 The controller starts in observe-only mode (`--observe-only=true`) and the agent in read-only mode (`--read-only=true`). In this mode nothing is written to the device and no ZTP/ONIE provisioning is served. Writing configuration requires explicit opt-ins on the controller, the agent and, for most features, on each resource (`managementPolicy: Manage`). See the usage pages for the gates each feature needs.
 
 ## Provisioning flow
-- ZTP scripts are rendered from templates, or taken from a ConfigMap, and served at `GET /ztp`.
+- ZTP scripts are generated from the matching `Switch` object and served at `GET /ztp`.
 - ONIE installers are served from a configured directory at the HTTP root (`/`).
-- The provisioning server can run embedded in the manager or as a standalone binary.
+- The provisioning server runs embedded in the manager.

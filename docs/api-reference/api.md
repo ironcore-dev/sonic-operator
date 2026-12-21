@@ -4372,26 +4372,5 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `sourceAddress` _string_ |  |  |  |
-| `scriptRef` _[ZTPConfigMapReference](#ztpconfigmapreference)_ | ScriptRef identifies the complete script served when --ztp-mode=configmap.<br />It is not used by --ztp-mode=generated. |  |  |
-
-
-#### ZTPConfigMapReference
-
-
-
-ZTPConfigMapReference identifies the ConfigMap entry containing a switch's
-complete ZTP script. The referenced ConfigMap may be in a provisioning
-namespace chosen by the cluster administrator.
-
-
-
-_Appears in:_
-- [ZTP](#ztp)
-
-| Field | Description | Default | Validation |
-| --- | --- | --- | --- |
-| `namespace` _string_ |  |  |  |
-| `name` _string_ |  |  |  |
-| `key` _string_ |  |  |  |
 
 
