@@ -46,11 +46,6 @@ Two intent compiler tests are bounded by default and can be run in full:
 make docs
 ```
 
-## Local docs preview (VitePress)
-```sh
-make startdocs
-```
-
 ## Codegen and manifests
 ```sh
 make generate
