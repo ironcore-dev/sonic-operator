@@ -451,16 +451,28 @@ for ip in "${leaf_ip}" "${spine_ip}"; do
 done
 vlab::log "staged rollout on ${leaf} (${leaf_ip}, stage canary) and ${spine} (${spine_ip}, no stage)"
 
-# The leaf port to refuse: the last front-panel port, without a lab link (as
-# in 044-port-adoption).
-port="$(cdb "${leaf_ip}" KEYS "'PORT|Ethernet*'" | sed 's/^PORT|//' | sort -V | tail -1)"
-[[ -n "${port}" ]] || vlab::die "${leaf}: no front-panel port"
+# The leaf port to refuse: the highest front-panel port whose SwitchInterface
+# was never bound to a target (no sonic.k8c.io/network-target annotation).
+# The binding covers the Switch's MAC address and management settings, and
+# the switchlet scenarios set the leaf's spec.macAddress after
+# 044-port-adoption bound its port, so that port is refused with
+# TargetChanged from then on, whatever its MTU.
+ifaces_json="$(kubectl get switchinterfaces -o json)"
+port="" iface_json=""
+while read -r p; do
+  [[ -n "${p}" ]] || continue
+  j="$(jq -c --arg sw "${leaf}" --arg port "${p}" \
+    '[.items[] | select(.spec.switchRef.name == $sw and .spec.nativeName == $port)][0] // empty' <<<"${ifaces_json}")"
+  [[ -n "${j}" ]] || continue
+  [[ -z "$(jq -r '.metadata.annotations["sonic.k8c.io/network-target"] // empty' <<<"${j}")" ]] || continue
+  port="${p}" iface_json="${j}"
+  break
+done < <(cdb "${leaf_ip}" KEYS "'PORT|Ethernet*'" | sed 's/^PORT|//' | sort -rV)
+[[ -n "${port}" ]] ||
+  vlab::die "${leaf}: no front-panel port with a SwitchInterface that is not bound yet (annotation sonic.k8c.io/network-target)"
 port_mtu="$(cdb "${leaf_ip}" HGET "'PORT|${port}'" mtu)"
 [[ "${port_mtu}" =~ ^[0-9]+$ ]] || vlab::die "${leaf}: ${port} has no configured MTU"
 bad_mtu=$((port_mtu == 9000 ? 8900 : 9000))
-iface_json="$(kubectl get switchinterfaces -o json | jq -c --arg sw "${leaf}" --arg port "${port}" \
-  '[.items[] | select(.spec.switchRef.name == $sw and .spec.nativeName == $port)][0] // empty')"
-[[ -n "${iface_json}" ]] || vlab::die "${leaf}: no SwitchInterface for ${port}"
 port_before="$(port_row)"
 
 # What the cleanup restores. Taken before anything changes.
