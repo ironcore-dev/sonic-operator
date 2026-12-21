@@ -23,111 +23,31 @@ A Kubernetes-native operator for onboarding and managing bare-metal network swit
 ## Docs
 Start at `docs/README.md`.
 
-## Getting Started
+## Installation
 
-### Prerequisites
-- go version v1.24.0+
-- docker version 17.03+.
-- kubectl version v1.11.3+.
-- Access to a Kubernetes v1.11.3+ cluster.
+The operator is installed with Kustomize, in one of two profiles. There is no
+Helm chart and no release bundle yet.
 
-### To Deploy on the cluster
-**Build and push your image to the location specified by `IMG`:**
+| Profile | What the manager does |
+| --- | --- |
+| `config/install/observe-only` (default) | Reads the switches and compiles each switch's `SwitchConfig`; writes nothing to a switch. |
+| `config/install/push-managed` | Also delivers each `SwitchConfig` to the switch's agent through the agent's transaction engine, for objects in `managementPolicy: Manage`. |
 
-```sh
-make docker-build docker-push IMG=<some-registry>/sonic-operator:tag
-```
-
-**NOTE:** This image ought to be published in the personal registry you specified.
-And it is required to have access to pull the image from the working environment.
-Make sure you have the proper permission to the registry if the above commands don’t work.
-
-**Install the CRDs into the cluster:**
+Prerequisites: Kubernetes 1.30 or later, the manager's agent client
+certificate (`hack/agent-pki.sh`, or cert-manager) and an agent on each
+switch. Then:
 
 ```sh
-make install
+kubectl apply --server-side -k config/install/observe-only
 ```
 
-**Deploy the Manager to the cluster with the image specified by `IMG`:**
-
-```sh
-make deploy IMG=<some-registry>/sonic-operator:tag
-```
-
-> **NOTE**: If you encounter RBAC errors, you may need to grant yourself cluster-admin
-privileges or be logged in as admin.
-
-**Create instances of your solution**
-You can apply the samples (examples) from the config/sample:
-
-```sh
-kubectl apply -k config/samples/
-```
-
->**NOTE**: Ensure that the samples has default values to test it out.
-
-### To Uninstall
-**Delete the instances (CRs) from the cluster:**
-
-```sh
-kubectl delete -k config/samples/
-```
-
-**Delete the APIs(CRDs) from the cluster:**
-
-```sh
-make uninstall
-```
-
-**UnDeploy the controller from the cluster:**
-
-```sh
-make undeploy
-```
-
-## Project Distribution
-
-Following the options to release and provide this solution to the users.
-
-### By providing a bundle with all YAML files
-
-1. Build the installer for the image built and published in the registry:
-
-```sh
-make build-installer IMG=<some-registry>/sonic-operator:tag
-```
-
-**NOTE:** The makefile target mentioned above generates an 'install.yaml'
-file in the dist directory. This file contains all the resources built
-with Kustomize, which are necessary to install this project without its
-dependencies.
-
-2. Using the installer
-
-Users can just run 'kubectl apply -f <URL for YAML BUNDLE>' to install
-the project, i.e.:
-
-```sh
-kubectl apply -f https://raw.githubusercontent.com/<org>/sonic-operator/<tag or branch>/dist/install.yaml
-```
-
-### By providing a Helm Chart
-
-1. Build the chart using the optional helm plugin
-
-```sh
-kubebuilder edit --plugins=helm/v1-alpha
-```
-
-2. See that a chart was generated under 'dist/chart', and users
-   can obtain this solution from there.
-
-**NOTE:** If you change the project, you need to update the Helm Chart
-using the same command above to sync the latest changes. Furthermore,
-if you create webhooks, you need to use the above command with
-the '--force' flag and manually ensure that any custom configuration
-previously added to 'dist/chart/values.yaml' or 'dist/chart/manager/manager.yaml'
-is manually re-applied afterwards.
+The full guide, with certificates, the flags of each profile, optional
+components, upgrade and uninstall, is
+[docs/installation/kustomize.md](docs/installation/kustomize.md). To bring the
+first switch under the operator, see
+[docs/installation/first-switch.md](docs/installation/first-switch.md). To
+build and deploy from a checkout, see
+[docs/usage/getting-started.md](docs/usage/getting-started.md).
 
 ## Contributing
 // TODO(user): Add detailed information on how you would like others to contribute to this project

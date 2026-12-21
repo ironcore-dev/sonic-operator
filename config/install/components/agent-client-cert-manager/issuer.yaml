@@ -1,0 +1,11 @@
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: sonic-operator-agent-ca
+  namespace: sonic-operator-system
+  labels:
+    app.kubernetes.io/name: sonic-operator
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  ca:
+    secretName: sonic-operator-agent-ca

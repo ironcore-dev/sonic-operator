@@ -1,0 +1,13 @@
+# Machine-to-installer mappings of the ONIE endpoint. Empty: the server
+# answers ONIE requests with not found. Format: docs/usage/provisioning.md.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sonic-operator-provisioning-onie
+  namespace: sonic-operator-system
+  labels:
+    app.kubernetes.io/name: sonic-operator
+    app.kubernetes.io/managed-by: kustomize
+data:
+  onie.json: |
+    {"onieImages": []}

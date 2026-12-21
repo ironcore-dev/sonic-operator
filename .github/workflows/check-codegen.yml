@@ -19,7 +19,7 @@ jobs:
     - name: Compare the expected and actual generated/* directories
       run: |
         if [ "$(git diff | wc -l)" -gt "0" ]; then
-          echo "Detected uncommitted changes after build. Consider running 'make generate && make docs && make helm'."
+          echo "Detected uncommitted changes after build. Run 'make check-gen' (make generate manifests docs fmt) and commit the result."
           echo "See status below:"
           git diff
           exit 1

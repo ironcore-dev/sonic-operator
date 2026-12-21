@@ -1,0 +1,75 @@
+# Optional: the manager's provisioning server (ZTP scripts generated from
+# Switch objects, and ONIE installers) over HTTPS on port 8082, and a
+# Service for it. Use it with the push-managed profile: in observe-only mode
+# the manager does not start the server. Enrollment is not enabled.
+#
+# Before you apply, create the Secret sonic-operator-provisioning-tls (type
+# kubernetes.io/tls) in sonic-operator-system with a server certificate for
+# the name or address the switches use to reach the Service. Change the
+# Service type (for example LoadBalancer) in your own overlay so the
+# switches' management network reaches it. To serve ONIE installers, list
+# them in the ConfigMap sonic-operator-provisioning-onie and mount a volume
+# with the files at /var/lib/sonic-operator/onie (docs/usage/provisioning.md).
+#
+# A switch that boots into ONIE or ZTP and asks this server gets the script
+# of its Switch object; with spec.nextBootMode: InstallOS that reinstalls
+# SONiC. See docs/installation/kustomize.md.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+- service.yaml
+- onie-config.yaml
+patches:
+- target:
+    kind: Deployment
+    name: sonic-operator-controller-manager
+  patch: |-
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
+      value: --http-server-address=:8082
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
+      value: --http-server-tls-cert-file=/etc/sonic-operator/provisioning-tls/tls.crt
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
+      value: --http-server-tls-key-file=/etc/sonic-operator/provisioning-tls/tls.key
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
+      value: --ztp-mode=generated
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
+      value: --onie-config-file=/etc/sonic-operator/onie/onie.json
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
+      value: --onie-images-dir=/var/lib/sonic-operator/onie
+    - op: add
+      path: /spec/template/spec/containers/0/ports
+      value:
+      - name: provisioning
+        containerPort: 8082
+        protocol: TCP
+    - op: add
+      path: /spec/template/spec/containers/0/volumeMounts/-
+      value:
+        name: provisioning-tls
+        mountPath: /etc/sonic-operator/provisioning-tls
+        readOnly: true
+    - op: add
+      path: /spec/template/spec/containers/0/volumeMounts/-
+      value:
+        name: onie-config
+        mountPath: /etc/sonic-operator/onie
+        readOnly: true
+    - op: add
+      path: /spec/template/spec/volumes/-
+      value:
+        name: provisioning-tls
+        secret:
+          secretName: sonic-operator-provisioning-tls
+          defaultMode: 0440
+    - op: add
+      path: /spec/template/spec/volumes/-
+      value:
+        name: onie-config
+        configMap:
+          name: sonic-operator-provisioning-onie
