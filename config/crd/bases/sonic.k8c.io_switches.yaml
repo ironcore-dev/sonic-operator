@@ -51,6 +51,9 @@ spec:
     - jsonPath: .status.pendingSwitchConfig.revision
       name: Pending
       type: string
+    - jsonPath: .spec.paused
+      name: Paused
+      type: boolean
     - jsonPath: .metadata.labels.sonic\.k8c\.io/fabric
       name: Fabric
       priority: 1
@@ -289,6 +292,26 @@ spec:
                 - None
                 - InstallOS
                 type: string
+              pauseReason:
+                description: |-
+                  PauseReason is a free-text note on why the switch is paused, for
+                  example a change ticket. It is shown in the Paused condition and in
+                  the message of every hold. It has no effect on its own.
+                maxLength: 256
+                type: string
+              paused:
+                description: |-
+                  Paused stops the manager from starting any new write to this switch:
+                  no new SwitchConfig generation is written or sent, and no per-kind
+                  write, recovery, VLAN authority change, breakout, host configuration
+                  or artifact stage reaches the switch. Reads continue. A SwitchConfig
+                  generation, host transaction or artifact candidate the switch already
+                  applied is still confirmed, or rolled back by the switch at its
+                  deadline. Deletions of the switch's objects are held: their
+                  finalizers stay until the switch is resumed. The Switch reports the
+                  pause in its Paused condition, and every held object in its
+                  conditions with reason SwitchPaused. Set it to false to resume.
+                type: boolean
               ports:
                 description: Ports the physical ports available on the Switch.
                 items:
