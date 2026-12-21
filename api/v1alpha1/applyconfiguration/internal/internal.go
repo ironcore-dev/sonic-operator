@@ -90,12 +90,27 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: redundancy
       type:
         scalar: boolean
+    - name: sonicContainerAccess
+      type:
+        scalar: boolean
+    - name: switchConfigOwnership
+      type:
+        scalar: boolean
+    - name: switchConfigTransactions
+      type:
+        scalar: boolean
     - name: trafficPolicy
       type:
         scalar: boolean
     - name: vlanAuthority
       type:
         scalar: boolean
+    - name: writeCeiling
+      type:
+        list:
+          elementType:
+            namedType: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.ArtifactWriteCeilingGroup
+          elementRelationship: associative
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.ArtifactBootstrapSpec
   map:
     fields:
@@ -206,6 +221,8 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: sourceHookSHA256
       type:
         scalar: string
+- name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.ArtifactWriteCeilingGroup
+  scalar: string
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.BreakoutManagementPolicy
   scalar: string
 - name: com.github.kubermatic-labs.sonic-operator.api.v1alpha1.BufferName

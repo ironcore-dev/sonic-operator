@@ -348,14 +348,100 @@ spec:
                         type: boolean
                       redundancy:
                         type: boolean
+                      sonicContainerAccess:
+                        description: |-
+                          SONiCContainerAccess gives the agent the switch's Docker Engine API
+                          socket /var/run/docker.sock (--sonic-container-socket) for the checks
+                          that run inside a SONiC container. Access to the socket is root on
+                          the switch.
+                        type: boolean
+                      switchConfigOwnership:
+                        description: |-
+                          SwitchConfigOwnership keeps the claims of the last applied generation
+                          in the fixed file
+                          /host/sonic-operator-switchconfig-ownership/ownership.json
+                          (--switchconfig-ownership-file), so that the agent deletes what a
+                          generation drops. Unset: the agent never deletes. Requires
+                          switchConfigTransactions.
+                        type: boolean
+                      switchConfigTransactions:
+                        description: |-
+                          SwitchConfigTransactions runs the agent with its transaction engine
+                          (--switchconfig-transactions): every SwitchConfig generation is
+                          snapshotted, journaled, applied, verified and kept only when confirmed,
+                          otherwise rolled back. The journal is the fixed directory
+                          /host/sonic-operator-transaction-journal. Requires network, hostGuard
+                          and the host recovery baseline (bootstrap.hostRecovery), whose rollback
+                          watchdog watches the journal.
+                        type: boolean
                       trafficPolicy:
                         type: boolean
                       vlanAuthority:
                         type: boolean
+                      writeCeiling:
+                        description: |-
+                          WriteCeiling is rendered as --write-ceiling. The unit keeps the flags
+                          of the options above, and the agent permits only the groups both
+                          allow, so it can only narrow them. It may list only groups the other
+                          options permit.
+                        items:
+                          description: |-
+                            ArtifactWriteCeilingGroup is a table group of the agent's write ceiling.
+                            reboot is not offered: the deprecated flags of the generated unit never
+                            permit it, so the agent would drop it.
+                          enum:
+                          - base
+                          - network
+                          - traffic-policy
+                          - redundancy
+                          - frr-migration
+                          - authoritative-vlans
+                          - breakout
+                          - host
+                          - artifacts
+                          type: string
+                        maxItems: 9
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: set
                     required:
                     - bindAddress
                     - port
                     type: object
+                    x-kubernetes-validations:
+                    - message: switchConfigTransactions requires network and hostGuard,
+                        and readOnly unset
+                      rule: '!has(self.switchConfigTransactions) || !self.switchConfigTransactions
+                        || (has(self.network) && self.network && !(has(self.readOnly)
+                        && self.readOnly) && has(self.hostGuard) && self.hostGuard)'
+                    - message: switchConfigOwnership requires switchConfigTransactions
+                      rule: '!has(self.switchConfigOwnership) || !self.switchConfigOwnership
+                        || (has(self.switchConfigTransactions) && self.switchConfigTransactions)'
+                    - message: switchConfigTransactions requires the groups base and
+                        network in writeCeiling
+                      rule: '!has(self.writeCeiling) || !has(self.switchConfigTransactions)
+                        || !self.switchConfigTransactions || (''base'' in self.writeCeiling
+                        && ''network'' in self.writeCeiling)'
+                    - message: writeCeiling groups traffic-policy, redundancy and
+                        frr-migration require the group network
+                      rule: '!has(self.writeCeiling) || !self.writeCeiling.exists(g,
+                        g in [''traffic-policy'', ''redundancy'', ''frr-migration''])
+                        || ''network'' in self.writeCeiling'
+                    - message: 'writeCeiling may only list groups the other agent
+                        options permit: the agent intersects it with them (reboot
+                        cannot be permitted through a SwitchArtifact)'
+                      rule: '!has(self.writeCeiling) || self.writeCeiling.all(g, !(has(self.readOnly)
+                        && self.readOnly) && (g == ''base'' || (g == ''network'' &&
+                        has(self.network) && self.network) || (g in [''traffic-policy'',
+                        ''redundancy'', ''frr-migration''] && has(self.network) &&
+                        self.network && ((g == ''traffic-policy'' && has(self.trafficPolicy)
+                        && self.trafficPolicy) || (g == ''redundancy'' && has(self.redundancy)
+                        && self.redundancy) || (g == ''frr-migration'' && has(self.frrMigration)
+                        && self.frrMigration))) || (g == ''authoritative-vlans'' &&
+                        has(self.vlanAuthority) && self.vlanAuthority) || (g == ''breakout''
+                        && has(self.breakout) && self.breakout) || (g == ''host''
+                        && has(self.hostConfig) && self.hostConfig) || (g == ''artifacts''
+                        && has(self.artifacts) && self.artifacts)))'
                   baseline:
                     minLength: 1
                     type: string
@@ -728,6 +814,12 @@ spec:
                 - message: host bootstrap requires retained HostGuard
                   rule: '!has(self.bootstrap) || !has(self.bootstrap.hostRecovery)
                     || (has(self.agent) && has(self.agent.hostGuard) && self.agent.hostGuard)'
+                - message: switchConfigTransactions requires the host recovery baseline
+                    (bootstrap.hostRecovery), whose rollback watchdog watches the
+                    transaction journal
+                  rule: '!has(self.agent) || !has(self.agent.switchConfigTransactions)
+                    || !self.agent.switchConfigTransactions || (has(self.bootstrap)
+                    && has(self.bootstrap.hostRecovery))'
             required:
             - selector
             - spineSelector

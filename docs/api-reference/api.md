@@ -156,6 +156,10 @@ _Appears in:_
 | `trafficPolicy` _boolean_ |  |  |  |
 | `redundancy` _boolean_ |  |  |  |
 | `artifacts` _boolean_ |  |  |  |
+| `switchConfigTransactions` _boolean_ | SwitchConfigTransactions runs the agent with its transaction engine<br />(--switchconfig-transactions): every SwitchConfig generation is<br />snapshotted, journaled, applied, verified and kept only when confirmed,<br />otherwise rolled back. The journal is the fixed directory<br />/host/sonic-operator-transaction-journal. Requires network, hostGuard<br />and the host recovery baseline (bootstrap.hostRecovery), whose rollback<br />watchdog watches the journal. |  |  |
+| `switchConfigOwnership` _boolean_ | SwitchConfigOwnership keeps the claims of the last applied generation<br />in the fixed file<br />/host/sonic-operator-switchconfig-ownership/ownership.json<br />(--switchconfig-ownership-file), so that the agent deletes what a<br />generation drops. Unset: the agent never deletes. Requires<br />switchConfigTransactions. |  |  |
+| `sonicContainerAccess` _boolean_ | SONiCContainerAccess gives the agent the switch's Docker Engine API<br />socket /var/run/docker.sock (--sonic-container-socket) for the checks<br />that run inside a SONiC container. Access to the socket is root on<br />the switch. |  |  |
+| `writeCeiling` _[ArtifactWriteCeilingGroup](#artifactwriteceilinggroup) array_ | WriteCeiling is rendered as --write-ceiling. The unit keeps the flags<br />of the options above, and the agent permits only the groups both<br />allow, so it can only narrow them. It may list only groups the other<br />options permit. |  | Enum: [base network traffic-policy redundancy frr-migration authoritative-vlans breakout host artifacts] <br />MaxItems: 9 <br />MinItems: 1 <br /> |
 
 
 #### ArtifactBootstrapSpec
@@ -267,6 +271,22 @@ _Appears in:_
 | `sourceHookRef` _[ArtifactContentRef](#artifactcontentref)_ |  |  |  |
 | `helperSHA256` _string_ |  |  | Pattern: `^[a-f0-9]\{64\}$` <br /> |
 | `helperRef` _[ArtifactContentRef](#artifactcontentref)_ |  |  |  |
+
+
+#### ArtifactWriteCeilingGroup
+
+_Underlying type:_ _string_
+
+ArtifactWriteCeilingGroup is a table group of the agent's write ceiling.
+reboot is not offered: the deprecated flags of the generated unit never
+permit it, so the agent would drop it.
+
+_Validation:_
+- Enum: [base network traffic-policy redundancy frr-migration authoritative-vlans breakout host artifacts]
+
+_Appears in:_
+- [ArtifactAgentOptions](#artifactagentoptions)
+
 
 
 #### BreakoutManagementPolicy
