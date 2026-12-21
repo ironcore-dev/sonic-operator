@@ -330,6 +330,9 @@ func main() {
 		os.Exit(1)
 	}
 	subnetCRD := !slices.Contains(missingIntentCRDs, "Subnet")
+	// Every agent connection reads spec.paused of its Switch, without the
+	// cache, before a call that can change the switch.
+	switchutil.SetPauseReader(mgr.GetAPIReader())
 	if err := checkIntentCRDs(enableIntentCompiler, missingIntentCRDs); err != nil {
 		setupLog.Error(err, "the intent compiler cannot start")
 		os.Exit(1)
