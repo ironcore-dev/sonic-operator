@@ -5,6 +5,10 @@
 
 package v1alpha1
 
+import (
+	apiv1alpha1 "github.com/kubermatic-labs/sonic-operator/api/v1alpha1"
+)
+
 // ArtifactAgentOptionsApplyConfiguration represents a declarative configuration of the ArtifactAgentOptions type for use
 // with apply.
 //
@@ -23,6 +27,31 @@ type ArtifactAgentOptionsApplyConfiguration struct {
 	TrafficPolicy *bool   `json:"trafficPolicy,omitempty"`
 	Redundancy    *bool   `json:"redundancy,omitempty"`
 	Artifacts     *bool   `json:"artifacts,omitempty"`
+	// SwitchConfigTransactions runs the agent with its transaction engine
+	// (--switchconfig-transactions): every SwitchConfig generation is
+	// snapshotted, journaled, applied, verified and kept only when confirmed,
+	// otherwise rolled back. The journal is the fixed directory
+	// /host/sonic-operator-transaction-journal. Requires network, hostGuard
+	// and bootstrap.hostRecovery with journalLayout FleetHostV2, whose
+	// rollback watchdog watches the journal and whose bootstrap creates it.
+	SwitchConfigTransactions *bool `json:"switchConfigTransactions,omitempty"`
+	// SwitchConfigOwnership keeps the claims of the last applied generation
+	// in the fixed file
+	// /host/sonic-operator-switchconfig-ownership/ownership.json
+	// (--switchconfig-ownership-file), so that the agent deletes what a
+	// generation drops. Unset: the agent never deletes. Requires
+	// switchConfigTransactions.
+	SwitchConfigOwnership *bool `json:"switchConfigOwnership,omitempty"`
+	// SONiCContainerAccess gives the agent the switch's Docker Engine API
+	// socket /var/run/docker.sock (--sonic-container-socket) for the checks
+	// that run inside a SONiC container. Access to the socket is root on
+	// the switch.
+	SONiCContainerAccess *bool `json:"sonicContainerAccess,omitempty"`
+	// WriteCeiling is rendered as --write-ceiling. The unit keeps the flags
+	// of the options above, and the agent permits only the groups both
+	// allow, so it can only narrow them. It may list only groups the other
+	// options permit.
+	WriteCeiling []apiv1alpha1.ArtifactWriteCeilingGroup `json:"writeCeiling,omitempty"`
 }
 
 // ArtifactAgentOptionsApplyConfiguration constructs a declarative configuration of the ArtifactAgentOptions type for use with
@@ -124,5 +153,39 @@ func (b *ArtifactAgentOptionsApplyConfiguration) WithRedundancy(value bool) *Art
 // If called multiple times, the Artifacts field is set to the value of the last call.
 func (b *ArtifactAgentOptionsApplyConfiguration) WithArtifacts(value bool) *ArtifactAgentOptionsApplyConfiguration {
 	b.Artifacts = &value
+	return b
+}
+
+// WithSwitchConfigTransactions sets the SwitchConfigTransactions field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the SwitchConfigTransactions field is set to the value of the last call.
+func (b *ArtifactAgentOptionsApplyConfiguration) WithSwitchConfigTransactions(value bool) *ArtifactAgentOptionsApplyConfiguration {
+	b.SwitchConfigTransactions = &value
+	return b
+}
+
+// WithSwitchConfigOwnership sets the SwitchConfigOwnership field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the SwitchConfigOwnership field is set to the value of the last call.
+func (b *ArtifactAgentOptionsApplyConfiguration) WithSwitchConfigOwnership(value bool) *ArtifactAgentOptionsApplyConfiguration {
+	b.SwitchConfigOwnership = &value
+	return b
+}
+
+// WithSONiCContainerAccess sets the SONiCContainerAccess field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the SONiCContainerAccess field is set to the value of the last call.
+func (b *ArtifactAgentOptionsApplyConfiguration) WithSONiCContainerAccess(value bool) *ArtifactAgentOptionsApplyConfiguration {
+	b.SONiCContainerAccess = &value
+	return b
+}
+
+// WithWriteCeiling adds the given value to the WriteCeiling field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the WriteCeiling field.
+func (b *ArtifactAgentOptionsApplyConfiguration) WithWriteCeiling(values ...apiv1alpha1.ArtifactWriteCeilingGroup) *ArtifactAgentOptionsApplyConfiguration {
+	for i := range values {
+		b.WriteCeiling = append(b.WriteCeiling, values[i])
+	}
 	return b
 }

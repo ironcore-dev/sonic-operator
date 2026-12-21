@@ -12,6 +12,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/ceiling"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
 )
 
 type Native struct {
@@ -138,28 +141,37 @@ func (n *Native) Preflight(b Bundle) error {
 			return fmt.Errorf("legacy restore hook cannot be safely inspected")
 		}
 	}
-	if b.Agent != nil && (b.Agent.ReadOnly || !b.Agent.Artifacts) {
-		return fmt.Errorf("managed agent must retain artifact confirmation capability")
-	}
-	if b.Agent != nil {
-		old, _, err := n.Engine.read("etc/systemd/system/sonic-operator-agent.service")
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		for _, arg := range strings.Fields(string(old)) {
-			if strings.HasPrefix(arg, "--host-journal-dir=") && (arg != "--host-journal-dir=/host/sonic-operator-host-journal" || (!b.Agent.HostConfig && !b.Agent.HostGuard)) {
-				return fmt.Errorf("existing host recovery guard cannot be removed or rebound")
-			}
-		}
-	}
 	unit, _, err := n.Engine.read("etc/systemd/system/sonic-operator-agent.service")
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	return agentUnitTransition(b.Agent, unit)
+}
+
+// agentUnitTransition checks that the declared agent options may replace the
+// installed agent unit: the managed agent keeps artifact confirmation, and
+// no journal the installed unit names is dropped (host guard) or moved.
+func agentUnitTransition(agent *AgentOptions, unit []byte) error {
+	if agent != nil && (agent.ReadOnly || !agent.Artifacts) {
+		return fmt.Errorf("managed agent must retain artifact confirmation capability")
+	}
+	if agent != nil {
+		if c, err := agent.EffectiveCeiling(); err != nil || !c.Allows(ceiling.Artifacts) {
+			return fmt.Errorf("managed agent must retain artifact confirmation capability: writeCeiling must include artifacts")
+		}
+		for _, arg := range strings.Fields(string(unit)) {
+			if strings.HasPrefix(arg, "--host-journal-dir=") && (arg != "--host-journal-dir=/host/sonic-operator-host-journal" || (!agent.HostConfig && !agent.HostGuard)) {
+				return fmt.Errorf("existing host recovery guard cannot be removed or rebound")
+			}
+		}
+	}
 	for _, arg := range strings.Fields(string(unit)) {
-		for flag, dir := range map[string]string{"--vlan-authority-journal-dir=": "/host/sonic-operator-vlan-journal", "--breakout-journal-dir=": "/host/sonic-operator-breakout-journal", "--network-journal-dir=": "/host/sonic-operator-network-journal"} {
+		// A transaction journal or ownership record at another path may hold
+		// an unfinished transaction or the claims of the last generation; a
+		// unit that moved them would lose both.
+		for flag, dir := range map[string]string{"--vlan-authority-journal-dir=": "/host/sonic-operator-vlan-journal", "--breakout-journal-dir=": "/host/sonic-operator-breakout-journal", "--network-journal-dir=": "/host/sonic-operator-network-journal", "--transaction-journal-dir=": host.FleetTransactionJournalDir, "--switchconfig-ownership-file=": OwnershipFile} {
 			if strings.HasPrefix(arg, flag) && arg != flag+dir {
-				return fmt.Errorf("agent journals differ from qualified artifact writer fence")
+				return fmt.Errorf("agent journals differ from qualified artifact writer fence: the installed agent unit has %s, the generated unit uses %s%s; move the agent to the fixed path by hand first, with no transaction in flight", arg, flag, dir)
 			}
 		}
 	}

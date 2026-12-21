@@ -34,6 +34,11 @@ type ArtifactFile struct {
 
 // ArtifactAgentOptions is rendered into a fixed unit; unit text and arbitrary
 // flags cannot be supplied as artifact content.
+// +kubebuilder:validation:XValidation:rule="!has(self.switchConfigTransactions) || !self.switchConfigTransactions || (has(self.network) && self.network && !(has(self.readOnly) && self.readOnly) && has(self.hostGuard) && self.hostGuard)",message="switchConfigTransactions requires network and hostGuard, and readOnly unset"
+// +kubebuilder:validation:XValidation:rule="!has(self.switchConfigOwnership) || !self.switchConfigOwnership || (has(self.switchConfigTransactions) && self.switchConfigTransactions)",message="switchConfigOwnership requires switchConfigTransactions"
+// +kubebuilder:validation:XValidation:rule="!has(self.writeCeiling) || !has(self.switchConfigTransactions) || !self.switchConfigTransactions || ('base' in self.writeCeiling && 'network' in self.writeCeiling)",message="switchConfigTransactions requires the groups base and network in writeCeiling"
+// +kubebuilder:validation:XValidation:rule="!has(self.writeCeiling) || !self.writeCeiling.exists(g, g in ['traffic-policy', 'redundancy', 'frr-migration']) || 'network' in self.writeCeiling",message="writeCeiling groups traffic-policy, redundancy and frr-migration require the group network"
+// +kubebuilder:validation:XValidation:rule="!has(self.writeCeiling) || self.writeCeiling.all(g, !(has(self.readOnly) && self.readOnly) && (g == 'base' || (g == 'network' && has(self.network) && self.network) || (g in ['traffic-policy', 'redundancy', 'frr-migration'] && has(self.network) && self.network && ((g == 'traffic-policy' && has(self.trafficPolicy) && self.trafficPolicy) || (g == 'redundancy' && has(self.redundancy) && self.redundancy) || (g == 'frr-migration' && has(self.frrMigration) && self.frrMigration))) || (g == 'authoritative-vlans' && has(self.vlanAuthority) && self.vlanAuthority) || (g == 'breakout' && has(self.breakout) && self.breakout) || (g == 'host' && has(self.hostConfig) && self.hostConfig) || (g == 'artifacts' && has(self.artifacts) && self.artifacts)))",message="writeCeiling may only list groups the other agent options permit: the agent intersects it with them (reboot cannot be permitted through a SwitchArtifact)"
 type ArtifactAgentOptions struct {
 	HostConfig  bool   `json:"hostConfig,omitempty"`
 	HostGuard   bool   `json:"hostGuard,omitempty"`
@@ -49,7 +54,45 @@ type ArtifactAgentOptions struct {
 	TrafficPolicy bool `json:"trafficPolicy,omitempty"`
 	Redundancy    bool `json:"redundancy,omitempty"`
 	Artifacts     bool `json:"artifacts,omitempty"`
+	// SwitchConfigTransactions runs the agent with its transaction engine
+	// (--switchconfig-transactions): every SwitchConfig generation is
+	// snapshotted, journaled, applied, verified and kept only when confirmed,
+	// otherwise rolled back. The journal is the fixed directory
+	// /host/sonic-operator-transaction-journal. Requires network, hostGuard
+	// and bootstrap.hostRecovery with journalLayout FleetHostV2, whose
+	// rollback watchdog watches the journal and whose bootstrap creates it.
+	// +optional
+	SwitchConfigTransactions bool `json:"switchConfigTransactions,omitempty"`
+	// SwitchConfigOwnership keeps the claims of the last applied generation
+	// in the fixed file
+	// /host/sonic-operator-switchconfig-ownership/ownership.json
+	// (--switchconfig-ownership-file), so that the agent deletes what a
+	// generation drops. Unset: the agent never deletes. Requires
+	// switchConfigTransactions.
+	// +optional
+	SwitchConfigOwnership bool `json:"switchConfigOwnership,omitempty"`
+	// SONiCContainerAccess gives the agent the switch's Docker Engine API
+	// socket /var/run/docker.sock (--sonic-container-socket) for the checks
+	// that run inside a SONiC container. Access to the socket is root on
+	// the switch.
+	// +optional
+	SONiCContainerAccess bool `json:"sonicContainerAccess,omitempty"`
+	// WriteCeiling is rendered as --write-ceiling. The unit keeps the flags
+	// of the options above, and the agent permits only the groups both
+	// allow, so it can only narrow them. It may list only groups the other
+	// options permit.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=9
+	// +listType=set
+	// +optional
+	WriteCeiling []ArtifactWriteCeilingGroup `json:"writeCeiling,omitempty"`
 }
+
+// ArtifactWriteCeilingGroup is a table group of the agent's write ceiling.
+// reboot is not offered: the deprecated flags of the generated unit never
+// permit it, so the agent would drop it.
+// +kubebuilder:validation:Enum=base;network;traffic-policy;redundancy;frr-migration;authoritative-vlans;breakout;host;artifacts
+type ArtifactWriteCeilingGroup string
 
 // ArtifactBootstrapSpec declares the immutable recovery baseline. The main
 // agent independently enforces it so recovery never depends on replacing itself.
@@ -122,6 +165,7 @@ type ArtifactMACHookSpec struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.managementPolicy) || self.managementPolicy != 'Manage' || has(self.bootstrap)",message="Manage requires a declared immutable bootstrap baseline"
 // +kubebuilder:validation:XValidation:rule="!has(self.agent) || !has(self.agent.hostConfig) || !self.agent.hostConfig || (has(self.bootstrap) && has(self.bootstrap.hostRecovery) && has(self.agent.hostGuard) && self.agent.hostGuard)",message="HostConfig requires a complete host baseline and HostGuard"
 // +kubebuilder:validation:XValidation:rule="!has(self.bootstrap) || !has(self.bootstrap.hostRecovery) || (has(self.agent) && has(self.agent.hostGuard) && self.agent.hostGuard)",message="host bootstrap requires retained HostGuard"
+// +kubebuilder:validation:XValidation:rule="!has(self.agent) || !has(self.agent.switchConfigTransactions) || !self.agent.switchConfigTransactions || (has(self.bootstrap) && has(self.bootstrap.hostRecovery) && self.bootstrap.hostRecovery.journalLayout == 'FleetHostV2')",message="switchConfigTransactions requires bootstrap.hostRecovery with journalLayout FleetHostV2, whose rollback watchdog watches the transaction journal; a switch bootstrapped with FleetHostV1 keeps that layout and cannot enable transactions in place (see Switches bootstrapped with FleetHostV1 in docs/usage/agent.md)"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.bootstrap) || (has(self.bootstrap) && (self.bootstrap == oldSelf.bootstrap || (has(self.bootstrapMigrationFrom) && self.bootstrapMigrationFrom == oldSelf.bootstrap.policySHA256 && self.bootstrap.unitSHA256 == oldSelf.bootstrap.unitSHA256 && has(self.bootstrap.hostRecovery) == has(oldSelf.bootstrap.hostRecovery) && (!has(self.bootstrap.hostRecovery) || self.bootstrap.hostRecovery == oldSelf.bootstrap.hostRecovery))))",message="bootstrap baseline is immutable; supervisor and policy may only change with bootstrapMigrationFrom set to the replaced policySHA256, and hostRecovery and unitSHA256 unchanged"
 type SwitchArtifactSpec struct {
 	// +optional

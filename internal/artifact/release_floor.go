@@ -10,6 +10,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/ceiling"
 	"github.com/kubermatic-labs/sonic-operator/internal/agent/releaseinfo"
 )
 
@@ -49,8 +50,13 @@ func releaseAgentOptions(unit []byte) (AgentOptions, error) {
 	for name, p := range map[string]*bool{"read-only": &o.ReadOnly, "allow-authoritative-vlans": &o.VLANAuthority, "allow-breakout": &o.Breakout, "allow-network-config": &o.Network, "allow-frr-migration": &o.FRRMigration, "allow-traffic-policy": &o.TrafficPolicy, "allow-redundancy": &o.Redundancy, "allow-artifacts": &o.Artifacts, "allow-host-config": &o.HostConfig} {
 		f.BoolVar(p, name, false, "")
 	}
-	var hostDir string
+	var hostDir, transactionDir, ownershipFile, containerSocket, writeCeiling string
 	f.StringVar(&hostDir, "host-journal-dir", "", "")
+	f.BoolVar(&o.Transactions, "switchconfig-transactions", false, "")
+	f.StringVar(&transactionDir, "transaction-journal-dir", "", "")
+	f.StringVar(&ownershipFile, "switchconfig-ownership-file", "", "")
+	f.StringVar(&containerSocket, "sonic-container-socket", "", "")
+	f.StringVar(&writeCeiling, "write-ceiling", "", "")
 	for _, name := range []string{"tls-cert-file", "tls-key-file", "tls-client-ca-file", "vlan-authority-journal-dir", "breakout-journal-dir", "network-journal-dir"} {
 		f.String(name, "", "")
 	}
@@ -65,8 +71,18 @@ func releaseAgentOptions(unit []byte) (AgentOptions, error) {
 		return o, fmt.Errorf("unqualified recovery agent unit")
 	}
 	o.HostGuard = hostDir != ""
+	o.Ownership = ownershipFile != ""
+	o.ContainerAccess = containerSocket != ""
+	if writeCeiling != "" {
+		o.WriteCeiling = strings.Split(writeCeiling, ",")
+	}
+	// The paths are not parsed into options: regenerating the unit from the
+	// options and comparing bytes accepts only the fixed paths.
 	generated, err := AgentUnit(o)
 	if err != nil || !bytes.Equal(generated, unit) || !o.HostGuard || !o.Artifacts || o.ReadOnly {
+		return o, fmt.Errorf("recovery unit drops integrated host/artifact guard")
+	}
+	if c, err := o.EffectiveCeiling(); err != nil || !c.Allows(ceiling.Artifacts) {
 		return o, fmt.Errorf("recovery unit drops integrated host/artifact guard")
 	}
 	return o, nil

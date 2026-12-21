@@ -11,6 +11,10 @@ import (
 	"io/fs"
 	"net/netip"
 	"regexp"
+	"strings"
+
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/ceiling"
+	"github.com/kubermatic-labs/sonic-operator/internal/agent/host"
 )
 
 const MaxBundleBytes = 128 << 20
@@ -30,7 +34,35 @@ type AgentOptions struct {
 	TrafficPolicy bool   `json:"trafficPolicy,omitempty"`
 	Redundancy    bool   `json:"redundancy,omitempty"`
 	Artifacts     bool   `json:"artifacts,omitempty"`
+	// Transactions runs SwitchConfig generations through the transaction
+	// engine (--switchconfig-transactions) with the fixed journal
+	// host.FleetTransactionJournalDir of the FleetHostV2 layout.
+	Transactions bool `json:"switchConfigTransactions,omitempty"`
+	// Ownership keeps the local ownership record at the fixed
+	// OwnershipFile (--switchconfig-ownership-file).
+	Ownership bool `json:"switchConfigOwnership,omitempty"`
+	// ContainerAccess gives the agent the switch's Docker Engine API socket
+	// ContainerSocket (--sonic-container-socket).
+	ContainerAccess bool `json:"sonicContainerAccess,omitempty"`
+	// WriteCeiling is rendered as --write-ceiling next to the deprecated
+	// flags above. The agent then permits only the groups both allow, so it
+	// can narrow, never widen; a group the flags above do not permit is
+	// rejected instead of being silently dropped.
+	WriteCeiling []string `json:"writeCeiling,omitempty"`
 }
+
+// Fixed switch paths of the typed agent options. The ownership record lives on
+// /host, which survives a SONiC image change; /var/lib is in the overlay of the
+// running image. The transaction journal is host.FleetTransactionJournalDir,
+// the journal the FleetHostV2 watchdog watches. None is configurable, like the
+// other journals of the generated unit, so that every switch of the fleet and
+// its rollback watchdog agree on them.
+const (
+	OwnershipDir    = "/host/sonic-operator-switchconfig-ownership"
+	OwnershipFile   = OwnershipDir + "/ownership.json"
+	ContainerSocket = "/var/run/docker.sock"
+)
+
 type File struct {
 	Slot   string `json:"slot"`
 	SHA256 string `json:"sha256"`
@@ -105,6 +137,9 @@ func (b Bundle) Validate(content bool) error {
 	if b.Bootstrap != nil && b.Bootstrap.HostRecovery != nil && (b.Agent == nil || !b.Agent.HostGuard) {
 		return fmt.Errorf("host baseline requires retained HostGuard")
 	}
+	if b.Agent != nil && b.Agent.Transactions && (b.Bootstrap == nil || b.Bootstrap.HostRecovery == nil || b.Bootstrap.HostRecovery.JournalLayout != host.FleetLayoutV2) {
+		return errTransactionsNeedFleetHostV2
+	}
 	if b.Bootstrap != nil {
 		if err := b.Bootstrap.Validate(content && (len(b.Bootstrap.Supervisor) > 0 || len(b.Bootstrap.Policy) > 0)); err != nil {
 			return err
@@ -148,19 +183,98 @@ func (b Bundle) Validate(content bool) error {
 	}
 	return nil
 }
+
+// errTransactionsNeedFleetHostV2 refuses switchConfigTransactions without the
+// FleetHostV2 watchdog, the only fleet layout that watches the journal.
+var errTransactionsNeedFleetHostV2 = fmt.Errorf("switchConfigTransactions requires bootstrap.hostRecovery with journalLayout %s: only its rollback watchdog watches the transaction journal %s. A switch bootstrapped with %s keeps that layout and cannot enable transactions in place; see \"Switches bootstrapped with FleetHostV1\" in docs/usage/agent.md", host.FleetLayoutV2, host.FleetTransactionJournalDir, host.FleetLayoutV1)
+
+// legacyCeiling is the ceiling the deprecated flags of the generated unit
+// permit; the agent intersects --write-ceiling with it.
+func (o AgentOptions) legacyCeiling() ceiling.Ceiling {
+	return ceiling.FromLegacy(ceiling.Legacy{ReadOnly: o.ReadOnly, AuthoritativeVLANs: o.VLANAuthority, Breakout: o.Breakout, Network: o.Network, FRRMigration: o.FRRMigration, TrafficPolicy: o.TrafficPolicy, Redundancy: o.Redundancy, Host: o.HostConfig, Artifacts: o.Artifacts})
+}
+
+// EffectiveCeiling is the write ceiling the agent of the generated unit
+// runs with.
+func (o AgentOptions) EffectiveCeiling() (ceiling.Ceiling, error) {
+	legacy := o.legacyCeiling()
+	if o.WriteCeiling == nil {
+		return legacy, nil
+	}
+	if len(o.WriteCeiling) == 0 {
+		return ceiling.Ceiling{}, fmt.Errorf("invalid typed agent options: writeCeiling is empty; omit it or list the permitted groups")
+	}
+	for _, g := range o.WriteCeiling {
+		// Parse would accept "observe-only" alone and trims spaces: only bare
+		// group names are rendered into the unit.
+		if g == ceiling.ObserveOnly || strings.TrimSpace(g) != g || strings.Contains(g, ",") {
+			return ceiling.Ceiling{}, fmt.Errorf("invalid typed agent options: writeCeiling group %q is not a table group", g)
+		}
+	}
+	c, err := ceiling.Parse(strings.Join(o.WriteCeiling, ","))
+	if err != nil {
+		return ceiling.Ceiling{}, fmt.Errorf("invalid typed agent options: writeCeiling: %w", err)
+	}
+	if !c.Intersect(legacy).Equal(c) {
+		return ceiling.Ceiling{}, fmt.Errorf("invalid typed agent options: writeCeiling %s permits groups the unit's other options do not (%s); the agent would drop them. Enable the matching option or remove the group (reboot cannot be permitted through a SwitchArtifact)", c, legacy)
+	}
+	return c, nil
+}
+
+//nolint:gocyclo // One check per typed option; each names its fix.
 func AgentUnit(o AgentOptions) ([]byte, error) {
 	ip, err := netip.ParseAddr(o.BindAddress)
 	if err != nil || ip.Zone() != "" || o.Port < 1 || o.Port > 65535 || (!o.Network && (o.FRRMigration || o.TrafficPolicy || o.Redundancy)) {
 		return nil, fmt.Errorf("invalid typed agent options")
 	}
-	host := ""
+	effective, err := o.EffectiveCeiling()
+	if err != nil {
+		return nil, err
+	}
+	if o.Transactions && (!effective.Allows(ceiling.Base) || !effective.Allows(ceiling.Network)) {
+		return nil, fmt.Errorf("invalid typed agent options: switchConfigTransactions requires network writes (network, not readOnly, and base and network in writeCeiling when it is set)")
+	}
+	if o.Transactions && !o.HostGuard {
+		return nil, fmt.Errorf("invalid typed agent options: switchConfigTransactions requires hostGuard: the rollback watchdog of the %s host recovery baseline watches the transaction journal", host.FleetLayoutV2)
+	}
+	if o.Ownership && !o.Transactions {
+		return nil, fmt.Errorf("invalid typed agent options: switchConfigOwnership requires switchConfigTransactions")
+	}
+	hostFlags := ""
 	if o.HostConfig || o.HostGuard {
-		host = fmt.Sprintf(" --allow-host-config=%t --host-journal-dir=/host/sonic-operator-host-journal", o.HostConfig)
+		hostFlags = fmt.Sprintf(" --allow-host-config=%t --host-journal-dir=/host/sonic-operator-host-journal", o.HostConfig)
+	}
+	// Everything below is appended only when its option is set, so that a
+	// unit without them stays byte for byte what earlier releases generated.
+	pre := ""
+	extra := ""
+	if o.Transactions {
+		// The FleetHostV2 bootstrap creates the journal directory, private,
+		// under its install fence, and refuses one that is not private. The
+		// unit does not create or chmod it: a missing or non-private
+		// directory makes the agent refuse to start, and the update rolls back.
+		extra += " --switchconfig-transactions=true --transaction-journal-dir=" + host.FleetTransactionJournalDir
+	}
+	if o.Ownership {
+		// mkdir -p never changes an existing directory: the agent refuses one
+		// that is writable by group or others.
+		pre += "ExecStartPre=/bin/mkdir -p -m 0700 " + OwnershipDir + "\n"
+		extra += " --switchconfig-ownership-file=" + OwnershipFile
+	}
+	if o.ContainerAccess {
+		extra += " --sonic-container-socket=" + ContainerSocket
+	}
+	if o.WriteCeiling != nil {
+		extra += " --write-ceiling=" + effective.String()
+	}
+	mounts := ""
+	if o.Transactions || o.Ownership {
+		mounts = "RequiresMountsFor=/host\n"
 	}
 	return []byte(fmt.Sprintf(`[Unit]
 Description=SONiC operator agent
 After=network.target sonic-operator-artifact-supervisor.service
-[Service]
+%s[Service]
 Type=simple
 User=root
 Group=root
@@ -170,10 +284,10 @@ RuntimeDirectoryMode=0700
 Environment=GOMEMLIMIT=384MiB
 MemoryHigh=512M
 MemoryMax=768M
-ExecStart=/usr/local/sbin/sonic-operator-agent --bind-address=%s --port=%d --read-only=%t --tls-cert-file=/etc/sonic-operator-agent/tls.crt --tls-key-file=/etc/sonic-operator-agent/tls.key --tls-client-ca-file=/etc/sonic-operator-agent/ca.crt --allow-authoritative-vlans=%t --vlan-authority-journal-dir=/host/sonic-operator-vlan-journal --allow-breakout=%t --breakout-journal-dir=/host/sonic-operator-breakout-journal --allow-network-config=%t --network-journal-dir=/host/sonic-operator-network-journal --allow-frr-migration=%t --allow-traffic-policy=%t --allow-redundancy=%t --allow-artifacts=%t --artifact-reservation-v1=true%s
+%sExecStart=/usr/local/sbin/sonic-operator-agent --bind-address=%s --port=%d --read-only=%t --tls-cert-file=/etc/sonic-operator-agent/tls.crt --tls-key-file=/etc/sonic-operator-agent/tls.key --tls-client-ca-file=/etc/sonic-operator-agent/ca.crt --allow-authoritative-vlans=%t --vlan-authority-journal-dir=/host/sonic-operator-vlan-journal --allow-breakout=%t --breakout-journal-dir=/host/sonic-operator-breakout-journal --allow-network-config=%t --network-journal-dir=/host/sonic-operator-network-journal --allow-frr-migration=%t --allow-traffic-policy=%t --allow-redundancy=%t --allow-artifacts=%t --artifact-reservation-v1=true%s%s
 Restart=always
 RestartSec=3
 [Install]
 WantedBy=multi-user.target
-`, o.BindAddress, o.Port, o.ReadOnly, o.VLANAuthority, o.Breakout, o.Network, o.FRRMigration, o.TrafficPolicy, o.Redundancy, o.Artifacts, host)), nil
+`, mounts, pre, o.BindAddress, o.Port, o.ReadOnly, o.VLANAuthority, o.Breakout, o.Network, o.FRRMigration, o.TrafficPolicy, o.Redundancy, o.Artifacts, hostFlags, extra)), nil
 }
