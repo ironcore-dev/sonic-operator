@@ -9,8 +9,9 @@ A release is a `v*` tag on `main`. Pushing the tag starts two workflows:
   everything to the **draft** release that release-drafter prepared for the
   tag.
 
-Nobody and nothing publishes the release automatically: a maintainer reviews
-the draft and publishes it by hand.
+Nothing publishes the release automatically: `release-drafter.yml` runs
+release-drafter without `publish: true`, and `release.yml` only uploads
+assets to the draft. A maintainer reviews the draft and publishes it by hand.
 
 > [!NOTE]
 > The release workflow has not run yet. Do a [dry run](#dry-run) first and go
@@ -157,23 +158,36 @@ make host-artifact-release HOST_ARTIFACT_RELEASE_OUT=/tmp/host-artifact-release
 make release-kubectl-sonic
 ```
 
+Use a plain clone for this, not a git worktree that lies inside another
+checkout: Go then stamps the outer checkout's commit and `vcs.modified=true`,
+and the release metadata generator refuses the build.
+
 ### What the first run must check
 
-The workflow has only been checked with actionlint and by running its make
-targets locally. The first dry run and the first real release must confirm:
+The workflow has only been checked with actionlint. Its make targets, the
+release metadata generator, the rebuild comparison, the version check, syft
+and `SHA256SUMS` were run locally with Go 1.26. The first dry run and the
+first real release must confirm:
 
 - the reproducibility comparison passes on the runner;
 - the binaries report the tag as their version (Go stamps it from the tag
   only when the checkout has the tag and is clean);
 - the SBOM lists the Go modules of the binaries (the job fails under 20
   packages);
+- `actions/download-artifact` puts all build artifacts flat into `dist/`;
 - on the first tag: `publish-docker.yml` signs the images, the image job
   finds and verifies them, `cosign verify-blob` succeeds in the sign job,
   `actions/attest` accepts `SHA256SUMS` as `subject-checksums`, and `gh
   release upload` finds the draft release by its tag.
 
-A pre-release tag such as `v0.1.0-rc.1` is a good first real run: delete its
-draft afterwards.
+A pre-release tag such as `v0.1.0-rc.1` is a good first real run.
+release-drafter does not draft pre-releases, so create the draft first, then
+push the tag:
+
+```sh
+gh release create v0.1.0-rc.1 --repo kubermatic-labs/sonic-operator --draft --prerelease \
+  --title v0.1.0-rc.1 --notes "Release candidate" --target main
+```
 
 ## Verify a release
 
@@ -210,10 +224,9 @@ gh attestation verify oci://ghcr.io/kubermatic-labs/sonic-operator-controller-ma
 The release assets are the inputs of [site artifacts](../site-artifacts.md):
 
 1. Verify the release as above.
-2. Rename the four host artifact binaries to the names the generators
-   expect, or pass their paths directly. The release metadata
-   `host-artifact-v1-<sha256>.json` already records their SHA256, sizes,
-   source commit and capabilities; check them against the files:
+2. Check the four host artifact binaries against the release metadata
+   `host-artifact-v1-<sha256>.json`, which records their SHA256, sizes,
+   source commit and capabilities:
 
    ```sh
    jq -r '.builds | to_entries[] | "\(.value.sha256)  host-artifact-\(.key)-linux-amd64"' host-artifact-v1-*.json | sha256sum --check
