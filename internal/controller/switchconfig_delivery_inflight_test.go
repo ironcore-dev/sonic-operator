@@ -55,11 +55,11 @@ func TestSwitchConfigDeliveryRestagesTheGenerationInFlight(t *testing.T) {
 	}
 	// An agent that does not honour confirm-only requests would apply the
 	// entry as a new transaction if it rolled the generation back (#179).
-	d.rememberInFlight(sc, []*stagedEntry{entry}, answered, &agent.SwitchConfigReport{Transactional: true}, awaiting)
+	d.rememberInFlight(sc, []*stagedEntry{entry}, &agent.SwitchConfigDelivery{}, answered, &agent.SwitchConfigReport{Transactional: true}, awaiting)
 	if restaged(d, sc, failedRound(true)) {
 		t.Fatal("restaged for an agent that does not honour confirm-only requests")
 	}
-	d.rememberInFlight(sc, []*stagedEntry{entry}, answered, confirmOnly, awaiting)
+	d.rememberInFlight(sc, []*stagedEntry{entry}, &agent.SwitchConfigDelivery{}, answered, confirmOnly, awaiting)
 	report := failedRound(true)
 	if report.confirmOnly([]*stagedEntry{entry}) {
 		t.Fatal("a round without a restaged entry is confirm-only")
@@ -103,16 +103,16 @@ func TestSwitchConfigDeliveryRestagesTheGenerationInFlight(t *testing.T) {
 	}
 	// Any other answer forgets the generation in flight, also a
 	// confirm-only send that found nothing in flight.
-	d.rememberInFlight(sc, []*stagedEntry{entry}, answered, confirmOnly, nil)
+	d.rememberInFlight(sc, []*stagedEntry{entry}, &agent.SwitchConfigDelivery{}, answered, confirmOnly, nil)
 	if _, ok := d.inflight[sc.Name]; ok {
 		t.Fatal("an applied generation is still kept")
 	}
-	d.rememberInFlight(sc, []*stagedEntry{entry}, answered, confirmOnly, awaiting)
-	d.rememberInFlight(sc, []*stagedEntry{entry}, answered, confirmOnly, &agentclient.SwitchConfigStatusError{Code: agenterrors.NOT_IN_FLIGHT, Message: "not in flight"})
+	d.rememberInFlight(sc, []*stagedEntry{entry}, &agent.SwitchConfigDelivery{}, answered, confirmOnly, awaiting)
+	d.rememberInFlight(sc, []*stagedEntry{entry}, &agent.SwitchConfigDelivery{}, answered, confirmOnly, &agentclient.SwitchConfigStatusError{Code: agenterrors.NOT_IN_FLIGHT, Message: "not in flight"})
 	if _, ok := d.inflight[sc.Name]; ok {
 		t.Fatal("a generation the switch no longer holds in flight is still kept")
 	}
-	d.rememberInFlight(sc, []*stagedEntry{entry}, answered, confirmOnly, awaiting)
+	d.rememberInFlight(sc, []*stagedEntry{entry}, &agent.SwitchConfigDelivery{}, answered, confirmOnly, awaiting)
 	d.forget(sc.Name)
 	if _, ok := d.inflight[sc.Name]; ok {
 		t.Fatal("a deleted switch is still kept")

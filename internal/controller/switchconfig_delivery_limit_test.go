@@ -66,7 +66,7 @@ func TestSwitchConfigDeliveryLimitKeepsTheGenerationInFlight(t *testing.T) {
 	sent := []*stagedEntry{entry("VLANVNI/v1", "VLANVNI"), entry("VLANVNI/v2", "VLANVNI")}
 	awaiting := &agentclient.SwitchConfigStatusError{Code: agenterrors.CONFIRMATION_REQUIRED, Message: "confirm"}
 	answered := []agent.SwitchConfigEntryResult{{Attempted: true}, {Attempted: true}}
-	d.rememberInFlight(sc, sent, answered, &agent.SwitchConfigReport{Transactional: true, ConfirmOnlySupported: true}, awaiting)
+	d.rememberInFlight(sc, sent, &agent.SwitchConfigDelivery{}, answered, &agent.SwitchConfigReport{Transactional: true, ConfirmOnlySupported: true}, awaiting)
 	staged := []*stagedEntry{entry("VLANVNI/v0", "VLANVNI"), entry("VLANVNI/v1", "VLANVNI"), entry("VRF/r", "VRF"), entry("VLANVNI/v2", "VLANVNI"), entry("VLANVNI/v3", "VLANVNI")}
 	report := &deliveryReport{sources: map[string]sourceApply{}}
 	out := d.limitEVPNEntries(sc, staged, report)

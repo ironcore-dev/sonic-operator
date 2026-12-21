@@ -69,6 +69,11 @@ func (r *HostReconciler) Reconcile(ctx context.Context, key ctrl.Request) (resul
 			// A definite refusal, not an error: retried slowly.
 			retErr, result = nil, ctrl.Result{RequeueAfter: switchletRefusalRetry}
 		}
+		held, paused := switchPaused(retErr)
+		if paused {
+			// Held by the switch's pause: nothing was written.
+			retErr, result = nil, ctrl.Result{RequeueAfter: switchPausedRetry}
+		}
 		st.ConfigurationVerified = observed.ConfigurationVerified
 		st.RuntimeVerified = observed.RuntimeVerified
 		st.PersistenceVerified = observed.PersistenceVerified
@@ -82,6 +87,8 @@ func (r *HostReconciler) Reconcile(ctx context.Context, key ctrl.Request) (resul
 			reason, message := "Unverified", "Host evidence is incomplete"
 			if isRefusal {
 				reason, message = networkReasonSwitchletRefusesPush, truncateMessage(refused)
+			} else if paused && !v.ok {
+				reason, message = reasonSwitchPaused, held
 			} else if retErr != nil {
 				reason = "HostOperationFailed"
 				message = "Typed host configuration could not be verified"
@@ -145,7 +152,7 @@ func (r *HostReconciler) Reconcile(ctx context.Context, key ctrl.Request) (resul
 			return fmt.Errorf("host declaration changed before write")
 		}
 		latestSW := &api.Switch{}
-		if r.APIReader.Get(ctx, client.ObjectKeyFromObject(sw), latestSW) != nil || !reflect.DeepEqual(latestSW.Spec, sw.Spec) || latestSW.UID != sw.UID || !latestSW.DeletionTimestamp.IsZero() {
+		if r.APIReader.Get(ctx, client.ObjectKeyFromObject(sw), latestSW) != nil || !sameSwitchSpecIgnoringPause(latestSW, sw) || latestSW.UID != sw.UID || !latestSW.DeletionTimestamp.IsZero() {
 			return fmt.Errorf("host Switch changed before write")
 		}
 		if r.checkHostClaims(ctx, obj, common.SwitchRef.Name) != nil {
@@ -182,12 +189,21 @@ func (r *HostReconciler) Reconcile(ctx context.Context, key ctrl.Request) (resul
 	if err = fresh(); err != nil {
 		return result, err
 	}
+	// Ensure starts a host transaction. Its confirmation below is not held:
+	// the switch rolls back a transaction that is not confirmed.
+	if err = pausedNow(ctx, r.APIReader, sw.Name); err != nil {
+		return result, err
+	}
 	ensured, err := nc.EnsureHost(ctx, q)
 	if err != nil {
 		if _, refusal := switchletRefused(common.SwitchRef.Name, err); refusal {
 			// Nothing was written: what GetHost read before the refused
 			// write is still the switch's state and stays in the status.
 			// Ready stays False (managed is not set).
+			return result, err
+		}
+		if _, paused := switchPaused(err); paused {
+			// The pause gate refused the call before it left the manager.
 			return result, err
 		}
 		observed = ensured

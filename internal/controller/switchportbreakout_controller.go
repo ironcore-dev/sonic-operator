@@ -72,6 +72,11 @@ func (r *SwitchPortBreakoutReconciler) Reconcile(ctx context.Context, req ctrl.R
 			retErr, result = nil, ctrl.Result{RequeueAfter: switchletRefusalRetry}
 			reason, message = networkReasonSwitchletRefusesPush, truncateMessage(refused)
 		}
+		if held, paused := switchPaused(retErr); paused {
+			// Held by the switch's pause: nothing was written.
+			retErr, result = nil, ctrl.Result{RequeueAfter: switchPausedRetry}
+			reason, message, isRefusal = reasonSwitchPaused, held, true
+		}
 		if retErr != nil {
 			message = retErr.Error()
 		}
@@ -205,6 +210,9 @@ func (r *SwitchPortBreakoutReconciler) Reconcile(ctx context.Context, req ctrl.R
 		reason, message = reasonBreakoutPrepared, "Prior children recorded; retry before the operation"
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
+	if err := pausedNow(ctx, r.APIReader, s.Name); err != nil {
+		return result, err
+	}
 	observed := b.Status.DeepCopy()
 	b.Status.Pending = true
 	b.Status.ConfigurationVerified, b.Status.RuntimeVerified, b.Status.PersistenceVerified = false, false, false
@@ -213,9 +221,10 @@ func (r *SwitchPortBreakoutReconciler) Reconcile(ctx context.Context, req ctrl.R
 	writeCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	response, err := bc.ReconcilePortBreakout(writeCtx, &agent.PortBreakoutRequest{Port: b.Spec.Port, Mode: b.Spec.Mode, ChildAdminState: string(state), AdoptOnly: adoptOnly})
 	cancel()
-	if agenterrors.IsSwitchletRefusal(err) {
-		// Refused before any handler ran: nothing was written, nothing is
-		// pending, and the observation of this pass stands.
+	if _, paused := switchPaused(err); paused || agenterrors.IsSwitchletRefusal(err) {
+		// Refused before any handler ran (or, for the pause, before the
+		// call left the manager): nothing was written, nothing is pending,
+		// and the observation of this pass stands.
 		b.Status = *observed
 		return result, err
 	}

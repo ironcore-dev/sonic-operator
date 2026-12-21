@@ -206,11 +206,11 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 		if !controllerutil.ContainsFinalizer(obj, networkRecoveryFinalizer) {
 			return result, nil
 		}
-		if message, held, err := r.switchletHoldsRecovery(ctx, obj); err != nil || held {
+		if reason, message, held, err := r.recoveryHeld(ctx, obj); err != nil || held {
 			if err != nil {
 				return result, err
 			}
-			return ctrl.Result{RequeueAfter: time.Minute}, r.networkRecoveryHeld(ctx, obj, message)
+			return ctrl.Result{RequeueAfter: time.Minute}, r.networkRecoveryHeld(ctx, obj, reason, message)
 		}
 		if err := r.recoverNetwork(ctx, obj); err != nil {
 			return ctrl.Result{}, r.networkRecoveryFailed(ctx, obj, err)
@@ -269,11 +269,11 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 	// Resolve the recorded operation before validating a newer desired spec.
 	// Recovery never applies that newer spec or replaces durable ownership.
 	if controllerutil.ContainsFinalizer(obj, networkRecoveryFinalizer) {
-		if heldMessage, held, err := r.switchletHoldsRecovery(ctx, obj); err != nil || held {
+		if heldReason, heldMessage, held, err := r.recoveryHeld(ctx, obj); err != nil || held {
 			if err != nil {
 				return result, err
 			}
-			reason, message = networkReasonSwitchletRecoveryPending, heldMessage
+			reason, message = heldReason, truncateMessage(heldMessage)
 			return result, nil
 		}
 		if err := r.recoverNetwork(ctx, obj); err != nil {
@@ -502,6 +502,14 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 		reason, message = stage.run(obj, sw, target, desired, func() error { return errors.Join(dependenciesFresh(), peerFresh()) })
 		return result, nil
 	}
+	if err := pausedNow(ctx, r.APIReader, sw.Name); err != nil {
+		if held, paused := switchPaused(err); paused {
+			// Nothing is written; the observation stands.
+			reason, message = reasonSwitchPaused, held
+			return ctrl.Result{RequeueAfter: switchPausedRetry}, nil
+		}
+		return result, err
+	}
 	observed = false
 	status.Exists, status.ConfigurationVerified, status.RuntimeVerified, status.PersistenceVerified = false, false, false, false
 	status.Observed.Raw = nil
@@ -516,6 +524,13 @@ func (r *NetworkReconciler) reconcileNetwork(ctx context.Context, req ctrl.Reque
 			refusedWrite = true
 			reason, message = networkReasonSwitchletRefusesPush, switchletRefusalMessage(sw.Name, err)
 			return ctrl.Result{RequeueAfter: switchletRefusalRetry}, nil
+		}
+		if held, paused := switchPaused(err); paused {
+			// The pause gate of the connection refused the write before it
+			// left the manager: nothing was written.
+			refusedWrite = true
+			reason, message = reasonSwitchPaused, held
+			return ctrl.Result{RequeueAfter: switchPausedRetry}, nil
 		}
 		if response != nil && observeNetwork(status, response) == nil {
 			observed = true

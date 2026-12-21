@@ -136,6 +136,11 @@ func (r *ArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 			obj.Status.RecoveryPhase = "Unknown"
 			obj.Status.ConfigurationVerified, obj.Status.RuntimeVerified, obj.Status.PersistenceVerified = false, false, false
 		}
+		held, paused := switchPaused(retErr)
+		if paused {
+			// Held by the switch's pause: nothing was staged.
+			retErr, result = nil, ctrl.Result{RequeueAfter: switchPausedRetry}
+		}
 		var shared *artifactTLSShared
 		tlsShared := errors.As(retErr, &shared)
 		if tlsShared {
@@ -155,6 +160,8 @@ func (r *ArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 			reason, message := "Reconciling", "Declared artifact lifecycle verification"
 			if isRefusal {
 				reason, message = networkReasonSwitchletRefusesPush, truncateMessage(refused)
+			} else if paused && !c.ok {
+				reason, message = reasonSwitchPaused, held
 			} else if waiting {
 				reason, message = artifactReasonWaitingForGroup, truncateMessage(wait.why)
 			} else if tlsShared && !c.ok {
@@ -239,7 +246,13 @@ func (r *ArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 	if obj.Spec.ManagementPolicy == "Manage" && !supportsFresh {
 		return result, fmt.Errorf("artifact dispatch freshness capability unavailable")
 	}
-	if !r.ObserveOnly && r.AllowArtifacts && obj.Spec.ManagementPolicy == "Manage" {
+	// A paused switch is observed, and a candidate it awaits confirmation
+	// for is confirmed, but nothing is bootstrapped or staged.
+	pause := pausedNow(ctx, r.APIReader, sw.Name)
+	if _, paused := switchPaused(pause); pause != nil && !paused {
+		return result, pause
+	}
+	if !r.ObserveOnly && r.AllowArtifacts && obj.Spec.ManagementPolicy == "Manage" && pause == nil {
 		if bundle.Bootstrap == nil {
 			return result, fmt.Errorf("immutable Kubernetes-owned bootstrap declaration required")
 		}
@@ -334,6 +347,9 @@ func (r *ArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 	if current.Configuration && current.Runtime && current.Persistence && current.Phase == "Confirmed" && current.Identity == bundle.Identity() {
 		return result, nil
 	}
+	if pause != nil {
+		return result, pause
+	}
 	// Staging would change the switch. The agent's TLS pair must be this
 	// switch's own; checked only here, so that it never blocks observing or
 	// confirming a candidate already in flight.
@@ -352,6 +368,9 @@ func (r *ArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 	// inputs are.
 	stageFresh := func(ctx context.Context) error {
 		if err := freshInputs(ctx); err != nil {
+			return err
+		}
+		if err := pausedNow(ctx, r.APIReader, sw.Name); err != nil {
 			return err
 		}
 		return r.checkAgentTLSUnique(ctx, original)
@@ -382,7 +401,7 @@ func (r *ArtifactReconciler) artifactInputsFresh(ctx context.Context, obj *api.S
 		UID        string
 		Management api.Management
 	}{string(latestSwitch.UID), latestSwitch.Spec.Management})
-	if !latestSwitch.DeletionTimestamp.IsZero() || artifact.Digest(target) != bundle.Target || !reflect.DeepEqual(latestSwitch.Spec, sw.Spec) {
+	if !latestSwitch.DeletionTimestamp.IsZero() || artifact.Digest(target) != bundle.Target || !sameSwitchSpecIgnoringPause(latestSwitch, sw) {
 		return fmt.Errorf("artifact target changed before mutation")
 	}
 	fresh, err := resolveArtifactSources(ctx, r.APIReader, latest, bundle.Target)

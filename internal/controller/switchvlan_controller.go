@@ -72,6 +72,11 @@ func (r *SwitchVLANReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			retErr, result = nil, ctrl.Result{RequeueAfter: switchletRefusalRetry}
 			reason, message, synced = networkReasonSwitchletRefusesPush, truncateMessage(refused), false
 		}
+		if held, ok := switchPaused(retErr); ok {
+			// Held by the switch's pause: nothing was written.
+			retErr, result = nil, ctrl.Result{RequeueAfter: switchPausedRetry}
+			reason, message, synced = reasonSwitchPaused, held, false
+		}
 		state := metav1.ConditionFalse
 		if retErr != nil {
 			message = retErr.Error()
@@ -153,12 +158,15 @@ func (r *SwitchVLANReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			reason = "ClaimConflict"
 			return ctrl.Result{}, err
 		}
+		if err := pausedNow(ctx, r.pauseReader(), v.Spec.SwitchRef.Name); err != nil {
+			return ctrl.Result{}, err
+		}
 		updated, err := vlanClient.EnsureVLAN(ctx, desired)
 		if err != nil {
 			// A failed write may have partially applied. Do not report the old
 			// observation as a confirmed post-write state. A switchlet's
-			// refusal wrote nothing: the observation stands.
-			if !agenterrors.IsSwitchletRefusal(err) {
+			// refusal and the pause gate wrote nothing: the observation stands.
+			if _, paused := switchPaused(err); !agenterrors.IsSwitchletRefusal(err) && !paused {
 				v.Status.Exists, v.Status.Members = nil, nil
 			}
 			return ctrl.Result{}, fmt.Errorf("ensure VLAN: %w", err)
@@ -202,6 +210,15 @@ func vlanDesired(v *api.SwitchVLAN) (*agent.VLAN, error) {
 		desired.Members = append(desired.Members, agent.VLANMember{InterfaceName: member.InterfaceName, TaggingMode: member.TaggingMode})
 	}
 	return desired, nil
+}
+
+// pauseReader reads the Switch's pause without the cache when an APIReader
+// is set.
+func (r *SwitchVLANReconciler) pauseReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
 }
 
 func (r *SwitchVLANReconciler) checkVLANClaim(ctx context.Context, v *api.SwitchVLAN) error {

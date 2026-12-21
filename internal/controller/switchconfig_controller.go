@@ -339,6 +339,12 @@ func (r *SwitchConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if held != "" {
 		return r.holdBack(ctx, sw, sources, result, fabric, held, inputs, current)
 	}
+	if paused, err := r.pauseHolds(ctx, sw, current, exists, desired); err != nil || paused != "" {
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.pauseHold(ctx, sw, sources, result, fabric, inputs, current, exists, desired, paused)
+	}
 
 	// Values are added before the SwitchConfig that refers to them and
 	// pruned only after it no longer does.

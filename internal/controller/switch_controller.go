@@ -128,6 +128,8 @@ func (r *SwitchReconciler) reconcile(ctx context.Context, log logr.Logger, s *ne
 		}
 	}()
 
+	setPausedCondition(s)
+
 	if switchUtil.DeliveredBySwitchlet(s) {
 		// The manager never dials a switchlet. Its heartbeat is its Lease,
 		// and the state follows it, whatever the state was under push.
