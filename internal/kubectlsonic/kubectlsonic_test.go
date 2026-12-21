@@ -192,6 +192,30 @@ func TestStatus(t *testing.T) {
 	}
 }
 
+// A paused Switch is shown as paused in the fleet and in its own status.
+func TestStatusShowsPause(t *testing.T) {
+	sw := leaf()
+	sw.Spec.Paused, sw.Spec.PauseReason = true, "CHG-42"
+	sw.Status.State = api.SwitchStateReady
+	c := fakeClient(t, sw)
+	var out bytes.Buffer
+	if err := FleetStatus(t.Context(), c, ns, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Ready,Paused") {
+		t.Fatalf("fleet does not show the pause:\n%s", out.String())
+	}
+	out.Reset()
+	if err := SwitchStatus(t.Context(), c, ns, "leaf", &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Paused:", "CHG-42", "spec.paused to false"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("missing %q in:\n%s", want, out.String())
+		}
+	}
+}
+
 // plugin runs kubectl sonic against c and returns its output.
 func plugin(ctx context.Context, c client.Client, now time.Time, terminal bool, args ...string) (string, error) {
 	var out bytes.Buffer

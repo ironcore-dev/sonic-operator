@@ -108,6 +108,13 @@ func SwitchStatus(ctx context.Context, c client.Reader, namespace, name string, 
 	if v.sw != nil {
 		row("State", esc(v.state()))
 		row("Delivery", esc(v.delivery()))
+		if v.sw.Spec.Paused {
+			paused := "yes: the manager starts no new write to the switch; set spec.paused to false to resume"
+			if v.sw.Spec.PauseReason != "" {
+				paused = fmt.Sprintf("yes (%s): the manager starts no new write to the switch; set spec.paused to false to resume", v.sw.Spec.PauseReason)
+			}
+			row("Paused", esc(paused))
+		}
 		row("Provisioning generation", esc(fmt.Sprintf("%d (enrolled %d)", v.sw.Spec.ProvisioningGeneration, v.sw.Status.EnrolledProvisioningGeneration)))
 		if v.sw.Status.SKU != "" || v.sw.Status.FirmwareVersion != "" {
 			row("SKU / firmware", esc(strings.TrimSpace(v.sw.Status.SKU+" "+v.sw.Status.FirmwareVersion)))
@@ -207,6 +214,10 @@ func dash(s string) string {
 func (v *switchView) state() string {
 	if v.sw == nil {
 		return "<no Switch>"
+	}
+	if v.sw.Spec.Paused {
+		// The manager starts no new write to a paused switch.
+		return dash(string(v.sw.Status.State)) + ",Paused"
 	}
 	return dash(string(v.sw.Status.State))
 }
