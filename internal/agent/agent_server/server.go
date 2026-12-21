@@ -624,7 +624,7 @@ func StartServer() {
 
 	server := &proxyServer{SwitchAgent: swAgent, writes: writes, switchlet: *switchletMode}
 	confirmer, confirm := newSwitchletConfirmerFor(*switchletMode)
-	if err := configureTransactions(context.Background(), swAgent, server, transactionOptions{Enabled: *switchConfigTransactions, Dir: *transactionJournalDir, Deadline: *transactionDeadline, ConfirmSettle: *transactionConfirmSettle, AllowWithoutWatchdog: *allowTransactionsWithoutWatchdog, Confirm: confirm, HostGroups: *hostJournalDir != ""}); err != nil {
+	if err := configureTransactions(context.Background(), swAgent, server, transactionOptions{Enabled: *switchConfigTransactions, Dir: *transactionJournalDir, Deadline: *transactionDeadline, ConfirmSettle: *transactionConfirmSettle, AllowWithoutWatchdog: *allowTransactionsWithoutWatchdog, WatchdogConfig: readInstalledRecoveryConfig, Confirm: confirm, HostGroups: *hostJournalDir != ""}); err != nil {
 		log.Fatalf("invalid transaction engine configuration: %v", err)
 	}
 	if err := configureOwnership(context.Background(), server, *switchConfigOwnershipFile, *switchConfigTransactions); err != nil {

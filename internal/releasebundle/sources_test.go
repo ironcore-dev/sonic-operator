@@ -151,3 +151,10 @@ func TestSourceBinaryReplacementRetainsInspectedBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSourceInputHostJournalLayout(t *testing.T) {
+	var input SwitchInput
+	if err := artifact.Decode([]byte(`{"switch":"leaf-02","hostJournalLayout":"FleetHostV2"}`), &input); err != nil || input.HostJournalLayout != host.FleetLayoutV2 {
+		t.Fatal("explicit host journal layout rejected", err)
+	}
+}

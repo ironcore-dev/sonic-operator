@@ -158,6 +158,21 @@ func watchdogTransactionJournalDir() string {
 	return *transactionJournalDir
 }
 
+// fleetRecoveryConfigOfAgent is the recovery configuration the agent's own
+// journals require on a switch with the fleet host bootstrap, given the
+// installed one. An agent with --switchconfig-transactions requires the
+// watchdog to pass over exactly its transaction journal. An agent without
+// them writes no transaction journal, so it also runs beside the FleetHostV2
+// watchdog, which then passes over an unused journal (and rolls back an
+// entry an earlier agent with transactions left behind).
+func fleetRecoveryConfigOfAgent(installed host.RecoveryConfig) host.RecoveryConfig {
+	want := host.RecoveryConfig{JournalDir: *hostJournalDir, RedisAddress: *redisAddr, VLANJournalDir: *vlanAuthorityJournalDir, BreakoutJournalDir: *breakoutJournalDir, NetworkJournalDir: *networkJournalDir, TransactionJournalDir: watchdogTransactionJournalDir()}
+	if !*switchConfigTransactions {
+		want.TransactionJournalDir = installed.TransactionJournalDir
+	}
+	return want
+}
+
 // registerHost registers the host service; writes is whether the local
 // write ceiling permits host configuration.
 func registerHost(s *grpc.Server, backend *sonic.SonicAgent, writes bool) (*hostServer, error) {
@@ -173,7 +188,10 @@ func registerHost(s *grpc.Server, backend *sonic.SonicAgent, writes bool) (*host
 		}
 		server.loadEngine = func(ctx context.Context) (*host.Engine, error) {
 			cfg, err := host.ReadRecoveryConfig()
-			if err != nil || cfg != host.FleetRecoveryConfig() || cfg != (host.RecoveryConfig{JournalDir: *hostJournalDir, RedisAddress: *redisAddr, VLANJournalDir: *vlanAuthorityJournalDir, BreakoutJournalDir: *breakoutJournalDir, NetworkJournalDir: *networkJournalDir, TransactionJournalDir: watchdogTransactionJournalDir()}) {
+			if err != nil {
+				return nil, host.ErrStorage
+			}
+			if _, fleet := host.FleetLayout(cfg); !fleet || cfg != fleetRecoveryConfigOfAgent(cfg) {
 				return nil, host.ErrStorage
 			}
 			if _, err := (&host.Native{}).InstallationReceipt(true); err != nil {

@@ -148,3 +148,56 @@ func TestArtifactFenceWaitsForTheTransactionInFlight(t *testing.T) {
 		t.Fatalf("confirmed transaction still blocks: %v", err)
 	}
 }
+
+// The fleet fence checks the fleet transaction journal whenever it exists,
+// independent of the installed configuration: a missing directory (a switch
+// bootstrapped with FleetHostV1) is no transaction, every other state is
+// checked, and one that cannot be read is a refusal.
+func TestFleetArtifactFenceChecksTheTransactionJournalWhenItExists(t *testing.T) {
+	m := &SonicAgent{journalDir: t.TempDir(), breakoutJournalDir: t.TempDir(), networkJournalDir: t.TempDir()}
+	for _, dir := range []string{m.journalDir, m.breakoutJournalDir, m.networkJournalDir} {
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".lock"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	txnDir := filepath.Join(t.TempDir(), "txn")
+	f := &ArtifactWriterFence{agent: m, transactionDir: txnDir, transactionDirOptional: true}
+	called := false
+	if err := f.WithMutation(t.Context(), func() error { called = true; return nil }); err != nil || !called {
+		t.Fatalf("missing fleet transaction journal: %v", err)
+	}
+	// Not private: the journal cannot be trusted, so nothing runs.
+	if err := os.Mkdir(txnDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	called = false
+	if err := f.WithMutation(t.Context(), func() error { called = true; return nil }); err == nil || called {
+		t.Fatalf("unreadable fleet transaction journal accepted: %v", err)
+	}
+	if err := os.Chmod(txnDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := txn.Open(txnDir, []txn.Group{fenceTxnGroup{}}, txn.Options{Clock: fenceClock{}, ConfirmSettle: -1, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Recover(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	plan := txn.Plan{
+		Generation: txn.Generation{UID: "sc", Number: 1, Digest: strings.Repeat("0", 64)},
+		Groups:     []string{NetworkTableGroup},
+		Apply:      func(context.Context) error { return nil },
+		Verify:     func(context.Context) error { return nil },
+	}
+	if r, err := engine.Apply(t.Context(), plan, "c1"); err != nil || r.Outcome != txn.OutcomeAwaitingConfirmation {
+		t.Fatalf("%+v %v", r, err)
+	}
+	called = false
+	if err := f.WithMutation(t.Context(), func() error { called = true; return nil }); !errors.Is(err, artifactstate.ErrForeignPending) || called {
+		t.Fatalf("artifact mutation ran while a transaction was in flight: %v", err)
+	}
+}

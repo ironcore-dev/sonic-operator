@@ -114,8 +114,9 @@ type ArtifactBootstrapSpec struct {
 	UnitSHA256 string `json:"unitSHA256"`
 }
 
-// ArtifactHostRecoverySpec selects the finite FleetHostV1 suite. No executable
-// arguments, destination paths or generated unit text are accepted.
+// ArtifactHostRecoverySpec selects the finite FleetHostV1 or FleetHostV2 suite.
+// No executable arguments, destination paths or generated unit text are
+// accepted.
 // +kubebuilder:validation:XValidation:rule="self.binaryChunks.all(c, c.kind == 'ConfigMap') && self.profileRef.kind == 'ConfigMap'",message="host inputs require immutable ConfigMap references"
 type ArtifactHostRecoverySpec struct {
 	// +kubebuilder:validation:Pattern=`^[a-f0-9]{64}$`
@@ -132,7 +133,13 @@ type ArtifactHostRecoverySpec struct {
 	TimerSHA256 string `json:"timerSHA256"`
 	// +kubebuilder:validation:Pattern=`^[a-f0-9]{64}$`
 	ConfigSHA256 string `json:"configSHA256"`
-	// +kubebuilder:validation:Enum=FleetHostV1
+	// JournalLayout is the fixed journal layout of the recovery
+	// configuration. FleetHostV2 adds the SwitchConfig transaction journal
+	// /host/sonic-operator-transaction-journal, so that the watchdog is also
+	// the independent rollback watchdog the agent requires for SwitchConfig
+	// transactions; FleetHostV1 has none. A switch keeps the layout it was
+	// bootstrapped with.
+	// +kubebuilder:validation:Enum=FleetHostV1;FleetHostV2
 	JournalLayout string `json:"journalLayout"`
 	// +kubebuilder:validation:MaxItems=2
 	// +listType=map

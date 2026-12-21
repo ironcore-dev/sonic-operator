@@ -23,6 +23,10 @@ type SwitchInput struct {
 	Switch                 string                `json:"switch"`
 	Agent                  artifact.AgentOptions `json:"agent"`
 	Hooks                  []HookInput           `json:"hooks"`
+	// HostJournalLayout is the host recovery journal layout, FleetHostV1
+	// (the default) or FleetHostV2, which the agent's SwitchConfig
+	// transactions need. A switch keeps the layout it was bootstrapped with.
+	HostJournalLayout string `json:"hostJournalLayout,omitempty"`
 }
 type Sources struct {
 	HostRecovery        *artifact.HostRecoveryBootstrap `json:"hostRecovery"`
@@ -118,8 +122,15 @@ func BuildSources(repo string, releaseRaw []byte, paths map[string]string, profi
 		}
 	}
 	payloads["HostProfile"] = profileRaw
-	cfg, _ := host.EncodeRecoveryConfig(host.FleetRecoveryConfig())
-	s.HostRecovery = &artifact.HostRecoveryBootstrap{BinarySHA256: r.Builds["watchdog"].SHA256, ProfileSHA256: artifact.Digest(profileRaw), ServiceSHA256: artifact.Digest(host.RecoveryServiceUnit()), TimerSHA256: artifact.Digest(host.RecoveryTimerUnit()), ConfigSHA256: artifact.Digest(cfg), JournalLayout: "FleetHostV1"}
+	layout := host.FleetLayoutV1
+	if input != nil && input.HostJournalLayout != "" {
+		layout = input.HostJournalLayout
+	}
+	cfg, err := host.EncodeFleetRecoveryConfig(layout)
+	if err != nil {
+		return s, nil, fmt.Errorf("unknown host journal layout %q: use one of %s", layout, strings.Join(host.FleetLayouts, ", "))
+	}
+	s.HostRecovery = &artifact.HostRecoveryBootstrap{BinarySHA256: r.Builds["watchdog"].SHA256, ProfileSHA256: artifact.Digest(profileRaw), ServiceSHA256: artifact.Digest(host.RecoveryServiceUnit()), TimerSHA256: artifact.Digest(host.RecoveryTimerUnit()), ConfigSHA256: artifact.Digest(cfg), JournalLayout: layout}
 	if input != nil {
 		for _, h := range input.Hooks {
 			s.HostRecovery.MACHooks = append(s.HostRecovery.MACHooks, artifact.MACHookBootstrap{Kind: h.Declaration.Kind, HelperSHA256: h.Declaration.HelperSHA256, SourceHookSHA256: h.SourceHookSHA256})

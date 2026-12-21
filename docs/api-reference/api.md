@@ -232,8 +232,9 @@ _Appears in:_
 
 
 
-ArtifactHostRecoverySpec selects the finite FleetHostV1 suite. No executable
-arguments, destination paths or generated unit text are accepted.
+ArtifactHostRecoverySpec selects the finite FleetHostV1 or FleetHostV2 suite.
+No executable arguments, destination paths or generated unit text are
+accepted.
 
 
 
@@ -249,7 +250,7 @@ _Appears in:_
 | `serviceSHA256` _string_ |  |  | Pattern: `^[a-f0-9]\{64\}$` <br /> |
 | `timerSHA256` _string_ |  |  | Pattern: `^[a-f0-9]\{64\}$` <br /> |
 | `configSHA256` _string_ |  |  | Pattern: `^[a-f0-9]\{64\}$` <br /> |
-| `journalLayout` _string_ |  |  | Enum: [FleetHostV1] <br /> |
+| `journalLayout` _string_ | JournalLayout is the fixed journal layout of the recovery<br />configuration. FleetHostV2 adds the SwitchConfig transaction journal<br />/host/sonic-operator-transaction-journal, so that the watchdog is also<br />the independent rollback watchdog the agent requires for SwitchConfig<br />transactions; FleetHostV1 has none. A switch keeps the layout it was<br />bootstrapped with. |  | Enum: [FleetHostV1 FleetHostV2] <br /> |
 | `macHooks` _[ArtifactMACHookSpec](#artifactmachookspec) array_ |  |  | MaxItems: 2 <br /> |
 
 
